@@ -1009,6 +1009,7 @@ pub(super) fn validate_route_config(
 pub(super) fn resolve_route_modules(
     route: &mut Route,
     #[cfg(feature = "wasm")] wasm_config: Option<&crate::wasm::WasmConfig>,
+    #[cfg(feature = "wasm")] residents: &mut crate::wasm::ResidentSetBuilder,
 ) {
     let Some(names) = route.modules.clone() else {
         route.resolved_modules = None;
@@ -1032,7 +1033,15 @@ pub(super) fn resolve_route_modules(
                 .as_ref()
                 .and_then(|mc| mc.get(name));
             match PluginConfiguration::merge_over(base, over) {
-                Some(cfg) => ModuleRef::new(name.clone(), Some(cfg.to_bytes())),
+                // F-425: `instance_reuse` のモジュールは、同じ中身の設定を 1 つの `Arc` に揃える
+                Some(cfg) => ModuleRef::new(
+                    name.clone(),
+                    Some(if crate::wasm::mutant(71) {
+                        cfg.to_bytes()
+                    } else {
+                        residents.share(name, cfg.to_bytes())
+                    }),
+                ),
                 None => ModuleRef::from_name(name),
             }
         })
@@ -1127,13 +1136,14 @@ mod attr_group_tests {
         }
         let mut config: Config = toml::from_str(&text).unwrap();
         let wasm = config.wasm.as_ref();
+        let mut residents = crate::wasm::ResidentSetBuilder::new(wasm, None);
         config
             .route
             .as_mut()
             .unwrap()
             .iter_mut()
             .map(|route| {
-                resolve_route_modules(route, wasm);
+                resolve_route_modules(route, wasm, &mut residents);
                 route.resolved_modules.as_ref().unwrap().attrs()
             })
             .collect()

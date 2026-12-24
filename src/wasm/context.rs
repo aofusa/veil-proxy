@@ -1367,6 +1367,8 @@ pub struct HostState {
     pub(crate) meter: super::metering::Meter,
     /// ゲストが定義したメトリクス（root のもの。インスタンスの寿命の間残る。F-425）
     pub(crate) metrics: super::host::metrics::GuestMetrics,
+    /// 使い回さないインスタンスの枠（ストアと一緒に返る。使い回すインスタンスは `None`。F-425）
+    pub(crate) permit: Option<super::resident_set::InstancePermit>,
 }
 
 impl HostState {
@@ -1377,6 +1379,7 @@ impl HostState {
             exports: Default::default(),
             meter: Default::default(),
             metrics: Default::default(),
+            permit: None,
         }
     }
 }

@@ -226,6 +226,10 @@ pub fn release_stale_worker_engine(current: Option<&Arc<FilterEngine>>) {
         // 使い回すインスタンスは、もう誰も使わないエンジンのものだけを手放す（F-425）
         super::resident::release_unloaded();
     }
+    // エンジンを引き継いだリロードで、どのルートも使わなくなった組のインスタンスも手放す
+    if !super::mutant(69) {
+        super::resident::release_unused();
+    }
 }
 
 /// Execute on_done callback for WASM modules when request context is destroyed

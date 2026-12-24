@@ -198,11 +198,12 @@ fn default_yield_interval_us() -> u64 {
 /// Pooling allocator configuration
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PoolingConfig {
-    /// Total number of memory pools
+    /// 使い回さないインスタンス（既定のモジュール・L4・要求の外のコールバック）の数の上限（全ワーカーで合わせて。
+    /// `total_tables` が少なければその値）。`instance_reuse` のモジュールの分は、これに足して確保する（F-425）
     #[serde(default = "default_total_memories")]
     pub total_memories: u32,
 
-    /// Total number of table pools
+    /// 表の数の上限（`total_memories` と同じ数え方）
     #[serde(default = "default_total_tables")]
     pub total_tables: u32,
 

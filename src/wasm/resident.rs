@@ -19,7 +19,11 @@
 //! - ルートごとにプラグインの設定（`configuration`）を上書きできるので、設定ごとに別のインスタンスにする
 //!   （`on_configure` は作ったときの設定で 1 回だけ走るため）。
 //!
-//! 借用の決まり: `LOCAL`・`Resident::state` を借りている間に、ゲストの呼び出し・await・Store の破棄・`spawn`・`wake` を
+//! - **数は設定だけで決まる**: 組（モジュール, 設定）は設定の読み込みが中身で 1 つに揃える（[`super::resident_set`]）。リロードで
+//!   どのルートも使わなくなった組のインスタンスは、表から外して、そこに context を持つ要求だけに持たせる（[`release_unused`]）。
+//!   交代したインスタンスは、スレッドごとに組 1 つに 1 つまで（[`Resident::note_retired`]）。
+//!
+//! 借用の決まり: `LOCAL`・`RETIRED`・`Resident::state` を借りている間に、ゲストの呼び出し・await・Store の破棄・`spawn`・`wake` を
 //! しない（どれも、ここへ戻って来得る）。
 
 use std::cell::{Cell, RefCell};
@@ -37,6 +41,7 @@ use wasmtime::{Instance, Store};
 use super::context::{HostState, HttpContext};
 use super::exports::{Callback, Chain, Step};
 use super::metering::{Budget, Limits, Window};
+use super::resident_set::EngineResidents;
 use super::runner::{ChainJob, Guest, Job, JobOut, Runner};
 use super::types::PendingHttpCall;
 
@@ -131,6 +136,9 @@ pub(crate) struct InstanceSlot {
     pub(crate) configuration: Arc<[u8]>,
     /// `fail_reload` のモジュールの作り直しの世代（落ちた要求のコールバックが失敗したときに進める）
     reload: Option<Arc<AtomicU64>>,
+    /// どのルートも使わなくなった組の持ち主（このインスタンスを使う要求が残っている間だけ、持ち主も残す。
+    /// [`State::Leaving`]）
+    owner: RefCell<Option<Rc<Resident>>>,
 }
 
 impl InstanceSlot {
@@ -145,6 +153,7 @@ impl InstanceSlot {
             spare: RefCell::new(None),
             configuration,
             reload,
+            owner: RefCell::new(None),
         })
     }
 
@@ -238,6 +247,11 @@ impl InstanceSlot {
 
     pub(crate) fn is_dead(&self) -> bool {
         self.dead.get()
+    }
+
+    /// コールバックが走っている途中（借りられている）
+    fn is_running(&self) -> bool {
+        !self.dead.get() && self.inst.borrow().is_none()
     }
 
     /// 要求が `on_log` まで行かずに終わった: 次に使うときに `proxy_on_delete` する（もう済んでいれば何もしない）
@@ -463,8 +477,11 @@ pub(crate) struct Resident {
     generation: Cell<u64>,
     /// [`InstanceSlot::reload`]
     reload: Option<Arc<AtomicU64>>,
-    /// 新しい要求には使わなくなったが、処理中の要求がまだ使っているかもしれない 1 つ前のインスタンス
-    retired: RefCell<Weak<InstanceSlot>>,
+    /// [`ResidentPool::id`]
+    pool: u64,
+    engine: Arc<EngineResidents>,
+    /// 今の設定のどのルートも使わない（前の設定で始まった要求だけが使う）
+    leaving: Cell<bool>,
 }
 
 enum State {
@@ -473,6 +490,35 @@ enum State {
     Building(Rc<Attempt>),
     /// 作った（死んでいれば、次に使う要求が作り直す）
     Live(Rc<InstanceSlot>),
+    /// どのルートも使わなくなった組のもの（使う要求が終われば無くなる）
+    Leaving(Weak<InstanceSlot>),
+}
+
+impl State {
+    /// 今のインスタンスの枠（死んでいれば `None`）
+    fn slot(&self) -> Option<Rc<InstanceSlot>> {
+        match self {
+            State::Live(slot) => Some(Rc::clone(slot)),
+            State::Leaving(slot) => slot.upgrade(),
+            State::Empty | State::Building(_) => None,
+        }
+        .filter(|s| !s.is_dead())
+    }
+}
+
+/// 新しい要求には使わなくなったが、処理中の要求がまだ使っているかもしれないインスタンス
+struct Retired {
+    /// [`ResidentPool::id`]
+    pool: u64,
+    engine: std::sync::Weak<EngineResidents>,
+    slot: Weak<InstanceSlot>,
+}
+
+impl Retired {
+    /// まだ使われているインスタンスの枠
+    fn slot(&self) -> Option<Rc<InstanceSlot>> {
+        self.slot.upgrade().filter(|s| !s.is_dead())
+    }
 }
 
 impl Resident {
@@ -484,7 +530,10 @@ impl Resident {
         let building = match &*self.state.borrow() {
             State::Live(slot) if !slot.is_dead() => return Ok(Rc::clone(slot)),
             State::Building(attempt) => Some(Rc::clone(attempt)),
-            _ => None,
+            other => match other.slot() {
+                Some(slot) => return Ok(slot),
+                None => None,
+            },
         };
         let attempt = building.unwrap_or_else(|| {
             // これから作るものは今の世代のもの（進めておかないと、トラップで捨てられた枠を待っていた要求が作り直した
@@ -517,7 +566,7 @@ impl Resident {
 
     /// 作り終えた・作れなかった
     fn started(
-        &self,
+        self: &Rc<Self>,
         attempt: &Rc<Attempt>,
         r: anyhow::Result<PooledInstance>,
     ) -> Result<Rc<InstanceSlot>, Rc<anyhow::Error>> {
@@ -527,7 +576,10 @@ impl Resident {
                 let slot =
                     InstanceSlot::empty(Arc::clone(&self.configuration), self.reload.clone());
                 slot.release(inst);
-                if current {
+                if current && self.leaving.get() && !mutant(65) {
+                    self.hand_over(&slot);
+                    self.note_retired(&slot);
+                } else if current {
                     self.set_state(State::Live(Rc::clone(&slot)));
                 }
                 Ok(slot)
@@ -577,18 +629,26 @@ impl Resident {
 
     /// `slot` を新しい要求には使わない（捨てない。処理中の要求は自分の参照で最後まで使う）
     fn retire(&self, slot: &Rc<InstanceSlot>) {
-        let current = matches!(&*self.state.borrow(), State::Live(s) if Rc::ptr_eq(s, slot));
+        let current = self
+            .state
+            .borrow()
+            .slot()
+            .is_some_and(|s| Rc::ptr_eq(&s, slot));
         if current {
             if mutant(13) {
                 slot.discard();
             }
-            *self.retired.borrow_mut() = Rc::downgrade(slot);
             self.set_state(State::Empty);
+            // 呼び出し元のほかに誰も使っていなければ、このまま無くなる
+            if Rc::strong_count(slot) > 1 {
+                self.note_retired(slot);
+            }
         }
     }
 
-    /// 作り直しの世代が進んでいたら、今のインスタンスを新しい要求には使わない。1 つ前のものを処理中の要求がまだ使って
-    /// いる間は待つ（替えるたびに、使い終わらないインスタンスが溜まってインスタンスの枠を使い切らないように）
+    /// 作り直しの世代が進んでいたら、今のインスタンスを新しい要求には使わない。1 つ前のものがコールバックの途中なら次の要求で
+    /// 替える（途中のものは捨ててもすぐには枠が空かないので、枠を超える）。どのルートも使わなくなった組のものは替えない
+    /// （前の設定で始まった要求が終われば無くなる）
     fn follow_generation(&self, generation: u64) {
         let current = match &*self.state.borrow() {
             State::Live(slot) if !slot.is_dead() => Some(Rc::clone(slot)),
@@ -596,17 +656,86 @@ impl Resident {
             _ => None,
         };
         if let Some(slot) = current {
-            if self
-                .retired
-                .borrow()
-                .upgrade()
-                .is_some_and(|r| !r.is_dead() && !mutant(29))
-            {
+            if self.retired_is_running() && !mutant(29) {
                 return;
             }
             self.retire(&slot);
         }
         self.generation.set(generation);
+    }
+
+    /// どのルートも使わなくなった: 今のインスタンスを、使っている要求だけに持たせる（誰も使っていなければ、ここで落ちる）
+    fn leave(self: &Rc<Self>) {
+        self.leaving.set(true);
+        let slot = self.state.borrow().slot();
+        if let Some(slot) = slot {
+            if mutant(56) {
+                slot.discard();
+                return;
+            }
+            self.hand_over(&slot);
+            if Rc::strong_count(&slot) > 1 {
+                self.note_retired(&slot);
+            }
+        }
+    }
+
+    /// インスタンスの持ち主を、使う要求に替える（要求 → 枠 → この持ち主。持ち主から枠へは弱い参照）
+    fn hand_over(self: &Rc<Self>, slot: &Rc<InstanceSlot>) {
+        *slot.owner.borrow_mut() = Some(Rc::clone(self));
+        self.set_state(State::Leaving(Rc::downgrade(slot)));
+    }
+
+    /// `r` はこの組の、交代したインスタンスか
+    fn owns(&self, r: &Retired) -> bool {
+        r.pool == self.pool
+            && r.slot()
+                .is_some_and(|s| Arc::ptr_eq(&s.configuration, &self.configuration))
+    }
+
+    /// この組の、交代したインスタンスがコールバックの途中か
+    fn retired_is_running(&self) -> bool {
+        RETIRED.with(|l| {
+            l.borrow()
+                .iter()
+                .any(|r| self.owns(r) && r.slot().is_some_and(|s| s.is_running()))
+        })
+    }
+
+    /// `slot` を、交代したインスタンスとして数える。スレッドごとに、1 つの組に 1 つまで・エンジンで合わせて枠を足した組の数
+    /// まで（枠の計算の前提。[`super::resident_set`]）。超えたら古い方から捨て、そこに context を持つ要求の以後の段を呼ばない
+    fn note_retired(&self, slot: &Rc<InstanceSlot>) {
+        let over = RETIRED.with(|l| {
+            let mut l = l.borrow_mut();
+            l.retain(|r| r.slot().is_some_and(|s| !Rc::ptr_eq(&s, slot)));
+            let mut over = Vec::new();
+            if let Some(i) = l.iter().position(|r| self.owns(r) && !mutant(58)) {
+                over.push(l.remove(i));
+            }
+            let of_engine =
+                |r: &Retired| std::ptr::eq(r.engine.as_ptr(), Arc::as_ptr(&self.engine));
+            while l.iter().filter(|r| of_engine(r)).count() >= self.engine.max_retired()
+                && !mutant(59)
+            {
+                let Some(i) = l.iter().position(of_engine) else {
+                    break;
+                };
+                over.push(l.remove(i));
+            }
+            l.push(Retired {
+                pool: self.pool,
+                engine: Arc::downgrade(&self.engine),
+                slot: Rc::downgrade(slot),
+            });
+            over
+        });
+        for old in over.iter().filter_map(Retired::slot) {
+            if mutant(67) {
+                slot.discard();
+            } else {
+                old.discard();
+            }
+        }
     }
 }
 
@@ -621,16 +750,68 @@ pub(crate) struct ResidentPool {
     generation: Arc<AtomicU64>,
     /// 失敗の方針が `fail_reload`
     fail_reload: bool,
+    /// モジュールの名前
+    module: Arc<str>,
+    engine: Arc<EngineResidents>,
 }
 
 struct LocalEntry {
     id: u64,
     alive: std::sync::Weak<()>,
     residents: Vec<Rc<Resident>>,
+    /// どのルートも使わなくなった組（使う要求が残っている間だけ在る）
+    leaving: Vec<Weak<Resident>>,
+    module: Arc<str>,
+    engine: Arc<EngineResidents>,
+    /// `residents` を最後に照らした組の一覧（[`super::resident_set::ResidentSet::id`]。0 はまだ）
+    seen: u64,
+}
+
+impl LocalEntry {
+    /// 組の一覧が替わっていたら、どのルートも使わなくなった組を表から外す
+    fn take_unused(&mut self, unused: &mut Vec<Rc<Resident>>) {
+        if mutant(55) {
+            return;
+        }
+        let set = self.engine.set();
+        let Some(set) = set.filter(|s| s.id() != self.seen) else {
+            return;
+        };
+        self.seen = set.id();
+        let (used, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.residents)
+            .into_iter()
+            .partition(|r| set.contains(&self.module, &r.configuration));
+        self.residents = used;
+        self.leaving.retain(|r| r.strong_count() > 0);
+        self.leaving.extend(gone.iter().map(Rc::downgrade));
+        unused.extend(gone);
+    }
 }
 
 thread_local! {
     static LOCAL: RefCell<Vec<LocalEntry>> = const { RefCell::new(Vec::new()) };
+    /// 交代したインスタンス（古い順）
+    static RETIRED: RefCell<Vec<Retired>> = const { RefCell::new(Vec::new()) };
+}
+
+/// 今の設定のどのルートも使わない組のインスタンスを手放す（エンジンを引き継ぐリロードの後）。使っている要求があれば、その要求が
+/// 終わったときに落ちる。組の一覧が替わっていなければ何もしない。
+///
+/// 要求ごとには呼ばない: ワーカーのルートの表が新しい設定のものに替わったとき・ワーカーのアイドル点・新しい組のインスタンスを
+/// 作る前（古いものが枠に残ったまま作らない）
+pub(crate) fn release_unused() {
+    let unused = LOCAL
+        .try_with(|l| {
+            let mut unused = Vec::new();
+            for e in l.borrow_mut().iter_mut() {
+                e.take_unused(&mut unused);
+            }
+            unused
+        })
+        .unwrap_or_default();
+    for r in unused {
+        r.leave();
+    }
 }
 
 /// 捨てられたモジュール（リロード前のエンジンのもの）の持ち分を捨てる
@@ -665,12 +846,14 @@ pub(crate) fn release_local() {
 }
 
 impl ResidentPool {
-    pub(crate) fn new(fail_reload: bool) -> Self {
+    pub(crate) fn new(module: Arc<str>, engine: Arc<EngineResidents>, fail_reload: bool) -> Self {
         Self {
             id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
             alive: Arc::new(()),
             generation: Arc::new(AtomicU64::new(0)),
             fail_reload,
+            module,
+            engine,
         }
     }
 
@@ -685,7 +868,35 @@ impl ResidentPool {
     pub(crate) fn resident(&self, configuration: &Arc<[u8]>) -> Rc<Resident> {
         release_unloaded();
         let generation = self.generation.load(Ordering::Relaxed);
-        let resident = LOCAL.with(|l| {
+        let known = LOCAL.with(|l| {
+            let l = l.borrow();
+            let entry = l.iter().find(|e| e.id == self.id)?;
+            entry
+                .residents
+                .iter()
+                .find(|r| Arc::ptr_eq(&r.configuration, configuration))
+                .map(Rc::clone)
+        });
+        let resident = known.unwrap_or_else(|| self.new_resident(configuration, generation));
+        if resident.generation.get() != generation {
+            resident.follow_generation(generation);
+        }
+        resident
+    }
+
+    /// このスレッドで初めて使う組の持ち主を作る。今の設定のどのルートも使わない組（リロードの前に始まった要求が、リロードの
+    /// 後で初めて段を呼んだ）は表に載せず、使う要求だけに持たせる
+    #[cold]
+    fn new_resident(&self, configuration: &Arc<[u8]>, generation: u64) -> Rc<Resident> {
+        if !mutant(70) {
+            release_unused();
+        }
+        let leaving = self
+            .engine
+            .set()
+            .is_some_and(|s| !s.contains(&self.module, configuration))
+            && !mutant(62);
+        LOCAL.with(|l| {
             let mut l = l.borrow_mut();
             let i = match l.iter().position(|e| e.id == self.id) {
                 Some(i) => i,
@@ -694,31 +905,49 @@ impl ResidentPool {
                         id: self.id,
                         alive: Arc::downgrade(&self.alive),
                         residents: Vec::new(),
+                        leaving: Vec::new(),
+                        module: Arc::clone(&self.module),
+                        engine: Arc::clone(&self.engine),
+                        seen: 0,
                     });
                     l.len() - 1
                 }
             };
-            let residents = &mut l[i].residents;
-            if let Some(r) = residents
-                .iter()
-                .find(|r| Arc::ptr_eq(&r.configuration, configuration))
-            {
-                return Rc::clone(r);
+            let entry = &mut l[i];
+            if leaving {
+                let known = entry
+                    .leaving
+                    .iter()
+                    .filter_map(Weak::upgrade)
+                    .find(|r| Arc::ptr_eq(&r.configuration, configuration));
+                if let Some(r) = known {
+                    return r;
+                }
             }
             let r = Rc::new(Resident {
                 configuration: Arc::clone(configuration),
                 state: RefCell::new(State::Empty),
                 generation: Cell::new(generation),
                 reload: self.fail_reload.then(|| Arc::clone(&self.generation)),
-                retired: RefCell::new(Weak::new()),
+                pool: self.id,
+                engine: Arc::clone(&self.engine),
+                leaving: Cell::new(leaving),
             });
-            residents.push(Rc::clone(&r));
+            if leaving {
+                entry.leaving.retain(|r| r.strong_count() > 0);
+                entry.leaving.push(Rc::downgrade(&r));
+            } else {
+                entry.residents.push(Rc::clone(&r));
+            }
             r
-        });
-        if resident.generation.get() != generation {
-            resident.follow_generation(generation);
-        }
-        resident
+        })
+    }
+
+    /// 試験用: 組の一覧の無い持ち主
+    #[cfg(test)]
+    pub(crate) fn for_test(fail_reload: bool) -> Self {
+        let engine = EngineResidents::new(&Default::default(), None, 0);
+        Self::new(Arc::from("test"), Arc::new(engine), fail_reload)
     }
 
     /// このスレッドの今のインスタンスの枠（試験用）
@@ -741,6 +970,17 @@ impl ResidentPool {
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.live_slots().len()
+    }
+
+    /// このスレッドで、交代したが処理中の要求がまだ使っているインスタンスの数（試験用）
+    #[cfg(test)]
+    pub(crate) fn retired(&self) -> usize {
+        RETIRED.with(|l| {
+            l.borrow()
+                .iter()
+                .filter(|r| r.pool == self.id && r.slot().is_some())
+                .count()
+        })
     }
 
     /// 使い回しのインスタンスを作り直させた回数（`fail_reload`。試験用）
