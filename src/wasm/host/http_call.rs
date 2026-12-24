@@ -142,24 +142,39 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
             // Allocate token
             let state = caller.data_mut();
             let token = state.http_ctx.allocate_http_call_token();
+            let module_name = state.http_ctx.plugin_name.clone();
+
+            // Create pending call
+            let pending_call = PendingHttpCall {
+                token,
+                upstream: upstream.clone(),
+                // F-282: 負の値を約 49 日にしない（上限は実行時に `[wasm] http_call_max_timeout_ms` で打ち切る）
+                timeout_ms: timeout_ms.max(0) as u32,
+                headers: headers_data.clone(),
+                body: body_data.clone(),
+                trailers: trailers_data.clone(),
+            };
+
+            // Store pending call in local context
+            state
+                .http_ctx
+                .pending_http_calls
+                .insert(token, pending_call.clone());
+
+            // Also register in global registry for async processing
+            // This allows the tick thread to pick up and execute pending calls
+            crate::wasm::persistent_context::register_global_pending_call(
+                &module_name,
+                token,
+                pending_call,
+            );
 
             ftlog::debug!(
-                "[wasm:{}] HTTP call dispatched to '{}' with token {}",
-                state.http_ctx.plugin_name,
+                "[wasm:{}] HTTP call dispatched to '{}' with token {} (registered globally)",
+                module_name,
                 upstream,
                 token
             );
-
-            // B-959: 実行するのはワーカーか tick のスレッドのどちらか 1 つ（`HttpContext::add_http_call`）
-            state.http_ctx.add_http_call(PendingHttpCall {
-                token,
-                upstream,
-                // F-282: 負の値を約 49 日にしない（上限は実行時に `[wasm] http_call_max_timeout_ms` で打ち切る）
-                timeout_ms: timeout_ms.max(0) as u32,
-                headers: headers_data,
-                body: body_data,
-                trailers: trailers_data,
-            });
 
             // Write token to return pointer
             let memory = match caller.guest_memory() {

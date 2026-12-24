@@ -693,24 +693,14 @@ impl FilterEngine {
             .map_err(|(e, _)| e)
     }
 
-    /// モジュールのものを入れた空の http context（`Session` にする新しいインスタンス用）
+    /// モジュールのものを入れた空の http context（新しいインスタンス・使い回さないモジュール用）
     fn module_ctx(module: &LoadedModule, configuration: &Arc<[u8]>) -> HttpContext {
         let mut http_ctx = HttpContext::for_module(1, module);
         http_ctx.plugin_name = module.name.clone();
         http_ctx.plugin_root_id = module.root_id.clone();
         http_ctx.plugin_configuration = configuration.clone();
         http_ctx.plugin_data = module.data_files.clone();
-        // B-959: `Session` のインスタンスになる（起動時のコールバックの呼び出しも、最初の段の終わりまで溜める）
-        http_ctx.http_calls_held = true;
         http_ctx
-    }
-
-    /// `Session` になる前のインスタンスの失敗（B-959: 起動時のコールバックが出した呼び出しは tick のスレッドが行う）
-    fn failed_before_session(
-        (e, mut http_ctx): (anyhow::Error, Box<HttpContext>),
-    ) -> anyhow::Error {
-        http_ctx.release_http_calls();
-        e
     }
 
     /// B-408: 要求の属性（`:authority`・`:scheme`・プロトコル・クライアントのアドレス）は要求のどの段でもゲストに見せる。
@@ -857,7 +847,7 @@ impl FilterEngine {
                             Self::module_ctx(module, configuration),
                         )
                         .await
-                        .map_err(Self::failed_before_session)?;
+                        .map_err(|(e, _)| e)?;
                     let slot = InstanceSlot::new_in_use(configuration.clone());
                     module.pool.register(&slot);
                     let p = PooledInstance {
@@ -906,7 +896,7 @@ impl FilterEngine {
                 Self::module_ctx(module, configuration),
             )
             .await
-            .map_err(Self::failed_before_session)?;
+            .map_err(|(e, _)| e)?;
         Self::set_request_attrs(&mut store.data_mut().http_ctx, sessions, true);
         // Step 4: Create HTTP context with root as parent
         let http_context_id = 2i32; // HTTP context ID
@@ -919,7 +909,6 @@ impl FilterEngine {
         )
         .await
         {
-            store.data_mut().http_ctx.release_http_calls();
             return Err(e.context(FailKind("lifecycle")));
         }
 
@@ -957,12 +946,11 @@ impl FilterEngine {
     /// プールのインスタンスの準備に失敗した: インスタンスを捨てる
     fn fail_pooled(
         &self,
-        mut sess: Session,
+        sess: Session,
         sessions: Option<&RequestSessions>,
         module_key: usize,
         e: anyhow::Error,
     ) -> anyhow::Error {
-        sess.store.data_mut().http_ctx.release_http_calls();
         if let Some(slot) = sess.slot.as_ref() {
             slot.discard();
             if let Some(r) = sessions {
@@ -987,7 +975,6 @@ impl FilterEngine {
         end_context: bool,
     ) {
         if sess.slot.as_ref().is_none() {
-            sess.store.data_mut().http_ctx.release_http_calls();
             return;
         }
         let end = end_context || !sess.request_scoped;
@@ -1019,7 +1006,6 @@ impl FilterEngine {
         sessions: Option<&RequestSessions>,
         end: bool,
     ) {
-        sess.store.data_mut().http_ctx.release_http_calls();
         let Some(slot) = sess.slot.take() else {
             return;
         };
@@ -1256,10 +1242,7 @@ impl FilterEngine {
     /// - 上流解決は `CURRENT_CONFIG` の upstream_groups から行う（tick スレッドと同一規約）
     /// - 呼び出しはワーカーのランタイムの上の非同期のクライアント（http_executor）で行い、
     ///   **イベントループはブロックしない**（ホットパス絶対規則。B-950）
-    /// - 取り出した呼び出しはこのワーカーだけが行う。tick のスレッドの登録には入っていない（B-959。
-    ///   `HttpContext::add_http_call`）。応答のコールバックがローカル応答を決めた・失敗した・フューチャが落ちたら、
-    ///   まだ始めていない残りは送らない（呼んだ段がローカル応答を先に決めていたときだけは、待たせない送りっぱなしの
-    ///   呼び出しなので、残りを context へ戻す = 段の終わりに tick のスレッドへ移る）
+    /// - 解決済みコールはグローバルレジストリから取り除き、tick スレッドでの二重実行を防ぐ
     /// - resume 後にモジュールが新たなコールを登録した場合は続けて解決する
     ///   （無限ループ防止のため `max_http_calls` 回で打ち切り）
     ///
@@ -1273,18 +1256,26 @@ impl FilterEngine {
     ) -> anyhow::Result<bool> {
         let mut resumed = false;
         let max_rounds = module.capabilities.max_http_calls.max(1);
-        let already_decided = store.data().http_ctx.local_response.is_some();
 
         for _ in 0..max_rounds {
             // pending コールをドレイン（同期スコープ内で完結）
-            let pending = store.data_mut().http_ctx.take_http_calls_in_order();
+            let pending: Vec<super::types::PendingHttpCall> = {
+                let ctx = &mut store.data_mut().http_ctx;
+                let tokens: Vec<u32> = ctx.pending_http_calls.keys().copied().collect();
+                tokens
+                    .into_iter()
+                    .filter_map(|t| ctx.pending_http_calls.remove(&t))
+                    .collect()
+            };
             if pending.is_empty() {
                 break;
             }
 
-            let mut pending = pending.into_iter();
-            while let Some(call) = pending.next() {
+            for call in pending {
                 let token = call.token;
+                // tick スレッドの二重実行を防止
+                super::persistent_context::remove_global_pending_call(&module.name, token);
+
                 let response = Self::execute_http_call_inline(&module.name, call).await;
 
                 // B-56: 外部 I/O を待っていた間にエポックが進んで（B-173 以降は時間で）締切が過ぎていると、
@@ -1327,10 +1318,6 @@ impl FilterEngine {
 
                 // ローカルレスポンスが設定されたら以降のコールは不要
                 if store.data().http_ctx.local_response.is_some() {
-                    if already_decided {
-                        let ctx = &mut store.data_mut().http_ctx;
-                        ctx.pending_http_calls.extend(pending.map(|c| (c.token, c)));
-                    }
                     return Ok(resumed);
                 }
             }
@@ -3781,11 +3768,8 @@ impl Session {
         context_id: i32,
         request_scoped: bool,
     ) -> Self {
-        let mut store = p.store;
-        // B-959: 段の終わり（`release_session`）まで、`http_call` を context に溜める
-        store.data_mut().http_ctx.http_calls_held = true;
         Session {
-            store,
+            store: p.store,
             instance: p.instance,
             context_id,
             slot: SlotGuard(Some(slot)),

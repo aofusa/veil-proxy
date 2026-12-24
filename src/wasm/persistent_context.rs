@@ -289,8 +289,8 @@ pub struct GlobalPendingCall {
 
 /// Register a pending HTTP call in the global registry
 ///
-/// Everything registered here is executed by the tick thread, so a call that a worker executes must never be
-/// registered (B-959: `HttpContext::add_http_call` decides which side runs a call).
+/// This is called from the host function when proxy_http_call is invoked.
+/// The call can then be picked up by the tick thread for async execution.
 pub fn register_global_pending_call(module_name: &str, token: u32, call: PendingHttpCall) {
     if let Ok(mut registry) = GLOBAL_PENDING_CALLS.write() {
         registry.push(GlobalPendingCall {
@@ -303,6 +303,20 @@ pub fn register_global_pending_call(module_name: &str, token: u32, call: Pending
             module_name,
             token
         );
+    }
+}
+
+/// Remove a specific pending HTTP call from the global registry (F-62)
+///
+/// リクエスト経路のインライン Pause/resume で処理済みのコールを、
+/// tick スレッドが二重実行しないようレジストリから取り除く。
+pub fn remove_global_pending_call(module_name: &str, token: u32) -> bool {
+    if let Ok(mut registry) = GLOBAL_PENDING_CALLS.write() {
+        let before = registry.len();
+        registry.retain(|c| !(c.module_name == module_name && c.token == token));
+        registry.len() < before
+    } else {
+        false
     }
 }
 
