@@ -43,7 +43,6 @@ pub fn add_host_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> 
     foreign::add_functions(linker)?;
     metrics::add_functions(linker)?;
     wasi::add_functions(linker)?;
-    emscripten::add_functions(linker)?;
 
     Ok(())
 }
