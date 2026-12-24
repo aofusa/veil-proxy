@@ -358,6 +358,7 @@ fn b950_http_call_uses_the_upstream_settings_and_the_response_limit() {
     config.push_str("\n[wasm]\nenabled = true\nhttp_call_max_response_bytes = 1000\n");
     for (name, upstream, path) in [
         ("own-ca", "tls", "/ok"),
+        ("h2-upstream", "tls-h2", "/ok"),
         ("unknown-ca", "tls-unknown", "/ok"),
         ("host-name", "name", "/ok"),
         ("too-big", "name", "/big"),
@@ -369,6 +370,10 @@ fn b950_http_call_uses_the_upstream_settings_and_the_response_limit() {
         r#"
 [upstreams."tls"]
 servers = [{{ url = "https://127.0.0.1:{tls}", sni_name = "localhost" }}]
+tls_ca = "{ca}"
+
+[upstreams."tls-h2"]
+servers = [{{ url = "https://127.0.0.1:{tls}", sni_name = "localhost", http2 = "on" }}]
 tls_ca = "{ca}"
 
 [upstreams."tls-unknown"]
@@ -384,6 +389,8 @@ servers = ["http://localhost:{clear}"]
     let veil = spawn_config(dir.path(), ports, &config);
     for (path, expected) in [
         ("/own-ca", "ok"),
+        // プロキシは HTTP/2 で話す上流（相手も `h2` を選べる）でも、`http_call` は HTTP/1.1 だけを名乗る
+        ("/h2-upstream", "ok"),
         ("/unknown-ca", "HTTP call failed: TLS handshake failed: "),
         ("/host-name", "ok"),
         (
@@ -446,4 +453,82 @@ fn b950_evidence_single_call_counts() {
     let calls = calls.load(Ordering::SeqCst);
     println!("evidence: {n} requests, {calls} calls, slowest {slowest:?}");
     assert_eq!(calls, n, "{n} requests, {calls} calls, slowest {slowest:?}");
+}
+
+/// 証拠: 合図 1 つに 1 回しか答えない上流への呼び出しを、1 つの veil の中で繰り返す（赤になった試験と同じ形）
+#[test]
+fn b950_evidence_gated_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let (go, gate) = mpsc::channel::<()>();
+    let gate = std::sync::Mutex::new(gate);
+    let (calls, answers) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (counted, answered) = (calls.clone(), answers.clone());
+    let hold = spawn_upstream(move |mut s, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        if gate.lock().unwrap().recv().is_ok() {
+            answered.fetch_add(1, Ordering::SeqCst);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nreleased");
+        }
+    });
+    let mut config = listeners_toml(ports, &cert, &key);
+    let mut routes = respond("/ok", "ok");
+    config.push_str("\n[wasm]\nenabled = true\n");
+    let wat = module("hold", "/", 20_000);
+    add(dir.path(), &mut config, &mut routes, "wait", &wat);
+    config.push_str(&format!(
+        "\n[upstreams.\"hold\"]\nservers = [\"http://127.0.0.1:{hold}\"]\n{routes}"
+    ));
+    let _veil = spawn_config(dir.path(), ports, &config);
+    let load = |c: &Arc<AtomicUsize>| c.load(Ordering::SeqCst);
+    let flush = || {
+        for _ in 0..200 {
+            let (c, a) = (load(&calls), load(&answers));
+            if c == a {
+                return;
+            }
+            let _ = go.send(());
+            while load(&answers) == a {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        }
+    };
+    let (mut n, mut stuck, mut twice) = (0usize, Vec::new(), 0usize);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(300) {
+        flush();
+        let before = load(&calls);
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let r = fetch(Proto::H1, ports, "GET", "/wait", &[], b"");
+            let _ = tx.send((r.status, r.body));
+        });
+        while load(&calls) == before {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        let proto = if n % 4 == 0 { Proto::H2c } else { Proto::H1 };
+        let r = fetch(proto, ports, "GET", "/ok", &[], b"");
+        assert_eq!(r.status, 200);
+        go.send(()).unwrap();
+        let r = match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(r) => r,
+            Err(_) => {
+                // 止まった: 上流が受けた数と、もう 1 回答えれば進むか
+                let got = load(&calls) - before;
+                go.send(()).unwrap();
+                let r = rx.recv_timeout(Duration::from_secs(5));
+                stuck.push((n, got, r.is_ok()));
+                r.unwrap_or((0, Vec::new()))
+            }
+        };
+        assert!(r.0 == 0 || r == (200, b"released".to_vec()), "{r:?}");
+        twice += usize::from(load(&calls) - before > 1);
+        n += 1;
+    }
+    println!("evidence: gated {n} requests, stuck (request, calls, freed by one more answer) {stuck:?}, twice {twice}");
+    assert!(
+        stuck.is_empty() && twice == 0,
+        "{n} requests, stuck {stuck:?}, twice {twice}"
+    );
 }
