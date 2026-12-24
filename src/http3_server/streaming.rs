@@ -623,6 +623,9 @@ pub(super) fn drive_response_flush(
             }
             TryRecv::Item(RespMsg::File { file, start, len }) => {
                 levels.start_file(stream_id, ps, file, start, len);
+                if ps.prio == H3_PRIORITY_DEFAULT {
+                    set_stream_priority(conn, stream_id, ps.prio | H3_PRIORITY_INCREMENTAL);
+                }
                 return true;
             }
             #[cfg(any(feature = "grpc", feature = "handler"))]
