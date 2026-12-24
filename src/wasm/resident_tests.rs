@@ -882,6 +882,11 @@ fn f425_a_discarded_slot_wakes_every_waiter() {
 fn mutation_matrix() {
     let tests: &[(&str, fn())] = &[
         (
+            "chain_every_yield",
+            f425_a_chain_can_be_abandoned_at_every_yield,
+        ),
+        ("rust_sdk", f425_the_rust_sdk_survives_abandoned_callbacks),
+        (
             "isolation_follows_instance_reuse",
             f425_isolation_follows_instance_reuse,
         ),
@@ -935,7 +940,7 @@ fn mutation_matrix() {
         ),
     ];
     let mut out = String::new();
-    for m in 0..=14u32 {
+    for m in 0..=15u32 {
         let mut red = Vec::new();
         for (name, test) in tests {
             let test = *test;

@@ -1104,7 +1104,9 @@ impl Parked {
                     lease.fail();
                     return Err(ctx);
                 }
-                lease.ctx_mut().swap_request(&mut ctx);
+                if !mutant(15) {
+                    lease.ctx_mut().swap_request(&mut ctx);
+                }
                 // 入れ替えて出てきた空の context は、次に待つ要求が使う
                 ctx.http_calls_held = false;
                 let old = slot.spare.borrow_mut().replace(ctx);
