@@ -8,6 +8,28 @@ use std::time::{Duration, Instant};
 
 thread_local! {
     static LAST_READ_FD: Cell<i64> = const { Cell::new(-1) };
+    /// io_uring の直近の park: (enter の戻り値〈負は errno〉, 戻った時の CQ の完了の数, park の回数)
+    static LAST_PARK: Cell<(i64, u32, u64)> = const { Cell::new((0, 0, 0)) };
+}
+
+#[cfg(veil_rt_uring)]
+pub(crate) fn note_park(ret: i64, cqes: u32) {
+    LAST_PARK.with(|c| {
+        let parks = c.get().2 + 1;
+        c.set((ret, cqes, parks));
+    });
+}
+
+#[cfg(unix)]
+fn fionread(fd: i64) -> i64 {
+    let mut n: libc::c_int = 0;
+    // SAFETY: FIONREAD は int を 1 つ書くだけ。fd が無効ならエラーを返す
+    let rc = unsafe { libc::ioctl(fd as libc::c_int, libc::FIONREAD as _, &mut n) };
+    if rc == 0 {
+        i64::from(n)
+    } else {
+        -1
+    }
 }
 
 /// 読みの Future の poll の入口で fd を控える（期限の切れた poll では、直前に poll した読みの fd）
@@ -36,16 +58,7 @@ impl WaitStart {
     pub(crate) fn report(&self, site: &str, idle: Duration) {
         let fd = LAST_READ_FD.with(|c| c.get());
         #[cfg(unix)]
-        let pending: i64 = {
-            let mut n: libc::c_int = 0;
-            // SAFETY: FIONREAD は int を 1 つ書くだけ。fd が無効ならエラーを返す
-            let rc = unsafe { libc::ioctl(fd as libc::c_int, libc::FIONREAD as _, &mut n) };
-            if rc == 0 {
-                i64::from(n)
-            } else {
-                -1
-            }
-        };
+        let pending: i64 = fionread(fd);
         #[cfg(not(unix))]
         let pending: i64 = -1;
         // 相手（試験のクライアント）のポート。クライアントの側の `B972-CLIENT` の `port` と突き合わせる
@@ -76,6 +89,25 @@ impl WaitStart {
             peer_port,
             epoch_ms
         );
+        #[cfg(veil_rt_uring)]
+        {
+            let (parked, state) = (
+                LAST_PARK.with(|c| c.get()),
+                crate::runtime::executor::b972_ring_state(),
+            );
+            ftlog::warn!(
+                "B972-URING site={} peer_port={} last_enter={} cqes_at_wake={} parks={} cq_ready={} taskrun={} cq_ready_after_run={} fionread_after_run={}",
+                site,
+                peer_port,
+                parked.0,
+                parked.1,
+                parked.2,
+                state.0,
+                state.1,
+                state.2,
+                fionread(fd)
+            );
+        }
     }
 }
 

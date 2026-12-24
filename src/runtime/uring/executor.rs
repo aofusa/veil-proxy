@@ -1037,6 +1037,14 @@ pub fn wait_for_completions() -> std::io::Result<()> {
     let park_started = crate::active_workers::park_begin();
     let waited = with_ring(|ring| ring.submit_and_wait(1));
     crate::active_workers::park_end(park_started);
+    // B-972 の probe: enter の戻り値（負は errno）と、戻った時に CQ に在った完了の数
+    crate::runtime::b972_probe::note_park(
+        match &waited {
+            Ok(n) => i64::from(*n),
+            Err(e) => -i64::from(e.raw_os_error().unwrap_or(0)),
+        },
+        with_ring(|ring| ring.cq_ready()),
+    );
     if let Err(e) = waited {
         park_enter_error(e)?;
     }
@@ -1049,6 +1057,19 @@ pub fn wait_for_completions() -> std::io::Result<()> {
         timer::fire_expired(now);
     }
     Ok(())
+}
+
+/// B-972 の probe: (CQ に残る完了の数, 後処理の待ちの旗, 後処理を走らせた後の完了の数)
+pub(crate) fn b972_ring_state() -> (u32, bool, u32) {
+    RING.with(|r| match r.borrow().as_ref() {
+        Some(ring) => {
+            let ready = ring.cq_ready();
+            let taskrun = ring.taskrun_pending();
+            let _ = ring.run_task_work();
+            (ready, taskrun, ring.cq_ready())
+        }
+        None => (0, false, 0),
+    })
 }
 
 /// タイマーヒープの最近接デッドラインに対してカーネル `IORING_OP_TIMEOUT` をアームする
