@@ -2029,6 +2029,10 @@ impl KtlsClientStream {
                     // B-1050: 先に届いた応答が列に残っていれば、もう 1 回の読みで返る。残っていなければ元の誤りを返す。
                     // 読み直しは 1 回だけ（輪の先頭へ戻るのは、制御のレコードを 1 つ取り出したときだけ）
                     Err(e) if crate::ktls::may_hide_unread(&e) => {
+                        // 次の待ちをまたぐのは errno の 4 バイトだけにする（このフューチャの型は kTLS でない HTTPS の上流も
+                        // 同じ）。元の誤りは errno だけを持つので、同じ errno から作り直せば呼び出し側の見分けは変わらない
+                        let errno = e.raw_os_error().unwrap_or(libc::ECONNRESET);
+                        drop(e);
                         let (again, b) = self.inner.read(buf).await;
                         buf = b;
                         match again {
@@ -2046,7 +2050,7 @@ impl KtlsClientStream {
                                     Err(e) => return (Err(e), buf),
                                 }
                             }
-                            _ => return (Err(e), buf),
+                            _ => return (Err(io::Error::from_raw_os_error(errno)), buf),
                         }
                     }
                     res => return (res, buf),
@@ -3033,7 +3037,7 @@ mod b858_fill_plaintext_tests {
 /// なった時（veil がソケットへ書いている間に届いた等）だけの競り合いなので、`SO_RCVLOWAT` を大きくして、届いたことを
 /// kTLS の解析へ知らせない形で、いつも起こす
 #[cfg(all(test, feature = "ktls", target_os = "linux"))]
-mod b1050_reset_tests {
+pub(crate) mod b1050_reset_tests {
     use super::*;
     use crate::pool::idle_tls_test_util as util;
     use crate::runtime::io::AsyncReadRent;
@@ -3044,12 +3048,23 @@ mod b1050_reset_tests {
 
     /// 上流が閉じる前に書くもの
     #[derive(Clone, Copy, Debug)]
-    struct Sent<'a> {
+    pub(crate) struct Sent<'a> {
         /// NewSessionTicket の枚数
-        tickets: usize,
+        pub(crate) tickets: usize,
         /// 応答（レコードごと）
-        records: &'a [&'a [u8]],
-        close_notify: bool,
+        pub(crate) records: &'a [&'a [u8]],
+        pub(crate) close_notify: bool,
+    }
+
+    /// 上流の TCP の閉じ方
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Closing {
+        /// RST だけ（受け手の誤りは ECONNRESET）
+        Reset,
+        /// FIN の後に RST（受け手の誤りは EPIPE）
+        FinReset,
+        /// FIN だけ
+        Fin,
     }
 
     fn set_int(fd: RawFd, name: libc::c_int, value: libc::c_int) {
@@ -3066,11 +3081,46 @@ mod b1050_reset_tests {
         assert_eq!(rc, 0, "setsockopt: {}", io::Error::last_os_error());
     }
 
-    /// kTLS で受信するクライアントのソケット。`sent` が届いていて、解析されておらず、接続は RST で閉じている。`None` は、
-    /// カーネルに tls の ULP が無い（`VEIL_E2E_REQUIRE_KTLS=1` なら落とす）
+    /// SO_LINGER の待ち時間 0 にする（この後の close は FIN でなく RST）
+    fn reset_on_close(sock: &std::net::TcpStream) {
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: sock は開いたソケット。値は呼び出しの間生きる `libc::linger` で、長さはその型の大きさ
+        let rc = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&linger as *const libc::linger).cast(),
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0, "SO_LINGER: {}", io::Error::last_os_error());
+    }
+
+    /// `fd` に `want` のどれか（POLLHUP は指定しなくても返る）が起きるまで待つ
+    fn wait_for(fd: RawFd, events: libc::c_short, want: libc::c_short) {
+        let mut p = libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        // SAFETY: p は 1 要素の有効な pollfd
+        let n = unsafe { libc::poll(&mut p, 1, 10_000) };
+        assert!(
+            n == 1 && p.revents & want != 0,
+            "the close did not arrive ({n}, {:#x})",
+            p.revents
+        );
+    }
+
+    /// kTLS で受信するクライアントのソケット。`sent` が届いていて、接続は `closing` の形で閉じている。RST で閉じる形では、
+    /// 届いたレコードは解析されていない。`None` は、カーネルに tls の ULP が無い（`VEIL_E2E_REQUIRE_KTLS=1` なら落とす）
     // 理由付き allow: テストの模擬上流（std の同期ソケット。データプレーンではない）
     #[allow(clippy::disallowed_methods)]
-    fn reset_with_unread(sent: Sent<'_>) -> Option<KtlsClientStream> {
+    pub(crate) fn closed_with_unread(sent: Sent<'_>, closing: Closing) -> Option<KtlsClientStream> {
         let (client, mut server, tickets) = util::handshake(sent.tickets);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let ours = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -3092,7 +3142,9 @@ mod b1050_reset_tests {
             }
             KtlsEnableResult::Fatal(e) => panic!("kTLS: {e}"),
         }
-        set_int(fd, libc::SO_RCVLOWAT, 256 * 1024);
+        if closing != Closing::Fin {
+            set_int(fd, libc::SO_RCVLOWAT, 256 * 1024);
+        }
 
         let mut wire = tickets;
         for record in sent.records {
@@ -3108,35 +3160,38 @@ mod b1050_reset_tests {
             }
         }
         peer.write_all(&wire).unwrap();
-        let linger = libc::linger {
-            l_onoff: 1,
-            l_linger: 0,
-        };
-        // SAFETY: peer は開いたソケット。値は呼び出しの間生きる `libc::linger` で、長さはその型の大きさ
-        let rc = unsafe {
-            libc::setsockopt(
-                peer.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_LINGER,
-                (&linger as *const libc::linger).cast(),
-                std::mem::size_of::<libc::linger>() as libc::socklen_t,
-            )
-        };
-        assert_eq!(rc, 0, "SO_LINGER: {}", io::Error::last_os_error());
+        match closing {
+            Closing::Reset => reset_on_close(&peer),
+            Closing::FinReset => {
+                peer.shutdown(std::net::Shutdown::Write).unwrap();
+                wait_for(fd, libc::POLLRDHUP, libc::POLLRDHUP);
+                reset_on_close(&peer);
+            }
+            Closing::Fin => {}
+        }
         drop(peer);
-        let mut hup = libc::pollfd {
-            fd,
-            events: 0,
-            revents: 0,
-        };
-        // SAFETY: hup は 1 要素の有効な pollfd
-        let n = unsafe { libc::poll(&mut hup, 1, 10_000) };
-        assert!(
-            n == 1 && hup.revents & libc::POLLHUP != 0,
-            "the reset did not arrive ({n}, {:#x})",
-            hup.revents
-        );
+        if closing == Closing::Fin {
+            wait_for(fd, libc::POLLRDHUP, libc::POLLRDHUP);
+        } else {
+            wait_for(fd, 0, libc::POLLHUP);
+        }
         Some(KtlsClientStream::ktls_for_test(ours))
+    }
+
+    /// 平文の TCP で、`data` の後に RST で閉じた接続（受け手は、データを返した後に ECONNRESET を返す）
+    // 理由付き allow: テストの模擬上流（std の同期ソケット。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn plain_reset_with_unread(data: &[u8]) -> TcpStream {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ours = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(data).unwrap();
+        reset_on_close(&peer);
+        drop(peer);
+        wait_for(ours.as_raw_fd(), 0, libc::POLLHUP);
+        // SAFETY: 所有権を移す
+        unsafe { TcpStream::from_raw_fd(ours.into_raw_fd()) }
     }
 
     /// 閉じるまで読む。読めた平文と、終わり方（EOF か誤り）
@@ -3164,7 +3219,7 @@ mod b1050_reset_tests {
                     records,
                     close_notify: false,
                 };
-                let Some(s) = reset_with_unread(sent) else {
+                let Some(s) = closed_with_unread(sent, Closing::Reset) else {
                     return;
                 };
                 let (got, end, clean) = read_all(s);
@@ -3174,48 +3229,63 @@ mod b1050_reset_tests {
                     "{tickets} tickets, {} records, then {end:?}",
                     records.len()
                 );
-                assert!(!clean, "a reset is not a clean end");
+                // 読み直しが誤りを消した後の読みは、誤りでなく close_notify の無い EOF になる
+                assert!(end.is_ok() && !clean, "{end:?} clean={clean}");
             }
         }
     }
 
-    /// 読むものが無ければ、元の誤りのまま（EOF にしない）
+    /// 読むものが無ければ、元の誤りのまま（EOF にしない）。読み直しの後に作り直した誤りは、呼び出し側の見分け
+    /// （`raw_os_error`・`kind`）が元と同じ
     #[test]
     fn b1050_reset_without_a_reply_stays_an_error() {
-        let Some(s) = reset_with_unread(Sent {
-            tickets: 0,
-            records: &[],
-            close_notify: false,
-        }) else {
-            return;
-        };
-        let (got, end, clean) = read_all(s);
-        assert!(got.is_empty() && !clean);
-        assert_eq!(
-            end.unwrap_err().raw_os_error(),
-            Some(libc::ECONNRESET),
-            "the reset must be reported"
-        );
+        for (closing, errno, kind) in [
+            (
+                Closing::Reset,
+                libc::ECONNRESET,
+                io::ErrorKind::ConnectionReset,
+            ),
+            (Closing::FinReset, libc::EPIPE, io::ErrorKind::BrokenPipe),
+        ] {
+            let sent = Sent {
+                tickets: 0,
+                records: &[],
+                close_notify: false,
+            };
+            let Some(s) = closed_with_unread(sent, closing) else {
+                return;
+            };
+            let (got, end, clean) = read_all(s);
+            assert!(got.is_empty() && !clean, "{closing:?}");
+            let e = end.expect_err("the reset must be reported");
+            assert_eq!(
+                (e.raw_os_error(), e.kind()),
+                (Some(errno), kind),
+                "{closing:?}"
+            );
+        }
     }
 
     /// RST の前に close_notify が届いていれば、終わりは EOF（ユーザー空間の TLS と同じ）
     #[test]
     fn b1050_close_notify_before_the_reset_is_a_clean_end() {
-        let Some(s) = reset_with_unread(Sent {
+        let sent = Sent {
             tickets: 0,
             records: &[REPLY],
             close_notify: true,
-        }) else {
+        };
+        let Some(s) = closed_with_unread(sent, Closing::Reset) else {
             return;
         };
         let (got, end, clean) = read_all(s);
         assert_eq!(got, REPLY);
         assert!(end.is_ok() && clean, "{end:?}");
-        let Some(s) = reset_with_unread(Sent {
+        let sent = Sent {
             tickets: 0,
             records: &[],
             close_notify: true,
-        }) else {
+        };
+        let Some(s) = closed_with_unread(sent, Closing::Reset) else {
             return;
         };
         let (got, end, clean) = read_all(s);
