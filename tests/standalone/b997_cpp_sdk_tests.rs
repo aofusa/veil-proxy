@@ -90,8 +90,10 @@ upstream = "u"
                     && report.ends_with(&format!(" log-level={log_level} same-thread=1"))
                     // 送ったヘッダの名前と値より大きい（組の数ではなくバイト数）
                     && header_bytes > "x-pad".len() + "0123456789".len(),
-                "{proto:?} reuse={reuse}: {} {report:?}\n{}",
+                "{proto:?} reuse={reuse}: {} {report:?}\nresponse headers: {:?}\nupstream saw:\n{}\n{}",
                 r.status,
+                r.headers,
+                seen.lock().unwrap().last().map_or("", |s| s.head.as_str()),
                 veil.log()
             );
         }
