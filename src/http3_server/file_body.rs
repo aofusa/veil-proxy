@@ -389,7 +389,7 @@ impl LongStreams {
         for id in &self.waiting {
             if let Some(ps) = streams.get_mut(id).filter(|ps| ps.unshared) {
                 ps.unshared = false;
-                set_stream_priority(conn, *id, ps.prio | H3_PRIORITY_INCREMENTAL);
+                let _ = &conn;
             }
         }
     }
