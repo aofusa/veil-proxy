@@ -5046,3 +5046,284 @@ mod exec_smoke_tests {
         assert!(root_id_engine(Some("named"), "other").validate().is_err());
     }
 }
+
+/// F-425 の調査用（入れない）
+#[cfg(all(test, target_os = "linux"))]
+mod probe_f425 {
+    use super::*;
+    use crate::wasm::types::{ModuleConfig, WasmConfig, WasmDefaults};
+    use crate::wasm::{CapabilityPreset, ModuleCapabilities};
+    use std::fmt::Write as _;
+    use std::future::Future;
+    use std::task::{Context, Poll};
+
+    fn config(path: &str, max_mem: usize, yield_us: u64, fuel: bool) -> WasmConfig {
+        let mut defaults = WasmDefaults::default();
+        defaults.pooling.total_memories = 200;
+        defaults.pooling.total_tables = 200;
+        defaults.pooling.max_memory_size = max_mem;
+        defaults.yield_interval_us = yield_us;
+        let caps: ModuleCapabilities = CapabilityPreset::Extended.to_capabilities();
+        WasmConfig {
+            enabled: true,
+            defaults,
+            modules: vec![ModuleConfig {
+                name: "m".to_string(),
+                path: path.to_string(),
+                capabilities: caps,
+                instance_reuse: true,
+                ..Default::default()
+            }],
+            interpreter: false,
+            grpc_connect_timeout_ms: crate::wasm::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
+            http_call_max_timeout_ms: crate::wasm::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
+            http_call_max_response_bytes: crate::wasm::DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
+            shared_data_max_keys: crate::wasm::DEFAULT_SHARED_DATA_MAX_KEYS,
+            metering: fuel.then_some(crate::wasm::Metering::Fuel),
+        }
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn rss_anon_kib() -> u64 {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("RssAnon:"))
+            .unwrap()
+            .trim()
+            .trim_end_matches(" kB")
+            .trim()
+            .parse()
+            .unwrap()
+    }
+
+    fn headers() -> Vec<(Vec<u8>, Vec<u8>)> {
+        vec![
+            (b"user-agent".to_vec(), b"probe".to_vec()),
+            (b"accept".to_vec(), b"*/*".to_vec()),
+            (b"content-type".to_vec(), b"application/json".to_vec()),
+        ]
+    }
+
+    fn one_request(engine: &FilterEngine) -> bool {
+        let r = futures::executor::block_on(engine.on_request_headers_with_modules(
+            &[ModuleRef::from_name("m")],
+            &Arc::from("/a?b=c"),
+            &Arc::from("GET"),
+            headers(),
+            &Arc::from("127.0.0.1"),
+            true,
+            None,
+        ));
+        matches!(r, FilterResult::Continue { .. })
+    }
+
+    #[allow(clippy::disallowed_methods)]
+    fn go_filter() -> Option<String> {
+        let out = std::env::temp_dir().join("probe-f425-go.wasm");
+        let r = std::process::Command::new("go")
+            .args(["build", "-buildmode=c-shared", "-o"])
+            .arg(&out)
+            .arg(".")
+            .current_dir("tests/fixtures/b975-go-sdk-filter")
+            .env("GOOS", "wasip1")
+            .env("GOARCH", "wasm")
+            .env("GOWORK", "off")
+            .env("GOTOOLCHAIN", "auto")
+            .output()
+            .ok()?;
+        r.status
+            .success()
+            .then(|| out.to_str().unwrap().to_string())
+    }
+
+    fn measure(out: &mut String, label: &str, path: &str, max_mem: usize) {
+        let engine = match FilterEngine::new(&config(path, max_mem, 1000, false)) {
+            Ok(e) => e,
+            Err(e) => {
+                let _ = writeln!(out, "{label}: engine: {e:#}");
+                return;
+            }
+        };
+        let module = engine.get_module("m").unwrap();
+        let conf = module.configuration.clone();
+        let make = || {
+            futures::executor::block_on(engine.new_configured_instance(
+                &module,
+                &conf,
+                FilterEngine::module_ctx(&module, &conf),
+            ))
+            .map_err(|(e, _)| e)
+        };
+        // 1 つ作って捨てる（コードのページと遅延の初期化を先に済ませる）
+        if let Err(e) = make() {
+            let _ = writeln!(out, "{label}: lifecycle: {e:#}");
+            return;
+        }
+        const N: u64 = 64;
+        let before = rss_anon_kib();
+        let t = std::time::Instant::now();
+        let mut live: Vec<_> = (0..N).map(|_| make().unwrap()).collect();
+        let took = t.elapsed();
+        let after = rss_anon_kib();
+        let (store, instance) = &mut live[0];
+        let size0 = instance
+            .get_memory(&mut *store, "memory")
+            .unwrap()
+            .data_size(&*store);
+        drop(live);
+        let mut ok = 0u32;
+        let size = |engine: &FilterEngine| {
+            let m = engine.get_module("m").unwrap();
+            let (slot, mut p) = m.pool.take_free(&m.configuration).expect("pooled");
+            let s = p
+                .instance
+                .get_memory(&mut p.store, "memory")
+                .unwrap()
+                .data_size(&p.store);
+            slot.release(p);
+            s
+        };
+        let mut sizes = Vec::new();
+        let base = rss_anon_kib();
+        for i in 1..=20_000u32 {
+            ok += u32::from(one_request(&engine));
+            if [1, 1000, 20_000].contains(&i) {
+                sizes.push((i, size(&engine) / 1024, rss_anon_kib() as i64 - base as i64));
+            }
+        }
+        let _ = writeln!(
+            out,
+            "{label}: per instance RssAnon {} KiB (64 instances, {} KiB), create+lifecycle {:?} each, linear memory {} KiB; \
+             requests ok {ok}/20000, pooled {}, (n, linear KiB, RssAnon delta KiB) {:?}",
+            (after.saturating_sub(before)) / N,
+            after.saturating_sub(before),
+            took / N as u32,
+            size0 / 1024,
+            engine.pooled_instances("m"),
+            sizes
+        );
+    }
+
+    /// 1 つのインスタンスの実際のメモリ（RssAnon）と作る時間。結果を見るために必ず失敗する
+    #[test]
+    fn probe_f425_memory() {
+        let mut out = String::new();
+        for f in [
+            "header_filter",
+            "baseline_filter",
+            "waf_filter",
+            "cpp_sdk_filter",
+        ] {
+            measure(
+                &mut out,
+                f,
+                &format!("tests/fixtures/wasm/{f}.wasm"),
+                64 * 1024 * 1024,
+            );
+        }
+        match go_filter() {
+            Some(p) => {
+                measure(&mut out, "go(max 10MiB)", &p, 10 * 1024 * 1024);
+                measure(&mut out, "go(max 64MiB)", &p, 64 * 1024 * 1024);
+            }
+            None => out.push_str("go: not built\n"),
+        }
+        let _ = writeln!(
+            out,
+            "sizeof HttpContext {}",
+            std::mem::size_of::<HttpContext>()
+        );
+        let _ = writeln!(out, "sizeof HostState {}", std::mem::size_of::<HostState>());
+        let _ = writeln!(out, "sizeof Session {}", std::mem::size_of::<Session>());
+        panic!("PROBE_F425_MEMORY\n{out}");
+    }
+
+    /// 途中で落とされたら、終わりまで回してから落ちる
+    struct FinishOnDrop<'a, F: Future> {
+        fut: std::pin::Pin<&'a mut F>,
+        done: bool,
+    }
+    impl<F: Future> Drop for FinishOnDrop<'_, F> {
+        fn drop(&mut self) {
+            if self.done || std::thread::panicking() {
+                return;
+            }
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            while self.fut.as_mut().poll(&mut cx).is_pending() {}
+        }
+    }
+
+    async fn uncancellable<F: Future>(fut: F) -> F::Output {
+        let fut = std::pin::pin!(fut);
+        let mut g = FinishOnDrop { fut, done: false };
+        let r = std::future::poll_fn(|cx| g.fut.as_mut().poll(cx)).await;
+        g.done = true;
+        r
+    }
+
+    const LOOP: &str = r#"(module
+  (memory (export "memory") 1)
+  (global $done (export "done") (mut i32) (i32.const 0))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_log") (param i32)
+    (local $i i32)
+    (local.set $i (i32.const 200000))
+    (loop $l
+      (local.set $i (i32.sub (local.get $i) (i32.const 1)))
+      (br_if $l (local.get $i)))
+    (global.set $done (i32.add (global.get $done) (i32.const 1))))
+)"#;
+
+    /// コールバックの途中（譲った所）で future を落とす: (a) そのまま落とす (b) 終わりまで回してから落とす。
+    /// その後に同じ store が使えるか・ゲストの値が進んだか
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn probe_f425_finish_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.wat");
+        std::fs::write(&path, LOOP).unwrap();
+        let engine =
+            FilterEngine::new(&config(path.to_str().unwrap(), 10 * 1024 * 1024, 10, true)).unwrap();
+        let module = engine.get_module("m").unwrap();
+        let conf = module.configuration.clone();
+        let mut out = String::new();
+        for finish in [false, true] {
+            let (mut store, instance) =
+                futures::executor::block_on(engine.new_configured_instance(
+                    &module,
+                    &conf,
+                    FilterEngine::module_ctx(&module, &conf),
+                ))
+                .map_err(|(e, _)| e)
+                .unwrap();
+            let f = instance
+                .get_typed_func::<i32, ()>(&mut store, "proxy_on_log")
+                .unwrap();
+            let waker = futures::task::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            let first = if finish {
+                let mut fut = Box::pin(uncancellable(f.call_async(&mut store, 2)));
+                let p = fut.as_mut().poll(&mut cx);
+                matches!(p, Poll::Pending)
+            } else {
+                let mut fut = Box::pin(f.call_async(&mut store, 2));
+                let p = fut.as_mut().poll(&mut cx);
+                matches!(p, Poll::Pending)
+            };
+            let done = instance.get_global(&mut store, "done").unwrap();
+            let v1 = done.get(&mut store).unwrap_i32();
+            engine.arm_store(&mut store).unwrap();
+            let again = futures::executor::block_on(f.call_async(&mut store, 2));
+            let v2 = done.get(&mut store).unwrap_i32();
+            let _ = writeln!(
+                out,
+                "finish={finish}: pending at first poll {first}, done after the drop {v1}, next call {again:?}, done {v2}"
+            );
+        }
+        panic!("PROBE_F425_FINISH\n{out}");
+    }
+}
