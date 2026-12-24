@@ -4970,4 +4970,79 @@ mod exec_smoke_tests {
             }
         }
     }
+
+    /// `proxy_on_context_create` で（C++ SDK と同じく）`plugin_root_id` を読み、値が `expected` でない・読めないとトラップする
+    /// モジュールを、`root_id` を指定して作る。権限は既定（`allowed_properties` は空）。あわせて `plugin_name` が読めないことも
+    /// 同じ所で確かめる
+    // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
+    #[allow(clippy::disallowed_methods)]
+    fn root_id_engine(root_id: Option<&str>, expected: &str) -> FilterEngine {
+        let bytes: String = expected
+            .bytes()
+            .enumerate()
+            .map(|(i, b)| {
+                format!(
+                    "(if (i32.ne (i32.load8_u (i32.add (i32.load (i32.const 128)) (i32.const {i}))) \
+                     (i32.const {b})) (then unreachable))"
+                )
+            })
+            .collect();
+        let wat = format!(
+            r#"(module
+  (import "env" "proxy_get_property" (func $get (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 0) "plugin_root_id")
+  (data (i32.const 32) "plugin_name")
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 1024))
+  (func (export "proxy_on_context_create") (param i32 i32)
+    (if (call $get (i32.const 0) (i32.const 14) (i32.const 128) (i32.const 132)) (then unreachable))
+    (if (i32.ne (i32.load (i32.const 132)) (i32.const {len})) (then unreachable))
+    {bytes}
+    (if (i32.ne (call $get (i32.const 32) (i32.const 11) (i32.const 136) (i32.const 140)) (i32.const 1))
+      (then unreachable)))
+)"#,
+            len = expected.len()
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.wat");
+        std::fs::write(&path, wat).unwrap();
+        FilterEngine::new(&WasmConfig {
+            enabled: true,
+            defaults: WasmDefaults::default(),
+            modules: vec![ModuleConfig {
+                name: "m".to_string(),
+                path: path.to_str().unwrap().to_string(),
+                root_id: root_id.map(str::to_string),
+                ..Default::default()
+            }],
+            interpreter: false,
+            grpc_connect_timeout_ms: crate::wasm::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
+            http_call_max_timeout_ms: crate::wasm::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
+            http_call_max_response_bytes: crate::wasm::DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
+            shared_data_max_keys: crate::wasm::DEFAULT_SHARED_DATA_MAX_KEYS,
+            metering: Default::default(),
+        })
+        .expect("engine")
+    }
+
+    /// B-1008・B-1009: `root_id` を書かない（か空の）モジュールは、権限が無くても `plugin_root_id` を空の文字列で読める
+    #[test]
+    fn b1009_a_guest_reads_an_unset_root_id_without_permission() {
+        for root_id in [None, Some("")] {
+            let engine = root_id_engine(root_id, "");
+            assert!(engine.get_module("m").unwrap().root_id.is_none());
+            engine
+                .validate()
+                .unwrap_or_else(|e| panic!("{root_id:?}: {e:#}"));
+        }
+    }
+
+    /// B-1008: `[[wasm.modules]] root_id` の値がゲストに届く。違う値を期待するモジュールは失敗する（試験が値を見ている）
+    #[test]
+    fn b1008_the_configured_root_id_reaches_the_guest() {
+        root_id_engine(Some("named"), "named")
+            .validate()
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(root_id_engine(Some("named"), "other").validate().is_err());
+    }
 }

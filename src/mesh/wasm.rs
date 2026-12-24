@@ -527,6 +527,26 @@ mod tests {
             .collect()
     }
 
+    /// B-1008: ECDS の `root_id` が空なら設定しないのと同じ（`plugin_root_id` は空の文字列）。名前はそのまま渡る
+    #[test]
+    fn b1008_an_empty_ecds_root_id_is_unset() {
+        let p = plugins();
+        for (root_id, want) in [("", None), ("x", Some("x"))] {
+            let w = load(
+                "read",
+                p.dir.join("read.wat").to_str().unwrap(),
+                root_id,
+                Vec::new(),
+                crate::wasm::FailurePolicy::FailClosed,
+            )
+            .unwrap();
+            assert_eq!(
+                w.engine.get_module("read").unwrap().root_id.as_deref(),
+                want
+            );
+        }
+    }
+
     #[test]
     fn upstream_response_shows_via_upstream_and_request_phase_shows_nothing() {
         let p = plugins();

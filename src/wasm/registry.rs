@@ -25,7 +25,9 @@ pub struct LoadedModule {
     pub capabilities: Arc<ModuleCapabilities>,
     /// Plugin configuration
     pub configuration: Arc<[u8]>,
-    /// Proxy-Wasm の root_id（`plugin_root_id`）。未設定なら従来どおりルートコンテキストの ID を返す
+    /// Proxy-Wasm の root_id（`plugin_root_id`）。未設定（と空の文字列）は `None` で、プロパティは空の文字列になる
+    /// （Envoy の既定。B-1008）。空を `Some` にしないのは、context ごとの `Arc` の複製（全ワーカー共有の参照カウントへの
+    /// 書き込み）を避けるため
     pub root_id: Option<Arc<str>>,
     /// HTTP のコールバックで VM の文脈を使い回す（F-271）
     pub instance_reuse: bool,
@@ -37,6 +39,11 @@ pub struct LoadedModule {
     pub shared_data: Arc<super::shared_data::SharedData>,
     /// 失敗したときの扱い（F-293。モジュールの設定 → `[wasm.defaults]` の順にロード時に決める）
     pub failure_policy: super::types::FailurePolicy,
+}
+
+/// [`LoadedModule::root_id`] の値（空は `None`。B-1008）
+fn root_id_value(root_id: &str) -> Option<Arc<str>> {
+    (!root_id.is_empty()).then(|| Arc::from(root_id))
 }
 
 /// ゲストの呼び出し 1 回が使えるスタック（wasmtime の既定と同じ）
@@ -173,7 +180,7 @@ impl ModuleRegistry {
     pub fn set_root_id(&mut self, module: &str, root_id: &str) -> bool {
         match self.modules.get_mut(module).and_then(Arc::get_mut) {
             Some(m) => {
-                m.root_id = Some(Arc::from(root_id));
+                m.root_id = root_id_value(root_id);
                 true
             }
             None => false,
@@ -330,7 +337,7 @@ impl ModuleRegistry {
             instance_pre,
             capabilities: Arc::new(config.capabilities.clone()),
             configuration: config.configuration.to_bytes(),
-            root_id: None,
+            root_id: config.root_id.as_deref().and_then(root_id_value),
             instance_reuse: config.instance_reuse,
             pool: super::instance_pool::InstancePool::new(self.pool_per_thread),
             data_files: Arc::new(data_files),

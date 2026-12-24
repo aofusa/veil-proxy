@@ -1780,6 +1780,12 @@ watch = false
 # path = "/etc/veil/wasm/auth.wasm"  # .wasm または .cwasm ファイルパス
 # configuration = '{"key": "value"}'  # プラグイン設定（JSON文字列。TOML テーブルでも書ける。下記）
 #
+# # Proxy-Wasm の root_id（プロパティ `plugin_root_id`）。名前を付けて登録したフィルタ（C++ SDK の
+# # RegisterContextFactory の root_id 等）を使うときに、その名前を書く。未設定は空の文字列（Envoy の既定。名前を
+# # 付けずに登録したフィルタが動く）。登録の無い名前を書くと、フィルタは何もしない（要求はそのまま通る）。
+# # `plugin_root_id` は allowed_properties に書かなくても読める
+# # root_id = "my_root_id"
+#
 # # VM の文脈を要求をまたいで使い回す（既定 false）。true なら `_start`・`proxy_on_vm_start`・
 # # `proxy_on_configure` はインスタンスを作るときに 1 回だけ走り、要求ごとは http context の作成
 # # （`proxy_on_context_create`）とコールバックだけになる（Envoy と同じ寿命。フィルタのグローバル変数・
