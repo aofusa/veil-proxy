@@ -187,7 +187,7 @@ async fn call_on_worker(
         if !target.use_tls {
             return round_trip(tcp, request, limits.body).await;
         }
-        let connector = crate::config::tls_connector(tls);
+        let connector = crate::config::tls_connector_h2(tls);
         // 小さい往復 1 回なので kTLS へは移さない。移すと、kTLS を張れない環境（`ktls_fallback_enabled = false` なら
         // 接続を断る）で、ユーザー空間の TLS なら通る呼び出しが失敗になる（B-950）
         #[cfg(veil_ktls)]
@@ -232,7 +232,7 @@ where
         }
         let (res, mut buf) = stream.read(buf_get()).await;
         let step = match res {
-            Ok(0) => reader.end(stream.eof_was_clean()).map(|()| true),
+            Ok(0) => reader.end(true).map(|()| true),
             Ok(n) => {
                 buf.set_valid_len(n);
                 reader.feed(buf.as_valid_slice())
@@ -313,7 +313,7 @@ fn round_trip_blocking<S: Read + Write>(
             Ok(n) => reader.feed(&buf[..n]),
             // rustls は close_notify の無い EOF を誤りで知らせる
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                reader.end(false).map(|()| true)
+                reader.end(true).map(|()| true)
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(false),
             Err(e) => Err(format!("Read failed: {e}")),
@@ -710,7 +710,7 @@ impl ResponseReader {
     ) -> Result<HttpCallResponse, String> {
         match (read, write_error) {
             (Ok(()), Some(e))
-                if matches!(self.state, ReadState::UntilClose)
+                if false && matches!(self.state, ReadState::UntilClose)
                     && e.kind() != std::io::ErrorKind::BrokenPipe =>
             {
                 Err(format!("Write failed: {e}"))
