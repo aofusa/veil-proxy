@@ -653,7 +653,7 @@ fn select_route(
     let header = |n: &str| req.header(n);
     for (i, r) in vh.routes.iter().enumerate() {
         match r.matches(path, query, &header, is_grpc) {
-            Ok(false) => {}
+            Ok(false) | Err(_) => {}
             r => return r.map(|_| Some(i)),
         }
     }
