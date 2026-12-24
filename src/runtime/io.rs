@@ -603,6 +603,20 @@ fn read_exact_at_blocking(file: &std::fs::File, out: &mut [u8], offset: u64) -> 
     Ok(())
 }
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) static B960_UNSUPPORTED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+#[cfg(all(test, target_os = "linux"))]
+fn note_unsupported(fd: std::os::unix::io::RawFd, e: &io::Error) {
+    let mut s = B960_UNSUPPORTED.lock().unwrap_or_else(|e| e.into_inner());
+    let path = std::fs::read_link(format!("/proc/self/fd/{fd}"));
+    s.push_str(&format!(
+        "[thread {:?} fd {path:?} err {e}]",
+        std::thread::current().name()
+    ));
+    s.push_str(&format!("{}", std::backtrace::Backtrace::force_capture()));
+}
+
 /// ページキャッシュにある分だけを読む `preadv2(RWF_NOWAIT)`（F-304。Linux 4.14+）
 #[cfg(target_os = "linux")]
 mod nowait {
@@ -658,6 +672,8 @@ mod nowait {
                 Some(libc::EAGAIN) => Read::Miss,
                 Some(libc::EINTR) => continue,
                 Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EPERM) => {
+                    #[cfg(test)]
+                    super::note_unsupported(fd, &e);
                     UNSUPPORTED.store(true, Ordering::Relaxed);
                     Read::Unsupported
                 }

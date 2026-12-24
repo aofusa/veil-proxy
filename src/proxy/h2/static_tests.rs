@@ -396,7 +396,8 @@ fn b948_h2_siblings_are_looked_up_in_the_same_job() {
                 let t = LAST_TRACE.with(|t| t.borrow().clone());
                 assert!(
                     more <= SIBLING_ALLOCS,
-                    "{name}: {more} more: {cost:?}\nB960BASE {base:?}\n{base_trace}\nB960COST\n{t}"
+                    "{name}: {more} more: {cost:?}\nB960UNSUP {}\nB960BASE {base:?}\n{base_trace}\nB960COST\n{t}",
+                    crate::runtime::io::B960_UNSUPPORTED.lock().unwrap()
                 );
             }
             let _ = cost;
