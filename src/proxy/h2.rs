@@ -5209,11 +5209,12 @@ pub(super) async fn h2_sendfile(
             .iter()
             .map(|h| (h.name.as_ref(), h.value.as_ref())),
     );
-    // B-936: 本体が要らないかもしれない要求（HEAD・条件つき・範囲・兄弟）では、64 KiB 超のファイルを開くだけにする
+    // B-936: 本体が要らないかもしれない要求（HEAD・条件つき・範囲）では、64 KiB 超のファイルを開くだけにする。B-948: 事前圧縮の
+    // 兄弟があるかもしれない要求では、その大きさのファイルの兄弟を同じ仕事の中で探す
     let force_vary = !precompressed.is_empty();
-    let body_expected = || sreq.body_expected(force_vary);
+    let need = |rel: &str| sreq.body_need(precompressed, compression, rel);
     let first_result =
-        cache::open_static_file(at, open_file_cache_config, &content_cfg, body_expected).await;
+        cache::open_static_file(at, open_file_cache_config, &content_cfg, need).await;
 
     // F-169: 圧縮結果キャッシュのキーに使う「実際に配信する名前」（ディレクトリで index ファイルへフォールバックした
     // 場合は index 側の名前）。B-584: どのファイルか（装置と inode）も持つ（圧縮結果のキャッシュの同一性に入れる）。
@@ -5237,10 +5238,15 @@ pub(super) async fn h2_sendfile(
         };
     }
     let idx_rel: String;
-    let (info, data, served_at) = match first_result {
-        Some(cache::StaticFileOutcome::File(info, data)) => (info, data, at),
+    // 最後の値は、事前圧縮の兄弟を（これから）探すか
+    let (info, data, served_at, look) = match first_result {
+        Some(cache::StaticFileOutcome::File(info, data)) => (info, data, at, force_vary),
+        Some(cache::StaticFileOutcome::Alone(info, data)) => (info, data, at, false),
         Some(cache::StaticFileOutcome::Open(info)) => {
-            return h2_open_file_task(static_route!(), sreq, at, info).await;
+            return h2_open_file_task(static_route!(), sreq, at, info, None).await;
+        }
+        Some(cache::StaticFileOutcome::Sibling(info, found)) => {
+            return h2_open_file_task(static_route!(), sreq, at, info, Some(found)).await;
         }
         // B-321: 丸ごと読む量の上限
         Some(cache::StaticFileOutcome::Busy) => {
@@ -5259,15 +5265,21 @@ pub(super) async fn h2_sendfile(
             };
             let idx_at = cache::At::new(&root, index_rel).hashed();
             let idx = if is_dir {
-                cache::open_static_file(idx_at, open_file_cache_config, &content_cfg, body_expected)
-                    .await
+                cache::open_static_file(idx_at, open_file_cache_config, &content_cfg, need).await
             } else {
                 None
             };
             match idx {
-                Some(cache::StaticFileOutcome::File(info, data)) => (info, data, idx_at),
+                Some(cache::StaticFileOutcome::File(info, data)) => {
+                    (info, data, idx_at, force_vary)
+                }
+                Some(cache::StaticFileOutcome::Alone(info, data)) => (info, data, idx_at, false),
                 Some(cache::StaticFileOutcome::Open(info)) => {
-                    return h2_open_file_task(static_route!(), sreq, idx_at, info).await;
+                    return h2_open_file_task(static_route!(), sreq, idx_at, info, None).await;
+                }
+                Some(cache::StaticFileOutcome::Sibling(info, found)) => {
+                    return h2_open_file_task(static_route!(), sreq, idx_at, info, Some(found))
+                        .await;
                 }
                 Some(cache::StaticFileOutcome::Busy) => {
                     return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
@@ -5294,7 +5306,7 @@ pub(super) async fn h2_sendfile(
     let mime_type: &str = &info.mime_type;
 
     // F-294: 事前圧縮した兄弟（`app.js.br` 等）があればそれを返す（圧縮はしない。Vary は常に付ける）
-    let sibling = if force_vary {
+    let sibling = if look {
         cache::precompressed::select_to_stream(
             served_at,
             data.len() as u64,
@@ -5422,8 +5434,9 @@ fn h2_open_file_task<'a>(
     sreq: crate::static_response::StaticRequest<'a>,
     served_at: cache::At<'a>,
     info: cache::CachedFileInfo,
+    found: Option<Box<cache::precompressed::FoundSibling>>,
 ) -> std::pin::Pin<Box<impl std::future::Future<Output = (u16, u64)> + 'a>> {
-    Box::pin(h2_send_open_file(route, sreq, served_at, info))
+    Box::pin(h2_send_open_file(route, sreq, served_at, info, found))
 }
 
 /// [`h2_send_open_sibling`] を箱に入れる（[`h2_open_file_task`] と同じ理由で展開させない）
@@ -5434,38 +5447,52 @@ fn h2_open_sibling_task<'a>(
     sreq: crate::static_response::StaticRequest<'a>,
     mime: &'a str,
     info: cache::CachedFileInfo,
-    sib: cache::precompressed::Sibling,
+    sib: cache::precompressed::SiblingHead,
 ) -> std::pin::Pin<Box<impl std::future::Future<Output = (u16, u64)> + 'a>> {
     Box::pin(h2_send_open_sibling(route, sreq, mime, info, sib))
 }
 
-/// 本体のキャッシュに入らない大きいファイル（開いただけの `info`）を送る（F-408）。事前圧縮の兄弟があればそれを返す
+/// 本体のキャッシュに入らない大きいファイル（開いただけの `info`）を送る（F-408）。事前圧縮の兄弟があればそれを返す（`found` は、
+/// `info` を開いた時に見つけた兄弟。無ければここで探す。B-948）
 #[cfg(feature = "http2")]
 async fn h2_send_open_file(
     route: H2StaticRoute<'_>,
     sreq: crate::static_response::StaticRequest<'_>,
     served_at: cache::At<'_>,
     info: cache::CachedFileInfo,
+    found: Option<Box<cache::precompressed::FoundSibling>>,
 ) -> (u16, u64) {
     use cache::precompressed::SiblingContent;
     let file_id = info.version().id;
     let mime: &str = &info.mime_type;
     let force_vary = !route.precompressed.is_empty();
     if force_vary {
-        let sibling = cache::precompressed::select_to_stream(
-            served_at,
-            info.file_size,
-            &info.validators,
-            file_id,
-            route.read,
-            mime,
-            &sreq,
-            route.precompressed,
-            route.compression,
-            route.open_file_cache_config,
-            route.content_cfg,
-        )
-        .await;
+        let sibling = match found {
+            Some(found) => cache::precompressed::accept_found(
+                &info,
+                route.read,
+                sreq.accept_encoding,
+                route.precompressed,
+                route.compression,
+                *found,
+            ),
+            None => {
+                cache::precompressed::select_to_stream(
+                    served_at,
+                    info.file_size,
+                    &info.validators,
+                    file_id,
+                    route.read,
+                    mime,
+                    &sreq,
+                    route.precompressed,
+                    route.compression,
+                    route.open_file_cache_config,
+                    route.content_cfg,
+                )
+                .await
+            }
+        };
         match sibling {
             Some(SiblingContent::Whole(data, sib)) => {
                 let resp = build_h2_static_response(
@@ -5514,7 +5541,7 @@ async fn h2_send_open_sibling(
     sreq: crate::static_response::StaticRequest<'_>,
     mime: &str,
     info: cache::CachedFileInfo,
-    sib: cache::precompressed::Sibling,
+    sib: cache::precompressed::SiblingHead,
 ) -> (u16, u64) {
     h2_send_file_chunks(
         &route,

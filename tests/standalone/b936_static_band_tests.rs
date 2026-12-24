@@ -51,14 +51,14 @@ fn check(protos: &[Proto]) {
         assert_eq!(r.status, 200);
         assert!(r.body == data);
         assert!((SIZE..SIZE * 3 / 2).contains(&read), "no match read {read}");
-        let (read, r) = ask("GET", "/pre/band.js", &ae);
-        assert_eq!((r.status, r.header("content-encoding")), (200, None));
-        assert_eq!(r.header("vary"), Some("Accept-Encoding"));
-        assert!(r.body == data);
-        assert!(
-            (SIZE..SIZE * 3 / 2).contains(&read),
-            "no sibling read {read}"
-        );
+        // 兄弟の有無を表で覚えるルート（`/preofc/`）も同じ
+        for path in ["/pre/band.js", "/preofc/band.js"] {
+            let (read, r) = ask("GET", path, &ae);
+            assert_eq!((r.status, r.header("content-encoding")), (200, None));
+            assert_eq!(r.header("vary"), Some("Accept-Encoding"));
+            assert!(r.body == data);
+            assert!((SIZE..SIZE * 3 / 2).contains(&read), "{path} read {read}");
+        }
 
         // 本文を返さない・一部だけ・兄弟を返す応答は、元のファイルを丸ごと読まない（読んだ量は最後にまとめて見る）
         let mut reads = Vec::new();
@@ -79,10 +79,12 @@ fn check(protos: &[Proto]) {
             Some(&*format!("bytes 70000-70099/{size}"))
         );
         reads.push(("a range", read));
-        let (read, r) = ask("GET", "/pre/sib.js", &ae);
-        assert_eq!((r.status, r.header("content-encoding")), (200, Some("br")));
-        assert!(r.body == br);
-        reads.push(("a sibling", read));
+        for path in ["/pre/sib.js", "/preofc/sib.js"] {
+            let (read, r) = ask("GET", path, &ae);
+            assert_eq!((r.status, r.header("content-encoding")), (200, Some("br")));
+            assert!(r.body == br);
+            reads.push((path, read));
+        }
         reads.retain(|&(_, read)| read >= SIZE / 4);
         assert!(reads.is_empty(), "{proto:?} read the whole file: {reads:?}");
     }
@@ -97,4 +99,54 @@ fn b936_h2_answers_without_the_whole_body_do_not_read_the_file() {
 #[test]
 fn b936_h3_answers_without_the_whole_body_do_not_read_the_file() {
     check(&[Proto::H3]);
+}
+
+/// B-948: 事前圧縮のルートの帯のファイルは、返すもの（兄弟か元のファイル）だけを読む。兄弟は要求ごとに探すので、後から置いた・消した・
+/// 古くなった兄弟が、次の要求から効く
+fn check_siblings(protos: &[Proto]) {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let data = noise(200 * KIB, 5);
+    let br = noise(SIZE, 6);
+    let (veil, ports) = spawn(dir.path(), &[("app.js", &data)]);
+    let original = dir.path().join("www/app.js");
+    let sibling = dir.path().join("www/app.js.br");
+    for &proto in protos {
+        let check = |what: &str, encoding: Option<&str>, want: &[u8]| {
+            let ae = [("accept-encoding", "gzip, deflate, br, zstd")];
+            let before = read_bytes(&veil);
+            for _ in 0..ROUNDS {
+                let r = fetch(proto, ports, "GET", "/pre/app.js", &ae, b"");
+                let got = (r.status, r.header("content-encoding"));
+                assert_eq!(got, (200, encoding), "{proto:?} {what}: {}", veil.log());
+                assert_eq!(r.header("vary"), Some("Accept-Encoding"), "{what}");
+                assert!(r.body == want, "{proto:?} {what}: {} bytes", r.body.len());
+            }
+            let read = (read_bytes(&veil) - before) / ROUNDS;
+            let whole = want.len()..want.len() * 3 / 2;
+            assert!(whole.contains(&read), "{proto:?} {what}: read {read}");
+        };
+        check("no sibling", None, &data);
+        std::fs::write(&sibling, &br).unwrap();
+        check("a new sibling", Some("br"), &br);
+        // 元のファイルより古い兄弟は使わない
+        let newer = std::time::SystemTime::now() + std::time::Duration::from_secs(100);
+        let f = std::fs::File::options().write(true).open(&original);
+        f.unwrap().set_modified(newer).unwrap();
+        check("a stale sibling", None, &data);
+        std::fs::remove_file(&sibling).unwrap();
+        check("a removed sibling", None, &data);
+        std::fs::write(&original, &data).unwrap();
+    }
+}
+
+#[test]
+fn b948_h2_reads_only_what_it_sends_on_a_precompressed_route() {
+    check_siblings(&[Proto::H2c, Proto::H2Tls]);
+}
+
+#[cfg(feature = "http3")]
+#[test]
+fn b948_h3_reads_only_what_it_sends_on_a_precompressed_route() {
+    check_siblings(&[Proto::H3]);
 }

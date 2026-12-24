@@ -41,7 +41,7 @@ pub(super) fn put(www: &Path, name: &str, data: &[u8]) {
     std::fs::write(path, data).unwrap();
 }
 
-/// `/plain/`（キャッシュ無し）・`/cached/`（上限 `CACHE_LIMIT`）・`/pre/`（事前圧縮の兄弟）・`/gz/`（その場の圧縮）・
+/// `/plain/`（キャッシュ無し）・`/cached/`（上限 `CACHE_LIMIT`）・`/pre/`（事前圧縮の兄弟）・`/preofc/`（それと `open_file_cache`）・`/gz/`（その場の圧縮）・
 /// `/one`（1 つのファイル）
 pub(super) fn spawn(dir: &Path, files: &[(&str, &[u8])]) -> (VeilProcess, Ports) {
     let (cert, key) = write_self_signed(dir);
@@ -64,6 +64,12 @@ pub(super) fn spawn(dir: &Path, files: &[(&str, &[u8])]) -> (VeilProcess, Ports)
             ),
         ),
         ("/pre/*", &www, "precompressed = [\"br\"]\n", String::new()),
+        (
+            "/preofc/*",
+            &www,
+            "precompressed = [\"br\"]\n",
+            "[route.open_file_cache]\nenabled = true\n".to_string(),
+        ),
         (
             "/gz/*",
             &www,

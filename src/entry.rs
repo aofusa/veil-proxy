@@ -1405,16 +1405,12 @@ pub fn run_server(opts: ServerOptions) -> bool {
     // B-936: 静的配信が丸ごと読む枠（B-932）を分け合うワーカーの本数。最初のワーカーを起こす前に、全リスナーの合計を足す
     #[cfg(any(feature = "http2", feature = "http3"))]
     {
-        let mut stream_workers = 0;
-        #[cfg(feature = "http2")]
-        for spec in &loaded_config.listeners {
-            stream_workers += spec.worker_count(num_threads);
-        }
         #[cfg(feature = "http3")]
-        for sockets in &bound_http3 {
-            stream_workers += sockets.len();
-        }
-        crate::cache::add_stream_workers(stream_workers);
+        let http3_workers = bound_http3.iter().map(Vec::len).sum();
+        #[cfg(not(feature = "http3"))]
+        let http3_workers = 0;
+        let total = stream_workers(&loaded_config.listeners, num_threads, http3_workers);
+        crate::cache::add_stream_workers(total);
     }
 
     for ((id, spec), prepared) in loaded_config
@@ -1934,5 +1930,51 @@ impl Drop for StartupAbort {
         // OpenTelemetry は最後の送り出しをせずに止める（要求を受けていないので送る値が無い）
         #[cfg(feature = "opentelemetry")]
         crate::otel::abandon_global();
+    }
+}
+
+/// 静的配信を塊で送るワーカーの、全リスナーの合計（TCP のワーカーは HTTP/2 があるビルドだけ。`http3_workers` は HTTP/3 の
+/// ソケットの数 = そのワーカーの数。B-936）
+#[cfg(any(feature = "http2", feature = "http3"))]
+fn stream_workers(
+    listeners: &[crate::config::ListenerSpec],
+    num_threads: usize,
+    http3_workers: usize,
+) -> usize {
+    let tcp: usize = if cfg!(feature = "http2") {
+        listeners.iter().map(|l| l.worker_count(num_threads)).sum()
+    } else {
+        0
+    };
+    tcp + http3_workers
+}
+
+#[cfg(all(test, any(feature = "http2", feature = "http3")))]
+mod tests {
+    use super::*;
+
+    /// 静的配信の枠を分ける本数は、リスナーごとの本数（指定が無い・0 なら既定）と HTTP/3 のワーカーの合計
+    #[test]
+    fn b948_stream_workers_are_the_total_of_all_listeners() {
+        let spec = |threads| crate::config::ListenerSpec {
+            name: "l".into(),
+            listen: "127.0.0.1:0".into(),
+            addr: crate::listen_addr::ListenAddr::Tcp(([127, 0, 0, 1], 0).into()),
+            tls: false,
+            http2: true,
+            http3: None,
+            cleartext: Default::default(),
+            unix_socket_permissions: String::new(),
+            threads,
+        };
+        let listeners = [spec(None), spec(Some(3)), spec(Some(0))];
+        let tcp = if cfg!(feature = "http2") {
+            4 + 3 + 4
+        } else {
+            0
+        };
+        assert_eq!(stream_workers(&listeners, 4, 0), tcp);
+        assert_eq!(stream_workers(&listeners, 4, 5), tcp + 5);
+        assert_eq!(stream_workers(&[], 4, 2), 2);
     }
 }

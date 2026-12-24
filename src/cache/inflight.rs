@@ -26,6 +26,10 @@ pub(crate) const STREAM_WHOLE_MAX: u64 = 256 * 1024;
 /// ほかの配信は `Busy`（503）にならない。尽きた時は塊で送る。中身は（数え, 上限）
 pub(super) type StreamBudget = (&'static AtomicU64, u64);
 
+/// 塊で送る配信が、枠の要る大きさのファイルを、開くのと同じ仕事で丸ごと読む条件（B-936・B-948）: 枠と、読む前にこの順で開いて
+/// みる事前圧縮の兄弟（空なら探さない。使えるものがあれば、元のファイルでなくそれを読む）
+pub(super) type WholeRead = (StreamBudget, super::precompressed::Encodings);
+
 /// このワーカーの枠。offload のスレッドで予約する時は、渡す前にワーカーの上で取る。
 ///
 /// 数えが原子的なのは、予約が本文（`Send`）の寿命に付くため。書くのはふだんこのワーカーだけ
@@ -36,7 +40,8 @@ pub(super) fn worker_stream_budget() -> StreamBudget {
     #[repr(align(128))]
     struct Slot(AtomicU64);
     /// これを超えるワーカーは相乗りする（数えは正しいまま。枠を分け合う）
-    const SLOTS: usize = 64;
+    // 試験はスレッドを次々に作る。長く動く試験と、枠を使い切る試験が相乗りしないよう多く置く
+    const SLOTS: usize = if cfg!(test) { 4096 } else { 64 };
     static COUNTERS: [Slot; SLOTS] = [const { Slot(AtomicU64::new(0)) }; SLOTS];
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     thread_local! {
@@ -50,6 +55,13 @@ pub(super) fn worker_stream_budget() -> StreamBudget {
         })
     });
     (counter, STREAM_WHOLE_PER_WORKER.load(Ordering::Relaxed))
+}
+
+/// 試験用: このスレッドの枠を使い切る（返した値を落とすと戻す）
+#[cfg(all(test, any(feature = "http2", feature = "http3")))]
+pub(crate) fn exhaust_worker_stream_budget() -> impl Drop {
+    let (counter, max) = worker_stream_budget();
+    UncachedRead::reserve_in(counter, max, max).expect("the budget is free")
 }
 
 /// このワーカーの枠から今数えている量

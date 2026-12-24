@@ -60,6 +60,24 @@ static FREED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// ゼロサイズラッパーとして振る舞う。
 pub struct CountingAllocator<A>(pub A);
 
+#[cfg(test)]
+thread_local! {
+    /// 試験用: このスレッドの確保の回数（確保し直しを含む。ほかの試験の確保が混ざらない）
+    static HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn count_here() {
+    // スレッドの終わりの破棄の中の確保は数えない
+    let _ = HERE.try_with(|n| n.set(n.get() + 1));
+}
+
+/// 試験用: このスレッドの確保の回数
+#[cfg(test)]
+pub(crate) fn allocs_here() -> u64 {
+    HERE.get()
+}
+
 // SAFETY: `alloc`/`dealloc`/`realloc`/`alloc_zeroed` は全て内側の `A` の実装へ
 // そのまま委譲しており、カウンタ更新（`Relaxed` の `AtomicU64::fetch_add`）は
 // メモリ安全性に影響しない副作用のみを持つ。`Layout` はそのまま渡すため、
@@ -67,6 +85,8 @@ pub struct CountingAllocator<A>(pub A);
 unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAllocator<A> {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        #[cfg(test)]
+        count_here();
         ALLOCS.fetch_add(1, Ordering::Relaxed);
         ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
         unsafe { self.0.alloc(layout) }
@@ -81,6 +101,8 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAllocator<A> {
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        #[cfg(test)]
+        count_here();
         ALLOCS.fetch_add(1, Ordering::Relaxed);
         ALLOC_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);
         unsafe { self.0.alloc_zeroed(layout) }
@@ -88,6 +110,8 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for CountingAllocator<A> {
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        #[cfg(test)]
+        count_here();
         REALLOCS.fetch_add(1, Ordering::Relaxed);
         ALLOC_BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
         FREED_BYTES.fetch_add(layout.size() as u64, Ordering::Relaxed);

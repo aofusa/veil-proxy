@@ -493,19 +493,60 @@ impl<'a> StaticRequest<'a> {
         r
     }
 
-    /// 200 で本体を送ることになりそうか（HTTP/2・HTTP/3 が、ファイルを開く前に要求だけから見込む。B-936）。
+    /// 200 で全体を送ることになりそうか（HTTP/2・HTTP/3 が、ファイルを開く前に要求だけから見込む。B-936）。`pre`・
+    /// `compression` はルートの事前圧縮とその場の圧縮の設定、`rel` は開くファイルの名前。
     ///
-    /// 偽になるのは、HEAD・範囲つき・条件つきの要求と、`siblings`（ルートに事前圧縮がある）で `Accept-Encoding` のある要求。
     /// 応答そのものは開いた後に [`plan`] が決めるので、外れても読む順が変わるだけ
     #[cfg(any(feature = "http2", feature = "http3"))]
     #[inline]
-    pub fn body_expected(&self, siblings: bool) -> bool {
-        !(self.head
+    pub fn body_need(
+        &self,
+        pre: crate::config::Precompressed,
+        compression: &CompressionConfig,
+        rel: &str,
+    ) -> BodyNeed {
+        if self.head
             || self.range.is_some()
             || self.if_none_match.is_some()
             || self.if_modified_since.is_some()
-            || (siblings && self.accept_encoding.is_some()))
+        {
+            return BodyNeed::Unlikely;
+        }
+        let Some(ae) = self.accept_encoding.filter(|_| !pre.is_empty()) else {
+            return BodyNeed::Likely;
+        };
+        let client = crate::config::ClientAccept::parse(ae);
+        let mut siblings = order_candidates(client, pre, 0);
+        // B-948: その場の圧縮の方が好まれる方式の兄弟は、有っても使わないので開かない。q に差のある要求だけで見る（型を引くのは
+        // その時だけ）。大きさは、見込みを使う一番小さいもの（64 KiB の次）で見る: それで圧縮するなら、256 KiB まで必ず圧縮する。
+        // `min_size` がそれより大きい設定では外さず、見つけた後の比べ（`precompressed::accept_found`）に任せる
+        if compression.enabled && siblings.iter().flatten().any(|&e| client.q(e) < 1000) {
+            // 応答の型（`FileEntry` の `mime_type`）と同じ決め方
+            let mime = mime_guess::from_path(rel)
+                .first_raw()
+                .unwrap_or("application/octet-stream");
+            let smallest = crate::pool::BUF_SIZE as u64 + 1;
+            let fly_q = on_the_fly_q(client, compression, mime, smallest);
+            siblings = order_candidates(client, pre, fly_q);
+        }
+        if siblings[0].is_some() {
+            BodyNeed::UnlessSibling(siblings)
+        } else {
+            BodyNeed::Likely
+        }
     }
+}
+
+/// 静的ファイルの全体を、開くのと同じ仕事の中で読んでおくか（[`StaticRequest::body_need`]）
+#[cfg(any(feature = "http2", feature = "http3"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyNeed {
+    /// 要らないかもしれない（HEAD・範囲つき・条件つき）
+    Unlikely,
+    /// 要りそう
+    Likely,
+    /// 事前圧縮の兄弟（クライアントが受ける方式を、試す順に）が無ければ要りそう。有ればその兄弟が要る（B-948）
+    UnlessSibling([Option<AcceptedEncoding>; 3]),
 }
 
 /// 返す応答の種類
@@ -658,15 +699,21 @@ pub fn precompressed_candidates(
     mime: &str,
     size: u64,
 ) -> [Option<AcceptedEncoding>; 3] {
-    let mut out = [None; 3];
-    let Some(ae) = accept_encoding else {
-        return out;
+    let Some(ae) = accept_encoding.filter(|_| !pre.is_empty()) else {
+        return [None; 3];
     };
-    if pre.is_empty() {
-        return out;
-    }
     let client = crate::config::ClientAccept::parse(ae);
-    let fly_q = if compression.enabled && size <= MAX_STATIC_COMPRESS_SIZE {
+    order_candidates(client, pre, on_the_fly_q(client, compression, mime, size))
+}
+
+/// その場の圧縮で返すならその方式の q（圧縮しないなら 0）
+fn on_the_fly_q(
+    client: crate::config::ClientAccept,
+    compression: &CompressionConfig,
+    mime: &str,
+    size: u64,
+) -> u16 {
+    if compression.enabled && size <= MAX_STATIC_COMPRESS_SIZE {
         compression
             .should_compress(
                 client,
@@ -677,7 +724,16 @@ pub fn precompressed_candidates(
             .map_or(0, |e| client.q(e))
     } else {
         0
-    };
+    }
+}
+
+/// `pre` の方式を q の高い順に並べる（同点は設定の順。受けない方式と、q が `fly_q` より低い方式は除く）
+fn order_candidates(
+    client: crate::config::ClientAccept,
+    pre: crate::config::Precompressed,
+    fly_q: u16,
+) -> [Option<AcceptedEncoding>; 3] {
+    let mut out = [None; 3];
     let mut n = 0usize;
     for enc in pre.iter() {
         let q = client.q(enc);
@@ -1534,6 +1590,72 @@ mod tests {
             1,
         );
         assert_eq!(c, [None; 3]);
+    }
+
+    /// B-936・B-948: 本体の要りそうさは要求だけから決まる
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    #[test]
+    fn b948_body_need_follows_the_request() {
+        let need = |method: &[u8], headers: &[(&[u8], &[u8])], p: &[&str]| {
+            StaticRequest::from_headers(method, headers.iter().copied()).body_need(
+                pre(p),
+                no_compression(),
+                "a.js",
+            )
+        };
+        let ae: (&[u8], &[u8]) = (b"accept-encoding", b"gzip;q=0.5, br");
+        assert_eq!(need(b"GET", &[], &["br"]), BodyNeed::Likely);
+        assert_eq!(need(b"GET", &[ae], &[]), BodyNeed::Likely);
+        // 受ける方式が 1 つも無い
+        assert_eq!(need(b"GET", &[ae], &["zstd"]), BodyNeed::Likely);
+        assert_eq!(
+            need(b"GET", &[ae], &["gzip", "br"]),
+            BodyNeed::UnlessSibling([
+                Some(AcceptedEncoding::Brotli),
+                Some(AcceptedEncoding::Gzip),
+                None
+            ])
+        );
+        assert_eq!(need(b"HEAD", &[ae], &["br"]), BodyNeed::Unlikely);
+        for name in [&b"range"[..], b"if-none-match", b"if-modified-since"] {
+            assert_eq!(
+                need(b"GET", &[(name, b"x"), ae], &["br"]),
+                BodyNeed::Unlikely
+            );
+            assert_eq!(need(b"GET", &[(name, b"x")], &[]), BodyNeed::Unlikely);
+        }
+    }
+
+    /// B-948: その場の圧縮の方をクライアントが好む方式の兄弟は、開く前に外す。圧縮するか開くまで分からない・圧縮しない型なら
+    /// 外さない
+    #[cfg(all(feature = "compression", any(feature = "http2", feature = "http3")))]
+    #[test]
+    fn b948_siblings_that_lose_to_on_the_fly_compression_are_not_looked_for() {
+        use AcceptedEncoding::{Brotli, Gzip};
+        let mut on = comp(true);
+        on.preferred_encodings = vec!["gzip".into()];
+        let need = |ae: &[u8], p: &[&str], on: &CompressionConfig, rel: &str| {
+            let headers: [(&[u8], &[u8]); 1] = [(b"accept-encoding", ae)];
+            StaticRequest::from_headers(b"GET", headers).body_need(pre(p), on, rel)
+        };
+        let less = b"gzip, br;q=0.5";
+        let br = BodyNeed::UnlessSibling([Some(Brotli), None, None]);
+        assert_eq!(need(less, &["br"], &on, "a.js"), BodyNeed::Likely);
+        // 同点の方式は残す
+        assert_eq!(
+            need(less, &["br", "gzip"], &on, "a.js"),
+            BodyNeed::UnlessSibling([Some(Gzip), None, None])
+        );
+        assert_eq!(need(b"gzip, br", &["br"], &on, "a.js"), br);
+        assert_eq!(need(b"gzip;q=0.1, br;q=0.5", &["br"], &on, "a.js"), br);
+        // 圧縮しない型・圧縮の無いルート
+        assert_eq!(need(less, &["br"], &on, "a.png"), br);
+        assert_eq!(need(less, &["br"], no_compression(), "a.js"), br);
+        // 大きさしだいで圧縮しない
+        on.min_size = crate::pool::BUF_SIZE + 1;
+        assert_eq!(need(less, &["br"], &on, "a.js"), BodyNeed::Likely);
+        on.min_size += 1;
+        assert_eq!(need(less, &["br"], &on, "a.js"), br);
     }
 
     #[test]

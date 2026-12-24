@@ -143,6 +143,12 @@ pub(crate) struct ReusableFileInfo {
 }
 
 impl ReusableFileInfo {
+    /// 前のエントリの、兄弟の表が比べる元のファイルとしての同一性（[`FileEntry::ident`]）
+    #[inline]
+    pub(crate) fn ident(&self) -> super::compressed::FileIdent {
+        super::compressed::file_ident(self.file_size, self.validators.mtime_secs, self.file_id)
+    }
+
     /// 開き直したファイルが前のエントリと同じファイルの同じ版か（どのファイルか・大きさ・更新時刻。B-546: 大きさと更新時刻が
     /// 同じ別のファイルの fd を引き継がない）
     #[inline]
@@ -276,6 +282,12 @@ impl FileEntry {
             modified: self.last_modified,
             id: self.file_id,
         }
+    }
+
+    /// 兄弟の表が比べる、元のファイルとしての同一性
+    #[inline]
+    pub(crate) fn ident(&self) -> super::compressed::FileIdent {
+        super::compressed::file_ident(self.file_size, self.validators.mtime_secs, self.file_id)
     }
 
     /// キャッシュが有効かどうかをチェック

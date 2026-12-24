@@ -1,4 +1,4 @@
-//! 静的配信（[`h2_sendfile`]）が要求のタスクから渡すものの試験（B-936）
+//! 静的配信（[`h2_sendfile`]）が要求のタスクから渡すものの試験（B-936・B-948）
 
 use super::*;
 
@@ -22,7 +22,45 @@ fn get(
     headers: &[(&'static str, &str)],
     precompressed: &[&str],
 ) -> (u16, Vec<(Bytes, Bytes)>, Sent) {
-    let run = || {
+    let (status, headers, sent, _) =
+        get_with(slot, method, name, headers, precompressed, Setup::default());
+    (status, headers, sent)
+}
+
+/// 求め方
+#[derive(Clone, Copy, Default)]
+struct Setup {
+    /// 丸ごと読む枠を使い切っておく
+    exhausted: bool,
+    /// その場の圧縮（gzip）のあるルート
+    gzip: bool,
+    /// この大きさのファイルの全体の読みを失敗させる
+    unreadable: Option<u64>,
+}
+
+/// 1 つの応答のためにしたこと（最初の要求で埋まるスレッドごとの覚えを除くため、同じスレッドの 2 回目を数える）
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Cost {
+    /// 事前圧縮の兄弟を開いた（開こうとした）回数
+    sibling_opens: u32,
+    /// offload の回数
+    #[cfg(feature = "cache")]
+    hops: u64,
+    /// 要求のタスクを作ってから止まるまでの確保の回数
+    #[cfg(feature = "alloc-stats")]
+    allocs: u64,
+}
+
+/// [`get`] の、求め方を選べて、費用も返す版
+fn get_with(
+    slot: &std::sync::Arc<cache::RootSlot>,
+    method: &'static str,
+    name: &str,
+    headers: &[(&'static str, &str)],
+    precompressed: &[&str],
+    setup: Setup,
+) -> (u16, Vec<(Bytes, Bytes)>, Sent, Cost) {
+    let run_once = || {
         let root = cache::RootBinding::new(std::sync::Arc::clone(slot));
         let ctx = H2RequestCtx {
             method: Bytes::from_static(method.as_bytes()),
@@ -55,10 +93,21 @@ fn get(
             ..Default::default()
         };
         let security = SecurityConfig::default();
+        let compression = CompressionConfig {
+            enabled: setup.gzip,
+            preferred_encodings: vec!["gzip".into()],
+            ..Default::default()
+        };
+        let precompressed = crate::config::Precompressed::parse(precompressed).unwrap();
         #[cfg(feature = "wasm")]
         let wasm_modules = crate::wasm_plugin_config::WasmModules::default();
         let (tx, rx) = crate::stream_channel::channel::<H2RespMsg>(H2_RESP_CHANNEL_CAP);
         let notify = crate::stream_channel::Notify::new();
+        #[cfg(feature = "cache")]
+        crate::runtime::offload::reset_offload_call_count();
+        let sibling_opens = cache::test_hooks::sibling_opens();
+        #[cfg(feature = "alloc-stats")]
+        let allocs = crate::alloc_stats::allocs_here();
         {
             let mut task = Box::pin(h2_sendfile(
                 &ctx,
@@ -67,10 +116,10 @@ fn get(
                 None,
                 b"/",
                 &security,
-                crate::static_response::no_compression(),
+                &compression,
                 None,
                 Some(&content),
-                crate::config::Precompressed::parse(precompressed).unwrap(),
+                precompressed,
                 #[cfg(feature = "wasm")]
                 &wasm_modules,
                 &tx,
@@ -82,6 +131,13 @@ fn get(
                 .as_mut()
                 .poll(&mut std::task::Context::from_waker(&waker));
         }
+        let cost = Cost {
+            sibling_opens: cache::test_hooks::sibling_opens() - sibling_opens,
+            #[cfg(feature = "cache")]
+            hops: crate::runtime::offload::offload_call_count(),
+            #[cfg(feature = "alloc-stats")]
+            allocs: crate::alloc_stats::allocs_here() - allocs,
+        };
         let mut msgs = Vec::new();
         while let crate::stream_channel::TryRecv::Item(m) = rx.try_recv() {
             msgs.push(m);
@@ -102,7 +158,13 @@ fn get(
             Some(_) => panic!("unexpected message"),
         };
         assert_eq!(end_stream, sent == Sent::Nothing);
-        (status, headers, sent)
+        (status, headers, sent, cost)
+    };
+    let run = || {
+        cache::test_hooks::fail_reads_of(setup.unreadable);
+        let _held = setup.exhausted.then(cache::exhaust_worker_stream_budget);
+        run_once();
+        run_once()
     };
     std::thread::scope(|s| s.spawn(run).join().expect("test thread panicked"))
 }
@@ -154,4 +216,247 @@ fn b936_h2_whole_midsize_answers_are_read_in_one_go() {
         &["br"],
     );
     check("a range of a sibling", r, 206, Sent::Pulled);
+}
+
+/// ルートの下のディレクトリの名前（`/` で終わる）。Linux はワーカーの上で開ける長さを超えるので、カーネルのキャッシュの具合に
+/// よらず、どの OS でも offload で開く（往復の回数が決まる）
+fn offload_only_dir() -> String {
+    if cfg!(target_os = "linux") {
+        format!("{}/", "d".repeat(200)).repeat(6)
+    } else {
+        "d/".to_string()
+    }
+}
+
+/// 兄弟を返す時に、事前圧縮の無いルートで元のファイルを返す時より多く確保してよい回数（測った値。箱・元のファイルの
+/// `Arc<File>`・兄弟の検証子など。名前の確保は無い）
+#[cfg(all(feature = "cache", feature = "alloc-stats"))]
+const SIBLING_ALLOCS: u64 = 13;
+
+/// B-948: 事前圧縮のルートの 64 KiB 超〜256 KiB のファイルは、兄弟を探すのも、返すもの（兄弟か元のファイル）を読むのも、開くのと同じ
+/// 1 回の仕事の中で済む。兄弟が無ければ、事前圧縮の無いルートと同じ費用になる
+#[test]
+// 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+#[allow(clippy::disallowed_methods)]
+fn b948_h2_siblings_are_looked_up_in_the_same_job() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data: Vec<u8> = (0..100 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let br = vec![b'b'; 90 * 1024];
+    let small = vec![b's'; 3000];
+    let slot = cache::RootSlot::opened_for_test(tmp.path(), cache::RootKind::Dir);
+    let plain = Setup::default();
+    let all: &[&str] = &["br", "gzip", "zstd"];
+    for dir in [String::new(), offload_only_dir()] {
+        let www = tmp.path().join(&dir);
+        std::fs::create_dir_all(&www).unwrap();
+        for (name, content) in [
+            ("alone.js", &data),
+            ("app.js", &data),
+            ("app.js.br", &br),
+            ("lib.js", &data),
+            ("lib.js.gz", &small),
+        ] {
+            std::fs::write(www.join(name), content).unwrap();
+        }
+        std::fs::create_dir_all(www.join("alone.js.zst")).unwrap();
+        let ask = |name: &str, accept: &str, pre: &[&str], setup| {
+            get_with(
+                &slot,
+                "GET",
+                &format!("{dir}{name}"),
+                &[("accept-encoding", accept)],
+                pre,
+                setup,
+            )
+        };
+        let encoding = |headers: &[(Bytes, Bytes)]| {
+            let value = headers.iter().find(|(n, _)| &n[..] == b"content-encoding");
+            value.map(|(_, v)| v.to_vec())
+        };
+
+        let (status, _, sent, base) = ask("alone.js", "br", &[], plain);
+        assert!((status, sent) == (200, Sent::Whole(data.clone())));
+        #[cfg(feature = "cache")]
+        assert!(base.hops <= 1, "{base:?}");
+        // 兄弟が無い（`.zst` はディレクトリなので使えない）・どの方式も受けない: 費用も同じ
+        for (accept, pre) in [
+            ("br", &["br"][..]),
+            ("gzip, br, zstd", all),
+            ("deflate", all),
+        ] {
+            let (status, headers, sent, cost) = ask("alone.js", accept, pre, plain);
+            assert_eq!((status, encoding(&headers)), (200, None), "{accept}");
+            assert!(headers.iter().any(|(n, _)| &n[..] == b"vary"), "{accept}");
+            assert!(sent == Sent::Whole(data.clone()), "{accept}");
+            // 名前がワーカーの上で開ける長さを超えると、開くたびに名前を写す領域を確保する。費用を比べるのは往復の回数だけ
+            #[cfg(feature = "cache")]
+            if !dir.is_empty() {
+                assert_eq!((cost.hops, base.hops), (1, 1), "{accept}");
+                continue;
+            }
+            // 往復の回数が違うのは、無い名前をカーネルが覚えないファイルシステム（tmpfs）で、確保を比べられない
+            #[cfg(all(feature = "cache", feature = "alloc-stats"))]
+            if cost.hops == base.hops {
+                let cost = Cost {
+                    sibling_opens: 0,
+                    ..cost
+                };
+                assert_eq!(cost, base, "{accept}");
+            }
+            let _ = (cost, base);
+        }
+        // 兄弟が有る: 帯の兄弟も小さい兄弟も、元のファイルを読まずに 1 回で
+        for (name, accept, body) in [
+            ("app.js", "gzip, br", &br),
+            ("app.js", "gzip;q=0.5, br;q=0.1", &br),
+            ("lib.js", "gzip, br", &small),
+        ] {
+            let (status, headers, sent, cost) = ask(name, accept, all, plain);
+            let want: &[u8] = if name == "app.js" { b"br" } else { b"gzip" };
+            assert_eq!((status, encoding(&headers).as_deref()), (200, Some(want)));
+            assert!(sent == Sent::Whole(body.clone()), "{name}: {accept}");
+            #[cfg(feature = "cache")]
+            assert!(cost.hops <= 1, "{name}: {accept}: {cost:?}");
+            // 名前は確保しない（元のファイルを返す時との差の上限。直す前は 2 多い）
+            #[cfg(all(feature = "cache", feature = "alloc-stats"))]
+            if dir.is_empty() && cost.hops == base.hops {
+                let more = cost.allocs - base.allocs;
+                assert!(more <= SIBLING_ALLOCS, "{name}: {more} more: {cost:?}");
+            }
+            let _ = cost;
+        }
+        // その場の圧縮の方をクライアントが好むなら、兄弟を使わない
+        #[cfg(feature = "compression")]
+        {
+            let gzip = Setup {
+                gzip: true,
+                ..plain
+            };
+            // `br` の兄弟は開かない（同点の `gzip` の兄弟は探す）
+            for (pre, opens) in [(&["br"][..], 0), (all, 1)] {
+                let (status, headers, sent, cost) = ask("app.js", "gzip, br;q=0.5", pre, gzip);
+                assert_eq!(status, 200);
+                assert_eq!(encoding(&headers).as_deref(), Some(&b"gzip"[..]));
+                assert!(matches!(sent, Sent::Whole(b) if b[..2] == [0x1f, 0x8b]));
+                // ワーカーの上で決まらなければ offload で開き直すので、いつも offload の名前で比べる
+                if opens == 0 || !dir.is_empty() {
+                    assert_eq!(cost.sibling_opens, opens, "{pre:?}: {cost:?}");
+                }
+            }
+        }
+    }
+}
+
+/// 枠が尽きている間、64 KiB 超〜256 KiB のファイルは 503 でなく引き取りで送る（事前圧縮のルートの、兄弟の無い・帯の兄弟の有る
+/// ファイルも）。64 KiB までの兄弟は枠を使わない
+#[test]
+// 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+#[allow(clippy::disallowed_methods)]
+fn b948_h2_an_exhausted_budget_still_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = vec![b'd'; 100 * 1024];
+    let br = vec![b'b'; 90 * 1024];
+    let small = vec![b's'; 3000];
+    for (name, content) in [
+        ("alone.js", &data),
+        ("app.js", &data),
+        ("app.js.br", &br),
+        ("lib.js", &data),
+        ("lib.js.br", &small),
+    ] {
+        std::fs::write(dir.path().join(name), content).unwrap();
+    }
+    let slot = cache::RootSlot::opened_for_test(dir.path(), cache::RootKind::Dir);
+    let exhausted = Setup {
+        exhausted: true,
+        ..Default::default()
+    };
+    let br_ok = [("accept-encoding", "br")];
+    for (name, pre, length, sent) in [
+        ("alone.js", &[][..], "102400", Sent::Pulled),
+        ("alone.js", &["br"][..], "102400", Sent::Pulled),
+        ("app.js", &["br"][..], "92160", Sent::Pulled),
+        ("lib.js", &["br"][..], "3000", Sent::Whole(small.clone())),
+    ] {
+        let got = get_with(&slot, "GET", name, &br_ok, pre, exhausted);
+        assert_eq!(got.0, 200, "{name} {pre:?}");
+        let len = got.1.iter().find(|(n, _)| &n[..] == b"content-length");
+        assert_eq!(&len.unwrap().1[..], length.as_bytes(), "{name} {pre:?}");
+        assert!(
+            got.2 == sent,
+            "{name} {pre:?}: the body was sent another way"
+        );
+    }
+}
+
+/// B-948: 兄弟を開けたのに読めなければ、元のファイルを返す。元のファイルが読めなければ、事前圧縮の無いルートと同じ 404
+#[test]
+// 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+#[allow(clippy::disallowed_methods)]
+fn b948_h2_an_unreadable_sibling_falls_back_to_the_original() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = vec![b'd'; 100 * 1024];
+    let small = vec![b's'; 3000];
+    for (name, content) in [
+        ("alone.js", &data),
+        ("lib.js", &data),
+        ("lib.js.br", &small),
+    ] {
+        std::fs::write(tmp.path().join(name), content).unwrap();
+    }
+    let slot = cache::RootSlot::opened_for_test(tmp.path(), cache::RootKind::Dir);
+    let ask = |name: &str, pre: &[&str], len: u64| {
+        let setup = Setup {
+            unreadable: Some(len),
+            ..Default::default()
+        };
+        get_with(&slot, "GET", name, &[("accept-encoding", "br")], pre, setup)
+    };
+    let (status, headers, sent, cost) = ask("lib.js", &["br"], 3000);
+    assert!(cost.sibling_opens > 0);
+    assert_eq!(status, 200);
+    assert!(!headers.iter().any(|(n, _)| &n[..] == b"content-encoding"));
+    assert!(headers.iter().any(|(n, _)| &n[..] == b"vary"));
+    assert!(sent == Sent::Whole(data.clone()));
+    for pre in [&[][..], &["br"][..]] {
+        assert_eq!(ask("alone.js", pre, 100 * 1024).0, 404, "{pre:?}");
+    }
+}
+
+/// B-948: ディレクトリの索引のファイルも、兄弟を同じ仕事の中で探す
+#[test]
+// 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+#[allow(clippy::disallowed_methods)]
+fn b948_h2_an_index_file_is_answered_with_its_sibling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = vec![b'd'; 100 * 1024];
+    let br = vec![b'b'; 90 * 1024];
+    for dir in ["alone", "site"] {
+        std::fs::create_dir(tmp.path().join(dir)).unwrap();
+        std::fs::write(tmp.path().join(dir).join("index.html"), &data).unwrap();
+    }
+    std::fs::write(tmp.path().join("site/index.html.br"), &br).unwrap();
+    let slot = cache::RootSlot::opened_for_test(tmp.path(), cache::RootKind::Dir);
+    let br_ok = [("accept-encoding", "br")];
+    for (path, exhausted, encoded, want) in [
+        ("site/", false, true, Sent::Whole(br.clone())),
+        ("site/", true, true, Sent::Pulled),
+        ("alone/", false, false, Sent::Whole(data.clone())),
+        ("alone/", true, false, Sent::Pulled),
+    ] {
+        let setup = Setup {
+            exhausted,
+            ..Default::default()
+        };
+        let (status, headers, sent, cost) = get_with(&slot, "GET", path, &br_ok, &["br"], setup);
+        assert_eq!(status, 200, "{path}");
+        let has = |name: &[u8]| headers.iter().any(|(n, _)| &n[..] == name);
+        assert_eq!(has(b"content-encoding"), encoded, "{path}");
+        assert!(has(b"vary"), "{path}");
+        assert!(sent == want, "{path}: the body was sent another way");
+        // ディレクトリで 1 回、索引で 1 回まで
+        #[cfg(feature = "cache")]
+        assert!(exhausted || cost.hops <= 2, "{path}: {cost:?}");
+        let _ = cost;
+    }
 }
