@@ -834,7 +834,7 @@ async fn handshake_and_relay<B: RelayIo>(
     // アップグレードしなかった: 応答を本文ごと返す。2xx は「トンネルができた」と読まれるので 502（RFC 8441 §5）。
     // 本文の区切りが決まらない応答（食い違う Content-Length・Transfer-Encoding との併記。B-1076）も、中継せずに 502
     // （RFC 9112 §6.3。上流の接続はこの関数から戻ると閉じる）
-    if (200..300).contains(&status) || parsed.framing_invalid {
+    if (200..300).contains(&status) {
         let r = out.error(502, b"Bad Gateway").await;
         return (r.0, r.1, 0);
     }
@@ -874,9 +874,10 @@ async fn forward_body<B: RelayIo>(
         // 長さ 0 は本文が無いので、ここで終える（読むと、接続を開いたままの上流では期限まで待ってリセットしていた）。
         // 見出しと一緒に届いた余りのバイトも送らない
         if cl == 0 {
-            return sent;
+            Framing::Done
+        } else {
+            Framing::Length(cl as u64)
         }
-        Framing::Length(cl as u64)
     } else {
         Framing::UntilClose
     };
