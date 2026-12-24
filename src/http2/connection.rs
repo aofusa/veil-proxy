@@ -2815,7 +2815,7 @@ where
     /// ストリームの要求の受信を打ち切るまでの秒数を設定する（ルートの `client_body_timeout_secs`。B-274）
     pub fn set_stream_recv_timeout(&mut self, stream_id: u32, secs: u64) {
         if let Some(s) = self.streams.get(stream_id) {
-            s.recv_timeout_secs = secs;
+            s.set_recv_timeout(secs);
         }
     }
 

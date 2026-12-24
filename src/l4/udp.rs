@@ -46,7 +46,7 @@ use crate::l4::proxy::{
     resolve_upstream_target, select_upstream, L4ConnectionCounter, L4UpstreamTarget,
     RoundRobinState,
 };
-use crate::runtime::time::timeout;
+use crate::runtime::time::timeout_tick;
 use crate::runtime::udp::UdpSocket;
 use crate::runtime::TaskPool;
 use ftlog::{debug, info, warn};
@@ -125,7 +125,7 @@ pub async fn handle_l4_udp_listener(
         }
 
         let (n, client_addr) =
-            match timeout(Duration::from_secs(1), listener.recv_from(&mut buf)).await {
+            match timeout_tick(Duration::from_secs(1), listener.recv_from(&mut buf)).await {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(e)) => {
                     warn!("[L4:{}] UDP recvfrom error: {}", config.name, e);
@@ -318,7 +318,7 @@ async fn run_udp_session_upstream_to_client(
     let mut handled = 0u32;
 
     loop {
-        match timeout(poll_interval, session.upstream.recv(&mut buf)).await {
+        match timeout_tick(poll_interval, session.upstream.recv(&mut buf)).await {
             Ok(Ok(n)) => {
                 session.last_active.set(Instant::now());
                 if let Err(e) = listener.send_to(&buf[..n], client_addr).await {

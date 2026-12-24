@@ -10,7 +10,7 @@ use crate::runtime::offload::offload_network;
 #[cfg(target_os = "linux")]
 use crate::runtime::splice::Pipe;
 use crate::runtime::tcp::TcpStream as IoUringTcpStream;
-use crate::runtime::time::{coarse_now, sleep, timeout};
+use crate::runtime::time::{coarse_now, sleep, timeout, Sleep};
 
 #[cfg(veil_ktls)]
 use crate::ktls_rustls::{KtlsServerStream, RustlsAcceptor};
@@ -472,7 +472,7 @@ async fn forward_direction(
                         debug!("[L4:{}] idle timeout", name);
                         break 'outer;
                     }
-                    watchdog.set(futures::FutureExt::fuse(sleep(idle_timeout - idle_for)));
+                    watchdog.set(futures::FutureExt::fuse(Sleep::tick(idle_timeout - idle_for)));
                 }
             }
         };

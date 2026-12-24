@@ -1446,6 +1446,14 @@ impl ClientResponse {
 mod tests {
     use super::*;
 
+    /// B-982: 既定の期限は、粗い時計から数える長さに保つ（下回ると、時計の読みが足される）
+    #[test]
+    fn b982_default_client_limits_are_counted_from_the_coarse_clock() {
+        let min = crate::runtime::time::COARSE_CLOCK_MIN;
+        let c = Client::new();
+        assert!(c.inner.cfg.timeout >= min && c.inner.cfg.connect_timeout >= min);
+    }
+
     #[test]
     fn urls_split_into_origin_and_target() {
         let c = Client::new();

@@ -7,7 +7,7 @@ use crate::l4::proxy::{
 };
 use crate::l4::udp::handle_l4_udp_listener;
 use crate::runtime::tcp::TcpStream;
-use crate::runtime::time::timeout;
+use crate::runtime::time::timeout_tick;
 use ftlog::{error, info, warn};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -307,7 +307,8 @@ pub fn spawn_l4_listeners(
                                         }
 
                                         let accept_result =
-                                            timeout(Duration::from_secs(1), accept.as_mut()).await;
+                                            timeout_tick(Duration::from_secs(1), accept.as_mut())
+                                                .await;
                                         if accept_result.is_ok() {
                                             accept.set(listener.accept());
                                         }
@@ -500,7 +501,7 @@ fn spawn_l4_handler_listener(
                                     break;
                                 }
                                 let accept_result =
-                                    timeout(Duration::from_secs(1), accept.as_mut()).await;
+                                    timeout_tick(Duration::from_secs(1), accept.as_mut()).await;
                                 if accept_result.is_ok() {
                                     accept.set(listener.accept());
                                 }

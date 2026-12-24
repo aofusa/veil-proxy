@@ -33,7 +33,7 @@ use crate::runtime::buf::SlicedIoBuf;
 use crate::runtime::handle::AsRawFd;
 use crate::runtime::io::BufResult;
 use crate::runtime::tcp::{wait_readable_fd, wait_writable_fd, ReadableFd, TcpStream};
-use crate::runtime::time::{coarse_now, sleep};
+use crate::runtime::time::{coarse_now, sleep, Sleep};
 use crate::tls_writev::{answer_records_now, ClientTlsWrite, FILL_READS};
 
 /// 中継のクライアントの側（TLS のサーバ側のストリーム）。どの操作も待たず、終わった後に借用を残さない。
@@ -255,7 +255,7 @@ pub(super) async fn relay<C: RelayClient>(
                 if idle_for >= idle_timeout {
                     return Poll::Ready("idle timeout");
                 }
-                timer = sleep(idle_timeout - idle_for);
+                timer = Sleep::tick(idle_timeout - idle_for);
             }
         }
         Poll::Pending

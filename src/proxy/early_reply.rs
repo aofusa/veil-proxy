@@ -279,7 +279,7 @@ pub(super) struct ReplyWatch {
 }
 
 impl ReplyWatch {
-    /// 上りが初めて待ってから、可読の待ちを張るまでの猶予。1 秒未満にしない（タイマーが正確な時刻を読むようになる）
+    /// 上りが初めて待ってから、可読の待ちを張るまでの猶予。見回りの待ちなので `Sleep::tick`（粗い時計。`until` と同じ時刻に満了する）
     #[cfg(not(veil_poller_epoll))]
     const ARM_AFTER: Duration = Duration::from_secs(1);
 
@@ -299,11 +299,11 @@ impl ReplyWatch {
     /// 可読の待ちを張ってよいか。偽なら、猶予が終わればタスクが起きる
     #[cfg(not(veil_poller_epoll))]
     fn past_grace(&mut self, cx: &mut Context<'_>) -> bool {
-        use crate::runtime::time::{coarse_now, sleep};
+        use crate::runtime::time::{coarse_now, Sleep};
         match self.state {
             State::Idle => {
                 let until = coarse_now() + Self::ARM_AFTER;
-                let mut timer = sleep(Self::ARM_AFTER);
+                let mut timer = Sleep::tick(Self::ARM_AFTER);
                 if Pin::new(&mut timer).poll(cx).is_ready() {
                     return true;
                 }

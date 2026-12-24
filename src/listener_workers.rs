@@ -11,7 +11,7 @@ use crate::config::{
     drain_connections, ListenerSpec, ReuseportBalancing, CURRENT_CONNECTIONS, SHUTDOWN_FLAG,
 };
 use crate::runtime::tcp::{TcpListener, TcpStream};
-use crate::runtime::time::timeout;
+use crate::runtime::time::timeout_tick;
 use crate::server::create_listener;
 use ftlog::{debug, error, info, warn};
 use std::net::SocketAddr;
@@ -423,7 +423,7 @@ fn spawn_workers<S, Fut>(
                     }
 
                     // タイムアウト付きaccept（Graceful Shutdown対応）
-                    let accept_result = timeout(Duration::from_secs(1), accept.as_mut()).await;
+                    let accept_result = timeout_tick(Duration::from_secs(1), accept.as_mut()).await;
                     if accept_result.is_ok() {
                         // 終わった受理の次を用意する（提出は次に poll したとき）
                         accept.set(listener.accept());

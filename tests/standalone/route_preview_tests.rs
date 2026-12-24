@@ -8049,6 +8049,128 @@ client_body_timeout_secs = 1
     assert_eq!(requests_with_status(&metrics, 502), 0, "{metrics}");
 }
 
+/// B-983: 本文の途中で veil が止まり（`SIGSTOP`。ホストの長い横取りの代わり）、止まっている間に残りが届いて、期限（1 秒）を
+/// 過ぎてから動き出しても、届いている本文は 408 にならない。直す前の io_uring は、刈り取っていない完了より期限が勝つことが
+/// あった（14 回中 2 回）
+#[cfg(unix)]
+#[test]
+fn b983_body_that_arrived_while_veil_was_stopped_is_not_408() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let (up, _) = b707_spawn_upstream(None);
+    let (tls_up, ca) = b707_spawn_upstream(Some(dir.path()));
+    let ca = ca.unwrap();
+    let h2c = b707_spawn_h2c_upstream();
+    let route = |name: &str, extra: &str| {
+        format!(
+            r#"
+[[route]]
+[route.conditions]
+path = "/{name}/*"
+[route.action]
+type = "Proxy"
+upstream = "b983{name}"
+[route.security]
+client_body_timeout_secs = 1
+{extra}
+"#
+        )
+    };
+    let config = format!(
+        r#"{listeners}
+[upstreams."b983p"]
+servers = ["http://127.0.0.1:{up}"]
+[upstreams."b983u"]
+servers = ["http://127.0.0.1:{up}"]
+[upstreams."b983b"]
+servers = ["http://127.0.0.1:{up}"]
+[upstreams."b983t"]
+servers = ["https://127.0.0.1:{tls_up}"]
+tls_ca = "{ca}"
+[upstreams."b983c"]
+servers = [{{ url = "http://127.0.0.1:{h2c}", use_h2c = true }}]
+{p}{u}{b}{t}{c}
+[[route]]
+[route.conditions]
+path = "/r/*"
+[route.action]
+type = "Respond"
+status = 200
+body = "ok"
+[route.security]
+client_body_timeout_secs = 1
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        ca = tp(&ca),
+        p = route("p", ""),
+        u = route(
+            "u",
+            "[route.compression]\nenabled = true\npreferred_encodings = [\"gzip\"]\nmin_size = 100"
+        ),
+        b = route("b", "[route.buffering]\nmode = \"full\""),
+        t = route("t", ""),
+        c = route("c", ""),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let data = vec![b'a'; 1024];
+    let chunk = [b"400\r\n".as_slice(), &data, b"\r\n"].concat();
+    let mut conns = Vec::new();
+    for group in ["p", "u", "b", "t", "c", "r"] {
+        for chunked in [false, true] {
+            let mut s = connect(ports.clear).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            let path = format!("/{group}/b983-{chunked}");
+            let extra = if group == "u" {
+                "Accept-Encoding: gzip\r\n"
+            } else {
+                ""
+            };
+            let framing = if chunked {
+                "Transfer-Encoding: chunked"
+            } else {
+                "Content-Length: 2048"
+            };
+            let head =
+                format!("POST {path} HTTP/1.1\r\nHost: localhost\r\n{extra}{framing}\r\n\r\n");
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(if chunked { &chunk } else { &data }).unwrap();
+            conns.push((path, chunked, s));
+        }
+    }
+    // veil が前半を読んで、次の片を待つ所まで進むのを待つ
+    std::thread::sleep(Duration::from_millis(400));
+    // SAFETY: 自分で起こした veil の子プロセスへ信号を送る
+    assert_eq!(unsafe { libc::kill(veil.pid(), libc::SIGSTOP) }, 0);
+    let mut wrote = Vec::new();
+    for (_, chunked, s) in &mut conns {
+        let rest = if *chunked {
+            [chunk.as_slice(), b"0\r\n\r\n"].concat()
+        } else {
+            data.clone()
+        };
+        wrote.push(s.write_all(&rest).is_ok());
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    // SAFETY: 同上
+    assert_eq!(unsafe { libc::kill(veil.pid(), libc::SIGCONT) }, 0);
+    let mut failures = Vec::new();
+    for ((path, _, mut s), wrote) in conns.into_iter().zip(wrote) {
+        let (mut raw, mut tmp) = (Vec::new(), [0u8; 4096]);
+        while !b707_response_complete(&raw) {
+            match s.read(&mut tmp) {
+                Ok(n) if n > 0 => raw.extend_from_slice(&tmp[..n]),
+                _ => break,
+            }
+        }
+        let statuses = b599_statuses(&raw);
+        if statuses != [200] || !wrote {
+            failures.push(format!("{path}: {statuses:?} wrote={wrote}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}\n{}", veil.log());
+}
+
 /// B-707: 要求の本文（`Content-Length`）を上流が読まなくなったら、上流への書き込みの待ち（`WRITE_TIMEOUT`、30 秒）の後に
 /// 502 を返し、上流の失敗として記録する。クライアントは送り続けているので、本文の期限（1 秒。クライアントの読み取りの待ち
 /// だけに掛かる）の 408 にしない。以前（W17a の 3〜4 段目）は中継の全体を本文の期限で包み、1 秒で 408 を返して記録しなかった

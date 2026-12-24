@@ -503,7 +503,9 @@ where
                 if recv_sweep.is_none()
                     && (drive_scratch.send_blocked || conn.has_receiving_streams())
                 {
-                    recv_sweep.set(Some(crate::runtime::time::sleep(H2_RECV_SWEEP_INTERVAL)));
+                    recv_sweep.set(Some(crate::runtime::time::Sleep::tick(
+                        H2_RECV_SWEEP_INTERVAL,
+                    )));
                 }
                 let sweep = recv_sweep.as_mut().as_pin_mut();
                 let wake = if drive_scratch.pulls.is_empty() {

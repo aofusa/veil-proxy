@@ -80,7 +80,7 @@ impl UploadStall {
             let idle = now.saturating_duration_since(since);
             match WRITE_TIMEOUT.checked_sub(idle) {
                 Some(rest) if !rest.is_zero() => {
-                    self.sleep = Some((crate::runtime::time::sleep(rest), now + rest))
+                    self.sleep = Some((crate::runtime::time::Sleep::tick(rest), now + rest))
                 }
                 _ => {
                     // 使い切った `Sleep` は残さない（poll し直すと起こされないまま `Pending` になる）
