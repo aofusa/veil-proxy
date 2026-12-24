@@ -2044,11 +2044,9 @@ fn mutation_matrix() {
                 Err(_) => red.push(format!("{name} [HANG]")),
             }
         }
-        out.push_str(&format!(
-            "MATRIX {m}: {} red: {}\n",
-            red.len(),
-            red.join(" | ")
-        ));
+        let line = format!("MATRIX {m}: {} red: {}\n", red.len(), red.join(" | "));
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+        out.push_str(&line);
     }
     panic!("{out}");
 }

@@ -361,15 +361,19 @@ pub(super) fn f425_the_quota_is_never_exceeded() {
     // 少ない方で止める
     for (memories, tables) in [(3, 9), (9, 3)] {
         let residents = EngineResidents::new(&pooling(memories, tables), None, 0);
-        let taken: Vec<_> = std::iter::from_fn(|| residents.quota.take()).collect();
+        let taken: Vec<_> = std::iter::from_fn(|| residents.quota.take())
+            .take(16)
+            .collect();
         assert_eq!(taken.len(), 3);
     }
     let residents = EngineResidents::new(&pooling(3, 3), None, 0);
     let quota: &InstanceQuota = &residents.quota;
     let (held, taken) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let mutant = crate::wasm::MUT.with(|c| c.get());
     std::thread::scope(|s| {
         for _ in 0..8 {
             s.spawn(|| {
+                crate::wasm::MUT.with(|c| c.set(mutant));
                 for _ in 0..20_000 {
                     if let Some(permit) = quota.take() {
                         assert!(held.fetch_add(1, Ordering::SeqCst) < 3);
@@ -383,7 +387,7 @@ pub(super) fn f425_the_quota_is_never_exceeded() {
     });
     assert!(taken.into_inner() > 0);
     assert_eq!(quota.used(), 0);
-    let all: Vec<_> = std::iter::from_fn(|| quota.take()).collect();
+    let all: Vec<_> = std::iter::from_fn(|| quota.take()).take(16).collect();
     assert_eq!(all.len(), 3);
 }
 
@@ -475,6 +479,7 @@ pub(super) fn f425_every_worker_has_slots_for_its_residents() {
     let routes = names.map(|n| (n, None));
     let policy = FailurePolicy::FailReload;
     let (site, resolved) = Site::start(MODULE, &modules, policy, 2, WORKERS, &routes);
+    let mutant = crate::wasm::MUT.with(|c| c.get());
     let barrier = Arc::new(Barrier::new(WORKERS));
     // 途中で落ちるとほかのスレッドが待ち続けるので、結果は最後に見る
     let workers: Vec<_> = (0..WORKERS)
@@ -482,6 +487,7 @@ pub(super) fn f425_every_worker_has_slots_for_its_residents() {
             let (engine, barrier) = (Arc::clone(&site.engine), Arc::clone(&barrier));
             let resolved = resolved.clone();
             std::thread::spawn(move || {
+                crate::wasm::MUT.with(|c| c.set(mutant));
                 crate::runtime::block_on(async move {
                     let mut seen = Vec::new();
                     let request = |m| Request::on(&engine, m);
@@ -491,7 +497,9 @@ pub(super) fn f425_every_worker_has_slots_for_its_residents() {
                     }
                     barrier.wait();
                     if i == 0 {
-                        names.map(|n| engine.reload_instances(n));
+                        for n in names {
+                            engine.reload_instances(n);
+                        }
                     }
                     barrier.wait();
                     for m in &resolved {
