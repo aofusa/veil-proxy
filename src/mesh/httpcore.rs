@@ -217,6 +217,9 @@ pub enum ResponseFlag {
     NoFilterConfigFound,
     /// DPE: 下流の要求がプロトコルに合わない（拒否するパス等）
     DownstreamProtocolError,
+    /// IH: 認可（403）・ルート（400）の規則が見るヘッダの値を評価できない（UTF-8 でない値と正規表現・アドレスとして
+    /// 読めない `X-Forwarded-For` の項目。B-1071・B-1072）
+    UnevaluableValue,
 }
 
 impl ResponseFlag {
@@ -236,6 +239,7 @@ impl ResponseFlag {
             ResponseFlag::NoFilterConfigFound => "NFCF",
             ResponseFlag::UpstreamOverflow => "UO",
             ResponseFlag::DownstreamProtocolError => "DPE",
+            ResponseFlag::UnevaluableValue => "IH",
         }
     }
 }
@@ -249,6 +253,7 @@ pub fn local_reply_body(status: u16, flag: ResponseFlag) -> &'static [u8] {
         }
         ResponseFlag::UpstreamTimeout => b"upstream request timeout",
         ResponseFlag::RbacDenied => b"RBAC: access denied",
+        ResponseFlag::UnevaluableValue if status == 403 => b"RBAC: access denied",
         ResponseFlag::FaultInjected => b"fault filter abort",
         ResponseFlag::NoCluster => b"no cluster",
         ResponseFlag::UpstreamOverflow => {

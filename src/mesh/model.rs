@@ -16,6 +16,40 @@ use std::time::Duration;
 // 文字列・ヘッダの照合
 // ---------------------------------------------------------------------------
 
+/// 規則の結果が、veil の評価できない値（正規表現で見る UTF-8 でない値・アドレスとして読めない `X-Forwarded-For` の項目）に
+/// 依った印。一致とも不一致ともしない（どちらかに決めると、DENY・ALLOW・否定のどれかの向きで認可が外れる）。認可は 403、
+/// ルートは 400 で断る
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unevaluable;
+
+/// 照合の結果（一致・不一致・評価できない）
+pub type Matched = Result<bool, Unevaluable>;
+
+/// 全部に一致するか（AND）。一致でない最初の結果で止める（その後の条件の値は、結果に関わらない）
+// B-1072: `?` と真偽で 2 度分けず、続ける値との 1 回の比べだけにする（要求の経路。前の `Iterator::all` と同じ数）
+#[inline]
+pub fn all_of<T>(list: &[T], f: impl Fn(&T) -> Matched) -> Matched {
+    for x in list {
+        match f(x) {
+            Ok(true) => {}
+            r => return r,
+        }
+    }
+    Ok(true)
+}
+
+/// いずれかに一致するか（OR）。不一致でない最初の結果で止める
+#[inline]
+pub fn any_of<T>(list: &[T], f: impl Fn(&T) -> Matched) -> Matched {
+    for x in list {
+        match f(x) {
+            Ok(false) => {}
+            r => return r,
+        }
+    }
+    Ok(false)
+}
+
 /// 制御プレーンが書いた、値の**全体**に一致する正規表現（xDS の `safe_regex`・Linkerd の `regex`）。メッシュの照合の正規表現は
 /// この型だけで持つ（部分一致の `Regex` を置けない。書き換えの `regex_rewrite` だけは全体一致でない）。
 // B-1024: 作る時に `\A(?:…)\z` で包み、照合は `is_match` だけ。`find` の範囲が全体かを見る形は、左の枝・短い一致を優先する
@@ -36,10 +70,14 @@ impl FullRegex {
             .map_err(invalid)
     }
 
-    /// 値の全体に一致するか（UTF-8 でない値には一致しない）
+    /// 値の全体に一致するか。UTF-8 でない値は評価できない（不一致にすると、`admin,\xff` が `.*admin.*` の DENY を外れる）
+    // B-1072: 検証は前から照合の前に 1 回在る（足していない）
     #[inline]
-    pub fn is_match(&self, v: &[u8]) -> bool {
-        std::str::from_utf8(v).is_ok_and(|s| self.0.is_match(s))
+    pub fn is_match(&self, v: &[u8]) -> Matched {
+        match std::str::from_utf8(v) {
+            Ok(s) => Ok(self.0.is_match(s)),
+            Err(_) => Err(Unevaluable),
+        }
     }
 
     /// 包んだ形（長さの比較・表示用）
@@ -72,7 +110,7 @@ impl StringMatcher {
         }
     }
 
-    pub fn matches(&self, v: &[u8]) -> bool {
+    pub fn matches(&self, v: &[u8]) -> Matched {
         let eq = |a: &[u8], b: &[u8]| {
             if self.ignore_case {
                 a.eq_ignore_ascii_case(b)
@@ -80,13 +118,13 @@ impl StringMatcher {
                 a == b
             }
         };
-        match &self.pattern {
+        Ok(match &self.pattern {
             StrMatch::Exact(s) => eq(v, s.as_bytes()),
             StrMatch::Prefix(s) => v.len() >= s.len() && eq(&v[..s.len()], s.as_bytes()),
             StrMatch::Suffix(s) => v.len() >= s.len() && eq(&v[v.len() - s.len()..], s.as_bytes()),
             StrMatch::Contains(s) => {
                 if s.is_empty() {
-                    return true;
+                    return Ok(true);
                 }
                 if self.ignore_case {
                     v.windows(s.len())
@@ -96,8 +134,8 @@ impl StringMatcher {
                 }
             }
             // `ignore_case` は正規表現には効かない（string.proto）
-            StrMatch::Regex(re) => re.is_match(v),
-        }
+            StrMatch::Regex(re) => return re.is_match(v),
+        })
     }
 }
 
@@ -119,13 +157,15 @@ pub enum HeaderMatchKind {
 
 impl HeaderMatch {
     /// `value` はヘッダの値（無ければ `None`。複数あれば `,` で連結した値）。
-    pub fn matches(&self, value: Option<&[u8]>) -> bool {
+    pub fn matches(&self, value: Option<&[u8]>) -> Matched {
         let r = match (&self.kind, value) {
-            (HeaderMatchKind::Present(p), v) => v.is_some() == *p,
+            (HeaderMatchKind::Present(p), v) => Ok(v.is_some() == *p),
             (HeaderMatchKind::Str(m), Some(v)) => m.matches(v),
-            (HeaderMatchKind::Str(m), None) => self.treat_missing_as_empty && m.matches(b""),
+            (HeaderMatchKind::Str(m), None) if self.treat_missing_as_empty => m.matches(b""),
+            (HeaderMatchKind::Str(_), None) => Ok(false),
         };
-        r != self.invert
+        // 評価できない値は、`invert` でも評価できないまま
+        r.map(|m| m != self.invert)
     }
 }
 
@@ -729,16 +769,16 @@ pub struct MeshRoute {
 }
 
 impl MeshRoute {
-    /// パス（クエリ抜き）・ヘッダ・クエリで一致するか。
+    /// パス（クエリ抜き）・ヘッダ・クエリで一致するか。評価できない値に当たったら、残りの条件を見ずにそう返す。
     pub fn matches(
         &self,
         path: &[u8],
         query: &[u8],
         header: &dyn Fn(&str) -> Option<Bytes>,
         is_grpc: bool,
-    ) -> bool {
+    ) -> Matched {
         if self.grpc_only && !is_grpc {
-            return false;
+            return Ok(false);
         }
         let ok = match &self.path {
             PathMatch::Any => true,
@@ -763,31 +803,34 @@ impl MeshRoute {
                     && &path[..p.len()] == p.as_bytes()
                     && (path.len() == p.len() || path[p.len()] == b'/')
             }
-            PathMatch::Regex(re) => re.is_match(path),
+            PathMatch::Regex(re) => re.is_match(path)?,
         };
         if !ok {
-            return false;
+            return Ok(false);
         }
         for h in &self.headers {
-            let v = header(&h.name);
-            if !h.matches(v.as_deref()) {
-                return false;
+            match h.matches(header(&h.name).as_deref()) {
+                Ok(true) => {}
+                r => return r,
             }
         }
         for q in &self.query {
             let v = query_value(query, q.name.as_bytes());
             match (&q.value, v) {
                 (None, Some(_)) => {}
-                (Some(m), Some(v)) if m.matches(v) => {}
-                _ => return false,
+                (Some(m), Some(v)) => match m.matches(v) {
+                    Ok(true) => {}
+                    r => return r,
+                },
+                (_, None) => return Ok(false),
             }
         }
         if let Some(f) = self.fraction {
             if crate::mesh::httpcore::rand_u32() % 1_000_000 >= f {
-                return false;
+                return Ok(false);
             }
         }
-        true
+        Ok(true)
     }
 }
 
@@ -1004,18 +1047,19 @@ pub enum MetaMatch {
 }
 
 impl MetaMatch {
-    pub fn matches(&self, v: Option<&serde_json::Value>) -> bool {
+    pub fn matches(&self, v: Option<&serde_json::Value>) -> Matched {
         match self {
-            MetaMatch::Present(p) => v.is_some() == *p,
-            MetaMatch::Never => false,
-            MetaMatch::Or(list) => list.iter().any(|m| m.matches(v)),
-            MetaMatch::Str(m) => {
-                matches!(v, Some(serde_json::Value::String(s)) if m.matches(s.as_bytes()))
-            }
-            MetaMatch::Bool(b) => matches!(v, Some(serde_json::Value::Bool(x)) if x == b),
+            MetaMatch::Present(p) => Ok(v.is_some() == *p),
+            MetaMatch::Never => Ok(false),
+            MetaMatch::Or(list) => any_of(list, |m| m.matches(v)),
+            MetaMatch::Str(m) => match v {
+                Some(serde_json::Value::String(s)) => m.matches(s.as_bytes()),
+                _ => Ok(false),
+            },
+            MetaMatch::Bool(b) => Ok(matches!(v, Some(serde_json::Value::Bool(x)) if x == b)),
             MetaMatch::List(inner) => match v {
-                Some(serde_json::Value::Array(a)) => a.iter().any(|e| inner.matches(Some(e))),
-                _ => false,
+                Some(serde_json::Value::Array(a)) => any_of(a, |e| inner.matches(Some(e))),
+                _ => Ok(false),
             },
         }
     }

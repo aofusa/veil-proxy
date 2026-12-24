@@ -330,11 +330,11 @@ pub(super) fn tcp_authorized(
         sni: None,
         principal: client,
         direct_remote: Some(peer.ip()),
-        remote: None,
+        remote: Ok(peer.ip()),
         metadata: &md,
         http: false,
     };
-    crate::mesh::xds::rbac::allowed(&ic.tcp_rbac, &input)
+    crate::mesh::xds::rbac::allowed(&ic.tcp_rbac, &input) == Ok(true)
 }
 
 /// ポートのポリシーで HTTP / L4 を処理する（`http_ok` が false なら検出せず L4）。

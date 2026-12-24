@@ -768,11 +768,11 @@ async fn serve_tcp(
             sni: sni.as_deref(),
             principal: principal.as_deref(),
             direct_remote: Some(peer.ip()),
-            remote: None,
+            remote: Ok(peer.ip()),
             metadata: &md,
             http: false,
         };
-        if !super::xds::rbac::allowed(r, &input) {
+        if super::xds::rbac::allowed(r, &input) != Ok(true) {
             ftlog::debug!("[mesh] TCP RBAC denied {} -> {}", peer, dst);
             return;
         }

@@ -1665,7 +1665,7 @@ mod tests {
             let q = format!("q={v}");
             assert_eq!(
                 r.matches(v.as_bytes(), q.as_bytes(), &h, false),
-                want,
+                Ok(want),
                 "{v}"
             );
         }
@@ -1679,8 +1679,8 @@ mod tests {
         };
         grpc_match(&mut grpc, &rpc).unwrap();
         let none = |_: &str| None;
-        assert!(grpc.matches(b"/svc/Get", b"", &none, true));
-        assert!(!grpc.matches(b"/svc/GetAll", b"", &none, true));
+        assert_eq!(grpc.matches(b"/svc/Get", b"", &none, true), Ok(true));
+        assert_eq!(grpc.matches(b"/svc/GetAll", b"", &none, true), Ok(false));
         for re in ["(", "/a)|(?:/b", "(?x)/a # note"] {
             assert!(read(re).is_err(), "accepted: {re}");
         }
@@ -1708,7 +1708,7 @@ mod tests {
         .unwrap();
         for (v, want) in B1024_VALUES {
             let h = |n: &str| (n == "x").then(|| Bytes::copy_from_slice(v.as_bytes()));
-            assert_eq!(r.matches(b"/", b"", &h, false), want, "{v}");
+            assert_eq!(r.matches(b"/", b"", &h, false), Ok(want), "{v}");
         }
     }
 
@@ -1727,7 +1727,7 @@ mod tests {
         let none = |_: &str| None;
         for (v, want) in B1024_VALUES {
             let q = format!("q={v}");
-            assert_eq!(r.matches(b"/", q.as_bytes(), &none, false), want, "{v}");
+            assert_eq!(r.matches(b"/", q.as_bytes(), &none, false), Ok(want), "{v}");
         }
     }
 
@@ -1745,7 +1745,68 @@ mod tests {
         grpc_match(&mut r, &m).unwrap();
         for (v, want) in B1024_VALUES {
             let h = |n: &str| (n == "x").then(|| Bytes::copy_from_slice(v.as_bytes()));
-            assert_eq!(r.matches(b"/svc/Get", b"", &h, true), want, "{v}");
+            assert_eq!(r.matches(b"/svc/Get", b"", &h, true), Ok(want), "{v}");
         }
+    }
+
+    /// 条件 `strict` だけを足した、直接の 403 のルートと、200 のルート（条件なし）の Linkerd のメッシュ
+    fn b1072_ctx(strict: impl FnOnce(&mut MeshRoute)) -> Arc<crate::mesh::l7::ConnCtx> {
+        let direct = |status| RouteAction::Direct {
+            status,
+            body: Bytes::new(),
+        };
+        let mut r = base_route("strict", direct(403));
+        strict(&mut r);
+        let table = route_table("t", vec![base_route("default", direct(200)), r]);
+        super::super::conn::ctx(
+            Arc::new(http_cm("t", table, Direction::Inbound, Vec::new())),
+            Direction::Inbound,
+            "127.0.0.1:80".parse().unwrap(),
+            "127.0.0.1:1".parse().unwrap(),
+            None,
+        )
+    }
+
+    /// B-1072: Linkerd の HTTP と gRPC のルートのヘッダの正規表現も、値が UTF-8 でない要求を次のルートへ渡さず 400 で断る
+    #[test]
+    fn b1072_unevaluable_linkerd_route_header_is_a_400() {
+        use crate::mesh::testing;
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let role = || {
+            vec![p::HeaderMatch {
+                name: "x-role".into(),
+                value: Some(p::header_match::Value::Regex(".*admin.*".into())),
+            }]
+        };
+        let http = b1072_ctx(|r| {
+            (r.path, r.headers, r.query) = route_match(Some(&p::HttpRouteMatch {
+                headers: role(),
+                ..Default::default()
+            }))
+            .unwrap();
+        });
+        let grpc = b1072_ctx(|r| {
+            let m = p::GrpcRouteMatch {
+                rpc: None,
+                headers: role(),
+            };
+            grpc_match(r, &m).unwrap();
+        });
+        crate::runtime::block_on(async move {
+            let mut got = Vec::new();
+            for c in [&http, &grpc] {
+                for h in [
+                    &[(&b"x-role"[..], &b"admin"[..])][..],
+                    &[(b"x-role", b"user")],
+                    &[(b"x-role", b"admin"), (b"x-role", b"\xff")],
+                ] {
+                    got.push(testing::h2_request_to(c, b"POST", b"/s/M", h).await.status);
+                }
+            }
+            assert_eq!(got, [403, 200, 400, 403, 200, 400]);
+        });
     }
 }

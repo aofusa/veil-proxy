@@ -772,15 +772,27 @@ pub fn authenticate(
         Some(i) => (&path[..i], &path[i + 1..]),
         None => (path, &b""[..]),
     };
-    let rule = cfg.rules.iter().find(|(m, _)| match m {
-        super::model::PathMatch::Any => true,
-        super::model::PathMatch::Prefix(x) => p.starts_with(x.as_bytes()),
-        super::model::PathMatch::Exact(x) => p == x.as_bytes(),
-        super::model::PathMatch::Separated(x) => p.starts_with(x.as_bytes()),
-        super::model::PathMatch::Regex(re) => re.is_match(p),
-        super::model::PathMatch::Connect => method == b"CONNECT",
+    let rule = cfg.rules.iter().find_map(|(m, req)| {
+        let r = match m {
+            super::model::PathMatch::Any => Ok(true),
+            super::model::PathMatch::Prefix(x) => Ok(p.starts_with(x.as_bytes())),
+            super::model::PathMatch::Exact(x) => Ok(p == x.as_bytes()),
+            super::model::PathMatch::Separated(x) => Ok(p.starts_with(x.as_bytes())),
+            super::model::PathMatch::Regex(re) => re.is_match(p),
+            super::model::PathMatch::Connect => Ok(method == b"CONNECT"),
+        };
+        match r {
+            Ok(false) => None,
+            r => Some(r.map(|_| req)),
+        }
     });
-    let Some((_, req)) = rule else { return Ok(out) };
+    let req = match rule {
+        None => return Ok(out),
+        Some(Ok(req)) => req,
+        // どの規則に当たるか決められない。パスは入口で UTF-8 を確かめてあり、前の Wasm のフィルタが書いた値だけが来得る
+        // （次の規則へ進むと、認証の要るパスが素通りする。B-1072）
+        Some(Err(super::model::Unevaluable)) => return Err((401, "Jwt verification fails")),
+    };
     let now = super::httpcore::unix_secs();
     match eval(cfg, req, header, q, now, &mut out) {
         Ok(()) => Ok(out),
