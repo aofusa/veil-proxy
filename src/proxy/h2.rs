@@ -5203,16 +5203,25 @@ pub(super) async fn h2_sendfile(
     let read = cache::ReadStamp::of_route(open_file_cache_config, &content_cfg);
     // F-361: キャッシュの鍵のハッシュは要求ごとに 1 回求め、同じ要求のキャッシュで使い回す
     let at = cache::At::new(&root, rel).hashed();
-    let sreq = crate::static_response::StaticRequest::from_headers(
-        &ctx.method,
-        ctx.headers
-            .iter()
-            .map(|h| (h.name.as_ref(), h.value.as_ref())),
-    );
     // B-936: 本体が要らないかもしれない要求（HEAD・条件つき・範囲）では、64 KiB 超のファイルを開くだけにする。B-948: 事前圧縮の
-    // 兄弟があるかもしれない要求では、その大きさのファイルの兄弟を同じ仕事の中で探す
+    // 兄弟があるかもしれない要求では、その大きさのファイルの兄弟を同じ仕事の中で探す。
+    // B-970: 読み取った要求は、開く await をまたがせない。条件が呼ばれる大きさ（帯）だけ条件の中で読んで覚え、ほかの大きさは
+    // 開いた後に読む
+    let parsed = std::cell::Cell::new(None::<crate::static_response::StaticRequest<'_>>);
     let force_vary = !precompressed.is_empty();
-    let need = |rel: &str| sreq.body_need(precompressed, compression, rel);
+    let need = |rel: &str| {
+        let sreq = parsed
+            .get()
+            .unwrap_or_else(|| h2_static_request_outlined(ctx));
+        parsed.set(Some(sreq));
+        sreq.body_need(precompressed, compression, rel)
+    };
+    // 開いた後に使う要求（条件が読んでいればそれ）
+    macro_rules! static_request {
+        () => {
+            parsed.get().unwrap_or_else(|| h2_static_request(ctx))
+        };
+    }
     let first_result =
         cache::open_static_file(at, open_file_cache_config, &content_cfg, need).await;
 
@@ -5243,10 +5252,11 @@ pub(super) async fn h2_sendfile(
         Some(cache::StaticFileOutcome::File(info, data)) => (info, data, at, force_vary),
         Some(cache::StaticFileOutcome::Alone(info, data)) => (info, data, at, false),
         Some(cache::StaticFileOutcome::Open(info)) => {
-            return h2_open_file_task(static_route!(), sreq, at, info, None).await;
+            return h2_open_file_task(static_route!(), static_request!(), at, info, None).await;
         }
         Some(cache::StaticFileOutcome::Sibling(info, found)) => {
-            return h2_open_file_task(static_route!(), sreq, at, info, Some(found)).await;
+            return h2_open_file_task(static_route!(), static_request!(), at, info, Some(found))
+                .await;
         }
         // B-321: 丸ごと読む量の上限
         Some(cache::StaticFileOutcome::Busy) => {
@@ -5275,9 +5285,11 @@ pub(super) async fn h2_sendfile(
                 }
                 Some(cache::StaticFileOutcome::Alone(info, data)) => (info, data, idx_at, false),
                 Some(cache::StaticFileOutcome::Open(info)) => {
+                    let sreq = static_request!();
                     return h2_open_file_task(static_route!(), sreq, idx_at, info, None).await;
                 }
                 Some(cache::StaticFileOutcome::Sibling(info, found)) => {
+                    let sreq = static_request!();
                     return h2_open_file_task(static_route!(), sreq, idx_at, info, Some(found))
                         .await;
                 }
@@ -5304,6 +5316,7 @@ pub(super) async fn h2_sendfile(
     };
     let file_id = info.version().id;
     let mime_type: &str = &info.mime_type;
+    let sreq = static_request!();
 
     // F-294: 事前圧縮した兄弟（`app.js.br` 等）があればそれを返す（圧縮はしない。Vary は常に付ける）
     let sibling = if look {
@@ -5370,6 +5383,26 @@ pub(super) async fn h2_sendfile(
     #[cfg(not(feature = "wasm"))]
     let header_store = built_headers;
     h2_emit_full(resp_tx, notify, status, header_store, response_body).await
+}
+
+/// [`h2_sendfile`] の要求の見出しの読み取り（呼び出し元ごとに展開する）
+#[cfg(feature = "http2")]
+#[inline(always)]
+fn h2_static_request(ctx: &H2RequestCtx) -> crate::static_response::StaticRequest<'_> {
+    crate::static_response::StaticRequest::from_headers(
+        &ctx.method,
+        ctx.headers
+            .iter()
+            .map(|h| (h.name.as_ref(), h.value.as_ref())),
+    )
+}
+
+/// [`h2_static_request`] を「丸ごと読む条件」の中から呼ぶ版。
+// B-970: 展開させると条件の閉包が大きくなって呼び出しになる
+#[cfg(feature = "http2")]
+#[inline(never)]
+fn h2_static_request_outlined(ctx: &H2RequestCtx) -> crate::static_response::StaticRequest<'_> {
+    h2_static_request(ctx)
 }
 
 /// 大きいファイルを塊で送る経路（F-408）へ渡す、静的配信のルート
