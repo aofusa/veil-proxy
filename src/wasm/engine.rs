@@ -1240,8 +1240,8 @@ impl FilterEngine {
     /// `proxy_on_http_call_response` で同一インスタンスを resume する。
     ///
     /// - 上流解決は `CURRENT_CONFIG` の upstream_groups から行う（tick スレッドと同一規約）
-    /// - ブロッキング HTTP クライアント（http_executor）は `runtime::offload` で
-    ///   専用スレッドへ退避し、**イベントループはブロックしない**（ホットパス絶対規則）
+    /// - 呼び出しはワーカーのランタイムの上の非同期のクライアント（http_executor）で行い、
+    ///   **イベントループはブロックしない**（ホットパス絶対規則。B-950）
     /// - 解決済みコールはグローバルレジストリから取り除き、tick スレッドでの二重実行を防ぐ
     /// - resume 後にモジュールが新たなコールを登録した場合は続けて解決する
     ///   （無限ループ防止のため `max_http_calls` 回で打ち切り）
@@ -1276,7 +1276,7 @@ impl FilterEngine {
                 // tick スレッドの二重実行を防止
                 super::persistent_context::remove_global_pending_call(&module.name, token);
 
-                let response = Self::execute_http_call_offloaded(&module.name, call).await;
+                let response = Self::execute_http_call_inline(&module.name, call).await;
 
                 // B-56: 外部 I/O を待っていた間にエポックが進んで（B-173 以降は時間で）締切が過ぎていると、
                 // resume 直後にトラップする。再開直前に猶予を与え直す。
@@ -1326,23 +1326,25 @@ impl FilterEngine {
         Ok(resumed)
     }
 
-    /// F-62: 上流を解決し、ブロッキング HTTP コールを offload スレッドで実行する。
+    /// F-62: 上流を解決し、HTTP コールをワーカーのランタイムの上で実行する（B-950）。
     /// エラー時は tick スレッド経路と同一規約のエラー応答（502/503/504）を返す。
-    async fn execute_http_call_offloaded(
+    async fn execute_http_call_inline(
         module_name: &str,
         call: super::types::PendingHttpCall,
     ) -> super::types::HttpCallResponse {
         use super::types::HttpCallResponse;
 
-        // 上流解決（ArcSwap ロード、ロックなし。Guard は offload の `.await` へ持ち越さない。B-501）
+        // 上流解決（ArcSwap ロード、ロックなし。Guard は呼び出しの `.await` へ持ち越さない。B-501）
         let resolved = crate::config::CURRENT_CONFIG
             .load()
             .upstream_groups
             .get(&call.upstream)
-            .and_then(|group| group.select("0.0.0.0"))
-            .map(|server| (server.host().to_string(), server.port(), server.use_tls()));
+            .and_then(|group| {
+                let server = group.select("0.0.0.0")?;
+                Some((server.target.clone(), group.tls_profile()))
+            });
 
-        let Some((host, port, use_tls)) = resolved else {
+        let Some((target, tls)) = resolved else {
             ftlog::warn!(
                 "[wasm:http_call] Upstream '{}' not resolvable for module '{}' (inline resume)",
                 call.upstream,
@@ -1362,10 +1364,14 @@ impl FilterEngine {
             call,
         };
 
-        // ブロッキング I/O を専用スレッドへ退避（イベントループを塞がない）
-        crate::runtime::offload::offload_network(move || {
-            super::http_executor::execute_http_call_safe(&pending, &host, port, use_tls)
-        })
+        // ランタイムの無いスレッド（tick のスレッドのコールバック・単体試験）は、そのスレッドを止めて行う
+        if !crate::runtime::has_driver() {
+            return super::http_executor::execute_http_call_safe(&pending, &target, tls);
+        }
+        // 要求のフューチャに本体（TLS の握手まで含む）を埋め込まない。確保は呼び出しのある要求だけ（B-950）
+        Box::pin(super::http_executor::execute_http_call_on_worker(
+            pending, target, tls,
+        ))
         .await
     }
 
@@ -3855,6 +3861,7 @@ mod exec_smoke_tests {
             interpreter,
             grpc_connect_timeout_ms: crate::wasm::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
             http_call_max_timeout_ms: crate::wasm::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
+            http_call_max_response_bytes: crate::wasm::DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
             shared_data_max_keys: crate::wasm::DEFAULT_SHARED_DATA_MAX_KEYS,
             metering: Default::default(),
         };
@@ -3920,6 +3927,7 @@ mod exec_smoke_tests {
             interpreter: false,
             grpc_connect_timeout_ms: crate::wasm::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
             http_call_max_timeout_ms: crate::wasm::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
+            http_call_max_response_bytes: crate::wasm::DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
             shared_data_max_keys: crate::wasm::DEFAULT_SHARED_DATA_MAX_KEYS,
             metering: Default::default(),
         };
@@ -3974,6 +3982,7 @@ mod exec_smoke_tests {
             interpreter: false,
             grpc_connect_timeout_ms: crate::wasm::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
             http_call_max_timeout_ms: crate::wasm::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
+            http_call_max_response_bytes: crate::wasm::DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
             shared_data_max_keys: crate::wasm::DEFAULT_SHARED_DATA_MAX_KEYS,
             // エポックの代わりに時間を進める試験（fuel の方式の締切はエポックのティック数）
             metering: Some(crate::wasm::Metering::Fuel),
@@ -4070,6 +4079,7 @@ mod exec_smoke_tests {
             interpreter: false,
             grpc_connect_timeout_ms: crate::wasm::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
             http_call_max_timeout_ms: crate::wasm::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
+            http_call_max_response_bytes: crate::wasm::DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
             shared_data_max_keys: crate::wasm::DEFAULT_SHARED_DATA_MAX_KEYS,
             // エポックの代わりに時間を進める試験（fuel の方式の締切はエポックのティック数）
             metering: Some(crate::wasm::Metering::Fuel),
@@ -4189,6 +4199,7 @@ mod exec_smoke_tests {
             interpreter: false,
             grpc_connect_timeout_ms: crate::wasm::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
             http_call_max_timeout_ms: crate::wasm::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
+            http_call_max_response_bytes: crate::wasm::DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
             shared_data_max_keys: crate::wasm::DEFAULT_SHARED_DATA_MAX_KEYS,
             // エポックの代わりに時間を進める試験（fuel の方式の締切はエポックのティック数）
             metering: Some(crate::wasm::Metering::Fuel),
@@ -4273,7 +4284,7 @@ mod exec_smoke_tests {
             engine.registry.engine().increment_epoch();
         }
 
-        // 実運用の resume 経路をそのまま呼ぶ（`execute_http_call_offloaded` は
+        // 実運用の resume 経路をそのまま呼ぶ（`execute_http_call_inline` は
         // upstream 未解決で 502 応答を返すが、`proxy_on_http_call_response` は
         // 必ず呼ばれるため resume 機構自体の検証には十分）。
         let resumed = futures::executor::block_on(

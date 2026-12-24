@@ -101,6 +101,7 @@ pub fn init(config: &WasmConfig) -> anyhow::Result<FilterEngine> {
     #[cfg(feature = "grpc")]
     host::grpc_executor::set_connect_timeout_ms(config.grpc_connect_timeout_ms);
     http_executor::set_max_timeout_ms(config.http_call_max_timeout_ms);
+    http_executor::set_max_response_bytes(config.http_call_max_response_bytes);
     shared_data::set_max_keys(config.shared_data_max_keys);
     let engine = FilterEngine::new(config)?;
     engine.validate()?;

@@ -43,9 +43,14 @@ pub struct WasmConfig {
     #[serde(default = "default_grpc_connect_timeout_ms")]
     pub grpc_connect_timeout_ms: u32,
 
-    /// `proxy_http_call` の `timeout_ms` の上限（ミリ秒）。負の値・これより長い値はこの値で打ち切る（F-282）
+    /// `proxy_http_call` の `timeout_ms` の上限（ミリ秒）。負の値・これより長い値はこの値で打ち切る（F-282）。
+    /// `timeout_ms` は接続から応答の終わりまでの全体に掛かる（B-950）
     #[serde(default = "default_http_call_max_timeout_ms")]
     pub http_call_max_timeout_ms: u32,
+
+    /// `proxy_http_call` で溜める応答の本文の上限（バイト）。超えた呼び出しは失敗（504）になる。0 は上限なし（B-950）
+    #[serde(default = "default_http_call_max_response_bytes")]
+    pub http_call_max_response_bytes: usize,
 
     /// モジュールごとの shared data のキーの数の上限。超える新しいキーの `proxy_set_shared_data` は失敗する（F-282）
     #[serde(default = "default_shared_data_max_keys")]
@@ -66,6 +71,13 @@ fn default_http_call_max_timeout_ms() -> u32 {
     DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS
 }
 
+/// `[wasm] http_call_max_response_bytes` の既定（B-950。`[vds] max_response_bytes` と同じ）
+pub const DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+fn default_http_call_max_response_bytes() -> usize {
+    DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES
+}
+
 /// `[wasm] shared_data_max_keys` の既定（F-282）
 pub const DEFAULT_SHARED_DATA_MAX_KEYS: usize = 100_000;
 
@@ -83,6 +95,7 @@ impl Default for WasmConfig {
             metering: None,
             grpc_connect_timeout_ms: DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
             http_call_max_timeout_ms: DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
+            http_call_max_response_bytes: DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
             shared_data_max_keys: DEFAULT_SHARED_DATA_MAX_KEYS,
         }
     }
