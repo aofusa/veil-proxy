@@ -318,7 +318,6 @@ pub(crate) fn fire_expired(now: Instant) {
 #[cold]
 #[inline(never)]
 fn expire(now: Instant) {
-    super::executor::reap_before_expiry();
     TIMERS.with(|t| t.borrow_mut().fire_expired(now));
 }
 
