@@ -1253,7 +1253,7 @@ where
             if released > 0 {
                 st.req_held -= released;
                 if stopped {
-                    conn.replenish_conn_recv_window(released);
+                    conn.replenish_recv_window(sid, released, st.req_held);
                 } else {
                     conn.replenish_recv_window(sid, released, st.req_held);
                 }
