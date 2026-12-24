@@ -484,9 +484,11 @@ fn b971_calls_left_by_a_phase_are_dropped_over_the_limit() {
         veil.log()
     );
     assert_eq!(dropped(ports.clear), 5000 - 4096, "{}", veil.log());
+    // ログの書き出しは非同期で、数より後に見えることがある
     assert!(
-        veil.log()
-            .contains("HTTP call dropped: too many calls wait"),
+        wait_until(Duration::from_secs(10), || veil
+            .log()
+            .contains("HTTP call dropped: too many calls wait")),
         "{}",
         veil.log()
     );
