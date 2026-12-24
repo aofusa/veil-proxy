@@ -407,7 +407,9 @@ impl ReplyWatch {
             if let Poll::Ready(r) = upstream.poll_upload(&mut write, cx) {
                 return Poll::Ready(Some(r));
             }
-            self.poll_waiting(upstream, cx).map(|()| None)
+            // mutation: do not look at the upstream while the write is jammed
+            let _ = &self;
+            Poll::Pending
         })
     }
 

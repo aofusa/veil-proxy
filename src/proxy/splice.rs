@@ -192,7 +192,8 @@ async fn splice_upload_body(
                 Ok(0) => return BodyEnd::Upstream,
                 Ok(m) => moved += m,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    let wait = watch.beside_socket_wait(upstream_fd, upstream.writable());
+                    // mutation: do not look at the upstream while the write is jammed
+                    let wait = async { Some(upstream.writable().await) };
                     match timeout(WRITE_TIMEOUT, wait).await {
                         Ok(Some(Ok(()))) => {}
                         _ => return BodyEnd::Upstream,
