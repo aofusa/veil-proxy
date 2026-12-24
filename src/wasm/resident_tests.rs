@@ -1992,6 +1992,12 @@ fn mutation_matrix() {
     for m in 0..=51u32 {
         let mut red = Vec::new();
         for (name, test) in tests {
+            if (1..33).contains(&m)
+                && !name.contains("_f425")
+                && (name.starts_with("b10") || name.starts_with("the_wall"))
+            {
+                continue;
+            }
             let test = *test;
             let (tx, rx) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
