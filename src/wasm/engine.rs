@@ -709,6 +709,9 @@ impl FilterEngine {
     /// B-966: コールバックを呼ぶ前（ライフサイクルと context の作成）にゲストが出した外への呼び出しは送らない。送ると、
     /// その応答を届けるためのインスタンスがまた同じ呼び出しを出し、終わらずに（2 件以上なら倍々に）増える。呼び出し元が
     /// 呼ぶコールバック自身の呼び出しは送る
+    ///
+    /// B-973: `http_call`・gRPC の応答のコールバックに渡す ID は、HTTP の context を作っていても root の ID（ABI の
+    /// plugin_context_id。Go・C++ の SDK は、その ID で root を引く）
     async fn callback_instance(
         &self,
         module: &LoadedModule,
@@ -1095,15 +1098,10 @@ impl FilterEngine {
             Ok(action) => match FilterAction::from(action) {
                 FilterAction::Continue => Ok(false),
                 FilterAction::Pause => {
-                    let (instance, ctx_id) = (sess.instance, sess.context_id);
+                    let instance = sess.instance;
                     sess.store.data_mut().http_ctx.stream_resumed = false;
                     match self
-                        .resolve_pending_http_calls_inline(
-                            module,
-                            &mut sess.store,
-                            instance,
-                            ctx_id,
-                        )
+                        .resolve_pending_http_calls_inline(module, &mut sess.store, instance)
                         .await
                     {
                         // 応答を受けたモジュールが再開した（`proxy_continue_stream`）か、ローカル応答を決めた。
@@ -1302,7 +1300,6 @@ impl FilterEngine {
         module: &LoadedModule,
         store: &mut Store<HostState>,
         instance: wasmtime::Instance,
-        http_context_id: i32,
     ) -> anyhow::Result<bool> {
         let mut resumed = false;
         let max_rounds = module.capabilities.max_http_calls.max(1);
@@ -1343,8 +1340,10 @@ impl FilterEngine {
                     instance,
                     |e| &mut e.on_http_call_response,
                     "proxy_on_http_call_response",
+                    // B-973: 引数は要求でなく root の ID（ABI の plugin_context_id。Envoy と同じ）。ホスト関数が働く先は、
+                    // この ID によらず store の context（この要求）
                     (
-                        http_context_id,
+                        ROOT_CONTEXT_ID,
                         token as i32,
                         num_headers,
                         body_size,
@@ -1933,10 +1932,9 @@ impl FilterEngine {
         let (mut store, instance) = self
             .callback_instance(module, &module.configuration, http_ctx, true)
             .await?;
-        let http_context_id = HTTP_CONTEXT_ID;
 
         // Call proxy_on_http_call_response
-        // Signature: (context_id, token, num_headers, body_size, num_trailers) -> void
+        // Signature: (plugin_context_id, token, num_headers, body_size, num_trailers) -> void
         let callback = instance.get_typed_func::<(i32, i32, i32, i32, i32), ()>(
             &mut store,
             "proxy_on_http_call_response",
@@ -1957,7 +1955,7 @@ impl FilterEngine {
                     .call_async(
                         &mut store,
                         (
-                            http_context_id,
+                            ROOT_CONTEXT_ID,
                             token as i32,
                             num_headers,
                             body_size,
@@ -3033,24 +3031,23 @@ impl FilterEngine {
         let (mut store, instance) = self
             .callback_instance(module, &module.configuration, http_ctx, true)
             .await?;
-        let http_context_id = HTTP_CONTEXT_ID;
 
         // Call proxy_on_grpc_receive_initial_metadata
-        // Signature: (context_id, call_id, num_headers) -> void
+        // Signature: (plugin_context_id, call_id, num_headers) -> void
         if let Ok(func) = instance.get_typed_func::<(i32, i32, i32), ()>(
             &mut store,
             "proxy_on_grpc_receive_initial_metadata",
         ) {
             let num_headers = headers.len() as i32;
             match func
-                .call_async(&mut store, (http_context_id, call_id as i32, num_headers))
+                .call_async(&mut store, (ROOT_CONTEXT_ID, call_id as i32, num_headers))
                 .await
             {
                 Ok(()) => {
                     ftlog::debug!(
                         "[wasm:{}] proxy_on_grpc_receive_initial_metadata({}, {}, {}) OK",
                         module.name,
-                        http_context_id,
+                        ROOT_CONTEXT_ID,
                         call_id,
                         num_headers
                     )
@@ -3101,23 +3098,22 @@ impl FilterEngine {
         let (mut store, instance) = self
             .callback_instance(module, &module.configuration, http_ctx, true)
             .await?;
-        let http_context_id = HTTP_CONTEXT_ID;
 
         // Call proxy_on_grpc_receive
-        // Signature: (context_id, call_id, message_size) -> void
+        // Signature: (plugin_context_id, call_id, message_size) -> void
         if let Ok(func) =
             instance.get_typed_func::<(i32, i32, i32), ()>(&mut store, "proxy_on_grpc_receive")
         {
             let message_size = message.len() as i32;
             match func
-                .call_async(&mut store, (http_context_id, call_id as i32, message_size))
+                .call_async(&mut store, (ROOT_CONTEXT_ID, call_id as i32, message_size))
                 .await
             {
                 Ok(()) => {
                     ftlog::debug!(
                         "[wasm:{}] proxy_on_grpc_receive({}, {}, {}) OK",
                         module.name,
-                        http_context_id,
+                        ROOT_CONTEXT_ID,
                         call_id,
                         message_size
                     )
@@ -3180,24 +3176,23 @@ impl FilterEngine {
         let (mut store, instance) = self
             .callback_instance(module, &module.configuration, http_ctx, true)
             .await?;
-        let http_context_id = HTTP_CONTEXT_ID;
 
         // Call proxy_on_grpc_receive_trailing_metadata
-        // Signature: (context_id, call_id, num_trailers) -> void
+        // Signature: (plugin_context_id, call_id, num_trailers) -> void
         if let Ok(func) = instance.get_typed_func::<(i32, i32, i32), ()>(
             &mut store,
             "proxy_on_grpc_receive_trailing_metadata",
         ) {
             let num_trailers = trailers.len() as i32;
             match func
-                .call_async(&mut store, (http_context_id, call_id as i32, num_trailers))
+                .call_async(&mut store, (ROOT_CONTEXT_ID, call_id as i32, num_trailers))
                 .await
             {
                 Ok(()) => {
                     ftlog::debug!(
                         "[wasm:{}] proxy_on_grpc_receive_trailing_metadata({}, {}, {}) OK",
                         module.name,
-                        http_context_id,
+                        ROOT_CONTEXT_ID,
                         call_id,
                         num_trailers
                     )
@@ -3246,22 +3241,21 @@ impl FilterEngine {
         let (mut store, instance) = self
             .callback_instance(module, &module.configuration, http_ctx, true)
             .await?;
-        let http_context_id = HTTP_CONTEXT_ID;
 
         // Call proxy_on_grpc_close
-        // Signature: (context_id, call_id, status_code) -> void
+        // Signature: (plugin_context_id, call_id, status_code) -> void
         if let Ok(func) =
             instance.get_typed_func::<(i32, i32, i32), ()>(&mut store, "proxy_on_grpc_close")
         {
             match func
-                .call_async(&mut store, (http_context_id, call_id as i32, status_code))
+                .call_async(&mut store, (ROOT_CONTEXT_ID, call_id as i32, status_code))
                 .await
             {
                 Ok(()) => {
                     ftlog::debug!(
                         "[wasm:{}] proxy_on_grpc_close({}, {}, {}) OK",
                         module.name,
-                        http_context_id,
+                        ROOT_CONTEXT_ID,
                         call_id,
                         status_code
                     )
@@ -4234,7 +4228,6 @@ mod exec_smoke_tests {
         ))
         .expect("run_headers_module must not error");
         let instance = sess.instance;
-        let ctx_id = sess.context_id;
         let store = &mut sess.store;
 
         assert_eq!(
@@ -4259,7 +4252,7 @@ mod exec_smoke_tests {
         // upstream 未解決で 502 応答を返すが、`proxy_on_http_call_response` は
         // 必ず呼ばれるため resume 機構自体の検証には十分）。
         let resumed = futures::executor::block_on(
-            engine.resolve_pending_http_calls_inline(&module, store, instance, ctx_id),
+            engine.resolve_pending_http_calls_inline(&module, store, instance),
         );
 
         match resumed {
@@ -4535,9 +4528,9 @@ mod exec_smoke_tests {
                 true,
             ))
             .unwrap();
-            let (instance, ctx_id) = (sess.instance, sess.context_id);
+            let instance = sess.instance;
             let pending = engine
-                .resolve_pending_http_calls_inline(&module, &mut sess.store, instance, ctx_id)
+                .resolve_pending_http_calls_inline(&module, &mut sess.store, instance)
                 .now_or_never();
             assert!(pending.is_none(), "the response callback must still run");
             assert_eq!(global_pending_tokens(&name), Vec::<u32>::new());
@@ -4742,5 +4735,70 @@ mod exec_smoke_tests {
             assert_eq!(global_pending_tokens(name).len(), sent, "{callback}");
         });
         assert_eq!(global_pending_grpc_count(name), 0);
+    }
+
+    /// B-973: gRPC の 4 つのコールバックが受け取る context_id は root の ID
+    #[cfg(feature = "grpc")]
+    #[test]
+    fn b973_grpc_callbacks_receive_the_root_context_id() {
+        use crate::wasm::persistent_context::global_pending_tokens;
+        let name = "b973_grpc";
+        let engine = grpc_engine(
+            name,
+            "(if (i32.ne (local.get 0) (i32.const 1)) (then unreachable)) (call $send)",
+        );
+        let mut sent = 0;
+        each_grpc_callback(&engine, name, |callback| {
+            sent += 1;
+            assert_eq!(global_pending_tokens(name).len(), sent, "{callback}");
+        });
+    }
+
+    /// B-973: `http_call` の応答のコールバックが受け取る context_id は、ワーカーが行った呼び出しでも tick のスレッドが行った
+    /// 呼び出しでも root の ID（使い回すインスタンスの 2 つ目からの要求でも）
+    #[test]
+    fn b973_http_call_responses_receive_the_root_context_id() {
+        use crate::wasm::persistent_context::global_pending_tokens;
+        use crate::wasm::types::HttpCallResponse;
+        for reuse in [false, true] {
+            let name = format!("b973_http_{reuse}");
+            let engine = b959_engine(
+                &name,
+                reuse,
+                Calls {
+                    headers: "(call $send)",
+                    action: 1,
+                    response: "(if (i32.ne (local.get 0) (i32.const 1)) (then unreachable)) \
+                               (call $send) (call $reply (i32.const 201))",
+                    ..Default::default()
+                },
+            );
+            for round in 1..=2 {
+                let r = futures::executor::block_on(engine.on_request_headers_with_modules(
+                    &[ModuleRef::from_name(&name)],
+                    &Arc::from("/"),
+                    &Arc::from("GET"),
+                    Vec::new(),
+                    &Arc::from("127.0.0.1"),
+                    true,
+                    None,
+                ));
+                match r {
+                    FilterResult::LocalResponse(l) => {
+                        assert_eq!(l.status_code, 201, "{name} round {round}")
+                    }
+                    _ => panic!("{name} round {round}: the callback must answer"),
+                }
+            }
+            let before = global_pending_tokens(&name).len();
+            let response = HttpCallResponse {
+                status_code: 200,
+                headers: Vec::new(),
+                body: Vec::new(),
+                trailers: Vec::new(),
+            };
+            futures::executor::block_on(engine.on_http_call_response(&name, 7, response));
+            assert_eq!(global_pending_tokens(&name).len(), before + 1, "{name}");
+        }
     }
 }

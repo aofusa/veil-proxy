@@ -13,7 +13,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 /// `GET <path>` の見出しの表（WAT の文字列と長さ）
-fn get_headers(path: &str) -> (String, usize) {
+pub(super) fn get_headers(path: &str) -> (String, usize) {
     let mut map = Vec::new();
     let rows = [(":method", "GET"), (":path", path), (":authority", "x")];
     map.extend_from_slice(&(rows.len() as u32).to_le_bytes());

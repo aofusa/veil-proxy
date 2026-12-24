@@ -3,7 +3,9 @@
 //!
 //! - B-966: `on_configure` で `http_call` を出すモジュールに要求が来ても、上流への呼び出しは、要求の段のために作ったインスタンスの
 //!   数 × 件数で止まる（以前は、応答を届けるためのインスタンスの起動がまた呼び出しを出し、倍々に増え続けた）
+//! - B-973: `http_call` の応答のコールバックの context_id は root の ID（Go・C++ の SDK は、その ID で root を引く）
 
+use super::b950_http_call_tests::get_headers;
 use super::standalone::parity::*;
 use super::standalone::*;
 use std::io::{Read, Write};
@@ -213,5 +215,66 @@ fn b966_a_root_call_is_delivered_while_the_first_request_waits() {
         assert_eq!(r.status, 200, "reuse={reuse}\n{}", s.veil.log());
         assert_eq!(h(&r, "x-shared-rootresp"), "1", "reuse={reuse}");
         assert!(h(&r, "x-root-value").starts_with('v'), "reuse={reuse}");
+    }
+}
+
+/// context_id が root の ID（1）でなければトラップするモジュール（Go・C++ の SDK の代わり）が、応答のコールバックで要求に答える・
+/// 要求を再開する。コールバックの間のホスト関数は、その要求に働く
+#[test]
+fn b973_http_call_response_callback_receives_the_root_context_id() {
+    let (hex, len) = get_headers("/own");
+    // 応答の本文をそのまま本文にして答える・要求を再開する（ルートの応答になる）
+    let reply = r#"(if (call $buffer (i32.const 4) (i32.const 0) (local.get $size) (i32.const 136) (i32.const 140))
+      (then unreachable))
+    (drop (call $slr (i32.const 201) (i32.const 0) (i32.const 0)
+      (i32.load (i32.const 136)) (i32.load (i32.const 140)) (i32.const 0) (i32.const 0) (i32.const -1)))"#;
+    let resume = "(drop (call $continue (i32.const 0)))";
+    for (action, status, body) in [
+        (reply, 201, "v"),
+        (resume, 200, "the module did not answer"),
+    ] {
+        let wat = format!(
+            r#"(module
+  (import "env" "proxy_send_local_response"
+    (func $slr (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_get_buffer_bytes"
+    (func $buffer (param i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_continue_stream" (func $continue (param i32) (result i32)))
+  (import "env" "proxy_http_call"
+    (func $http_call (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 32) "u")
+  (data (i32.const 256) "{hex}")
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32)
+    (if (call $http_call (i32.const 32) (i32.const 1) (i32.const 256) (i32.const {len})
+        (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 5000) (i32.const 128))
+      (then unreachable))
+    (i32.const 1))
+  (func (export "proxy_on_http_call_response") (param $ctx i32) (param i32 i32) (param $size i32) (param i32)
+    (if (i32.ne (local.get $ctx) (i32.const 1)) (then unreachable))
+    {action})
+)"#
+        );
+        for reuse in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let wasm = dir.path().join("m.wat");
+            std::fs::write(&wasm, &wat).unwrap();
+            let ports = Ports::alloc();
+            let (up, _calls) = upstream(None);
+            let config = module_toml(dir.path(), ports, &wasm, "", reuse, up);
+            let veil = spawn_config(dir.path(), ports, &config);
+            // 2 巡目は、使い回すモジュールでは同じインスタンスの 2 つ目からの要求
+            for proto in all_protos().into_iter().chain(all_protos()) {
+                let r = fetch(proto, ports, "GET", "/p", &[], b"");
+                assert_eq!(r.status, status, "{proto:?} {reuse}\n{}", veil.log());
+                assert!(
+                    r.text().starts_with(body),
+                    "{proto:?} {reuse}: {}",
+                    r.text()
+                );
+            }
+        }
     }
 }
