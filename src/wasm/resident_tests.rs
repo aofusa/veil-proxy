@@ -900,9 +900,10 @@ fn f425_a_discarded_slot_wakes_every_waiter() {
 /// 要求の段を見ていない context で呼ばれないか
 #[test]
 fn review_a_a_request_out_of_cleanup_retries_is_marked_lost() {
-    let mut unmarked = Vec::new();
+    let unmarked = Rc::new(RefCell::new(Vec::new()));
     for spin in [500, 700, 900, 1100, 1300, 1500, 1700, 1900, 2100, 2300] {
-        crate::runtime::block_on(async {
+        let out = Rc::clone(&unmarked);
+        crate::runtime::block_on(async move {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("m.wat");
             let slow_start =
@@ -939,10 +940,16 @@ fn review_a_a_request_out_of_cleanup_retries_is_marked_lost() {
             if x.sessions.len() == 0 {
                 let before = engine.pooled_instances("m");
                 let _ = x.response().await;
-                unmarked.push((spin, before, engine.pooled_instances("m"), x.sessions.len()));
+                out.borrow_mut().push((
+                    spin,
+                    before,
+                    engine.pooled_instances("m"),
+                    x.sessions.len(),
+                ));
             }
         });
     }
+    let unmarked = unmarked.borrow();
     eprintln!("REVIEW_A unmarked={unmarked:?}");
     assert!(
         unmarked.is_empty(),

@@ -55,16 +55,16 @@ fn review_a_routes_sharing_a_configuration_do_not_exhaust_the_slots() {
         shared_data_max_keys: super::DEFAULT_SHARED_DATA_MAX_KEYS,
         metering: None,
     };
-    let engine = FilterEngine::new(&config).expect("engine");
+    let engine = Arc::new(FilterEngine::new(&config).expect("engine"));
     // `config::validate::resolve_route_modules` と同じ: ルートに上書きが無くても、ルートごとに別の `Arc`
-    let route = |name: &str| {
+    let route = move |name: &str| {
         let c = PluginConfiguration::merge_over(Some(&conf), None).unwrap();
         [ModuleRef::new(name.to_string(), Some(c.to_bytes()))]
     };
     let routes: Vec<_> = (0..12).map(|_| route("deny")).collect();
-    let request = |modules: &[ModuleRef]| {
+    let request = move |modules: &[ModuleRef]| {
         let modules = modules.to_vec();
-        let engine = &engine;
+        let engine = Arc::clone(&engine);
         async move {
             let s = RequestSessions::default();
             let r = engine
@@ -84,7 +84,7 @@ fn review_a_routes_sharing_a_configuration_do_not_exhaust_the_slots() {
             }
         }
     };
-    let (seen, other) = crate::runtime::block_on(async {
+    let (seen, other) = crate::runtime::block_on(async move {
         let mut seen = Vec::new();
         for _ in 0..2 {
             for r in &routes {
