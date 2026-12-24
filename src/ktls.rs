@@ -697,6 +697,18 @@ pub enum ControlRecord {
     CloseNotify,
 }
 
+/// kTLS の受信で、この誤りより先に届いたレコードがまだ受信の列にあり得るか（B-1050）。
+///
+/// カーネル（`tls_rx_rec_wait`）は、解析の済んだレコードが無ければ、受信の列を見る前に接続の誤りを返す。veil がソケットへ
+/// 書いている間に届いたレコードは解析が後回しになるので、その直後に RST が届くと、応答が列にあっても誤りになる（平文の TCP は
+/// 列のデータを先に返す）。誤りは 1 回返すと消え、次の読みは列のレコードを解析して返す。RST は `ECONNRESET`（相手の FIN の後は
+/// `EPIPE`）、カーネルが暗号文を送れなかったときは `EPIPE` か `ECONNRESET`。復号の失敗（`EBADMSG`）などは含めない。
+#[cfg(target_os = "linux")]
+#[inline]
+pub(crate) fn may_hide_unread(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ECONNRESET | libc::EPIPE))
+}
+
 /// kTLS の受信で `read(2)` が `EIO` を返したときに呼ぶ。カーネルは平文以外のレコード（アラート・ハンドシェイク）を
 /// 制御メッセージ無しの読み取りに渡さずに `EIO` を返し、レコードは受信キューに残す。それを `recvmsg(2)` と
 /// `TLS_GET_RECORD_TYPE` の制御メッセージで取り出す。TLS 1.3 のサーバはハンドシェイクの後に NewSessionTicket を送るので、
