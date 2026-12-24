@@ -397,7 +397,7 @@ fn client_address(
         .map(|e| e.trim_ascii())
         .filter(|e| !e.is_empty())
         .nth(from_right as usize)
-        .map_or(Ok(peer), forwarded_ip)
+        .map_or(Ok(peer), |e| Ok(forwarded_ip(e).unwrap_or(peer)))
 }
 
 /// `X-Forwarded-For` の項目のアドレス。ポートの付いた形（`1.2.3.4:5678`・`[::1]:5678`）と角括弧だけの形（`[::1]`）も読む
@@ -1185,7 +1185,6 @@ pub fn upstream_request_headers(
         // 書いた値が、次の段で一番右 = 足した項目として読まれ、IP の規則を外せる（B-1071）
         match out
             .iter_mut()
-            .rev()
             .find(|(k, _)| k.eq_ignore_ascii_case(b"x-forwarded-for"))
         {
             Some((_, v)) => {
