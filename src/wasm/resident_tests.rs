@@ -652,19 +652,16 @@ fn f425_a_lost_instance_is_counted_once_per_request() {
             r.log().await;
         }
         let count = |reason: &str| {
-            prometheus::gather()
-                .iter()
-                .filter(|f| f.name().ends_with("wasm_failures_total"))
-                .flat_map(|f| f.get_metric())
-                .filter(|m| {
-                    let has = |k: &str, v: &str| {
-                        m.get_label()
-                            .iter()
-                            .any(|l| l.name() == k && l.value() == v)
-                    };
+            crate::metrics::gather_metric_families()
+                .into_iter()
+                .filter(|(name, _)| name.ends_with("wasm_failures_total"))
+                .flat_map(|(_, samples)| samples)
+                .filter(|(labels, _)| {
+                    let has =
+                        |key: &str, value: &str| labels.iter().any(|(k, v)| k == key && v == value);
                     has("filter", NAME) && has("reason", reason)
                 })
-                .map(|m| m.get_counter().value())
+                .map(|(_, value)| value)
                 .sum::<f64>()
         };
         assert_eq!(count("instance_lost"), 1.0);

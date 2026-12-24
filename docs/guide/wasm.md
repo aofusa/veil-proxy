@@ -259,7 +259,8 @@ on HTTP/1.1 WebSocket routes, and values with control characters other than CR, 
 
 ### What `on_log` Sees
 
-`on_log` runs once for every request whose request phases have run. On every route, whatever the number of modules and
+`on_log` runs once for every request whose request phases have run, except when the instance that held the request's
+context was discarded after a failure ([`instance_reuse`](#reusing-the-vm-context-instance_reuse)). On every route, whatever the number of modules and
 `instance_reuse`, it sees:
 
 - `response.code` and the response header map's `:status`: the status of the response veil sent, or is about to send,
@@ -496,17 +497,42 @@ later requests: each request only creates an HTTP context (`proxy_on_context_cre
 and `proxy_on_delete` runs when the request is done. This is the same lifetime as Envoy. All phases of a request
 (request headers, request body, request trailers, response headers, response body, response trailers and `on_log`) use
 the same HTTP context, so
-state the filter keeps in its HTTP context carries over from one phase to the next. One instance holds the
-HTTP contexts of several requests at once, as an Envoy worker's VM does. `on_log` runs once for every request whose
+state the filter keeps in its HTTP context carries over from one phase to the next. The filter's global variables, its
+root-context state and the values of the metrics it defines persist across requests. `on_log` runs once for every request whose
 request phases have run, also when veil ends the request with its own error response (such as `413` for a chunked body
 over the limit, `400` for a malformed, incomplete or timed-out body, or `502` when a WebSocket upgrade finds no healthy
 upstream) or cannot write the response. If the request is abandoned before `on_log` instead (for example the client
-resets an HTTP/2 or HTTP/3 stream), its context is deleted the next time the instance is used. The filter's
-global variables and root-context state persist across requests. An instance that traps or returns an error
-is discarded and the next request gets a new one; later phases of the requests whose contexts lived in it
-run in a new HTTP context (the filter still runs, but state kept in the old context is lost). Each worker keeps
-configured instances per module (and per route `module_configuration`), up to half of the pooling allocator's
-`total_memories` divided among the workers and the modules with `instance_reuse`.
+resets an HTTP/2 or HTTP/3 stream), its context is deleted the next time the instance is used.
+
+Each worker keeps one instance per module (and per route `module_configuration`), and it holds the HTTP contexts of all
+the requests that worker is processing. So `total_memories` needs room for the number of workers times the number of
+modules with `instance_reuse` (and of their `module_configuration` values), plus the instances of the other modules.
+What follows from sharing one instance:
+
+- **Isolation.** Modules stay isolated from each other and from veil, and the memory and CPU limits are the same. The
+  requests that one worker processes with one module share the module's memory, so a bug in the filter (a value left in a
+  global variable, for example) can show one request's data to another. Leave `instance_reuse` out for a filter that must
+  not share memory between requests.
+- **Waiting.** While a callback runs, other requests on the same worker that need the same module wait for it, in order
+  of arrival, for at most `max_execution_time_ms` per callback ahead of them. Requests that use other modules or none do
+  not wait: a long callback yields the worker every `yield_interval_us`. A request that waits for the response of an
+  `http_call` does not hold the instance, so other requests run in it meanwhile. The CPU limit still covers the callbacks
+  before and after the call together.
+- **Requests that end early.** If a request is abandoned while one of its callbacks is running (a timeout or a client
+  that disconnects), the callback still runs to its end, within its limits, and the instance stays in use. Closing
+  connections therefore cannot reset state such as a rate limiter's counters.
+- **Failures.** An instance that traps or exceeds a limit is discarded, and the next request gets a new one right away.
+  Requests that worker is processing whose contexts lived in it are handled by `failure_policy` at their next phase
+  (`instance_lost` in [Failure Handling](#failure-handling)): `fail_closed` and `fail_reload` end them, `fail_open` skips
+  the module's remaining phases, `on_log` included. veil does not go on with a new HTTP context, because a filter that did
+  not see the request would decide about the response with its default values, and a request that crashes the filter could
+  then switch off the filter's decision for another request. Other workers, other modules and later requests are not
+  affected. Without `instance_reuse`, a failure affects only its own request.
+
+Changes from veil 0.11: a worker created more instances when all of its instances were busy; an `http_call` held its
+instance until the response arrived; an instance was discarded when a request was abandoned during a callback; later
+phases of requests whose instance was discarded ran in a new HTTP context; and metrics defined in `on_configure` were
+lost after the first request.
 
 On a route with one module and `instance_reuse = true`, veil runs the callbacks of a request in as few entries into the
 module as it can (each entry has a fixed cost that matters for small requests):
@@ -600,14 +626,16 @@ request:
 | `failure_policy` | Request | Instance |
 |---|---|---|
 | `fail_closed` (default) | `503` (gRPC clients see `UNAVAILABLE`) | discarded; the next request gets a new one |
-| `fail_open` | The failed module is skipped and the request continues with the next module. Header changes the module made before it failed are kept | discarded |
-| `fail_reload` | `503` | discarded, and every reused instance of the module (`instance_reuse`) is recreated before its next use |
+| `fail_open` | The failed module is skipped and the request continues with the next module. Header changes the module made before it failed are kept. With `instance_reuse`, the module's later phases are skipped too when its instance was discarded or could not be created | discarded |
+| `fail_reload` | `503` | discarded, and on every worker new requests use a new instance of the module (`instance_reuse`); requests in progress finish in the instance they started in |
 
 Unlike Envoy's `FAIL_CLOSED`, one failed request does not make later requests fail: veil always starts the next
 request on a healthy instance. A local response the filter set before it failed is always sent, whatever the policy.
 Each failure counts in `veil_wasm_failures_total{filter, phase, reason, action}` (`reason` is `trap`, `fuel`,
-`timeout`, `instantiate`, `lifecycle`, `http_call_resume` or `unsupported_pause`; `action` is `rejected` or
-`continued`) and is logged as a warning (rate-limited).
+`timeout`, `instantiate`, `lifecycle`, `http_call_resume`, `unsupported_pause` or `instance_lost`; `action` is `rejected`
+or `continued`) and is logged as a warning (rate-limited). `instance_lost` means that the failure of another request
+discarded the instance that held this request's context (`instance_reuse`); it counts once per request and module. The
+failure of a callback whose request was already abandoned counts with the phase `abandoned`.
 
 `Pause` is honored when veil can wait for what the filter waits for: a `dispatch_http_call` made in any phase
 (resolved inline, see [External Service Integration](#external-service-integration-http-calls)), or the request body
@@ -691,6 +719,9 @@ A host function called without its capability returns `NotAllowed`. SDKs that un
 (by default `503`). veil warns at load time when a module imports `proxy_send_local_response`, `proxy_http_call`,
 `proxy_grpc_call`/`proxy_grpc_stream`, `proxy_define_metric`, the shared data functions or `proxy_set_property`
 without the matching capability.
+
+`proxy_define_metric` returns the same ID when an instance defines the same name and type again. An instance can define
+up to 1,024 metrics, with up to 256 KiB of names in total; beyond that it returns `InternalFailure`.
 
 ### Developing Extensions with Rust
 
