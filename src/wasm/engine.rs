@@ -5351,4 +5351,35 @@ mod probe_f425 {
         }
         panic!("PROBE_F425_FINISH\n{out}");
     }
+
+    const METRIC: &str = r#"(module
+  (import "env" "proxy_define_metric" (func $def (param i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_increment_metric" (func $inc (param i32 i64) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 32) "hits")
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32)
+    (i32.eqz (call $def (i32.const 0) (i32.const 32) (i32.const 4) (i32.const 64))))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32)
+    (if (call $inc (i32.load (i32.const 64)) (i64.const 1)) (then unreachable))
+    (i32.const 0)))"#;
+
+    /// `on_configure` で作ったメトリクスを要求の段で数えるフィルタ（失敗したらトラップ）: 続けて 4 要求
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn probe_f425_root_metric() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.wat");
+        std::fs::write(&path, METRIC).unwrap();
+        let mut out = String::new();
+        for reuse in [false, true] {
+            let mut c = config(path.to_str().unwrap(), 10 * 1024 * 1024, 1000, false, reuse);
+            c.modules[0].capabilities.allow_metrics = true;
+            let engine = FilterEngine::new(&c).unwrap();
+            let r: Vec<bool> = (0..4).map(|_| one_request(&engine)).collect();
+            let _ = writeln!(out, "reuse={reuse}: continued {r:?}");
+        }
+        panic!("PROBE_F425_METRIC\n{out}");
+    }
 }
