@@ -565,17 +565,10 @@ fn run_step(caller: &mut Caller<'_, HostState>, step: Step) -> anyhow::Result<Op
 ///   スタックあふれのトラップになり、ホスト関数はそれをトラップとして返す。B-692）。36.0.24 までは入るたびに今の
 ///   スタックポインタから測り直したので、ファイバーのスタックを外側と入れ子の 2 回分より大きくしてある
 ///   （`registry::ASYNC_STACK_SIZE`。そのまま残す）。
-///
-/// B-1014: `size` が 0（空の値）なら、確保関数を呼ばずに番地 0 を返す（呼ぶ側は番地 0・長さ 0 を書いて OK。
-/// proxy-wasm-cpp-host の `copyToPointerSize` と同じ）。大きさ 0 の確保はゲストにとって失敗し得る（Go の SDK の確保関数は
-/// panic するので、空の値のヘッダを送るだけでフィルタを失敗させられた）。
 pub(crate) fn allocate_guest_memory(
     caller: &mut Caller<'_, HostState>,
     size: usize,
 ) -> anyhow::Result<Option<i32>> {
-    if size == 0 {
-        return Ok(Some(0));
-    }
     let Ok(size) = i32::try_from(size) else {
         return Ok(None);
     };
@@ -609,7 +602,7 @@ pub(crate) fn allocate_guest_memory(
     caller.data_mut().exports.allocating = false;
     r?;
     let p = vals[0].get_i32();
-    Ok((p != 0).then_some(p))
+    Ok((p != 0 || size == 0).then_some(p))
 }
 
 #[cfg(test)]
