@@ -778,7 +778,7 @@ struct ResponseHead {
     framing: Framing,
 }
 
-/// このスレッドで見出しを解析した回数（試験用）
+// このスレッドで見出しを解析した回数（試験用）
 #[cfg(test)]
 thread_local!(static HEAD_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 
@@ -1476,7 +1476,8 @@ mod tests {
         )];
         if runtime_available() {
             responses.push(crate::runtime::block_on(execute_http_call_on_worker(
-                pending(20_000),
+                "test",
+                pending(20_000).call,
                 t,
                 TlsProfile::Verify,
             )));
@@ -1582,7 +1583,7 @@ mod tests {
             let p = pending(0);
             {
                 let call = std::pin::pin!(call_on_worker(
-                    &p,
+                    &p.call,
                     &t,
                     TlsProfile::Verify,
                     limits(60_000, MAX)
