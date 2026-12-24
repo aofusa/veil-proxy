@@ -213,7 +213,6 @@ mod tests {
             delay: None,
             cors: None,
             jwt_remove: vec![Bytes::from_static(b"x-token")],
-            jwt_add: Vec::new(),
             span: None,
             #[cfg(feature = "wasm")]
             wasm: Default::default(),

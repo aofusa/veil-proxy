@@ -80,6 +80,27 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
   - HTTP/1.1 の chunked の本文は厳格に読みます（RFC 9112 §7.1）。フレーミングの不正な要求は 400（`DPE`）で接続を閉じ、
     フレーミングの不正な応答は途中で切って両方の接続を閉じます。
   - JWT の `exp`・`nbf` があって負でない数でなければトークンを拒否します（小数の NumericDate は受けます）。
+  - `outputPayloadToHeader`・`outputClaimToHeaders` のヘッダの名前は、検証した値だけに使います。`RequestAuthentication` の
+    あるワークロードへの要求では、この名前のヘッダを、認可・ルートの照合・JWT の検証の後ろのフィルタより前に必ず消します
+    （トークンの有無、パスが規則に当たるか、CORS のプリフライトかによりません）。付けるのは、そのプロキシが自分で検証した
+    トークンの値だけです。
+    - 大文字小文字や区切りの字だけが違う名前（`x-user` に対する `x_user`・`x.user`）も消します。多くのアプリケーションサーバが
+      同じ変数として読むためです。
+    - 手前のプロキシ（トークンを検証済みの Ingress Gateway など）が付けた値も消します。サイドカーには偽の値と見分けが
+      付きません。Gateway の後ろでこのヘッダを使うには、トークンを渡し（Gateway の `RequestAuthentication` に
+      `forwardOriginalToken: true`）、ワークロードにも同じ出力ヘッダを設定して、サイドカーに検証させてください。
+    - payload のヘッダは、トークンの payload の部分をそのまま渡します（base64url。`=` で詰めるのは Envoy の
+      `pad_forward_payload_header` を設定したときだけ）。claim のヘッダは、文字列・数・真偽値の claim に付けます。`.` を含む
+      名前（`a.b.c`）は、まず入れ子の claim として、無ければその名前そのものの最上位の claim として読みます。
+    - claim が無い・配列・オブジェクト・null・改行などの制御文字を含む・前後に空白かタブがあるときは、claim のヘッダは付きません。
+    - 1 つの要求で複数のプロバイダがトークンを検証できたとき、2 つ以上が出すヘッダの値は、最初に成功したプロバイダのものです。
+      認可が同じメタデータのキーで見る claim も同じです。そのトークンに claim が無ければ、ヘッダは付きません。
+    - 次の設定は拒否（NACK）します: 出力先が `host`・`content-length`・接続に関わるヘッダ（`transfer-encoding` など）・veil が
+      上流へ送るときに書き換えるヘッダ（`expect`・`x-forwarded-for`・`x-forwarded-client-cert`・`x-envoy-attempt-count`・
+      `x-envoy-peer-metadata`・`x-envoy-peer-metadata-id`・`b3`・`x-b3-traceid`・`x-b3-spanid`・`x-b3-parentspanid`・
+      `x-b3-sampled`）のもの、Envoy の `extract_only_without_validation` を使うもの。動いている Pod はそのリスナーの前の設定の
+      まま動き、設定を直すまで、同じリスナーの以後の更新（認可・mTLS の変更も）は効きません。新しい Pod には前の設定が
+      無いので、受信を断ります。
   - `remoteIpBlocks` は Envoy の「元のクライアントのアドレス」を使います: `use_remote_address` なら接続の相手、そうでなければ
     X-Forwarded-For の右から `xff_num_trusted_hops` 番目です。クライアントが書ける左端は使いません。
   - veil が評価できない RBAC の規則（CEL の条件、permission の `metadata`・`matcher`）は安全側に倒します: ALLOW のポリシーでは
