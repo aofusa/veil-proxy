@@ -121,11 +121,15 @@ jobs:
           cd "$RUNNER_TEMP/sdk"
           cp "$fixture" example/probe.cc
           printf '\nproxy_wasm_cc_binary(\n    name = "probe.wasm",\n    srcs = ["probe.cc"],\n    copts = ["-std=c++17"],\n)\n' >> example/BUILD
-          printf '\nproxy_wasm_cc_binary(\n    name = "probe_noeh.wasm",\n    srcs = ["probe.cc"],\n    copts = ["-std=c++17", "-fno-wasm-exceptions"],\n    linkopts = ["-fno-wasm-exceptions"],\n)\n' >> example/BUILD
-          bazelisk build //example:http_wasm_example.wasm //example:probe.wasm //example:probe_noeh.wasm 2>&1 | tail -60
-          cp bazel-bin/example/probe_noeh.wasm "$RUNNER_TEMP/out/bazel_noeh_fixture.wasm"
-          cp bazel-bin/example/http_wasm_example.wasm "$RUNNER_TEMP/out/bazel_example.wasm"
+          bazelisk build //example:probe.wasm 2>&1 | tail -30
           cp bazel-bin/example/probe.wasm "$RUNNER_TEMP/out/bazel_fixture.wasm"
+          git fetch -q --depth 1 https://github.com/proxy-wasm/proxy-wasm-cpp-sdk 894dd29ff8333d6cc51b416d334568058d6aef71
+          git checkout -q -f FETCH_HEAD
+          cp "$fixture" example/probe.cc
+          printf '\nproxy_wasm_cc_binary(\n    name = "probe.wasm",\n    srcs = ["probe.cc"],\n    copts = ["-std=c++17"],\n)\n' >> example/BUILD
+          bazelisk build //example:probe.wasm 2>&1 | tail -30
+          cp bazel-bin/example/probe.wasm "$RUNNER_TEMP/out/bazel_before_eh_fixture.wasm"
+          git checkout -q -f 19c45f4df062e383a16bc3ac59c62f1948467866
       - name: Build with the Makefile flags (with and without -fwasm-exceptions)
         run: |
           set -euo pipefail
@@ -173,40 +177,3 @@ jobs:
         with:
           name: b997-wasm
           path: ${{ runner.temp }}/out/*.wasm
-      - name: Install build deps (Linux)
-        run: tools/release/apt-install.sh cmake nasm clang protobuf-compiler
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          toolchain: stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: test
-          save-if: "false"
-      - name: Load the modules in veil (before the fix)
-        run: B997_DIR="$RUNNER_TEMP/out" cargo test --features full --test standalone_e2e -- b997_probe --nocapture
-      - name: Load the modules in veil (with the fix)
-        run: |
-          set -euo pipefail
-          git fetch -q --depth 1 https://github.com/aofusa/veil-proxy fix/v0120-b997-cpp-sdk-emscripten-imports
-          git checkout -q FETCH_HEAD -- src
-          git log -1 --format='fix %h' FETCH_HEAD
-          B997_DIR="$RUNNER_TEMP/out" cargo test --features full --test standalone_e2e -- b997_probe --nocapture
-      # 原因の確かめ（直しの枝には入れない）: plugin_root_id を Envoy と同じ空にすると、SDK の既定の名前のファクトリが動くか
-      - name: Load the modules in veil (with the fix and an empty plugin_root_id)
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          p = "src/wasm/host/properties.rs"
-          s = open(p).read()
-          old = """            None => Some(Owned(
-                          state.http_ctx.root_context_id.to_string().into_bytes(),
-                      )),"""
-          import re
-          s, n = re.subn(r'"plugin_root_id" => match &state\.http_ctx\.plugin_root_id \{\s*Some\(r\) => Some\(Str\(r\.clone\(\)\)\),\s*None => Some\(Owned\(\s*state\.http_ctx\.root_context_id\.to_string\(\)\.into_bytes\(\),\s*\)\),', '"plugin_root_id" => match &state.http_ctx.plugin_root_id {\n            Some(r) => Some(Str(r.clone())),\n            None => Some(Static(b"")),', s)
-          assert n == 1, n
-          open(p, "w").write(s)
-          PY
-          mkdir "$RUNNER_TEMP/only_empty"
-          cp "$RUNNER_TEMP/out/make4_example.wasm" "$RUNNER_TEMP/only_empty/"
-          cp "$RUNNER_TEMP/out/make4_fixture_empty_root_id_only.wasm" "$RUNNER_TEMP/only_empty/"
-          B997_DIR="$RUNNER_TEMP/only_empty" cargo test --features full --test standalone_e2e -- b997_probe --nocapture

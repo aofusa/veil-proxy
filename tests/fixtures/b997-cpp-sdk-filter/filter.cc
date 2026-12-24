@@ -38,24 +38,24 @@ public:
     LogLevel level = LogLevel::critical;
     if (getRequestHeaderSize(&header_bytes) != WasmResult::Ok ||
         fixture->getLogLevel(&level) != WasmResult::Ok) {
-      report = "host call failed";
+      addRequestHeader("x-cpp-report", "host call failed");
       return FilterHeadersStatus::Continue;
     }
     const bool same_thread = std::this_thread::get_id() == std::thread::id(std::this_thread::get_id());
-    report = "config=" + fixture->config + " big=" + std::to_string(big.size()) +
-             " last=" + std::string(1, big.back()) +
-             " header-bytes=" + std::to_string(header_bytes) +
-             " log-level=" + std::to_string(static_cast<int>(level)) +
-             " same-thread=" + std::to_string(same_thread);
+    // 上流へ送る要求のヘッダに書く（instance_reuse の無いモジュールは、段をまたいで context の状態が残らない）
+    addRequestHeader("x-cpp-report",
+                     "config=" + fixture->config + " big=" + std::to_string(big.size()) +
+                         " last=" + std::string(1, big.back()) +
+                         " header-bytes=" + std::to_string(header_bytes) +
+                         " log-level=" + std::to_string(static_cast<int>(level)) +
+                         " same-thread=" + std::to_string(same_thread));
     return FilterHeadersStatus::Continue;
   }
 
   FilterHeadersStatus onResponseHeaders(uint32_t, bool) override {
-    addResponseHeader("x-cpp-report", report);
+    addResponseHeader("x-cpp-config", static_cast<FixtureRootContext *>(root())->config);
     return FilterHeadersStatus::Continue;
   }
-
-  std::string report;
 };
 
 // SDK は plugin_root_id と同じ名前で登録したファクトリを引き、無ければ何もしない context を作る。Envoy の既定は空の
