@@ -3283,7 +3283,7 @@ mod static_tests {
 
     /// 兄弟を返す時に、事前圧縮の無いルートで元のファイルを返す時より多く確保してよい回数（HTTP/2 の試験と同じ）
     #[cfg(all(feature = "cache", feature = "alloc-stats"))]
-    const SIBLING_ALLOCS: u64 = 13;
+    const SIBLING_ALLOCS: u64 = 7;
 
     /// B-948: 事前圧縮のルートの 64 KiB 超〜256 KiB のファイルは、兄弟を探すのも、返すもの（兄弟か元のファイル）を読むのも、開くのと
     /// 同じ 1 回の仕事の中で済む（HTTP/2 と同じ）。枠が尽きていれば、503 でなく開いたファイルを渡す

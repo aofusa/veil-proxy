@@ -53,7 +53,8 @@ impl Validators {
     /// ファイル情報のキャッシュに載せる形（`Arc`）で作る。
     ///
     /// open_file_cache の無いルートは要求ごとに（offload のスレッドで）ここを通るので、スレッドごとの小さな表で
-    /// 同じ大きさ・更新時刻・型の検証子を使い回す（参照カウントだけ。表に無ければ作って置き換える）。
+    /// 同じ大きさ・更新時刻・型の検証子を使い回す（参照カウントだけ。表に無ければ作る）。表は 1 組に 2 つ置くので、
+    /// 2 つのファイルを交互に求めても（元のファイルと事前圧縮の兄弟）、同じ組に当たっていても追い出し合わない（B-968）。
     pub fn shared_for_file(
         size: u64,
         modified: Option<SystemTime>,
@@ -63,16 +64,18 @@ impl Validators {
             .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
             .map(|d| d.as_secs());
         let key = (size, mtime_secs);
-        let slot = (size ^ mtime_secs.unwrap_or(0).rotate_left(17)) as usize % VALIDATOR_SLOTS;
+        let index = validator_set(size, mtime_secs, mime);
         VALIDATOR_CACHE.with(|c| {
             let mut c = c.borrow_mut();
-            if let Some((k, v)) = &c[slot] {
+            let set = &mut c[index];
+            for (k, v) in set.iter().flatten() {
                 if *k == key && &v.content_type[..] == mime.as_bytes() {
                     return v.clone();
                 }
             }
             let v = std::sync::Arc::new(Self::for_file(size, modified, mime));
-            c[slot] = Some((key, v.clone()));
+            // 新しく作ったものを 1 つ目に置き、1 つ目だったものを 2 つ目へ下げる（2 つ目だったものを捨てる）
+            set[1] = set[0].replace((key, v.clone()));
             v
         })
     }
@@ -253,14 +256,28 @@ fn fnv1a(body: &[u8]) -> u64 {
     h
 }
 
-/// [`Validators::shared_for_file`] のスレッドごとの表の大きさ（直接写像。衝突したら置き換えるだけ）
-const VALIDATOR_SLOTS: usize = 64;
+/// [`Validators::shared_for_file`] のスレッドごとの表の組の数（2 のべき）の指数。1 組に 2 つ置くので、表は 512 個
+/// （16 KiB）。検証子そのもの（1 つ 600 バイトほど）は、使ったファイルの分だけスレッドごとに持つ
+const VALIDATOR_SET_BITS: u32 = 8;
 
 type ValidatorSlot = Option<((u64, Option<u64>), std::sync::Arc<Validators>)>;
 
+/// 表の 1 組
+type ValidatorSet = [ValidatorSlot; 2];
+
+/// 鍵（大きさ・更新時刻・型）の置き場の組の番号。鍵のどの部分も番号に効くようにする（B-968: 大きさと更新時刻を排他的論理和
+/// して下位ビットを取っていた形は、更新時刻が効かず、大きさが 64 の倍数だけ違うファイルが追い出し合った）。掛け算の積の
+/// 上位ビットは、掛ける前の値のそれより下の全部のビットで決まる。型は長さだけを混ぜる（文字列は読まない。長さの違う型は
+/// 必ず違う組になり、同じ長さの型は 1 組の 2 つに置ける）
+#[inline]
+fn validator_set(size: u64, mtime_secs: Option<u64>, mime: &str) -> usize {
+    let key = size ^ mtime_secs.unwrap_or(0).rotate_left(32) ^ ((mime.len() as u64) << 56);
+    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - VALIDATOR_SET_BITS)) as usize
+}
+
 thread_local! {
-    static VALIDATOR_CACHE: std::cell::RefCell<[ValidatorSlot; VALIDATOR_SLOTS]> =
-        const { std::cell::RefCell::new([const { None }; VALIDATOR_SLOTS]) };
+    static VALIDATOR_CACHE: std::cell::RefCell<[ValidatorSet; 1 << VALIDATOR_SET_BITS]> =
+        const { std::cell::RefCell::new([const { [None, None] }; 1 << VALIDATOR_SET_BITS]) };
     static MIME_INTERN: std::cell::RefCell<Vec<std::sync::Arc<str>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -497,8 +514,10 @@ impl<'a> StaticRequest<'a> {
     /// `compression` はルートの事前圧縮とその場の圧縮の設定、`rel` は開くファイルの名前。
     ///
     /// 応答そのものは開いた後に [`plan`] が決めるので、外れても読む順が変わるだけ
+    // B-970: 事前圧縮の無いルートは、要求の見出しの有無の確かめだけで決まる。呼び出し側の「丸ごと読む条件」へ必ず展開し、
+    // 兄弟の方式を決める部分（大きい）は展開させない
     #[cfg(any(feature = "http2", feature = "http3"))]
-    #[inline]
+    #[inline(always)]
     pub fn body_need(
         &self,
         pre: crate::config::Precompressed,
@@ -512,28 +531,40 @@ impl<'a> StaticRequest<'a> {
         {
             return BodyNeed::Unlikely;
         }
-        let Some(ae) = self.accept_encoding.filter(|_| !pre.is_empty()) else {
-            return BodyNeed::Likely;
-        };
-        let client = crate::config::ClientAccept::parse(ae);
-        let mut siblings = order_candidates(client, pre, 0);
-        // B-948: その場の圧縮の方が好まれる方式の兄弟は、有っても使わないので開かない。q に差のある要求だけで見る（型を引くのは
-        // その時だけ）。大きさは、見込みを使う一番小さいもの（64 KiB の次）で見る: それで圧縮するなら、256 KiB まで必ず圧縮する。
-        // `min_size` がそれより大きい設定では外さず、見つけた後の比べ（`precompressed::accept_found`）に任せる
-        if compression.enabled && siblings.iter().flatten().any(|&e| client.q(e) < 1000) {
-            // 応答の型（`FileEntry` の `mime_type`）と同じ決め方
-            let mime = mime_guess::from_path(rel)
-                .first_raw()
-                .unwrap_or("application/octet-stream");
-            let smallest = crate::pool::BUF_SIZE as u64 + 1;
-            let fly_q = on_the_fly_q(client, compression, mime, smallest);
-            siblings = order_candidates(client, pre, fly_q);
+        match self.accept_encoding.filter(|_| !pre.is_empty()) {
+            Some(ae) => sibling_need(ae, pre, compression, rel),
+            None => BodyNeed::Likely,
         }
-        if siblings[0].is_some() {
-            BodyNeed::UnlessSibling(siblings)
-        } else {
-            BodyNeed::Likely
-        }
+    }
+}
+
+/// [`StaticRequest::body_need`] の、事前圧縮のあるルートで `Accept-Encoding` を持つ要求の部分
+#[cfg(any(feature = "http2", feature = "http3"))]
+#[inline(never)]
+fn sibling_need(
+    accept_encoding: &[u8],
+    pre: crate::config::Precompressed,
+    compression: &CompressionConfig,
+    rel: &str,
+) -> BodyNeed {
+    let client = crate::config::ClientAccept::parse(accept_encoding);
+    let mut siblings = order_candidates(client, pre, 0);
+    // B-948: その場の圧縮の方が好まれる方式の兄弟は、有っても使わないので開かない。q に差のある要求だけで見る（型を引くのは
+    // その時だけ）。大きさは、見込みを使う一番小さいもの（64 KiB の次）で見る: それで圧縮するなら、256 KiB まで必ず圧縮する。
+    // `min_size` がそれより大きい設定では外さず、見つけた後の比べ（`precompressed::accept_found`）に任せる
+    if compression.enabled && siblings.iter().flatten().any(|&e| client.q(e) < 1000) {
+        // 応答の型（`FileEntry` の `mime_type`）と同じ決め方
+        let mime = mime_guess::from_path(rel)
+            .first_raw()
+            .unwrap_or("application/octet-stream");
+        let smallest = crate::pool::BUF_SIZE as u64 + 1;
+        let fly_q = on_the_fly_q(client, compression, mime, smallest);
+        siblings = order_candidates(client, pre, fly_q);
+    }
+    if siblings[0].is_some() {
+        BodyNeed::UnlessSibling(siblings)
+    } else {
+        BodyNeed::Likely
     }
 }
 
@@ -1302,6 +1333,176 @@ mod tests {
         }
         assert_eq!(parse_http_date(b"Sunday, 06-Nov-94 08:49:37 GMT"), None);
         assert_eq!(parse_http_date(b"garbage"), None);
+    }
+
+    /// B-968: 2 つのファイルを交互に求めても、どちらの検証子も作り直さない。大きさが 64 の倍数だけ違う組（元のファイルと
+    /// 事前圧縮の兄弟）・大きさと更新時刻が同じで型だけ違う組でも、表の同じ所を追い出し合わない
+    #[test]
+    fn b968_two_files_asked_in_turn_keep_their_validators() {
+        let time = |s| Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s));
+        let js = "application/javascript";
+        let t = 1_700_000_000;
+        // 同じ組に当たる 2 つ（どんな決め方でも、当たる組は作れる。2 つ置けるので追い出し合わない）
+        let set = |size| validator_set(size, Some(t), js);
+        let same_set = (100 * 1024 + 1..)
+            .find(|&size| set(size) == set(100 * 1024))
+            .unwrap();
+        for (a, b) in [
+            ((100 * 1024, t, js), (same_set, t, js)),
+            ((100 * 1024, t, js), (90 * 1024, t, js)),
+            ((100 * 1024, t, js), (90 * 1024, t + 7, js)),
+            ((4096, t, "image/png"), (4096, t, "image/gif")),
+            ((4096, t, "text/css"), (4096, t, "text/html")),
+        ] {
+            let ask = |(size, secs, mime): (u64, u64, &str)| {
+                Validators::shared_for_file(size, time(secs), mime)
+            };
+            let first = (ask(a), ask(b));
+            #[cfg(feature = "alloc-stats")]
+            let allocs = crate::alloc_stats::allocs_here();
+            for _ in 0..4 {
+                assert!(
+                    std::sync::Arc::ptr_eq(&first.0, &ask(a)),
+                    "{a:?} with {b:?}"
+                );
+                assert!(
+                    std::sync::Arc::ptr_eq(&first.1, &ask(b)),
+                    "{b:?} with {a:?}"
+                );
+            }
+            #[cfg(feature = "alloc-stats")]
+            assert_eq!(
+                crate::alloc_stats::allocs_here() - allocs,
+                0,
+                "{a:?} with {b:?}"
+            );
+        }
+    }
+
+    /// B-968: 表の組は、鍵の大きさ・更新時刻・型（の長さ）の全部で決まる。大きさだけ・更新時刻だけが違う 256 個は、256 組の
+    /// 半分より多くに散る
+    #[test]
+    fn b968_the_validator_set_depends_on_every_part_of_the_key() {
+        let t = 1_700_000_000u64;
+        let spread = |key: &dyn Fn(u64) -> (u64, u64)| {
+            (0..256)
+                .map(|i| {
+                    let (size, secs) = key(i);
+                    validator_set(size, Some(secs), "text/css")
+                })
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        };
+        for step in [1, 64, 4096, 1 << 16, 1 << 20] {
+            assert!(spread(&|i| (i * step, t)) > 128, "size step {step}");
+            assert!(
+                spread(&|i| (i * step, 0)) > 128,
+                "size step {step}, mtime 0"
+            );
+        }
+        for step in [1, 3600, 86_400] {
+            assert!(spread(&|i| (4096, t + i * step)) > 128, "mtime step {step}");
+        }
+        assert_ne!(
+            validator_set(4096, Some(t), "text/css"),
+            validator_set(4096, Some(t), "text/html")
+        );
+    }
+
+    /// 検証子の鍵（大きさ・更新時刻の秒・型）
+    type ValidatorKey = (u64, Option<u64>, &'static str);
+
+    fn validator_set_of((size, secs, mime): ValidatorKey) -> usize {
+        validator_set(size, secs, mime)
+    }
+
+    /// 表から引き、返った検証子が表を通さない作り方（`for_file`）と中身で同じことを確かめる
+    fn ask_validators(key: ValidatorKey, history: &str) -> std::sync::Arc<Validators> {
+        let (size, secs, mime) = key;
+        let time = secs.map(|s| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s));
+        let got = Validators::shared_for_file(size, time, mime);
+        let want = Validators::for_file(size, time, mime);
+        let fields = |v: &Validators| {
+            (
+                v.etag.clone(),
+                v.weak_etags.clone(),
+                v.last_modified.clone(),
+                v.mtime_secs,
+                v.content_type.clone(),
+                v.full_length.clone(),
+                v.content_encoding.is_some(),
+            )
+        };
+        assert_eq!(fields(&got), fields(&want), "{key:?}: {history}");
+        got
+    }
+
+    /// B-968: 表の同じ組に当たる別の鍵（大きさ・更新時刻・型のどれか 1 つだけが違う）に、前の鍵の検証子を返さない。
+    /// 1 組の 2 つの枠のどちらで当たっても同じ
+    #[test]
+    fn b968_a_key_in_the_same_set_gets_its_own_validators() {
+        let (t, png) = (1_700_000_000u64, "image/png");
+        let base: ValidatorKey = (4096, Some(t), png);
+        let set = validator_set_of(base);
+        let other_size = (4097..)
+            .find(|&n| validator_set_of((n, Some(t), png)) == set)
+            .unwrap();
+        let other_secs = (t + 1..)
+            .find(|&s| validator_set_of((4096, Some(s), png)) == set)
+            .unwrap();
+        for (a, b) in [
+            (base, (other_size, Some(t), png)),
+            (base, (4096, Some(other_secs), png)),
+            // 型は長さだけを混ぜるので、同じ長さの型は同じ組
+            (base, (4096, Some(t), "image/gif")),
+            // 更新時刻の無い鍵と 0 の鍵は、決め方の上で同じ組
+            ((4096, None, png), (4096, Some(0), png)),
+        ] {
+            assert_eq!(validator_set_of(a), validator_set_of(b), "{a:?} {b:?}");
+            // 表はスレッドごとで、追い出しは入れた順。組の中身が前の対に左右されないよう、対ごとに空の表から始める
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let history = format!("{a:?} and {b:?}");
+                    let first_a = ask_validators(a, &history);
+                    let first_b = ask_validators(b, &history);
+                    assert!(!std::sync::Arc::ptr_eq(&first_a, &first_b), "{history}");
+                    // 2 つとも表に残る（2 つ目の枠、1 つ目の枠の順に当たる）
+                    assert!(
+                        std::sync::Arc::ptr_eq(&first_a, &ask_validators(a, &history)),
+                        "{history}"
+                    );
+                    assert!(
+                        std::sync::Arc::ptr_eq(&first_b, &ask_validators(b, &history)),
+                        "{history}"
+                    );
+                });
+            });
+        }
+    }
+
+    /// B-968: 同じ組の 3 つ目の鍵で追い出された鍵を引き直しても、残っている鍵の検証子を返さない
+    #[test]
+    fn b968_an_evicted_key_gets_its_own_validators_again() {
+        let (t, css) = (1_700_000_000u64, "text/css");
+        let set = validator_set_of((4096, Some(t), css));
+        let mut sizes = (4096..).filter(|&n| validator_set_of((n, Some(t), css)) == set);
+        let [a, b, c] = std::array::from_fn(|_| (sizes.next().unwrap(), Some(t), css));
+        let history = format!("{a:?}, {b:?}, {c:?}");
+        let first_a = ask_validators(a, &history);
+        let first_b = ask_validators(b, &history);
+        let first_c = ask_validators(c, &history);
+        // c が入ると a が追い出される。引き直した a は、残っている b・c の物ではない
+        let again_a = ask_validators(a, &history);
+        assert!(!std::sync::Arc::ptr_eq(&again_a, &first_a), "{history}");
+        assert!(!std::sync::Arc::ptr_eq(&again_a, &first_b), "{history}");
+        assert!(!std::sync::Arc::ptr_eq(&again_a, &first_c), "{history}");
+        assert!(
+            std::sync::Arc::ptr_eq(&first_c, &ask_validators(c, &history)),
+            "{history}"
+        );
+        // a を入れ直すと b が追い出されている
+        let again_b = ask_validators(b, &history);
+        assert!(!std::sync::Arc::ptr_eq(&again_b, &first_b), "{history}");
     }
 
     /// 同じ大きさ・更新時刻・型の検証子はスレッドの表から使い回し、どれかが違えば作り直す。型の文字列は共有する
