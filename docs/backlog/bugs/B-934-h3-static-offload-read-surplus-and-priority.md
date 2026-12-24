@@ -62,6 +62,21 @@ Linux 以外だけではない。Linux でも `RWF_NOWAIT` を受け付けない
   駆動で読みを出す・読み直しは 1 塊だけ・全部の中身が正しい。後から来た方も urgency 5 なら、読み直しは 0。
 - `b934_h3_lower_files_leave_a_read_to_an_urgent_one`: 急ぐファイルが塊を送り終えた駆動で、急がない 2 本が出す読みは 1 つだけ。
 
+## 確かめ
+
+| 何を | 結果（GitHub の dev-check） |
+|---|---|
+| lib の全部（`full`・`full,epoll`・`handler,http3`） | 緑（51479012306 = 2173・51479440476 = 2098・51479759775 = 1483） |
+| `b934_ f408_ b932_` × 20（`full`・`full,epoll`） | 緑（51477412634・51479407324。27 件ずつ） |
+| E2E の全部（`full`・`full,epoll`） | 緑（51480005237 = 380・51482107103） |
+| macOS の lib（`full-macos`） | 緑（51481983675。1 回目 51478320866 はランナーが取れず未実行） |
+| Windows の lib（`full-windows`） | 緑（51478326499 = 1685）。ファイルの本文の単体（`f408_h3_*`・`b934_*`）は unix だけなので、Windows では走らない |
+| 全部 offload の形（`probe/b934-all-offload-new`）で lib・E2E の全部 | 緑（51479791153 = 2173・51480220179 = 380） |
+| clippy（`full`・`full,epoll`・`http3`・`handler,http3`・`http2,http3`・`full` の 1.96.0）・doc（`full,api`） | 緑（51476738947・51477417083・51478737535・51478768072・51478979563・51482417795・51482829298） |
+| 変異 S1（余りを捨てる。`probe/b934-mut-s1`） | 赤（51477963565: `some bytes were read twice` 64012 ≠ 60000） |
+| 変異 S2（塊を捨てさせない。`probe/b934-mut-s2`） | 赤（51477968306: `the urgent file waits for the stalled ones`） |
+| 変異 空きを取っておかない（`probe/b934-mut-reserve`） | 赤（51478315620: 急がない方の読みが 2 ≠ 1・`16263 bytes read again`） |
+
 ## 残り
 
 - ワーカーの読みの数（`OFFLOAD_READS` = 8）が尽きて空きを待つ急がない読みは、まだ走っていなくても接続の読みの数えを持つので、同じ接続の
@@ -70,4 +85,4 @@ Linux 以外だけではない。Linux でも `RWF_NOWAIT` を受け付けない
 ## 確かめていないこと
 
 - 所要・スループットは測っていない（計測は親。`probe/b934-all-offload-base`・`probe/b934-all-offload-new` を比べる）。
-- BSD の実機。
+- BSD の実機。Windows の、ファイルの本文を送る単体（上の表）。
