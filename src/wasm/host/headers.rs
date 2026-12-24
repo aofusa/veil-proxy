@@ -71,6 +71,21 @@ fn serialize_map(ctx: &HttpContext, map_type: i32, headers: &[(Vec<u8>, Vec<u8>)
     )
 }
 
+/// 表の名前と値のバイト数の合計（Envoy の `HeaderMap::byteSize`。[`serialize_map`] がゲストに見せる組と同じ）
+fn map_byte_size(ctx: &HttpContext, map_type: i32, headers: &[(Vec<u8>, Vec<u8>)]) -> usize {
+    let names = pseudo_names(ctx, map_type);
+    let pseudo: usize = names
+        .iter()
+        .filter_map(|n| pseudo_value(ctx, map_type, n).map(|v| n.len() + v.len()))
+        .sum();
+    pseudo
+        + headers
+            .iter()
+            .filter(|(k, _)| names.is_empty() || !k.starts_with(b":"))
+            .map(|(k, v)| k.len() + v.len())
+            .sum::<usize>()
+}
+
 /// ゲストが `:` で始まる名前を書き込もうとしたときの判断（B-408）。疑似ヘッダを今と同じ値に置くこと（表の組の
 /// 読み書きの往復）は `Some(Ok)`（何も変えない）、それ以外は `Some(BadArgument)`（パス・メソッド・状態コードの
 /// 書き換えはできない。保持するヘッダに `:` で始まる名前を入れると、HTTP/1.1 の上流への要求に不正な行として書かれる）。
@@ -378,6 +393,36 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
             data[size_offset..size_offset + 4].copy_from_slice(&(size as i32).to_le_bytes());
 
             Ok(PROXY_RESULT_OK)
+        },
+    )?;
+
+    // proxy_get_header_map_size（B-997。大きさは Envoy と同じく名前と値のバイト数の合計で、組の数ではない）
+    linker.func_wrap(
+        "env",
+        "proxy_get_header_map_size",
+        |mut caller: Caller<'_, HostState>, map_type: i32, return_size_ptr: i32| -> i32 {
+            if !is_known_map_type(map_type) {
+                return PROXY_RESULT_BAD_ARGUMENT;
+            }
+            let state = caller.data();
+            if !check_read_capability(state, map_type) {
+                return PROXY_RESULT_NOT_ALLOWED;
+            }
+            let Some(headers) = get_headers(state, map_type) else {
+                return PROXY_RESULT_NOT_FOUND;
+            };
+            let size = map_byte_size(&state.http_ctx, map_type, headers) as u32;
+            let Some(memory) = caller.guest_memory() else {
+                return PROXY_RESULT_INVALID_MEMORY_ACCESS;
+            };
+            match memory.write(
+                &mut caller,
+                return_size_ptr as u32 as usize,
+                &size.to_le_bytes(),
+            ) {
+                Ok(()) => PROXY_RESULT_OK,
+                Err(_) => PROXY_RESULT_INVALID_MEMORY_ACCESS,
+            }
         },
     )?;
 

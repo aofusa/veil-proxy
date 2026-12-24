@@ -59,6 +59,8 @@ pub const LOG_INFO: i32 = 2;
 pub const LOG_WARN: i32 = 3;
 pub const LOG_ERROR: i32 = 4;
 pub const LOG_CRITICAL: i32 = 5;
+/// ログを出さない設定（`proxy_get_log_level` だけが返す。Envoy の spdlog の `off` の番号）
+pub const LOG_OFF: i32 = 6;
 
 // ============================================================
 // proxy_map_type_t - Header map types

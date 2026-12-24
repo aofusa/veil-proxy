@@ -1,7 +1,7 @@
 //! Logging Host Functions
 
 use crate::wasm::exports::GuestMemory;
-use ftlog::{debug, error, info, trace, warn};
+use ftlog::{debug, error, info, log_enabled, trace, warn, Level};
 use std::fmt::Write as _;
 use wasmtime::{Caller, Linker};
 
@@ -28,6 +28,23 @@ impl std::fmt::Display for LogSafe<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// 今のログの設定で出るいちばん細かいレベルを、Proxy-Wasm の番号で返す（どれも出ないときは `LOG_OFF`）
+fn configured_log_level() -> i32 {
+    if log_enabled!(Level::Trace) {
+        LOG_TRACE
+    } else if log_enabled!(Level::Debug) {
+        LOG_DEBUG
+    } else if log_enabled!(Level::Info) {
+        LOG_INFO
+    } else if log_enabled!(Level::Warn) {
+        LOG_WARN
+    } else if log_enabled!(Level::Error) {
+        LOG_ERROR
+    } else {
+        LOG_OFF
     }
 }
 
@@ -77,6 +94,22 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
             }
 
             PROXY_RESULT_OK
+        },
+    )?;
+
+    // proxy_get_log_level（B-997。Envoy と同じく、ホストの今のログのレベル）
+    linker.func_wrap(
+        "env",
+        "proxy_get_log_level",
+        |mut caller: Caller<'_, HostState>, return_level_ptr: i32| -> i32 {
+            let Some(memory) = caller.guest_memory() else {
+                return PROXY_RESULT_INVALID_MEMORY_ACCESS;
+            };
+            let level = configured_log_level().to_le_bytes();
+            match memory.write(&mut caller, return_level_ptr as u32 as usize, &level) {
+                Ok(()) => PROXY_RESULT_OK,
+                Err(_) => PROXY_RESULT_INVALID_MEMORY_ACCESS,
+            }
         },
     )?;
 

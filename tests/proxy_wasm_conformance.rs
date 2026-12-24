@@ -219,7 +219,14 @@ const REQUIRED_HOST_FUNCTIONS: &[&str] = &[
     "proxy_set_effective_context",
     "proxy_done",
     "proxy_call_foreign_function",
+    "proxy_get_log_level",
+    "proxy_get_header_map_size",
+    "proxy_get_buffer_status",
 ];
+
+/// Emscripten で組んだモジュールが import する関数。proxy-wasm-cpp-host と同じく持つ（B-997。無いと公式の C++ SDK の
+/// フィルタを読み込めない）。
+const EMSCRIPTEN_HOST_FUNCTIONS: &[&str] = &["emscripten_notify_memory_growth", "pthread_equal"];
 
 /// veil 独自拡張として許容するホスト関数（ABI 必須ではないが `env` に存在してよい）。
 const ALLOWED_VEIL_EXTENSIONS: &[&str] = &["proxy_get_status"];
@@ -234,7 +241,10 @@ async fn item1_host_function_name_coverage() {
     );
 
     let mut missing = Vec::new();
-    for name in REQUIRED_HOST_FUNCTIONS {
+    for name in REQUIRED_HOST_FUNCTIONS
+        .iter()
+        .chain(EMSCRIPTEN_HOST_FUNCTIONS)
+    {
         if linker.get(&mut store, "env", name).is_none() {
             missing.push(*name);
         }
@@ -251,7 +261,10 @@ async fn item1_host_function_name_coverage() {
         if module != "env" {
             continue; // wasi_snapshot_preview1 はスコープ外
         }
-        if !REQUIRED_HOST_FUNCTIONS.contains(&name) && !ALLOWED_VEIL_EXTENSIONS.contains(&name) {
+        if !REQUIRED_HOST_FUNCTIONS.contains(&name)
+            && !EMSCRIPTEN_HOST_FUNCTIONS.contains(&name)
+            && !ALLOWED_VEIL_EXTENSIONS.contains(&name)
+        {
             unexpected.push(name.to_string());
         }
     }
