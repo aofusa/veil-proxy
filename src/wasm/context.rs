@@ -962,7 +962,8 @@ impl HttpContext {
         let queued = std::mem::take(&mut self.http_call_queue);
         let pending = self.take_http_calls_in_order();
         if self.http_calls_held {
-            for call in queued.into_iter().rev().chain(pending) {
+            drop(queued); // 変異: 始めていない残りを捨てる
+            for call in pending {
                 super::persistent_context::register_global_pending_call(
                     &self.plugin_name,
                     call.token,
