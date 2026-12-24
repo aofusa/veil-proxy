@@ -933,6 +933,8 @@ pub(super) fn resolve_routes(
     if !matches!(stage, LoadStage::Test) {
         cache::root::begin_load();
     }
+    #[cfg(feature = "http2")]
+    warn_narrow_connection_window(stage, config);
     // 上流の mTLS（`[upstreams]` とルート）の rustls の設定を、kTLS へ鍵を渡せるように作るか（B-520）。上流への接続のコネクタは
     // 動いている設定の kTLS の値で kTLS を試み、鍵を渡せない設定で試みると接続ごと失敗する（`KtlsEnableResult::Fatal`）ので、
     // その値に合わせる。kTLS の設定はリロードで変わらない（`reload_config` は起動時の `ktls_config` を持ち続ける）ので、起動と
@@ -1067,6 +1069,34 @@ pub(super) fn resolve_routes(
 fn upstream_tls_error(name: &str, e: io::Error) -> io::Error {
     let what = load_text(&e.to_string());
     io::Error::new(e.kind(), format!("[upstreams.{}]: {what}", shown(name)))
+}
+
+/// 接続の受信ウィンドウがストリームのものの 2 倍より小さい設定を警告する（B-1038）。受け手へ渡していない本文の分は返さない
+/// ので、受け手の遅い要求 1 本が接続のウィンドウの大半を占め、同じ接続のほかの要求の本文を待たせる。出し方は
+/// [`warn_unused_cache_disk_path`] と同じ
+#[cfg(feature = "http2")]
+fn warn_narrow_connection_window(stage: LoadStage, config: &Config) {
+    let Some(msg) = narrow_connection_window(&config.http2) else {
+        return;
+    };
+    match stage {
+        LoadStage::Startup | LoadStage::Reload => warn!("{}", msg),
+        LoadStage::Test => eprintln!("veil: warning: {}", msg),
+    }
+}
+
+/// [`warn_narrow_connection_window`] の文（警告が要らなければ `None`）。接続のウィンドウは、使う時と同じに丸めて比べる
+#[cfg(feature = "http2")]
+fn narrow_connection_window(h2: &Http2ConfigSection) -> Option<String> {
+    let conn = crate::http2::connection::effective_connection_window(h2.connection_window_size);
+    (u64::from(conn) < 2 * u64::from(h2.initial_window_size)).then(|| {
+        format!(
+            "[http2] connection_window_size ({conn}) is less than twice initial_window_size ({}): one request body \
+             with a slow upstream or handler can hold back the other request bodies on the same connection; \
+             raise connection_window_size to at least twice initial_window_size",
+            h2.initial_window_size
+        )
+    })
 }
 
 /// `[route.cache] disk_path` を書いたルートを警告する（B-494。ディスクのキャッシュはまだ使えない。F-355）。起動・
@@ -2741,6 +2771,53 @@ mod b682_reload_tests {
 }
 
 /// B-806: 設定・VDS 由来の URL・名前・パスが、読み込みのログと誤りの文に 1 行で、URL の利用者名を伏せて出る
+/// B-1038: 接続の受信ウィンドウがストリームのものの 2 倍より小さい設定だけを警告する
+#[cfg(all(test, feature = "http2"))]
+mod b1038_window_warning_tests {
+    use super::*;
+
+    fn warning(http2: &str) -> Option<String> {
+        let config: Config = toml::from_str(&format!(
+            "[server]\nlisten_cleartext = \"127.0.0.1:0\"\nenable_secure_redirect = false\n{http2}"
+        ))
+        .unwrap();
+        narrow_connection_window(&config.http2)
+    }
+
+    #[test]
+    fn only_a_connection_window_below_twice_the_stream_window_warns() {
+        for quiet in [
+            // 既定（節が無い時も。メッシュの受け口も同じ値を使う）
+            "",
+            "[http2]\n",
+            "[http2]\ninitial_window_size = 1048576\nconnection_window_size = 2097152\n",
+            "[http2]\ninitial_window_size = 5242880\n",
+            // 小さい値は 65,535 に丸めて使う
+            "[http2]\ninitial_window_size = 32767\nconnection_window_size = 1\n",
+        ] {
+            assert_eq!(warning(quiet), None, "{quiet}");
+        }
+        for (narrow, conn, stream) in [
+            ("connection_window_size = 1048576\n", 1048576, 1048576),
+            ("connection_window_size = 2097151\n", 2097151, 1048576),
+            ("initial_window_size = 5242881\n", 10485760, 5242881),
+            (
+                "initial_window_size = 2147483647\nconnection_window_size = 4294967295\n",
+                2147483647,
+                2147483647,
+            ),
+        ] {
+            let msg = warning(&format!("[http2]\n{narrow}")).expect(narrow);
+            assert!(
+                msg.starts_with(&format!(
+                    "[http2] connection_window_size ({conn}) is less than twice initial_window_size ({stream}): "
+                )),
+                "{msg}"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod b806_load_text_tests {
     use super::*;
