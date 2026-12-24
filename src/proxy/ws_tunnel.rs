@@ -1260,6 +1260,47 @@ mod tests {
         assert_eq!(pumped(pump, ours), (Vec::new(), false));
     }
 
+    /// probe（2 回目の見直し）: 見出しと同じ読みで届いた、本文の終わりより後ろのバイトは送らない
+    #[cfg(all(feature = "http2", unix))]
+    #[test]
+    fn b1070_probe_surplus_after_the_body_is_not_sent() {
+        let run = |head: &'static [u8], rest: &'static [u8]| {
+            crate::runtime::block_on(async move {
+                let (mut up, _peer) = crate::pool::idle_tls_test_util::plain_pair();
+                let (tx, rx) = crate::stream_channel::channel::<H2RespMsg>(8);
+                let out = TunnelOut::H2 {
+                    tx,
+                    notify: crate::stream_channel::Notify::new(),
+                    client: std::rc::Rc::new(crate::proxy::h2::H2Client::new(
+                        "127.0.0.1",
+                        SocketAddr::from(([127, 0, 0, 1], 1)),
+                        -1,
+                    )),
+                };
+                let parsed = parse_http_response(head).expect("head");
+                forward_body(&mut up, &out, parsed, Bytes::from_static(rest)).await;
+                drop(out);
+                let mut data = Vec::new();
+                while let Some(msg) = rx.recv().await {
+                    match msg {
+                        H2RespMsg::Body(b) => data.extend_from_slice(&b),
+                        _ => panic!("unexpected message"),
+                    }
+                }
+                String::from_utf8(data).unwrap()
+            })
+        };
+        let five = run(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 5\r\n\r\n",
+            b"earlySURPLUS",
+        );
+        let zero = run(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+            b"SURPLUS",
+        );
+        assert_eq!((five.as_str(), zero.as_str()), ("early", ""));
+    }
+
     /// B-1050・B-1070: 上流のデータの直後の RST は、平文でも kTLS でもストリームのリセット。kTLS の close_notify の無い
     /// FIN もリセットで、close_notify を受けた終わりだけが正しい終わり
     #[cfg(all(feature = "http2", feature = "ktls", target_os = "linux"))]
