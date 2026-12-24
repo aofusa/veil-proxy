@@ -4,6 +4,8 @@
 //! - B-966: `on_configure` で `http_call` を出すモジュールに要求が来ても、上流への呼び出しは、要求の段のために作ったインスタンスの
 //!   数 × 件数で止まる（以前は、応答を届けるためのインスタンスの起動がまた呼び出しを出し、倍々に増え続けた）
 //! - B-973: `http_call` の応答のコールバックの context_id は root の ID（Go・C++ の SDK は、その ID で root を引く）
+//! - B-974: 起動時（とリロード）の検査は、プラグインの設定の中身を見せる。断られた設定では、起動せず、リロードもしない。検査の
+//!   間の呼び出しは上流へ出ない
 
 use super::b950_http_call_tests::get_headers;
 use super::standalone::parity::*;
@@ -277,4 +279,69 @@ fn b973_http_call_response_callback_receives_the_root_context_id() {
             }
         }
     }
+}
+
+/// 設定を断るフィルタは、起動を拒否する
+#[test]
+fn b974_a_rejected_configuration_fails_the_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (up, _calls) = upstream(None);
+    let config = module_toml(
+        dir.path(),
+        Ports::alloc(),
+        filter(),
+        "up=u reject=1",
+        true,
+        up,
+    );
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, config).unwrap();
+    let mut veil = VeilProcess::spawn(&path, &[], &[]);
+    let status = veil.wait_exit(WASM_STARTUP);
+    let log = veil.log();
+    let status = status.unwrap_or_else(|| panic!("veil must not start\n{log}"));
+    assert!(!status.success(), "{status}\n{log}");
+    assert!(log.contains("proxy_on_configure returned false"), "{log}");
+}
+
+/// リロードで断られた設定は当たらず、前の設定のまま動く。受け入れられた設定は当たる。どの検査からも、上流へ呼び出しは出ない
+#[test]
+fn b974_a_rejected_configuration_keeps_the_previous_one_on_reload() {
+    let s = start("calls=2 cont=1 mark=first", true);
+    let write = |conf: &str| {
+        let config = module_toml(s.dir.path(), s.ports, filter(), conf, true, s.up);
+        std::fs::write(s.dir.path().join("config.toml"), config).unwrap();
+        s.veil.sighup();
+    };
+    let rejected = || {
+        s.veil
+            .log()
+            .matches("Keeping previous configuration")
+            .count()
+    };
+    write("up=u calls=2 cont=1 mark=second reject=1");
+    assert!(
+        wait_until(WASM_STARTUP, || rejected() == 1),
+        "{}",
+        s.veil.log()
+    );
+    assert!(
+        s.veil.log().contains("proxy_on_configure returned false"),
+        "{}",
+        s.veil.log()
+    );
+    // 起動とリロードの検査は呼び出しを出さない（tick のスレッドが回る時間を待つ）
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(count(&s.calls, "/cfg"), 0, "{}", s.veil.log());
+    let r = s.get();
+    assert_eq!((r.status, h(&r, "x-mark")), (200, "first"));
+    // 検査も要求の段も、設定の中身を読めた
+    assert_eq!(h(&r, "x-shared-noconf"), "0");
+    write("up=u cont=1 mark=third");
+    assert!(
+        wait_until(WASM_STARTUP, || h(&s.get(), "x-mark") == "third"),
+        "{}",
+        s.veil.log()
+    );
+    assert_eq!(rejected(), 1, "{}", s.veil.log());
 }

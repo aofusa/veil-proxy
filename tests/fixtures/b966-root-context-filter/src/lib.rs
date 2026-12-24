@@ -6,6 +6,7 @@
 //! - `tick=<ms>`（`on_configure` で `set_tick_period`）・`vmtick=<ms>`（`on_vm_start` で）・`tickcall=1`（`on_tick` で `/tick` を出す）
 //! - `queue=1`（root がキューを登録し、要求の段が 1 件入れる）
 //! - `cont=1`（答えた後に Continue を返す）・`reject=1`（`on_configure` が false を返す）
+//! - `mark=<値>`（応答の `x-mark` にそのまま出す）
 //! - `own=1`（要求の段が `/own` を出して待ち、応答で答える）・`postpone=1`（Go SDK の postpone_requests の形）
 //!
 //! 数えは shared data（全インスタンスの合計）と、root のフィールド（そのインスタンスだけ）の両方に置き、応答の見出しに出す。
@@ -177,6 +178,7 @@ impl RootContext for Root {
         Some(Box::new(Http {
             id,
             copy: self.shared.borrow().value.clone(),
+            mark: self.get("mark").unwrap_or("").into(),
             up: self.get("up").unwrap_or("").into(),
             own: self.num("own") > 0,
             postpone: self.num("postpone") > 0,
@@ -190,6 +192,7 @@ struct Http {
     id: u32,
     /// 作った時の root のフィールドの写し
     copy: String,
+    mark: String,
     up: String,
     own: bool,
     postpone: bool,
@@ -207,6 +210,7 @@ impl Http {
             .collect();
         rows.push(("x-shared-fromroot".into(), read("fromroot")));
         rows.push(("x-shared-fetched".into(), read("fetched")));
+        rows.push(("x-mark".into(), self.mark.clone()));
         rows.push(("x-root-born".into(), s.born.to_string()));
         rows.push(("x-root-copy".into(), self.copy.clone()));
         rows.push(("x-root-value".into(), s.value.clone()));

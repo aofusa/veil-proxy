@@ -552,7 +552,9 @@ impl FilterEngine {
     /// ページキャッシュが冷えていて遅いディスクが混んでいると、ゲストが何も悪くなくても 1 秒の締切に届いて
     /// `interrupt` でトラップし、正しい設定なのにサーバが起動しない（リロードなら拒否される）。
     fn validation_store(&self, module: &LoadedModule) -> anyhow::Result<Store<HostState>> {
-        let mut http_ctx = HttpContext::for_module(ROOT_CONTEXT_ID, module);
+        // B-974: 設定の中身とモジュール名も見せる（以前は `on_configure` に長さだけを渡し、読むと空だった。設定を断る
+        // フィルタを通し、空の設定を断るフィルタを正しい設定でも拒否した）
+        let mut http_ctx = Self::plugin_ctx(module, &module.configuration);
         // 検査の間の外への呼び出しは送らない（このインスタンスはすぐ捨てる。Envoy の検査と同じ。B-966）
         http_ctx.discard_calls = true;
         let mut store = self.new_store(HostState::new(http_ctx));
@@ -4328,11 +4330,11 @@ mod exec_smoke_tests {
             response = m.response,
             log = m.log,
         );
-        wat_engine(name, reuse, wat)
+        wat_engine(name, "", reuse, wat)
     }
 
     /// WAT 1 つのモジュール `name` のエンジン（ローカル応答と外への呼び出しを許す）
-    fn wat_engine(name: &str, reuse: bool, wat: String) -> FilterEngine {
+    fn wat_engine(name: &str, conf: &str, reuse: bool, wat: String) -> FilterEngine {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("m.wat");
         // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
@@ -4344,6 +4346,9 @@ mod exec_smoke_tests {
             modules: vec![ModuleConfig {
                 name: name.to_string(),
                 path: path.to_str().unwrap().to_string(),
+                configuration: crate::wasm_plugin_config::PluginConfiguration::Raw(
+                    conf.to_string(),
+                ),
                 capabilities: ModuleCapabilities {
                     allow_send_local_response: true,
                     allow_http_calls: true,
@@ -4702,7 +4707,7 @@ mod exec_smoke_tests {
             trailing = export("proxy_on_grpc_receive_trailing_metadata", " i32"),
             close = export("proxy_on_grpc_close", " i32"),
         );
-        wat_engine(name, false, wat)
+        wat_engine(name, "", false, wat)
     }
 
     /// gRPC の 4 つのコールバックを順に呼び、それぞれの後に `check` を呼ぶ
@@ -4799,6 +4804,41 @@ mod exec_smoke_tests {
             };
             futures::executor::block_on(engine.on_http_call_response(&name, 7, response));
             assert_eq!(global_pending_tokens(&name).len(), before + 1, "{name}");
+        }
+    }
+
+    /// B-974: 起動時の検査は、モジュールの設定の中身とモジュール名を見せる。中身を見て決めるモジュール（`y` で始まる設定だけを
+    /// 受ける）は、正しい設定なら通り、違う設定・空の設定なら拒否される
+    #[test]
+    fn b974_the_startup_check_shows_the_configuration() {
+        let wat = r#"(module
+  (import "env" "proxy_get_buffer_bytes"
+    (func $buffer (param i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 1024))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_configure") (param i32) (param $size i32) (result i32)
+    (if (call $buffer (i32.const 7) (i32.const 0) (local.get $size) (i32.const 128) (i32.const 132))
+      (then (return (i32.const 0))))
+    (if (i32.ne (i32.load (i32.const 132)) (local.get $size)) (then (return (i32.const 0))))
+    (if (i32.eqz (local.get $size)) (then (return (i32.const 0))))
+    (i32.eq (i32.load8_u (i32.load (i32.const 128))) (i32.const 121)))
+)"#;
+        for (conf, accepted) in [("yes", true), ("no", false), ("", false)] {
+            let engine = wat_engine("b974", conf, false, wat.to_string());
+            let module = engine.get_module("b974").unwrap();
+            let store = engine.validation_store(&module).unwrap();
+            assert_eq!(&*store.data().http_ctx.plugin_name, "b974");
+            match engine.validate() {
+                Ok(()) => assert!(accepted, "{conf:?} must be rejected"),
+                Err(e) => {
+                    assert!(!accepted, "{conf:?} must be accepted: {e:#}");
+                    assert!(
+                        format!("{e:#}").contains("proxy_on_configure returned false"),
+                        "{e:#}"
+                    );
+                }
+            }
         }
     }
 }
