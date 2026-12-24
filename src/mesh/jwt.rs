@@ -937,7 +937,7 @@ mod tests {
             ("OPTIONS", "/api", None, &nothing),
         ];
         for h2 in [false, true] {
-            for (method, path, token, want) in cases {
+            for &(method, path, token, want) in cases {
                 let name = format!("h2={h2} {method} {path} token={}", token.is_some());
                 let (addr, rx) = if h2 {
                     testing::recording_h2_upstream(1)
@@ -956,24 +956,24 @@ mod tests {
                     },
                     ..Opts::default()
                 });
-                let auth = token.map(|t| format!("Bearer {t}"));
-                let mut headers: Vec<(&str, &str)> = vec![("x-keep", "1")];
-                headers.extend(RESERVED.iter().map(|n| (*n, "forged")));
+                let mut headers: Vec<(&str, String)> = vec![("x-keep", "1".into())];
+                headers.extend(RESERVED.iter().map(|n| (*n, "forged".to_string())));
                 // 同じ名前の 2 つ目も残らない
-                headers.push(("x-sub", "forged2"));
-                if *method == "OPTIONS" {
-                    headers.push(("origin", "https://example.com"));
+                headers.push(("x-sub", "forged2".into()));
+                if method == "OPTIONS" {
+                    headers.push(("origin", "https://example.com".into()));
                 }
-                if let Some(a) = &auth {
-                    headers.push(("authorization", a));
+                if let Some(t) = token {
+                    headers.push(("authorization", format!("Bearer {t}")));
                 }
                 let status = if h2 {
-                    let fields: Vec<(&[u8], &[u8])> = headers
-                        .iter()
-                        .map(|(k, v)| (k.as_bytes(), v.as_bytes()))
-                        .collect();
-                    crate::runtime::block_on(async {
-                        testing::h2_request_to(&m.ctx, method.as_bytes(), path.as_bytes(), &fields)
+                    crate::runtime::block_on(async move {
+                        let fields: Vec<(&[u8], &[u8])> = headers
+                            .iter()
+                            .map(|(k, v)| (k.as_bytes(), v.as_bytes()))
+                            .collect();
+                        let (method, path) = (method.as_bytes(), path.as_bytes());
+                        testing::h2_request_to(&m.ctx, method, path, &fields)
                             .await
                             .status
                     })
@@ -985,7 +985,7 @@ mod tests {
                     }
                     req.push_str("\r\n");
                     let req: &'static str = req.leak();
-                    crate::runtime::block_on(async {
+                    crate::runtime::block_on(async move {
                         testing::h1_exchange(&m.ctx, &[req.as_bytes()]).await[0].status
                     })
                 };
@@ -993,7 +993,7 @@ mod tests {
                 let seen = rx
                     .recv_timeout(std::time::Duration::from_secs(10))
                     .expect("an upstream request");
-                assert_eq!(&picked(&seen, RESERVED), *want, "{name}");
+                assert_eq!(&picked(&seen, RESERVED), want, "{name}");
                 assert_eq!(picked(&seen, &["x-keep"]), ["x-keep: 1"], "{name}");
             }
         }
@@ -1034,7 +1034,7 @@ mod tests {
                 ..Opts::default()
             });
             let req: &'static str = format!("GET /api HTTP/1.1\r\nhost: svc\r\n{extra}\r\n").leak();
-            crate::runtime::block_on(async {
+            crate::runtime::block_on(async move {
                 testing::h1_exchange(&m.ctx, &[req.as_bytes()]).await[0].status
             })
         };
