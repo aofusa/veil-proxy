@@ -584,8 +584,8 @@ fn next_unique_id() -> u32 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % (i32::MAX as u32) + 1
 }
 
-/// 要求の段の途中で context が捨てられる道（インスタンスを作る途中の失敗・プールへ戻さないインスタンス・準備の失敗・
-/// フューチャが落ちた）の全部で、始めていない呼び出しを tick のスレッドへ移す（B-959）。プールへ戻すインスタンスは、戻す前に
+/// 要求の段の途中で context が捨てられる道（インスタンスを作る途中の失敗・捨てるインスタンス・準備の失敗・
+/// フューチャが落ちた）の全部で、始めていない呼び出しを tick のスレッドへ移す（B-959）。使い回すインスタンスは、返す前に
 /// `release_http_calls` を呼ぶ
 impl Drop for HttpContext {
     fn drop(&mut self) {
@@ -691,7 +691,7 @@ impl HttpContext {
     /// 要求の終わりに、モジュールのもの（権限・shared data・プラグインの名前・ルート ID・設定・VM の設定・ファイル）を
     /// 残して、[`Self::for_module`] で作ったときと同じ空の状態へ戻す（F-318）。
     ///
-    /// プールのインスタンスの context を要求ごとに作り直すと、モジュールの `Arc` を全部複製し直して捨てる（全ワーカーが
+    /// 使い回すインスタンスの context を要求ごとに作り直すと、モジュールの `Arc` を全部複製し直して捨てる（全ワーカーが
     /// 同じ行へ書く）。
     pub(crate) fn recycle(&mut self) {
         self.reset_values(Keep::Nothing);
@@ -875,7 +875,7 @@ impl HttpContext {
 
     /// メソッドとパス（クエリ文字列も）を置く
     pub fn set_request_line(&mut self, method: std::sync::Arc<str>, path: std::sync::Arc<str>) {
-        // Extract query string（プールの context の確保を使い回す。F-319）
+        // Extract query string（前の context の確保を使い回す。F-319）
         self.request_query.clear();
         if let Some(pos) = path.find('?') {
             self.request_query.push_str(&path[pos + 1..]);

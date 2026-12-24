@@ -1,6 +1,6 @@
 //! Filter Engine for executing WASM modules
 //!
-//! スレッドローカルインスタンスプールによる高性能 WASM 実行エンジン。
+//! スレッドごとに持つインスタンスで Proxy-Wasm のモジュールを呼ぶ実行エンジン。
 //! 各ワーカースレッドが専用のモジュールキャッシュを持つことで、
 //! Arc デリファレンス・HashMap ルックアップのオーバーヘッドを削減する。
 
@@ -2151,7 +2151,7 @@ impl FilterEngine {
         .await
     }
 
-    /// テスト用: モジュールのプールにあるインスタンスの数（F-271）
+    /// テスト用: このスレッドで空いている、使い回すインスタンスの数（F-271）
     #[cfg(test)]
     pub(crate) fn pooled_instances(&self, name: &str) -> usize {
         self.registry
@@ -2511,7 +2511,7 @@ impl FilterEngine {
 
     /// Execute on_log for a single module
     ///
-    /// F-271: `instance_reuse` のモジュールはプールのインスタンスで呼ぶ（要求ごとに `_start`・`on_configure` を
+    /// F-271: `instance_reuse` のモジュールは使い回すインスタンスで呼ぶ（要求ごとに `_start`・`on_configure` を
     /// 走らせない）。
     async fn execute_on_log(
         &self,
@@ -2577,7 +2577,7 @@ impl FilterEngine {
         Ok(())
     }
 
-    /// プールのインスタンスの `proxy_on_log`。（作っていなければ `proxy_on_context_create`、）`proxy_on_log`、
+    /// 使い回すインスタンスの `proxy_on_log`。（作っていなければ `proxy_on_context_create`、）`proxy_on_log`、
     /// `proxy_on_delete` を 1 回のファイバーの出入りで呼ぶ（F-319。以前は 2〜3 回）。段のエラーの扱いは別々に
     /// 呼んでいたときと同じ（作る段の失敗はエラーで返し、`proxy_on_log`・`proxy_on_delete` の失敗はインスタンスを捨てる）
     async fn log_pooled(
