@@ -1431,6 +1431,7 @@ pub(crate) fn reap_ready() {
 ///
 /// 呼ばれる所（park の後・`block_on` の周の頭・`reap_ready` の終わり）はどれも `RING`・`OP_TABLE`・`EXEC_STATE`・タイマーの
 /// ヒープを借りていない。ここで呼ぶのは [`reap_ready`] と同じ刈り取りの関数だけで、future を poll せず、タイマーも起こさない。
+#[allow(dead_code)]
 pub(super) fn reap_before_expiry() {
     // リングが無い（実行器だけの単体テスト）ときは完了も無い
     let Some(head) = RING.with(|r| {
