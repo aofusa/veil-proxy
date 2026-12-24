@@ -4,8 +4,9 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
-use super::resident::{InstanceSlot, PooledInstance, ResidentPool, Start};
+use super::resident::{InstanceSlot, NoInstance, PooledInstance, QueueWait, ResidentPool, Start};
 use super::{
     FailurePolicy, FilterEngine, FilterResult, Metering, ModuleCapabilities, ModuleConfig,
     RequestSessions, WasmConfig, WasmDefaults,
@@ -18,6 +19,32 @@ thread_local! {
     static HOLD_HTTP_CALLS: Cell<bool> = const { Cell::new(false) };
     /// 最後に `failure_policy` を当てた失敗の、元のトラップ
     static LAST_TRAP: Cell<Option<wasmtime::Trap>> = const { Cell::new(None) };
+    /// インスタンスの列で待つ時間の上限（`None` は製品の値）
+    static QUEUE_WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// 列で待つ時間の上限を替えているか
+pub(super) fn queue_wait() -> Option<Duration> {
+    QUEUE_WAIT.with(Cell::get)
+}
+
+/// 落ちるまで、このスレッドの列で待つ時間の上限を替える
+#[cfg(feature = "metrics")]
+struct ShortQueueWait;
+
+#[cfg(feature = "metrics")]
+impl ShortQueueWait {
+    fn new(limit: Duration) -> Self {
+        QUEUE_WAIT.with(|w| w.set(Some(limit)));
+        Self
+    }
+}
+
+#[cfg(feature = "metrics")]
+impl Drop for ShortQueueWait {
+    fn drop(&mut self) {
+        QUEUE_WAIT.with(|w| w.set(None));
+    }
 }
 
 /// 失敗の元のトラップを [`LAST_TRAP`] に残す（メトリクスの理由は、燃料切れと時間切れを分けないことがある）
@@ -729,7 +756,10 @@ fn f425_a_handed_instance_is_passed_on_when_the_waiter_is_dropped() {
         let configuration: Arc<[u8]> = Arc::from(&b""[..]);
         let starts = Rc::new(Cell::new(0));
         let resident = pool.resident(&configuration);
-        let (slot, inst) = resident.checkout(|| start(&starts, 0)).await.unwrap();
+        let (slot, inst) = resident
+            .checkout(&mut QueueWait::new(), || start(&starts, 0))
+            .await
+            .unwrap();
         let mut first = Box::pin(slot.acquire());
         let mut second = Box::pin(slot.acquire());
         let mut third = Box::pin(slot.acquire());
@@ -756,12 +786,14 @@ fn start(starts: &Rc<Cell<u32>>, turns: usize) -> Start {
         for _ in 0..turns {
             yield_now().await;
         }
-        let engine = super::registry::ModuleRegistry::test_engine(&WasmConfig::default());
+        let config = WasmConfig::default();
+        let engine = super::registry::ModuleRegistry::test_engine(&config);
         let module = wasmtime::Module::new(&engine, "(module)")?;
         let ctx = super::HttpContext::new(1, ModuleCapabilities::default());
         let mut store = wasmtime::Store::new(&engine, super::HostState::new(ctx));
         let instance = wasmtime::Instance::new_async(&mut store, &module, &[]).await?;
-        Ok(PooledInstance::new(store, instance))
+        let limits = super::metering::Limits::new(&config);
+        Ok(PooledInstance::new(store, instance, &limits))
     })
 }
 
@@ -776,7 +808,10 @@ fn f425_an_abandoned_start_is_finished_once() {
             let checkout = || {
                 let (resident, starts) = (pool.resident(&configuration), Rc::clone(&starts));
                 async move {
-                    let (slot, inst) = resident.checkout(|| start(&starts, 20)).await.unwrap();
+                    let (slot, inst) = resident
+                        .checkout(&mut QueueWait::new(), || start(&starts, 20))
+                        .await
+                        .unwrap();
                     slot.release(inst);
                 }
             };
@@ -817,14 +852,21 @@ fn f425_a_failed_start_fails_every_waiter_and_is_retried() {
             })
         };
         let (a, b) = (pool.resident(&configuration), pool.resident(&configuration));
-        let (a, b) = futures::join!(a.checkout(failing), b.checkout(failing));
+        let (mut wait_a, mut wait_b) = (QueueWait::new(), QueueWait::new());
+        let (a, b) = futures::join!(
+            a.checkout(&mut wait_a, failing),
+            b.checkout(&mut wait_b, failing)
+        );
         for r in [a, b] {
             let e = r.err().expect("the start failed");
             assert!(format!("{e:#}").contains("no slot"), "{e:#}");
         }
         let starts = Rc::new(Cell::new(0));
         let r = pool.resident(&configuration);
-        assert!(r.checkout(|| start(&starts, 0)).await.is_ok());
+        assert!(r
+            .checkout(&mut QueueWait::new(), || start(&starts, 0))
+            .await
+            .is_ok());
     });
 }
 
@@ -919,6 +961,12 @@ const ANY: &str = "";
 /// モジュール `filter` の、段 `phase` の理由 `reason` の失敗の数（`veil_wasm_failures_total`）
 #[cfg(feature = "metrics")]
 fn failures(filter: &str, phase: &str, reason: &str) -> f64 {
+    failures_with(filter, phase, reason, ANY)
+}
+
+/// [`failures`] のうち、`action` のもの
+#[cfg(feature = "metrics")]
+fn failures_with(filter: &str, phase: &str, reason: &str, action: &str) -> f64 {
     crate::metrics::gather_metric_families()
         .into_iter()
         .filter(|(name, _)| name.ends_with("wasm_failures_total"))
@@ -927,7 +975,10 @@ fn failures(filter: &str, phase: &str, reason: &str) -> f64 {
             let has = |key: &str, value: &str| {
                 value == ANY || labels.iter().any(|(k, v)| k == key && v == value)
             };
-            has("filter", filter) && has("phase", phase) && has("reason", reason)
+            has("filter", filter)
+                && has("phase", phase)
+                && has("reason", reason)
+                && has("action", action)
         })
         .map(|(_, value)| value)
         .sum()
@@ -1213,9 +1264,6 @@ fn f425_an_abandoned_callback_finishes_with_the_clock_metering() {
         });
         counts(&engine, "m").await;
         for i in 1..=2u8 {
-            // 実時間の上限（1 秒）は実行器の粗い時計から測る。止まらずに走り続けると時計が進まず、前の回の時間まで数えるので、
-            // 1 回ごとに待って時計を読み直させる
-            crate::runtime::time::sleep(std::time::Duration::from_millis(1)).await;
             let r = Request::new(&engine, "m");
             abandon(async move { r.request(17).await }, 1).await;
             let c = counts(&engine, "m").await;
@@ -1472,6 +1520,311 @@ fn f425_a_trap_after_a_local_response_is_counted_as_a_trap() {
                 (1.0, 0.0),
                 "{name}"
             );
+        }
+    });
+}
+
+/// 塞がっているインスタンスを待つ時間の上限を超えた要求は、`failure_policy` によらず断り（`fail_open` でも素通ししない）、
+/// 以後の段でモジュールを呼ばず、前の段の context を消す。ログの段は、呼ばずに数える。インスタンスは替わらない
+#[cfg(feature = "metrics")]
+#[test]
+fn b1065_a_request_that_waits_too_long_is_rejected_whatever_the_policy() {
+    /// 待つ段
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Wait {
+        New,
+        ResponseHeaders,
+        RequestBody,
+        ResponseBody,
+        /// `http_call` の応答の後（要求の並びの在る・無い）
+        Call(bool),
+        Log,
+    }
+    let body_outcome = |r: super::BodyFilterResult| match r {
+        super::BodyFilterResult::Continue { body } => Ok(body.len()),
+        super::BodyFilterResult::LocalResponse(r) => Err(r.status_code),
+    };
+    crate::runtime::block_on(async move {
+        let _limit = ShortQueueWait::new(Duration::from_millis(20));
+        for (name, policy) in [
+            ("b1065_closed", FailurePolicy::FailClosed),
+            ("b1065_open", FailurePolicy::FailOpen),
+            ("b1065_reload", FailurePolicy::FailReload),
+        ] {
+            let engine = build(&[name], true, policy);
+            let mut before = counts(&engine, name).await;
+            for (wait, phase, action) in [
+                (Wait::New, "request_headers", "rejected"),
+                (Wait::ResponseHeaders, "response_headers", "rejected"),
+                (Wait::RequestBody, "request_body", "rejected"),
+                (Wait::ResponseBody, "response_body", "rejected"),
+                (Wait::Call(true), "request_headers", "rejected"),
+                (Wait::Call(false), "request_headers", "rejected"),
+                (Wait::Log, "log", "continued"),
+            ] {
+                let what = format!("{policy:?}, {wait:?}");
+                let count = || {
+                    (
+                        failures_with(name, phase, "queue_wait", action),
+                        failures(name, ANY, ANY),
+                    )
+                };
+                let counted = count();
+                let r = Request::new(&engine, name);
+                let mut call = None;
+                match wait {
+                    Wait::New => {}
+                    Wait::Call(scoped) => {
+                        HOLD_HTTP_CALLS.with(|h| h.set(true));
+                        let r = r.clone();
+                        let mut f = Box::pin(async move {
+                            r.request_in(5, scoped.then_some(&*r.sessions)).await
+                        });
+                        advance(&mut f, 3).await;
+                        call = Some(f);
+                    }
+                    _ => assert_eq!(outcome(r.request(2).await), Ok(2), "{what}"),
+                }
+                // 途中まで走って、返さない
+                let slow = Request::new(&engine, name);
+                let mut slow = Box::pin(async move { slow.request(4).await });
+                advance(&mut slow, 3).await;
+                HOLD_HTTP_CALLS.with(|h| h.set(false));
+                let started = std::time::Instant::now();
+                let (modules, body) = (r.modules(), bytes::Bytes::from_static(b"body"));
+                let sessions = Some(&*r.sessions);
+                let result = match wait {
+                    Wait::New => outcome(r.request(2).await),
+                    Wait::ResponseHeaders => outcome(r.response().await),
+                    Wait::RequestBody => body_outcome(
+                        engine
+                            .on_request_body_with_modules(&modules, body, true, None, sessions)
+                            .await,
+                    ),
+                    Wait::ResponseBody => body_outcome(
+                        engine
+                            .on_response_body_with_modules(&modules, body, true, sessions)
+                            .await,
+                    ),
+                    Wait::Call(_) => outcome(call.take().unwrap().await),
+                    Wait::Log => {
+                        r.log().await;
+                        Err(503)
+                    }
+                };
+                assert_eq!(result, Err(503), "{what}");
+                assert!(started.elapsed() >= Duration::from_millis(19), "{what}");
+                // 以後の段は、塞がっているインスタンスを待たない（呼ばない）
+                if !matches!(wait, Wait::Log | Wait::Call(false)) {
+                    let open = policy == FailurePolicy::FailOpen;
+                    let expected = if open { Ok(2) } else { Err(503) };
+                    assert_eq!(outcome(r.response().await), expected, "{what}");
+                    r.log().await;
+                }
+                drop(r);
+                assert_eq!(outcome(slow.await), Ok(4), "{what}");
+                let c = counts(&engine, name).await;
+                assert_eq!((c.configured, engine.pool_generation(name)), (1, 0));
+                assert_eq!(c.deleted + 1, c.created, "{what}");
+                // 走っていた要求と数を読む要求。待っていた要求は、待つ前の段の分だけ
+                let created = 2 + u8::from(wait != Wait::New);
+                assert_eq!(c.created, before.created + created, "{what}");
+                assert_eq!(c.requests, c.created, "{what}");
+                assert_eq!(c.later, before.later, "{what}");
+                // 前に数を読んだ要求のログだけ
+                assert_eq!(c.logged, before.logged + 1, "{what}");
+                before = c;
+                let added = count();
+                let added = (added.0 - counted.0, added.1 - counted.1);
+                assert_eq!(added, (1.0, 1.0), "{what}");
+            }
+        }
+    });
+}
+
+/// 時間切れになった人は列から抜け、後ろの人が起こし忘れなく進む。時間切れと手渡しが重なったら、手渡しが勝つ
+#[test]
+fn b1065_a_handoff_wins_over_the_time_limit() {
+    crate::runtime::block_on(async {
+        let pool = ResidentPool::new(false);
+        let configuration: Arc<[u8]> = Arc::from(&b""[..]);
+        let starts = Rc::new(Cell::new(0));
+        let resident = pool.resident(&configuration);
+        let (slot, inst) = resident
+            .checkout(&mut QueueWait::new(), || start(&starts, 0))
+            .await
+            .unwrap();
+        let short = || QueueWait(Duration::from_millis(10));
+        let (mut a, mut b, mut c) = (short(), short(), QueueWait(Duration::from_secs(60)));
+        let mut expired = Box::pin(slot.lend(&mut a));
+        let mut handed = Box::pin(slot.lend(&mut b));
+        let mut last = Box::pin(slot.lend(&mut c));
+        std::future::poll_fn(|cx| {
+            for waiter in [&mut expired, &mut handed, &mut last] {
+                assert!(waiter.as_mut().poll(cx).is_pending());
+            }
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(expired.await.err(), Some(NoInstance::Busy));
+        // 2 人目も時間切れになっているが、まだ見ていない
+        crate::runtime::time::sleep(Duration::from_millis(20)).await;
+        slot.release(inst);
+        let inst = handed.await.ok().expect("the handoff wins");
+        slot.release(inst);
+        assert!(last.await.is_ok());
+        assert_eq!(starts.get(), 1);
+    });
+}
+
+/// 並んでいる間にインスタンスが捨てられて並び直しても、待てる時間は延びない
+#[test]
+fn b1065_queueing_again_does_not_extend_the_limit() {
+    crate::runtime::block_on(async {
+        let slot = InstanceSlot::for_test(Arc::from(&b""[..]));
+        let limit = Duration::from_secs(60);
+        let waited = Duration::from_millis(20);
+        let mut wait = QueueWait(limit);
+        let (r, ()) = futures::join!(slot.lend(&mut wait), async {
+            crate::runtime::time::sleep(waited).await;
+            slot.discard();
+        });
+        assert_eq!(r.err(), Some(NoInstance::Lost));
+        assert!(wait.0 <= limit - waited, "{:?}", wait.0);
+        assert!(wait.0 > Duration::ZERO);
+    });
+}
+
+/// インスタンスを作っている間の待ちは、列で待つ時間の上限に数えない（重い `on_configure` のモジュールが、作り直しのたびに
+/// 503 にならない）
+#[test]
+fn b1065_waiting_for_the_startup_is_not_limited() {
+    crate::runtime::block_on(async {
+        let pool = ResidentPool::new(false);
+        let configuration: Arc<[u8]> = Arc::from(&b""[..]);
+        let starts = Rc::new(Cell::new(0));
+        let slow_start = || -> Start {
+            let ready = start(&starts, 0);
+            Box::pin(async move {
+                crate::runtime::time::sleep(Duration::from_millis(100)).await;
+                ready.await
+            })
+        };
+        let checkout = || async {
+            let mut wait = QueueWait(Duration::from_millis(10));
+            let resident = pool.resident(&configuration);
+            let (slot, inst) = resident.checkout(&mut wait, slow_start).await?;
+            slot.release(inst);
+            anyhow::Ok(())
+        };
+        let (a, b) = futures::join!(checkout(), checkout());
+        assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
+        assert_eq!(starts.get(), 1);
+    });
+}
+
+/// 列で待つ時間は、実行器の粗い時計の古さによらない（走れるタスクの尽きないワーカーでは 1 秒ほど古いことがある。その分を
+/// 引くと、待ち始めてすぐに断る）
+#[test]
+fn b1065_the_queue_wait_does_not_depend_on_the_coarse_clock() {
+    crate::runtime::block_on(async {
+        let engine = build(&["m"], true, FailurePolicy::FailClosed);
+        counts(&engine, "m").await;
+        stall(Duration::from_millis(1100));
+        let order = Rc::new(RefCell::new(Vec::new()));
+        for (name, n) in [("slow", 4), ("waiting", 2)] {
+            let r = Request::new(&engine, "m");
+            run(&order, name, async move {
+                assert_eq!(outcome(r.request(n).await), Ok(n));
+            });
+        }
+        assert_eq!(done(&order, 2).await, ["slow", "waiting"]);
+    });
+}
+
+/// ワーカーのスレッドを止める（ほかのタスクが長く走った・スレッドが CPU をもらえなかった代わり）
+fn stall(time: Duration) {
+    // 理由付き allow: 止まったワーカーを作る試験（ホットパス外）。
+    #[allow(clippy::disallowed_methods)]
+    std::thread::sleep(time);
+}
+
+/// `metering` の、CPU の上限が `cpu_ms` ミリ秒・`yield_us` マイクロ秒ごとに譲るエンジン
+fn metered(
+    module: &str,
+    reuse: bool,
+    metering: Metering,
+    cpu_ms: u64,
+    yield_us: u64,
+) -> Arc<FilterEngine> {
+    let defaults = WasmDefaults {
+        max_execution_time_ms: cpu_ms,
+        yield_interval_us: yield_us,
+        ..Default::default()
+    };
+    with_module(module, |path| {
+        let policy = FailurePolicy::FailClosed;
+        engine_metered(path, &["m"], reuse, policy, defaults, metering)
+    })
+}
+
+/// 譲っている間に実時間の上限（約 1 秒）を超えても、使い回すインスタンスのコールバックは切らない（混んだワーカーで、処理中の
+/// 全部の要求を失わない。要求が落ちて、ワーカーのタスクが引き継いだものも）。使い回さないモジュールは今までどおり切る
+#[test]
+fn b1065_time_spent_yielding_does_not_end_a_resident_callback() {
+    crate::runtime::block_on(async {
+        for (metering, n, yield_us) in [(Metering::Clock, 17, 1000), (Metering::Fuel, 4, 1)] {
+            let pause = Duration::from_millis(1500);
+            for dropped in [false, true] {
+                let what = format!("{metering:?}, dropped: {dropped}");
+                let engine = metered(MODULE, true, metering, 10_000, yield_us);
+                counts(&engine, "m").await;
+                let r = Request::new(&engine, "m");
+                let mut slow = Box::pin(async move { r.request(n).await });
+                advance(&mut slow, 1).await;
+                if dropped {
+                    drop(slow);
+                    stall(pause);
+                } else {
+                    stall(pause);
+                    assert_eq!(outcome(slow.await), Ok(n), "{what}");
+                }
+                let c = counts(&engine, "m").await;
+                assert_eq!((c.created, c.requests, c.configured), (3, 3, 1), "{what}");
+            }
+            // 使い回さないモジュール。起動時のコールバック（上限は約 60 秒）で譲ることもあるので、譲るたびに止める
+            let r = Request::new(&metered(MODULE, false, metering, 10_000, yield_us), "m");
+            let mut slow = Box::pin(async move { r.request(n).await });
+            let r = std::future::poll_fn(|cx| loop {
+                if let std::task::Poll::Ready(r) = slow.as_mut().poll(cx) {
+                    return std::task::Poll::Ready(outcome(r));
+                }
+                stall(pause);
+            });
+            assert_eq!(r.await, Err(503), "{metering:?}");
+            let trap = LAST_TRAP.with(Cell::take);
+            assert_eq!(trap, Some(wasmtime::Trap::Interrupt), "{metering:?}");
+        }
+    });
+}
+
+/// 走り続けるコールバックは、使い回すインスタンスでも実時間の上限（約 1 秒）で切る（譲りながらでも、1 度も譲らなくても）
+#[test]
+fn b1065_a_resident_callback_that_keeps_running_is_still_cut() {
+    let spin = "(call $spin (i32.const 100000000))";
+    assert!(MODULE.contains(spin));
+    let module = MODULE.replacen(spin, "(loop $forever (br $forever))", 1);
+    crate::runtime::block_on(async move {
+        for metering in [Metering::Clock, Metering::Fuel] {
+            for yield_us in [1_000, 10_000_000] {
+                let what = format!("{metering:?}, {yield_us} us");
+                let engine = metered(&module, true, metering, 100_000, yield_us);
+                counts(&engine, "m").await;
+                let r = Request::new(&engine, "m");
+                assert_eq!(outcome(r.request(17).await), Err(503), "{what}");
+                let trap = LAST_TRAP.with(Cell::take);
+                assert_eq!(trap, Some(wasmtime::Trap::Interrupt), "{what}");
+            }
         }
     });
 }

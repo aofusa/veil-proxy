@@ -15,7 +15,7 @@ use super::exports::{self, Callback};
 use super::instance_pool::RequestSessions;
 use super::metering::{Limits, Window};
 use super::registry::{LoadedModule, ModuleRegistry};
-use super::resident::{InstanceSlot, Lease, PooledInstance, Start};
+use super::resident::{Lease, NoInstance, PooledInstance, QueueWait, Start};
 use super::runner::ChainJob;
 use super::types::{FilterAction, LocalResponse, WasmConfig};
 use crate::wasm_plugin_config::ModuleRef;
@@ -85,6 +85,21 @@ const INSTANCE_LOST: &str = "instance_lost";
 /// [`FailKind`]: 要求が途中で落ちた後、そのコールバックを引き継いだタスクが、ログと削除の段まで済ませていた（F-425）
 const CONTEXT_ENDED: &str = "context_ended";
 
+/// [`FailKind`]: 使い回すインスタンスが塞がったまま、待つ時間の上限が過ぎた（B-1065）。フィルタの失敗でなく veil の過負荷
+/// なので、`failure_policy` によらず断る（方針に従うと、`fail_open` のフィルタを、並べるだけで外せる）
+const QUEUE_WAIT: &str = "queue_wait";
+
+/// インスタンスを借りられなかった失敗
+pub(super) fn no_instance(why: NoInstance) -> anyhow::Error {
+    match why {
+        NoInstance::Lost => instance_lost(),
+        NoInstance::Busy => anyhow::anyhow!(
+            "the module's instance on this worker stayed busy with other requests for about one second"
+        )
+        .context(FailKind(QUEUE_WAIT)),
+    }
+}
+
 /// [`INSTANCE_LOST`] の失敗
 fn instance_lost() -> anyhow::Error {
     anyhow::anyhow!(
@@ -142,7 +157,7 @@ enum Settled {
 enum After {
     /// 借りているインスタンス
     Lease(Lease),
-    /// `http_call` を待つ間にインスタンスが捨てられた: 要求の状態だけが残った
+    /// `http_call` を待つ間にインスタンスが捨てられた・借り直せなかった: 要求の状態だけが残った
     Lost(Box<HttpContext>),
 }
 
@@ -744,7 +759,7 @@ impl FilterEngine {
                 .new_configured_instance(&instance_pre, &configuration, http_ctx)
                 .await
                 .map_err(|(e, _)| e)?;
-            Ok(PooledInstance::new(store, instance))
+            Ok(PooledInstance::new(store, instance, &limits))
         })
     }
 
@@ -957,6 +972,7 @@ impl FilterEngine {
     ///
     /// - 前の段の context があれば、それを使う。その間にインスタンスが捨てられていたら [`INSTANCE_LOST`]（新しい context で
     ///   続けない）。
+    /// - 待つ時間の上限が過ぎたら [`QUEUE_WAIT`]。その要求の以後の段も呼ばない。
     /// - 無ければ新しい context を作る。作る段を呼ぶ**前に**要求の並びへ載せる（呼んでいる途中で要求が落ちても、作った
     ///   context を次の利用で消せる）。インスタンスを借りられなかった要求も「失った」として載せ、以後の段を呼ばない。
     async fn open_reused(
@@ -969,8 +985,14 @@ impl FilterEngine {
     ) -> anyhow::Result<Lease> {
         let module_key = module_key(module);
         if let Some((slot, context_id)) = sessions.and_then(|r| r.find(module_key, configuration)) {
-            let Some(inst) = slot.acquire().await else {
-                return Err(instance_lost());
+            let inst = match slot.lend(&mut QueueWait::new()).await {
+                Ok(inst) => inst,
+                Err(why) => {
+                    if why == NoInstance::Busy {
+                        Self::mark_lost(module, configuration, sessions);
+                    }
+                    return Err(no_instance(why));
+                }
             };
             let ended = slot.was_deleted(context_id);
             let lease = Lease::resume_context(slot, inst, context_id);
@@ -988,11 +1010,12 @@ impl FilterEngine {
         }
 
         let mut retries = 0;
+        let mut wait = QueueWait::new();
         let mut lease = loop {
             let borrowed = module
                 .pool
                 .resident(configuration)
-                .checkout(|| self.resident_start(module, configuration))
+                .checkout(&mut wait, || self.resident_start(module, configuration))
                 .await;
             let (slot, inst) = match borrowed {
                 Ok(b) => b,
@@ -1034,15 +1057,14 @@ impl FilterEngine {
     }
 
     /// インスタンスを借りられなかった要求の並びに「失った」印を載せる（以後の段を、要求の段を見ていない新しい context で
-    /// 呼ばない）
+    /// 呼ばない。前の段の context は、そのインスタンスを次に使うときに消す）
     fn mark_lost(
         module: &LoadedModule,
         configuration: &Arc<[u8]>,
         sessions: Option<&RequestSessions>,
     ) {
         if let Some(r) = sessions {
-            let lost = InstanceSlot::lost(Arc::clone(configuration));
-            r.insert(module_key(module), lost, 0);
+            r.mark_lost(module_key(module), configuration);
         }
     }
 
@@ -1176,8 +1198,13 @@ impl FilterEngine {
                     }
                     // インラインで待てるものが無い Pause
                     Ok(false) => Ok(true),
-                    Err(e) if matches!(after, After::Lost(_)) => Err(e),
-                    Err(e) => Err(e.context(FailKind("http_call_resume"))),
+                    Err(e) => Err(match &after {
+                        After::Lost(ctx) => {
+                            Self::mark_lost(module, &ctx.plugin_configuration, sessions);
+                            e
+                        }
+                        After::Lease(_) => e.context(FailKind("http_call_resume")),
+                    }),
                 };
                 (after, result)
             }
@@ -1277,6 +1304,8 @@ impl FilterEngine {
     /// - `fail_reload`: 503 を返し、使い回しているインスタンスを全ワーカーで次の要求から作り直す（ほかの要求の失敗で
     ///   インスタンスを失った要求は、もう作り直しているので何もしない）。
     ///
+    /// [`QUEUE_WAIT`] は方針によらず 503 を返し、作り直させない（インスタンスは壊れていない）。
+    ///
     /// 断るときは、要求の並び（`sessions`。応答を送らない段〈応答トレーラ〉・要求の無い呼び出しは `None`）の応答の出どころを
     /// `wasm_fail_stream` にする（B-564。Envoy の `Context::failStream`）
     fn record_failure(
@@ -1290,7 +1319,7 @@ impl FilterEngine {
         #[cfg(test)]
         super::resident_tests::note_failure(err);
         let policy = module.failure_policy;
-        let rejects = policy.rejects();
+        let rejects = policy.rejects() || reason == QUEUE_WAIT;
         let action = if rejects { "rejected" } else { "continued" };
         crate::metrics::inc_wasm_failure(&module.name, phase, reason, action);
         match err {
@@ -1312,7 +1341,9 @@ impl FilterEngine {
                 policy.as_str()
             ),
         }
-        if policy == super::types::FailurePolicy::FailReload && reason != INSTANCE_LOST {
+        if policy == super::types::FailurePolicy::FailReload
+            && !matches!(reason, INSTANCE_LOST | QUEUE_WAIT)
+        {
             module.pool.reload();
         }
         rejects.then(|| Self::reject(sessions))
@@ -1398,7 +1429,8 @@ impl FilterEngine {
     ///   （無限ループ防止のため `max_http_calls` 回で打ち切り）
     ///
     /// - 使い回すインスタンスは、待つ間は返す（F-425。同じワーカーのほかの要求が、外の応答を待たずに進む）。待つ間に
-    ///   インスタンスが捨てられたら [`INSTANCE_LOST`]（要求の状態は [`After::Lost`] で返す）
+    ///   インスタンスが捨てられたら [`INSTANCE_LOST`]、借り直す列で時間切れになったら [`QUEUE_WAIT`]（要求の状態は
+    ///   [`After::Lost`] で返す）
     ///
     /// 戻り値: 1 件でもコールを解決して resume した場合 true。
     async fn resolve_pending_http_calls_inline(
@@ -1431,7 +1463,7 @@ impl FilterEngine {
                 // （外部 I/O の待ち時間はゲストの CPU 時間ではないため、これは制限の回避ではない。CPU の上限は残りのまま）
                 lease = match parked.resume(&self.limits).await {
                     Ok(lease) => lease,
-                    Err(ctx) => return (After::Lost(ctx), Err(instance_lost())),
+                    Err((ctx, why)) => return (After::Lost(ctx), Err(no_instance(why))),
                 };
 
                 // 応答をコンテキストへ格納して proxy_on_http_call_response を呼ぶ
@@ -2604,6 +2636,11 @@ impl FilterEngine {
                                 "continued",
                             );
                         }
+                        Ok(())
+                    }
+                    // 応答は決まっているので、断らずに数えるだけ
+                    QUEUE_WAIT => {
+                        Self::count_without_policy(module, "log", &e);
                         Ok(())
                     }
                     // 落ちた要求の段の続きで、もう呼んである

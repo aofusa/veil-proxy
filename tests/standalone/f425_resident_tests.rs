@@ -10,9 +10,13 @@ use std::io::Write;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// `x-do: h` の要求がインスタンスを使う時間
+const HOLD: Duration = Duration::from_millis(500);
+
 /// 要求ヘッダ `x-do` で振る舞いを変えるモジュール（名前と同じ名前の上流を呼ぶ）。`c`: `http_call` を出して待ち、応答で続ける。
-/// `t`: トラップ。`r`: `on_configure` の回数と要求の段の回数を 2 文字（`'0'` からの差）で返す。`o`: 同じく、`on_configure` の
-/// 回数と、要求の段を始めてログの段がまだの要求の数（自分を含む）を返す。ほか: 続ける（ルートの固定の応答）
+/// `t`: トラップ。`h`: 譲りながら [`HOLD`] の間走って続ける。`r`: `on_configure` の回数と要求の段の回数を 2 文字（`'0'` からの
+/// 差）で返す。`o`: 同じく、`on_configure` の回数と、要求の段を始めてログの段がまだの要求の数（自分を含む）を返す。ほか:
+/// 続ける（ルートの固定の応答）
 fn module(upstream: &str) -> String {
     let (hex, map_len) = get_headers(&format!("/{upstream}"));
     format!(
@@ -24,6 +28,7 @@ fn module(upstream: &str) -> String {
   (import "env" "proxy_http_call"
     (func $http_call (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
   (import "env" "proxy_continue_stream" (func $continue (param i32) (result i32)))
+  (import "env" "proxy_get_current_time_nanoseconds" (func $now (param i32) (result i32)))
   (memory (export "memory") 1)
   (data (i32.const 16) "x-do")
   (data (i32.const 32) "{upstream}")
@@ -31,6 +36,12 @@ fn module(upstream: &str) -> String {
   (global $conf (mut i32) (i32.const 0))
   (global $reqs (mut i32) (i32.const 0))
   (global $logs (mut i32) (i32.const 0))
+  (func $time (result i64)
+    (if (call $now (i32.const 144)) (then unreachable))
+    (i64.load (i32.const 144)))
+  (func $hold (local $until i64)
+    (local.set $until (i64.add (call $time) (i64.const {hold})))
+    (loop $l (br_if $l (i64.lt_u (call $time) (local.get $until)))))
   (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))
   (func (export "proxy_on_context_create") (param i32 i32))
   (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
@@ -43,6 +54,7 @@ fn module(upstream: &str) -> String {
       (then (local.set $do (i32.load8_u (i32.load (i32.const 136))))))
     (global.set $reqs (i32.add (global.get $reqs) (i32.const 1)))
     (if (i32.eq (local.get $do) (i32.const 116)) (then unreachable))
+    (if (i32.eq (local.get $do) (i32.const 104)) (then (call $hold)))
     (if (i32.or (i32.eq (local.get $do) (i32.const 114)) (i32.eq (local.get $do) (i32.const 111)))
       (then
         (i32.store8 (i32.const 0) (i32.add (i32.const 48) (global.get $conf)))
@@ -66,6 +78,7 @@ fn module(upstream: &str) -> String {
     (drop (call $continue (i32.const 0))))
 )"#,
         name_len = upstream.len(),
+        hold = HOLD.as_nanos(),
     )
 }
 
@@ -113,7 +126,8 @@ fn start(modules: &[(&str, bool, &str)]) -> (tempfile::TempDir, Ports, Vec<Gate>
     let (cert, key) = write_self_signed(dir.path());
     let ports = Ports::alloc();
     let mut config = listeners_toml(ports, &cert, &key);
-    config.push_str("\n[wasm]\nenabled = true\n");
+    // `h` の要求が CPU の上限に当たらない
+    config.push_str("\n[wasm]\nenabled = true\n[wasm.defaults]\nmax_execution_time_ms = 10000\n");
     let mut rest = String::new();
     let mut gates = Vec::new();
     for (name, reuse, policy) in modules {
@@ -315,4 +329,43 @@ fn f425_an_http_call_can_reach_the_same_module() {
         "{}",
         veil.log()
     );
+}
+
+/// 同じモジュールの重い要求が並ぶと、約 1 秒待っても進めない要求は 503 になり（`fail_open` でも、フィルタを素通ししない）、
+/// インスタンスは替わらず、その後の要求は進む
+#[test]
+fn b1065_a_request_that_waits_too_long_for_the_instance_gets_503() {
+    let modules = [("closed", true, "fail_closed"), ("open", true, "fail_open")];
+    let (_dir, ports, _gates, veil) = start(&modules);
+    for proto in [Proto::H1, Proto::H2c] {
+        for (module, ..) in modules {
+            let what = format!("{module} {proto:?}");
+            let (_, before) = ask(proto, ports, module, "r");
+            // 全部を順に通せば 5 秒
+            let requests: Vec<_> = (0..10)
+                .map(|_| {
+                    std::thread::spawn(move || {
+                        let started = Instant::now();
+                        (ask(proto, ports, module, "h"), started.elapsed())
+                    })
+                })
+                .collect();
+            let mut served = 0;
+            for r in requests {
+                let (r, waited) = r.join().unwrap();
+                if r == ok(PASSED) {
+                    served += 1;
+                } else {
+                    assert_eq!(r.0, 503, "{what} {r:?}\n{}", veil.log());
+                    let limit = Duration::from_millis(900);
+                    assert!(waited >= limit, "{what} {waited:?}\n{}", veil.log());
+                }
+            }
+            assert!((1..10).contains(&served), "{what} {served}\n{}", veil.log());
+            // 断られた要求で、モジュールは呼ばれていない
+            let seen = char::from(before.as_bytes()[1] + served + 1);
+            let r = ask(proto, ports, module, "r");
+            assert_eq!(r, ok(&format!("1{seen}")), "{what}\n{}", veil.log());
+        }
+    }
 }

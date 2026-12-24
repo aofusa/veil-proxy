@@ -6,6 +6,7 @@
 //!
 //! - **借りる**: コールバックの間はインスタンスを取り出して使う（[`Lease`]）。塞がっていたら、新しく作らずに先着順で待つ
 //!   （[`InstanceSlot::acquire`]）。待つのは、相手のコールバックが譲っている途中か、作っている途中のときだけ。
+//!   待つのは 1 つの段で約 1 秒まで（[`QueueWait`]）。
 //! - **`http_call` を待つ間は返す**: 要求のホスト側の状態（[`HttpContext`]）を取り出してインスタンスを返し（[`Parked`]）、
 //!   応答が来たら借り直して戻す。CPU の予算も取り出して入れ直す（待つ間にほかの要求が使った分と混ぜない・増やさない）。
 //!   `http_call` の中身は [`Parked`] からしか取れないので、借りたまま待つ形は書けない。
@@ -29,6 +30,7 @@ use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use wasmtime::{Instance, Store};
 
@@ -44,6 +46,37 @@ const FIRST_CONTEXT_ID: i32 = 2;
 /// http context の ID をここまで使ったインスタンスは、新しい要求には使わない（次の要求から新しいインスタンスに替える）
 const LAST_CONTEXT_ID: i32 = i32::MAX - 1;
 
+/// 1 つの段が、塞がっているインスタンスを待つ時間の上限（1 回のコールバックの実時間の上限〈`Window::Callback`〉と同じ
+/// 約 1 秒。B-1065）。
+///
+/// 1 秒ちょうどにしない: 1 秒以上のタイマーは、期限を実行器の粗い時計から数える（`runtime::time::sleep`）。長いコールバックが
+/// 続いて走れるタスクの尽きないワーカー（列ができるのはこのとき）では、その時計が 1 秒ほど古いことがあり、待ち始めてすぐに
+/// 満了する
+const MAX_QUEUE_WAIT: Duration = Duration::from_millis(999);
+
+/// 1 つの段がインスタンスの列で待てる残りの時間（[`MAX_QUEUE_WAIT`]）。並んでいる間にインスタンスが捨てられて並び直しても
+/// 延びない。インスタンスを作っている間は数えない（作る側に上限がある。`Window::Lifecycle`）
+pub(crate) struct QueueWait(pub(super) Duration);
+
+impl QueueWait {
+    pub(crate) fn new() -> Self {
+        #[cfg(test)]
+        if let Some(limit) = super::resident_tests::queue_wait() {
+            return Self(limit);
+        }
+        Self(MAX_QUEUE_WAIT)
+    }
+}
+
+/// インスタンスを借りられなかった理由
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoInstance {
+    /// 捨てられた
+    Lost,
+    /// 塞がったまま、待つ時間の上限（[`QueueWait`]）が過ぎた
+    Busy,
+}
+
 /// 空いているインスタンス
 pub(crate) struct PooledInstance {
     guest: Guest,
@@ -54,10 +87,11 @@ pub(crate) struct PooledInstance {
 
 impl PooledInstance {
     /// 起動時のコールバックを済ませたインスタンスから作る
-    pub(crate) fn new(store: Store<HostState>, instance: Instance) -> Self {
+    pub(crate) fn new(mut store: Store<HostState>, instance: Instance, limits: &Limits) -> Self {
+        super::metering::exclude_yields(&mut store, limits);
         Self {
             guest: Guest { store, instance },
-            runner: Runner::new(),
+            runner: Runner::new(limits),
             next_context_id: FIRST_CONTEXT_ID,
         }
     }
@@ -117,6 +151,29 @@ impl InstanceSlot {
     #[cfg(test)]
     pub(crate) fn for_test(configuration: Arc<[u8]>) -> Rc<Self> {
         Self::empty(configuration, None)
+    }
+
+    /// インスタンスを借りる（塞がっていれば、先着順で `wait` まで待つ）。空いていれば、時計もタイマーも使わない。
+    ///
+    /// 時間切れと手渡しが重なったら手渡しが勝つ（`timeout` は内側を先に見る）。時間切れになったら列から抜ける（[`Acquire`] の
+    /// `Drop`）ので、後ろの人は起こし忘れなく進む
+    pub(crate) async fn lend(&self, wait: &mut QueueWait) -> Result<PooledInstance, NoInstance> {
+        let free = self.inst.borrow_mut().take();
+        if let Some(inst) = free {
+            return Ok(inst);
+        }
+        if self.dead.get() {
+            return Err(NoInstance::Lost);
+        }
+        let since = Instant::now();
+        match crate::runtime::time::timeout(wait.0, self.acquire()).await {
+            Ok(Some(inst)) => Ok(inst),
+            Ok(None) => {
+                wait.0 = wait.0.saturating_sub(since.elapsed());
+                Err(NoInstance::Lost)
+            }
+            Err(_) => Err(NoInstance::Busy),
+        }
     }
 
     /// インスタンスを借りる（塞がっていれば先着順で待つ）。捨てられていれば `None`
@@ -454,15 +511,18 @@ impl Resident {
     }
 
     /// 新しい要求の context を作るために借りる。まだ 1 つも段を呼んでいない要求なので、並んでいる間にインスタンスが
-    /// 捨てられたら、作り直しを待って進む
+    /// 捨てられたら、作り直しを待って進む。列で待つ時間は合わせて `wait` まで
     pub(crate) async fn checkout(
         self: &Rc<Self>,
+        wait: &mut QueueWait,
         start: impl Fn() -> Start,
     ) -> anyhow::Result<(Rc<InstanceSlot>, PooledInstance)> {
         loop {
             let slot = self.live(&start).await?;
-            let Some(inst) = slot.acquire().await else {
-                continue;
+            let inst = match slot.lend(wait).await {
+                Ok(inst) => inst,
+                Err(NoInstance::Lost) => continue,
+                Err(why @ NoInstance::Busy) => return Err(super::engine::no_instance(why)),
             };
             if inst.next_context_id < LAST_CONTEXT_ID {
                 return Ok((slot, inst));
@@ -1034,8 +1094,11 @@ impl Drop for OneShot {
 
 impl Parked {
     /// 応答が来た: インスタンスを借り直して、要求の状態と CPU の予算を戻す（実時間の締切だけ引き直す。B-56）。待つ間に
-    /// インスタンスが捨てられていたら `Err`（要求の状態を返す）
-    pub(crate) async fn resume(self, limits: &Limits) -> Result<Lease, Box<HttpContext>> {
+    /// インスタンスが捨てられた・借り直す列で時間切れになったら `Err`（要求の状態も返す）
+    pub(crate) async fn resume(
+        self,
+        limits: &Limits,
+    ) -> Result<Lease, (Box<HttpContext>, NoInstance)> {
         match self.0 {
             Waiting::Fresh(mut lease) => {
                 super::metering::rearm_wall(lease.store_mut(), limits, Window::Callback);
@@ -1048,8 +1111,9 @@ impl Parked {
                 budget,
                 context_id,
             } => {
-                let Some(inst) = slot.acquire().await else {
-                    return Err(ctx);
+                let inst = match slot.lend(&mut QueueWait::new()).await {
+                    Ok(inst) => inst,
+                    Err(why) => return Err((ctx, why)),
                 };
                 let request_scoped = one_shot.0.take().is_none();
                 let mut lease =
@@ -1057,7 +1121,7 @@ impl Parked {
                 if let Err(e) = budget.restore(lease.store_mut(), limits) {
                     ftlog::debug!("[wasm] could not restore the CPU budget: {:#}", e);
                     lease.fail();
-                    return Err(ctx);
+                    return Err((ctx, NoInstance::Lost));
                 }
                 lease.ctx_mut().swap_request(&mut ctx);
                 // 入れ替えて出てきた空の context は、次に待つ要求が使う

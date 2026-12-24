@@ -9,15 +9,15 @@
 //!
 //! 箱の確保はインスタンスごとに 1 回で、呼び出しごとの確保は無い。`Store` はコールバックの間、値でフューチャの中に在る。
 
-use std::future::Future;
-use std::pin::Pin;
+use std::future::{poll_fn, Future};
+use std::pin::{pin, Pin};
 use std::task::{Context, Poll};
 
 use wasmtime::{Instance, Store};
 
 use super::context::HostState;
 use super::exports::{self, Callback, Chain, LogView, Step, MAX_STEPS};
-use super::metering::{Limits, Window};
+use super::metering::{Limits, Window, YieldClock};
 
 /// 1 つのインスタンス（`Store` と `Instance`）
 pub(crate) struct Guest {
@@ -117,6 +117,13 @@ pub(crate) async fn run_job(mut guest: Guest, job: Job) -> Done {
     }
 }
 
+/// [`run_job`] と同じで、譲っていた間を除いた時間を測る（`fuel` の方式。[`YieldClock`]）
+async fn run_job_clocked(guest: Guest, job: Job) -> Done {
+    let mut run = pin!(run_job(guest, job));
+    let mut clock = YieldClock::default();
+    poll_fn(|cx| clock.poll(|| run.as_mut().poll(cx))).await
+}
+
 /// フューチャの型を隠した [`Slot`]
 trait Run {
     fn start(&mut self, guest: Guest, job: Job);
@@ -155,7 +162,7 @@ where
 pub(crate) struct Runner(Box<dyn Run>);
 
 impl Runner {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(limits: &Limits) -> Self {
         fn boxed<F, M>(make: M) -> Box<dyn Run>
         where
             F: Future<Output = Done> + 'static,
@@ -166,7 +173,11 @@ impl Runner {
                 make,
             })
         }
-        Runner(boxed(run_job))
+        Runner(if limits.uses_fuel() {
+            boxed(run_job_clocked)
+        } else {
+            boxed(run_job)
+        })
     }
 
     /// 仕事を始める（前の仕事が終わってから呼ぶ。残っていれば捨てる）

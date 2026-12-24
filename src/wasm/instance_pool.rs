@@ -323,6 +323,25 @@ impl RequestSessions {
         });
     }
 
+    /// `module` の以後の段を呼ばない印（初めから死んでいる枠）を載せる。前の段の context があれば、そのインスタンスを次に
+    /// 使うときに消す
+    pub(crate) fn mark_lost(&self, module: usize, configuration: &Arc<[u8]>) {
+        let lost = InstanceSlot::lost(Arc::clone(configuration));
+        let mut entries = self.entries.borrow_mut();
+        let known = entries
+            .iter_mut()
+            .find(|e| e.module == module && Arc::ptr_eq(&e.slot.configuration, configuration));
+        let Some(e) = known else {
+            drop(entries);
+            self.insert(module, lost, 0);
+            return;
+        };
+        let slot = std::mem::replace(&mut e.slot, lost);
+        let context_id = std::mem::replace(&mut e.context_id, 0);
+        drop(entries);
+        slot.end_context(context_id);
+    }
+
     /// `module` のインスタンスが捨てられていて、その失敗をもう数えたか。捨てられていれば数えた印を付ける（F-425）。
     /// `failing` は、この要求自身の失敗で、これから捨てるインスタンス
     pub(crate) fn lost_counted(&self, module: usize, failing: Option<&Rc<InstanceSlot>>) -> bool {

@@ -138,7 +138,7 @@ impl CriticalTimer {
 /// コールバックの実時間の上限の種類
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Window {
-    /// 1 回のコールバック（約 1 秒。他の要求へ譲っていた時間も含む）
+    /// 1 回のコールバック（約 1 秒。他の要求へ譲っていた時間も含む。使い回すインスタンスでは含まない。[`exclude_yields`]）
     Callback,
     /// 新しいインスタンスの起動時のコールバック（`_start` → root コンテキスト → `on_vm_start` → `on_configure`）と
     /// 起動時の検査（約 60 秒。インスタンスごとに 1 度だけ走る。B-110・B-336）
@@ -253,8 +253,13 @@ impl Limits {
 /// ストアごとの計量の状態（`clock`。`HostState` に置く）
 #[derive(Debug)]
 pub(crate) struct Meter {
-    /// 呼び出しを始めた時刻（実行器の粗い時計。実時間の上限の起点）
+    /// 呼び出しを始めた時刻（実時間の上限の起点）。実行器の粗い時計なので、最初の検査で [`Limits::slow_tick`] 前までに
+    /// 引き直す（`unchecked`）。使い回すインスタンスでは、譲っていた間だけ後ろへずらす（`excludes_yields`）
     armed_at: Instant,
+    /// 起点を入れてから、まだ 1 度も検査していない
+    unchecked: bool,
+    /// 実時間の上限に、譲っていた間を数えない（[`exclude_yields`]）
+    excludes_yields: bool,
     /// 走った時間をどこまで足したか
     counted_to: Instant,
     /// `counted_to` のときのスレッドの CPU 時間（区間の最初の検査の前・読めない OS では無し）
@@ -273,6 +278,7 @@ impl Meter {
     /// 呼び出しの始まり（CPU と実時間の両方を測り直す）
     fn arm(&mut self, now: Instant, window: Window, limits: &Limits) {
         self.armed_at = now;
+        self.unchecked = true;
         self.counted_to = now;
         self.cpu_mark = None;
         self.run = Duration::ZERO;
@@ -283,6 +289,7 @@ impl Meter {
     /// 実時間の上限だけを測り直す（[`rearm_wall`]）
     fn rearm_wall(&mut self, now: Instant, window: Window) {
         self.armed_at = now;
+        self.unchecked = true;
         self.counted_to = now;
         self.cpu_mark = None;
         self.wall = window.wall();
@@ -300,6 +307,8 @@ impl Default for Meter {
         let now = crate::runtime::time::coarse_now();
         Self {
             armed_at: now,
+            unchecked: true,
+            excludes_yields: false,
             counted_to: now,
             cpu_mark: None,
             run: Duration::ZERO,
@@ -324,6 +333,10 @@ struct Resumed {
 thread_local! {
     /// このスレッドで最後に再開したゲストの記録（[`Resume`]）。呼び出しを始めるたびに消す（[`arm`]）
     static RESUMED: Cell<Option<Resumed>> = const { Cell::new(None) };
+
+    /// `fuel` の方式で今走っている使い回すインスタンスのコールバックが、上限を入れてから譲っていれば、最初に譲った後に
+    /// 走った時間（今の区間の前まで）と、今の区間の始まり（[`YieldClock`]）
+    static SEGMENT: Cell<Option<(Duration, Instant)>> = const { Cell::new(None) };
 }
 
 /// このスレッドが使った CPU 時間（`clock` の数え方。読めない OS では `None` で、実時間で数える）
@@ -364,6 +377,7 @@ pub(crate) fn arm(
         Metering::Fuel => {
             ctx.set_fuel(limits.fuel.saturating_mul(u64::from(window.budget_scale())))?;
             ctx.fuel_async_yield_interval(Some(limits.fuel_yield))?;
+            SEGMENT.with(|c| c.set(None));
             ctx.set_epoch_deadline(window.fuel_ticks());
         }
         Metering::Clock => {
@@ -456,12 +470,69 @@ pub(crate) fn install(store: &mut Store<HostState>, limits: &Limits, ticker: &Ar
     store.epoch_deadline_callback(move |mut ctx| {
         let meter = &mut ctx.data_mut().meter;
         let now = Instant::now();
-        // 長く走るゲストがいる間は、譲る間隔で検査できるように専用スレッドを速く回す
+        let update = on_epoch(meter, &limits, now);
+        // 長く走るゲストがいる間は、譲る間隔で検査できるように専用スレッドを速く回す（起点は検査が引き直した後のもの）
         if limits.is_long(now.saturating_duration_since(meter.armed_at)) {
             ticker.hurry();
         }
-        on_epoch(meter, &limits, now)
+        update
     });
+}
+
+/// 以後のコールバックの実時間の上限に、譲っていた間を数えない（使い回すインスタンスのストアに、起動時のコールバックの後に
+/// 1 回。B-1065）。
+///
+/// 要求ごとのインスタンスでは、混んだワーカーで長く譲ったコールバックを切るのは、その要求だけを落とす負荷の逃がしになる。
+/// 使い回すインスタンスで切ると、処理中の全部の要求と root の状態を失い、作り直しが負荷を足す。待つ要求は
+/// `super::resident::QueueWait` で抜ける。CPU の上限と、譲らずに止まった時間の上限は変わらない
+pub(crate) fn exclude_yields(store: &mut Store<HostState>, limits: &Limits) {
+    match limits.metering {
+        Metering::Clock => store.data_mut().meter.excludes_yields = true,
+        // エポックは譲っている間も進む: 締切に届いたら、譲っていた間を除いた時間（[`YieldClock`]）で決め直す
+        Metering::Fuel => store.epoch_deadline_callback(|_| {
+            let ran = SEGMENT
+                .with(Cell::get)
+                .map(|(ran, since)| ran + since.elapsed());
+            match fuel_ticks_left(ran) {
+                0 => Err(wasmtime::Trap::Interrupt.into()),
+                ticks => Ok(UpdateDeadline::Continue(ticks)),
+            }
+        }),
+    }
+}
+
+/// `fuel` の締切に届いた使い回すインスタンスのコールバックに残っているエポックの数。`ran` は最初に譲った後に走った時間
+/// （譲っていなければ `None`: 締切までの時間を全部走っていた）
+fn fuel_ticks_left(ran: Option<Duration>) -> u64 {
+    let left = ran.map_or(Duration::ZERO, |ran| {
+        Window::Callback.wall().saturating_sub(ran)
+    });
+    let ticks = left.as_nanos().div_ceil(FUEL_EPOCH_TICK.as_nanos());
+    u64::try_from(ticks).unwrap_or(0)
+}
+
+/// `fuel` の方式の、使い回すインスタンスの 1 つの仕事が走った時間（wasmtime の譲りには、譲る前後に呼ばれるものが無いので、
+/// 仕事のフューチャの外側で測る）。譲ったときだけ時計を読む
+#[derive(Default)]
+pub(crate) struct YieldClock {
+    /// 譲っている間: 最初に譲った後に走った時間
+    ran: Option<Duration>,
+}
+
+impl YieldClock {
+    /// 仕事を 1 回進める
+    pub(crate) fn poll<T>(&mut self, poll: impl FnOnce() -> Poll<T>) -> Poll<T> {
+        let resumed = self.ran.take().map(|ran| (ran, Instant::now()));
+        SEGMENT.with(|c| c.set(resumed));
+        let r = poll();
+        if r.is_pending() {
+            // 上限を入れてから初めての譲り: 始まりの時刻が無いので 0 から数える（`clock` の最初の検査と同じく、始まりの遅れを
+            // 数えない）
+            let segment = SEGMENT.with(Cell::get);
+            self.ran = Some(segment.map_or(Duration::ZERO, |(ran, since)| ran + since.elapsed()));
+        }
+        r
+    }
 }
 
 /// `fuel` で、直前のコールバックが使った燃料（`clock` は数えないので `None`）
@@ -520,11 +591,24 @@ fn decide(
     cpu_now: Option<Duration>,
     resumed: Option<Resumed>,
 ) -> Decision {
+    // 起点は実行器の粗い時計で、走れるタスクが尽きないワーカーでは 1 秒ほど古いことがある（B-1080）。始めたばかりの
+    // コールバックを時間切れにしないように、最初の検査で、検査の間隔（長くても `slow_tick`）を超える遅れを除く
+    if std::mem::take(&mut m.unchecked) && resumed.is_none() {
+        if let Some(oldest) = now.checked_sub(limits.slow_tick) {
+            m.armed_at = m.armed_at.max(oldest);
+        }
+    }
     // 今の区間の始まり: 譲ったあとなら再開した時刻、まだ譲っていなければ呼び出しを始めた時刻
     let segment_start = resumed.map_or(m.armed_at, |r| r.at);
     // 最後に数えたあとに再開していれば、再開したところから数える
     let (from, from_cpu) = match resumed {
-        Some(r) if r.at > m.counted_to => (r.at, r.cpu),
+        Some(r) if r.at > m.counted_to => {
+            // 譲ってから再開するまで（最後の検査が譲ると決めた）
+            if m.excludes_yields {
+                m.armed_at += r.at - m.counted_to;
+            }
+            (r.at, r.cpu)
+        }
         _ => (m.counted_to, m.cpu_mark),
     };
     m.run += match (cpu_now, from_cpu) {
@@ -911,6 +995,112 @@ mod tests {
             decide(&mut m, &l, at + MS, None, resumed(at)),
             Decision::Yield
         );
+    }
+
+    // 使い回すインスタンスでは、譲っていた間を実時間の上限に数えない（合計が 1 秒を超えても、走った分だけで決める）
+    #[test]
+    fn b1065_the_wall_limit_of_a_resident_excludes_the_time_spent_yielding() {
+        let l = limits(100, 1_000);
+        for resident in [true, false] {
+            let mut now = Instant::now();
+            let mut m = meter(now, &l);
+            m.excludes_yields = resident;
+            let mut last = None;
+            // 1 ms 走って 600 ms 譲る
+            for round in 0..10 {
+                now += MS;
+                let expected = if resident || round < 2 {
+                    Decision::Yield
+                } else {
+                    Decision::OutOfTime
+                };
+                let d = decide(&mut m, &l, now, None, last);
+                assert_eq!(d, expected, "resident: {resident}, round {round}");
+                if d == Decision::OutOfTime {
+                    break;
+                }
+                now += 600 * MS;
+                last = resumed(now);
+            }
+        }
+    }
+
+    // 区間の中の遅れ（譲らずに止まっていた時間）は、使い回すインスタンスでも実時間の上限に数える
+    #[test]
+    fn b1065_a_stall_without_a_yield_still_ends_a_resident_callback() {
+        let l = limits(100, 1_000);
+        for resident in [true, false] {
+            let t0 = Instant::now();
+            let mut m = meter(t0, &l);
+            m.excludes_yields = resident;
+            assert_eq!(decide(&mut m, &l, t0 + MS, None, None), Decision::Yield);
+            let at = t0 + 5 * MS;
+            let d = decide(&mut m, &l, at + 990 * MS, None, resumed(at));
+            assert_eq!(d, Decision::Yield, "resident: {resident}");
+            let d = decide(&mut m, &l, at + 1_000 * MS, None, resumed(at));
+            assert_eq!(d, Decision::OutOfTime, "resident: {resident}");
+        }
+    }
+
+    // CPU の上限は、使い回すインスタンスでも同じところで効く
+    #[test]
+    fn b1065_the_cpu_budget_of_a_resident_is_unchanged() {
+        let l = limits(10, 1_000);
+        let rounds = [true, false].map(|resident| {
+            let mut now = Instant::now();
+            let mut m = meter(now, &l);
+            m.excludes_yields = resident;
+            let mut last = None;
+            let mut round = 0;
+            loop {
+                now += MS;
+                round += 1;
+                match decide(&mut m, &l, now, None, last) {
+                    Decision::Yield => {}
+                    d => break (d, round),
+                }
+                now += 9 * MS;
+                last = resumed(now);
+            }
+        });
+        assert_eq!(rounds, [(Decision::OutOfCpu, 10); 2]);
+    }
+
+    // `fuel`: 最初に譲った後に走った時間が上限に届くまで、締切を延ばす。譲っていなければ延ばさない
+    #[test]
+    fn b1065_the_fuel_deadline_is_extended_by_the_time_left() {
+        assert_eq!(fuel_ticks_left(None), 0);
+        assert_eq!(fuel_ticks_left(Some(Duration::ZERO)), 10);
+        assert_eq!(fuel_ticks_left(Some(901 * MS)), 1);
+        assert_eq!(fuel_ticks_left(Some(1_000 * MS)), 0);
+        assert_eq!(fuel_ticks_left(Some(5_000 * MS)), 0);
+    }
+
+    // 実時間の上限の起点は実行器の粗い時計: 2 秒古くても、始めたばかりのコールバックは時間切れにならない（始めたときも、
+    // 外部 I/O の後に測り直したときも）。実際に 1 秒走り続ければ時間切れになる（上限は残る）
+    #[test]
+    fn b1080_a_stale_start_does_not_end_a_callback() {
+        let l = limits(100, 1_000);
+        for resident in [true, false] {
+            for rearmed in [true, false] {
+                let what = format!("resident: {resident}, rearmed: {rearmed}");
+                let stale = Instant::now();
+                let mut m = meter(stale, &l);
+                m.excludes_yields = resident;
+                if rearmed {
+                    assert_eq!(decide(&mut m, &l, stale + MS, None, None), Decision::Yield);
+                    m.rearm_wall(stale + MS, Window::Callback);
+                }
+                let now = stale + Duration::from_secs(2);
+                let c = Some(Duration::from_secs(3));
+                assert_eq!(decide(&mut m, &l, now, c, None), Decision::Yield, "{what}");
+                // 起点は `slow_tick` 前: 上限までちょうど 990 ms
+                let d = decide(&mut m, &l, now + 989 * MS, c, None);
+                assert_eq!(d, Decision::Yield, "{what}");
+                let d = decide(&mut m, &l, now + 990 * MS, c, None);
+                assert_eq!(d, Decision::OutOfTime, "{what}");
+            }
+        }
     }
 
     // 外部 I/O を待ったあと（B-56）は実時間の上限だけを測り直し、CPU は引き継ぐ
