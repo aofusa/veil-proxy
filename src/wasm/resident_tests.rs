@@ -1222,6 +1222,9 @@ fn f425_an_abandoned_callback_finishes_with_the_clock_metering() {
         });
         counts(&engine, "m").await;
         for i in 1..=2u8 {
+            // 実時間の上限（1 秒）は実行器の粗い時計から測る。止まらずに走り続けると時計が進まず、前の回の時間まで数えるので、
+            // 1 回ごとに待って時計を読み直させる
+            crate::runtime::time::sleep(std::time::Duration::from_millis(1)).await;
             let r = Request::new(&engine, "m");
             abandon(async move { r.request(17).await }, 1).await;
             let c = counts(&engine, "m").await;
