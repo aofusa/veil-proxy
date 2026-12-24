@@ -138,7 +138,9 @@ fn spawn_silent_upstream(tls: Option<Arc<rustls::ServerConfig>>, seen: Shared) -
     std::thread::spawn(move || {
         for s in l.incoming() {
             let Ok(s) = s else { continue };
-            let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+            // 黙る上流の意味には要らない期限（スレッドを残さないためだけ）。500 ms は、8 本を同時に始める試験で、
+            // 重いゲストの上で要求の見出し・握手が間に合わず、台が接続を閉じて veil が 502 を返した（B-1007）。
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
             let (tls, seen) = (tls.clone(), seen.clone());
             std::thread::spawn(move || match tls {
                 Some(config) => {
