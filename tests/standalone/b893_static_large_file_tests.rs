@@ -595,6 +595,8 @@ mod h3_cases {
         const CONNS: usize = 10;
         const STREAMS: usize = 90;
         const GROWTH_LIMIT: u64 = 120 * MIB as u64;
+        /// 丸ごと読む道を通って本当に抱えたとみなす増え
+        const HELD_GROWTH: u64 = 60 * MIB as u64;
         let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let (veil, ports) = spawn_server(dir.path());
@@ -625,10 +627,20 @@ mod h3_cases {
             }
             held
         });
-        // 少しずつ読む（どの接続も先頭の 1 本から 4 KiB ずつ）
+        // 少しずつ読む（どの接続も先頭の 1 本から 4 KiB ずつ）。抱えるのを待ってから、もう 4 秒の間、上限を見る
         let since = Instant::now();
-        let (mut peak, mut got) = (0, 0);
-        while since.elapsed() < Duration::from_secs(4) {
+        let mut held_at = None;
+        let (mut peak, mut got) = (0u64, 0);
+        while held_at.is_none_or(|at: Instant| at.elapsed() < Duration::from_secs(4)) {
+            if held_at.is_none() && peak.saturating_sub(before) >= HELD_GROWTH {
+                held_at = Some(Instant::now());
+            }
+            assert!(
+                held_at.is_some() || since.elapsed() < Duration::from_secs(60),
+                "only {} bytes are held\n{}",
+                peak.saturating_sub(before),
+                veil.log()
+            );
             rt.block_on(async {
                 for (_, _, _, streams) in &mut held {
                     let mut buf = [0u8; 4096];
@@ -651,8 +663,6 @@ mod h3_cases {
             growth as f64 / MIB as f64
         ));
         assert!(got > 0, "nothing arrived\n{}", veil.log());
-        // 本当に抱えている（丸ごと読む道を通った）
-        assert!(growth >= 60 * MIB as u64, "only {growth} bytes are held");
         assert!(
             growth <= GROWTH_LIMIT,
             "held 256 KiB responses grew VmRSS by {growth} bytes (limit {GROWTH_LIMIT})"
