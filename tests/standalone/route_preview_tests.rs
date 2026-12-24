@@ -8171,6 +8171,158 @@ client_body_timeout_secs = 1
     assert!(failures.is_empty(), "{failures:#?}\n{}", veil.log());
 }
 
+/// 見直しの probe（入れない）: 止まっている間に残りが届いた形の、TLS の HTTP/1.1 と HTTP/2
+#[cfg(unix)]
+fn b982rev_veil(dir: &Path) -> (VeilProcess, Ports) {
+    let (cert, key) = write_self_signed(dir);
+    let ports = Ports::alloc();
+    let (up, _) = b707_spawn_upstream(None);
+    let config = format!(
+        r#"{listeners}
+[upstreams."b982p"]
+servers = ["http://127.0.0.1:{up}"]
+[[route]]
+[route.conditions]
+path = "/p/*"
+[route.action]
+type = "Proxy"
+upstream = "b982p"
+[route.security]
+client_body_timeout_secs = 1
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+    );
+    (spawn_config(dir, ports, &config), ports)
+}
+
+#[cfg(unix)]
+#[test]
+fn b982rev_h1_tls_body_that_arrived_while_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = b982rev_veil(dir.path());
+    let mut conns = Vec::new();
+    for (name, rest) in [
+        ("small", 1024usize),
+        ("full-record", 16384),
+        ("three-records", 49152),
+    ] {
+        let sock = connect(ports.tls).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        sock.set_nodelay(true).unwrap();
+        let sn = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let conn =
+            rustls::ClientConnection::new(Arc::new(tls_client_config(b"http/1.1")), sn).unwrap();
+        let mut s = rustls::StreamOwned::new(conn, sock);
+        let head = format!(
+            "POST /p/{name} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            1024 + rest
+        );
+        s.write_all(head.as_bytes()).unwrap();
+        s.write_all(&[b'a'; 1024]).unwrap();
+        s.flush().unwrap();
+        conns.push((name, rest, s));
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    // SAFETY: 自分で起こした veil の子プロセスへ信号を送る
+    assert_eq!(unsafe { libc::kill(veil.pid(), libc::SIGSTOP) }, 0);
+    for (_, rest, s) in &mut conns {
+        s.write_all(&vec![b'a'; *rest]).unwrap();
+        s.flush().unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    // SAFETY: 同上
+    assert_eq!(unsafe { libc::kill(veil.pid(), libc::SIGCONT) }, 0);
+    let mut got = Vec::new();
+    for (name, _, mut s) in conns {
+        let (mut raw, mut tmp) = (Vec::new(), [0u8; 4096]);
+        while !b707_response_complete(&raw) {
+            match s.read(&mut tmp) {
+                Ok(n) if n > 0 => raw.extend_from_slice(&tmp[..n]),
+                _ => break,
+            }
+        }
+        got.push((name, b599_statuses(&raw)));
+    }
+    eprintln!("B982REV h1-tls {got:?}");
+    assert!(
+        got.iter().all(|(_, s)| s == &[200]),
+        "B982REV h1-tls {got:?}"
+    );
+}
+
+#[cfg(unix)]
+fn b982rev_h2(tls: bool, filler_frames: usize) {
+    use super::h2_raw_client::{frame, h2_open};
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = b982rev_veil(dir.path());
+    let mut c = h2_open(ports, tls, 1 << 20, 1 << 20);
+    while c.next().unwrap().is_some() {}
+    for stream in [1u32, 3] {
+        let path = format!("/p/{stream}");
+        let mut block = vec![0x83, if tls { 0x87 } else { 0x86 }, 0x04, path.len() as u8];
+        block.extend_from_slice(path.as_bytes());
+        block.extend_from_slice(b"\x01\x09localhost");
+        let mut out = Vec::new();
+        frame(&mut out, 1, 0x4, stream, &block);
+        c.send(&out);
+        let mut out = Vec::new();
+        frame(&mut out, 0, 0, stream, b"a");
+        c.send(&out);
+    }
+    std::thread::sleep(Duration::from_millis(400));
+    // SAFETY: 自分で起こした veil の子プロセスへ信号を送る
+    assert_eq!(unsafe { libc::kill(veil.pid(), libc::SIGSTOP) }, 0);
+    // ストリーム 3 の本文の後ろに、ストリーム 1 の残り（1 バイトと END_STREAM）
+    let mut out = Vec::new();
+    for _ in 0..filler_frames {
+        frame(&mut out, 0, 0, 3, &[b'a'; 16384]);
+    }
+    frame(&mut out, 0, 1, 1, b"a");
+    frame(&mut out, 0, 1, 3, b"a");
+    c.send(&out);
+    std::thread::sleep(Duration::from_millis(1500));
+    // SAFETY: 同上
+    assert_eq!(unsafe { libc::kill(veil.pid(), libc::SIGCONT) }, 0);
+    let mut got = std::collections::BTreeMap::new();
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while got.len() < 2 && std::time::Instant::now() < until {
+        match c.next() {
+            Ok(Some(f)) if f.kind == 1 => {
+                let status = c.status(&f.payload);
+                got.entry(f.stream).or_insert(format!("{status}"));
+            }
+            Ok(Some(f)) if f.kind == 3 => {
+                got.entry(f.stream)
+                    .or_insert(format!("RST {:?}", f.payload));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                got.insert(0, format!("closed {e}"));
+                break;
+            }
+        }
+    }
+    eprintln!("B982REV h2 tls={tls} {got:?}");
+    assert!(
+        got.get(&1).map(String::as_str) == Some("200")
+            && got.get(&3).map(String::as_str) == Some("200"),
+        "B982REV h2 tls={tls} {got:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn b982rev_h2_tls_body_that_arrived_while_stopped() {
+    b982rev_h2(true, 3);
+}
+
+#[cfg(unix)]
+#[test]
+fn b982rev_h2c_body_that_arrived_while_stopped() {
+    b982rev_h2(false, 8);
+}
+
 /// B-707: 要求の本文（`Content-Length`）を上流が読まなくなったら、上流への書き込みの待ち（`WRITE_TIMEOUT`、30 秒）の後に
 /// 502 を返し、上流の失敗として記録する。クライアントは送り続けているので、本文の期限（1 秒。クライアントの読み取りの待ち
 /// だけに掛かる）の 408 にしない。以前（W17a の 3〜4 段目）は中継の全体を本文の期限で包み、1 秒で 408 を返して記録しなかった
