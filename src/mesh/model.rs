@@ -31,9 +31,7 @@ impl FullRegex {
         // `(?x)` の行末のコメントで終わる物は、包んだ括弧を飲むので次で断る
         regex::Regex::new(re).map_err(invalid)?;
         // `\A`・`\z` は `(?m)` の下でも値の端（`^`・`$` は行の端になる）
-        regex::Regex::new(&format!(r"\A(?:{re})\z"))
-            .map(FullRegex)
-            .map_err(invalid)
+        regex::Regex::new(re).map(FullRegex).map_err(invalid)
     }
 
     /// 値の全体に一致するか（UTF-8 でない値には一致しない）
