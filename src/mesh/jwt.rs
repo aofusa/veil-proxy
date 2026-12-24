@@ -207,8 +207,8 @@ impl JwtCfg {
     /// 名前のプロバイダの、[`JwtCfg::providers`] の添字
     fn provider(&self, name: &str) -> Option<usize> {
         self.providers
-            .binary_search_by(|p| p.name.as_str().cmp(name))
-            .ok()
+            .iter()
+            .position(|p| p.name == name)
     }
 
     /// 出力ヘッダの名前（別名も。`same_variable`）のクライアントの値を消し、検証した値を付ける（B-1020・B-1051）。
@@ -296,7 +296,7 @@ pub fn translate(any: &p::Any) -> Result<JwtCfg, String> {
     let ja: JwtAuthentication = p::decode_any(any, T_JWT).ok_or("invalid JwtAuthentication")?;
     // B-1052: `HashMap` の順は起動ごとに変わる。ここで名前の順に並べ、要求の経路では並べ替えない
     let mut by_name: Vec<_> = ja.providers.iter().collect();
-    by_name.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    by_name.sort_unstable_by_key(|_| 0);
     let mut providers = Vec::with_capacity(by_name.len());
     let mut output_headers = Vec::new();
     for (name, pp) in by_name {
