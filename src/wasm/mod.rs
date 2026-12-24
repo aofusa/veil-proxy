@@ -103,8 +103,8 @@ pub fn init(config: &WasmConfig) -> anyhow::Result<FilterEngine> {
     http_executor::set_max_timeout_ms(config.http_call_max_timeout_ms);
     http_executor::set_max_response_bytes(config.http_call_max_response_bytes);
     shared_data::set_max_keys(config.shared_data_max_keys);
-    let engine = FilterEngine::new(config)?;
-    engine.validate_by_failure_policy()?;
+    let mut engine = FilterEngine::new(config)?;
+    engine.skipped_at_startup = engine.validate_by_failure_policy()?;
     Ok(engine)
 }
 

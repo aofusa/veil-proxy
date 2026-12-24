@@ -2310,20 +2310,78 @@ mod failure_policy_tests {
         }
     }
 
-    /// B-974: `fail_open` のモジュール（モジュールの指定でも既定の方針でも）は、起動時のコールバックが false を返す・
-    /// トラップしても設定を拒否しない。要求はそのモジュールを飛ばして通る。ECDS の検査（`validate`）は方針に関係なく失敗する
+    /// B-974: プラグインが設定を見る前の失敗（`_start`・`_initialize`・ルートの `proxy_on_context_create` のトラップ。
+    /// CPU の上限を超えた場合も）は、モジュールが壊れているので、`fail_open` でも設定を拒否する
+    #[test]
+    fn b974_a_module_broken_before_its_configuration_is_rejected_by_every_policy() {
+        let ok = wat("(i32.const 1)", "(i32.const 0)", "");
+        let context_create = r#"(func (export "proxy_on_context_create") (param i32 i32))"#;
+        assert!(ok.contains(context_create));
+        let broken = |extra: &str| wat("(i32.const 1)", "(i32.const 0)", extra);
+        for (stage, m) in [
+            (
+                "_start failed",
+                broken(r#"(func (export "_start") unreachable)"#),
+            ),
+            (
+                "_start failed",
+                broken(r#"(func (export "_start") (loop $l (br $l)))"#),
+            ),
+            (
+                "_initialize failed",
+                broken(r#"(func (export "_initialize") unreachable)"#),
+            ),
+            (
+                "proxy_on_context_create failed",
+                ok.replace(
+                    context_create,
+                    r#"(func (export "proxy_on_context_create") (param i32 i32) unreachable)"#,
+                ),
+            ),
+        ] {
+            for policy in [
+                FailurePolicy::FailOpen,
+                FailurePolicy::FailClosed,
+                FailurePolicy::FailReload,
+            ] {
+                let tweak = |d: &mut WasmDefaults| d.max_execution_time_ms = 20;
+                let by_module = build(&m, Some(policy), false, tweak);
+                let by_default = build(&m, None, false, |d| {
+                    tweak(d);
+                    d.failure_policy = policy;
+                });
+                for result in [by_module, by_default] {
+                    let err = result.err().expect("must be rejected");
+                    assert!(format!("{err:#}").contains(stage), "{policy:?}: {err:#}");
+                }
+            }
+        }
+    }
+
+    /// B-974: `fail_open` のモジュール（モジュールの指定でも既定の方針でも）は、設定を見た後の起動時のコールバック
+    /// （`proxy_on_vm_start`・`proxy_on_configure`）が false を返す・トラップしても設定を拒否しない。要求はそのモジュールを
+    /// 飛ばして通る。ECDS の検査（`validate`）は方針に関係なく失敗する
     #[test]
     fn b974_a_fail_open_module_does_not_reject_the_configuration() {
         // 起動に失敗するので、要求の段の 403 は返らない
         let request_cb = format!("{LOCAL_403} (i32.const 1)");
+        let vm_start =
+            r#"(func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))"#;
+        let ok = wat("(i32.const 1)", &request_cb, "");
+        assert!(ok.contains(vm_start));
+        let with_vm_start = |body: &str| {
+            ok.replace(
+                vm_start,
+                &format!(
+                    r#"(func (export "proxy_on_vm_start") (param i32 i32) (result i32) {body})"#
+                ),
+            )
+        };
         for m in [
             wat("(i32.const 0)", &request_cb, ""),
             wat("unreachable", &request_cb, ""),
-            wat(
-                "(i32.const 1)",
-                &request_cb,
-                r#"(func (export "_start") unreachable)"#,
-            ),
+            with_vm_start("(i32.const 0)"),
+            with_vm_start("unreachable"),
         ] {
             for reuse in [false, true] {
                 let by_module = build(&m, Some(FailurePolicy::FailOpen), reuse, |_| {}).unwrap();

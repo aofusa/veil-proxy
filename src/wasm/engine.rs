@@ -42,6 +42,17 @@ fn startup_error(module: &LoadedModule, e: &anyhow::Error) -> anyhow::Error {
     anyhow::anyhow!("wasm module '{}' failed to start: {:#}", module.name, e)
 }
 
+/// 起動の失敗のうち、プラグインが設定を見た後の段（`proxy_on_vm_start`・`proxy_on_configure` のトラップと false）の印。
+/// 設定ファイルの起動・リロードの検査は、この印が付く失敗だけを失敗の方針で分ける（付かない失敗は、モジュールが壊れている）
+#[derive(Debug)]
+struct ConfigStage(&'static str);
+
+impl std::fmt::Display for ConfigStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
 /// 失敗の種類（F-293）。トラップ以外の失敗に付けてメトリクス・ログの `reason` にする
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FailKind(pub &'static str);
@@ -138,6 +149,8 @@ pub struct FilterEngine {
     /// 作った元の `[wasm]` とモジュール・`data_files` のファイルの印（B-404。実行可能なメモリを作れないリロードで、
     /// このエンジンを使い続けてよいかを判断する）
     source: super::source::WasmSource,
+    /// 起動の検査で失敗したが、方針が `fail_open` なので拒否しなかったモジュールの文（`super::init` が入れる）
+    pub(super) skipped_at_startup: Vec<String>,
 }
 
 impl FilterEngine {
@@ -154,6 +167,7 @@ impl FilterEngine {
             limits,
             ticker,
             source,
+            skipped_at_startup: Vec::new(),
         })
     }
 
@@ -545,24 +559,37 @@ impl FilterEngine {
     }
 
     /// 設定ファイルの起動・リロードの検査（データプレーンの外。リロードで失敗したら前の設定のまま）。[`Self::validate`]
-    /// と同じものを走らせるが、起動時のコールバックの失敗は、方針が `fail_open` のモジュールでは設定を拒否せず、1 回だけ
-    /// `error!` を出して続ける（要求の段は、起動に失敗したモジュールを方針どおりに飛ばす。検査で拒否すると、前は起動して
-    /// いた構成が起動しなくなる）。インスタンスを作れない失敗は、方針に関係なく拒否する
-    pub fn validate_by_failure_policy(&self) -> anyhow::Result<()> {
+    /// と同じものを走らせるが、プラグインが設定を見た後の失敗（`proxy_on_vm_start`・`proxy_on_configure` のトラップと
+    /// false）は、方針が `fail_open` のモジュールでは設定を拒否せず、1 回だけ `error!` を出して続ける（要求の段は、起動に
+    /// 失敗したモジュールを方針どおりに飛ばす。検査で拒否すると、前は起動していた構成が起動しなくなる）。それより前の
+    /// 失敗（インスタンスを作れない・`_start`・`_initialize`・`proxy_on_context_create` のトラップ）は、モジュールが
+    /// 壊れているので、方針に関係なく拒否する。戻り値は、拒否しなかった失敗の 1 行ずつの文（`veil -t` が出す）
+    pub fn validate_by_failure_policy(&self) -> anyhow::Result<Vec<String>> {
+        let mut skipped = Vec::new();
         for module in self.registry.modules() {
             match self.check_startup(module) {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) if !module.failure_policy.rejects() => ftlog::error!(
-                    "[wasm:{}] startup check failed (failure_policy={}); the configuration is used anyway, \
-                     and requests skip this module while it fails to start: {:#}",
-                    module.name,
-                    module.failure_policy.as_str(),
-                    e
-                ),
+                Ok(Err(e)) if e.is::<ConfigStage>() && !module.failure_policy.rejects() => {
+                    let message = format!(
+                        "[wasm:{}] startup check failed (failure_policy={}); the configuration is used \
+                         anyway, and requests skip this module while it fails to start: {:#}",
+                        module.name,
+                        module.failure_policy.as_str(),
+                        e
+                    );
+                    ftlog::error!("{}", message);
+                    // トラップの文は複数行になるので 1 行にする
+                    skipped.push(message.split_whitespace().collect::<Vec<_>>().join(" "));
+                }
                 Ok(Err(e)) | Err(e) => return Err(startup_error(module, &e)),
             }
         }
-        Ok(())
+        Ok(skipped)
+    }
+
+    /// 起動の検査で失敗したが拒否しなかったモジュール（[`Self::validate_by_failure_policy`] の戻り値）
+    pub(crate) fn skipped_at_startup(&self) -> &[String] {
+        &self.skipped_at_startup
     }
 
     /// 1 つのモジュールの起動の検査。外側の失敗はインスタンスを作れないこと、内側の失敗は起動時のコールバックの失敗
@@ -707,10 +734,12 @@ impl FilterEngine {
             if func
                 .call_async(&mut *store, (root_context_id, config_size))
                 .await
-                .map_err(|e| e.context("proxy_on_vm_start failed"))?
+                .map_err(|e| e.context(ConfigStage("proxy_on_vm_start failed")))?
                 == 0
             {
-                anyhow::bail!("proxy_on_vm_start returned false");
+                return Err(anyhow::Error::msg(ConfigStage(
+                    "proxy_on_vm_start returned false",
+                )));
             }
         }
         if let Ok(func) =
@@ -719,12 +748,12 @@ impl FilterEngine {
             if func
                 .call_async(&mut *store, (root_context_id, config_size))
                 .await
-                .map_err(|e| e.context("proxy_on_configure failed"))?
+                .map_err(|e| e.context(ConfigStage("proxy_on_configure failed")))?
                 == 0
             {
-                anyhow::bail!(
-                    "proxy_on_configure returned false (the plugin rejected its configuration)"
-                );
+                return Err(anyhow::Error::msg(ConfigStage(
+                    "proxy_on_configure returned false (the plugin rejected its configuration)",
+                )));
             }
         }
         Ok(())

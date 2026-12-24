@@ -5,7 +5,9 @@
 //!   数 × 件数で止まる（以前は、応答を届けるためのインスタンスの起動がまた呼び出しを出し、倍々に増え続けた）
 //! - B-973: `http_call` の応答のコールバックの context_id は root の ID（Go・C++ の SDK は、その ID で root を引く）
 //! - B-974: 起動時（とリロード）の検査は、プラグインの設定の中身を見せる。断られた設定では、起動せず、リロードもしない。検査の
-//!   間の呼び出しは上流へ出ない。`fail_open` のモジュールは、断っても起動し（`error!` が 1 回）、要求はそのモジュールを飛ばす
+//!   間の呼び出しは上流へ出ない。`fail_open` のモジュールは、断っても起動し（`error!` が 1 回）、要求はそのモジュールを飛ばす。
+//!   設定を見る前の失敗（`_start` 等）は `fail_open` でも拒否する。`veil -t` は起動と同じ結果を返し、拒否しなかった失敗を
+//!   標準エラーへ出す
 //! - B-971: tick のスレッドを待つ呼び出しは 4096 件まで。出した時に登録する道では、ゲストに失敗を返す
 
 use super::b950_http_call_tests::get_headers;
@@ -457,6 +459,68 @@ fn b974_a_rejected_configuration_of_a_fail_open_module_is_used() {
     );
     // 断られた `on_configure` は呼び出しを出していない
     assert_eq!(count(&calls, "/cfg"), 0, "{}", veil.log());
+}
+
+/// `veil -t` は起動と同じ結果を返す。`fail_open` のモジュールが設定を断る場合は成功にして、モジュール名・方針・理由の 1 行を
+/// 標準エラーへ出す。`fail_closed` は失敗、`_start` がトラップするモジュールは `fail_open` でも失敗
+#[test]
+fn b974_veil_test_reports_a_skipped_fail_open_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let rejecting = dir.path().join("reject.wat");
+    let broken = dir.path().join("broken.wat");
+    std::fs::write(
+        &rejecting,
+        r#"(module (memory (export "memory") 1)
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 0)))"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &broken,
+        r#"(module (memory (export "memory") 1) (func (export "_start") unreachable))"#,
+    )
+    .unwrap();
+    let cfg = dir.path().join("config.toml");
+    let check = |wat: &Path, policy: &str| {
+        let text = format!(
+            "[server]\nlisten_cleartext = \"127.0.0.1:18080\"\nenable_secure_redirect = false\n\
+             [wasm]\nenabled = true\n\
+             [[wasm.modules]]\nname = \"checked\"\npath = \"{}\"\nfailure_policy = \"{policy}\"\n",
+            tp(wat)
+        );
+        std::fs::write(&cfg, text).unwrap();
+        let out = Command::new(veil_bin())
+            .arg("-t")
+            .arg("-c")
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (code, stdout, stderr) = check(&rejecting, "fail_open");
+    assert_eq!(code, Some(0), "{stdout}{stderr}");
+    assert!(stdout.contains("test is successful"), "{stdout}");
+    assert!(
+        stderr.lines().any(|l| l.contains("[wasm:checked]")
+            && l.contains("failure_policy=fail_open")
+            && l.contains("proxy_on_configure returned false")),
+        "{stderr}"
+    );
+    // 拒否する失敗
+    for (wat, policy, stage) in [
+        (&rejecting, "fail_closed", "proxy_on_configure"),
+        (&broken, "fail_open", "_start failed"),
+    ] {
+        let (code, stdout, stderr) = check(wat, policy);
+        assert_eq!(code, Some(1), "{policy}: {stdout}{stderr}");
+        assert!(
+            stderr.contains("'checked'") && stderr.contains(stage),
+            "{policy}: {stderr}"
+        );
+    }
 }
 
 /// 上流 `none`（設定に無い）と `u` へ `/hold` を出せる 2 つのモジュール（`m` = `/p`、`flood` = `/flood`）の設定。
