@@ -5305,8 +5305,14 @@ mod probe_f425 {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("m.wat");
         std::fs::write(&path, LOOP).unwrap();
-        let engine =
-            FilterEngine::new(&config(path.to_str().unwrap(), 10 * 1024 * 1024, 10, true)).unwrap();
+        let engine = FilterEngine::new(&config(
+            path.to_str().unwrap(),
+            10 * 1024 * 1024,
+            10,
+            true,
+            true,
+        ))
+        .unwrap();
         let module = engine.get_module("m").unwrap();
         let conf = module.configuration.clone();
         let mut out = String::new();
