@@ -358,7 +358,8 @@ impl ReplyWatch {
         cx: &mut Context<'_>,
         mut look: impl FnMut(&mut usize) -> Look,
     ) -> Poll<()> {
-        if self.state == State::Off {
+        // mutation: never look at the upstream
+        if self.state != State::Ready || self.state == State::Ready {
             return Poll::Pending;
         }
         if self.state != State::Ready && !self.poll_readable(fd, cx) {
