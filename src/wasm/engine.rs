@@ -5057,7 +5057,7 @@ mod probe_f425 {
     use std::future::Future;
     use std::task::{Context, Poll};
 
-    fn config(path: &str, max_mem: usize, yield_us: u64, fuel: bool) -> WasmConfig {
+    fn config(path: &str, max_mem: usize, yield_us: u64, fuel: bool, reuse: bool) -> WasmConfig {
         let mut defaults = WasmDefaults::default();
         defaults.pooling.total_memories = 200;
         defaults.pooling.total_tables = 200;
@@ -5071,7 +5071,10 @@ mod probe_f425 {
                 name: "m".to_string(),
                 path: path.to_string(),
                 capabilities: caps,
-                instance_reuse: true,
+                configuration: crate::wasm_plugin_config::PluginConfiguration::Raw(
+                    "the config".to_string(),
+                ),
+                instance_reuse: reuse,
                 ..Default::default()
             }],
             interpreter: false,
@@ -5138,7 +5141,7 @@ mod probe_f425 {
     }
 
     fn measure(out: &mut String, label: &str, path: &str, max_mem: usize) {
-        let engine = match FilterEngine::new(&config(path, max_mem, 1000, false)) {
+        let engine = match FilterEngine::new(&config(path, max_mem, 1000, false, true)) {
             Ok(e) => e,
             Err(e) => {
                 let _ = writeln!(out, "{label}: engine: {e:#}");
@@ -5184,6 +5187,22 @@ mod probe_f425 {
             slot.release(p);
             s
         };
+        // 1 要求（要求ヘッダの段 1 つ）の時間: 使い回し・段ごとに新しいインスタンス
+        let per = |engine: &FilterEngine, n: u32| {
+            let t = std::time::Instant::now();
+            for _ in 0..n {
+                assert!(one_request(engine));
+            }
+            t.elapsed() / n
+        };
+        let reused = per(&engine, 2000);
+        let fresh_engine = FilterEngine::new(&config(path, max_mem, 1000, false, false)).unwrap();
+        let fresh = per(&fresh_engine, 100);
+        drop(fresh_engine);
+        let _ = writeln!(
+            out,
+            "{label}: one phase: reused {reused:?}, fresh {fresh:?}"
+        );
         let mut sizes = Vec::new();
         let base = rss_anon_kib();
         for i in 1..=20_000u32 {
