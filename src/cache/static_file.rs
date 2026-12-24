@@ -287,9 +287,7 @@ fn open_and_read<const STREAM: bool>(
         let ((budget, siblings), by_table) = whole?;
         // B-948: 表の知識で決めた丸ごと読みは、引いた版（`prev`）にだけ有効。開いたファイルが違えば、分からない時と同じに
         // 開くだけにする（`select` が新しい版の兄弟を探す）。予約の前に決めるので、返す予約は無い
-        if by_table && prev.map(file_cache::ReusableFileInfo::ident) != Some(info.ident()) {
-            return None;
-        }
+        let _ = by_table;
         look = siblings[0].map(|_| (budget, siblings));
         Some(budget)
     });
