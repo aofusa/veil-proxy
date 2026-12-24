@@ -6,7 +6,7 @@
 #   PROXY_WASM_CPP_SDK  https://github.com/proxy-wasm/proxy-wasm-cpp-sdk の 19c45f4df062e383a16bc3ac59c62f1948467866
 #   PATH                emsdk 4.0.13（SDK の MODULE.bazel の版）の em++
 #
-# できたモジュールは、SDK（Apache-2.0）と Emscripten の標準ライブラリ（MIT・NCSA）のコードを含む。
+# できたモジュールは、SDK（Apache-2.0）と Emscripten の標準ライブラリ（MIT・NCSA 等）のコードを含む（一覧は LICENSES.txt）。
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
