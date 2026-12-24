@@ -278,7 +278,6 @@ fn output_header(provider: &str, name: &str, all: &mut Vec<Bytes>) -> Result<Byt
         || dashed == b"host"
         || dashed == b"content-length"
         || super::httpcore::is_hop_by_hop(&dashed)
-        || super::l7::REWRITTEN_REQUEST_HEADERS.contains(&&dashed[..])
     {
         return Err(format!(
             "jwt provider {provider}: {name:?} cannot be used as an output header"
@@ -493,10 +492,9 @@ fn payload_value(token: String, pad: bool) -> Option<Bytes> {
 /// 最上位の claim の名前を利用者が選べる発行者で、`a.b` という名前の claim が本物の入れ子を隠す
 fn claim_value(payload: &serde_json::Value, name: &str) -> Option<Bytes> {
     use serde_json::Value as V;
-    let v = name
-        .split('.')
-        .try_fold(payload, |v, k| v.get(k))
-        .or_else(|| payload.get(name))?;
+    let v = payload
+        .get(name)
+        .or_else(|| name.split('.').try_fold(payload, |v, k| v.get(k)))?;
     match v {
         // B-314: クレームの文字列は JSON のエスケープで CR・LF・NUL を含み得る。そのまま上流の HTTP/1.1 のヘッダに書くと
         // ヘッダ・要求の注入になるので、フィールド値として正しくない値は付けない
