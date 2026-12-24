@@ -361,7 +361,9 @@ fn f425_the_quota_is_never_exceeded() {
     // 少ない方で止める
     for (memories, tables) in [(3, 9), (9, 3)] {
         let residents = EngineResidents::new(&pooling(memories, tables), None, 0);
-        let taken: Vec<_> = std::iter::from_fn(|| residents.quota.take()).collect();
+        let taken: Vec<_> = std::iter::from_fn(|| residents.quota.take())
+            .take(16)
+            .collect();
         assert_eq!(taken.len(), 3);
     }
     let residents = EngineResidents::new(&pooling(3, 3), None, 0);
@@ -383,7 +385,7 @@ fn f425_the_quota_is_never_exceeded() {
     });
     assert!(taken.into_inner() > 0);
     assert_eq!(quota.used(), 0);
-    let all: Vec<_> = std::iter::from_fn(|| quota.take()).collect();
+    let all: Vec<_> = std::iter::from_fn(|| quota.take()).take(16).collect();
     assert_eq!(all.len(), 3);
 }
 
