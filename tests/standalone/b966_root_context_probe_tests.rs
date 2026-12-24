@@ -494,7 +494,9 @@ fn b966_probe_go_sdk_http_call() {
     });
     if let Err(e) = run {
         let text = e.downcast_ref::<String>().cloned().unwrap_or_default();
-        let line = text.lines().find(|l| l.contains("wasm")).unwrap_or("-");
-        say(&format!("go filter: veil did not start: {line}"));
+        let lines: Vec<&str> = text.lines().filter(|l| !l.contains(" DEBUG ")).collect();
+        for line in &lines[lines.len().saturating_sub(12)..] {
+            say(&format!("go filter: veil did not start: {line}"));
+        }
     }
 }
