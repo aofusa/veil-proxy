@@ -27,8 +27,10 @@ const REST: usize = 48 * 1024;
 const JAM: usize = 16 * 1024 * 1024;
 /// 続きを送るまでの間。veil は 1 秒を超えて待った上りで上流を見る（epoll は直ちに）ので、それより長くする
 const PAUSE: Duration = Duration::from_millis(1500);
-/// 早い応答が届くまでの上限（Linux 以外は遅いゲストで回すので余裕を取る。気づかないときは 30 秒なので、どちらでも見分けられる）
-const SOON: Duration = Duration::from_secs(if cfg!(target_os = "linux") { 5 } else { 10 });
+/// 早い応答が届くまでの上限。全部の行を 1 スレッドのクライアントで並べて流すので、経過には他の行の送る準備（16 MiB の本文）の
+/// 待ちも入り、試験の全部を並べて回すと揺れる（Linux の 5 秒では足りなかった。B-1042）。気づかないときは書き込みの期限の
+/// 30 秒で、[`GIVE_UP`] まで応答が来ないので、この長さでも見分けられる
+const SOON: Duration = Duration::from_secs(10);
 /// クライアントが諦めるまで（本文の期限の 30 秒より短い）
 const GIVE_UP: Duration = Duration::from_secs(12);
 
