@@ -659,6 +659,12 @@ fn b851_ktls_gets_the_early_response() {
         cases.push((413, Close::Rst));
         cases.push((401, Close::Rst));
     }
+    // probe: nightly と同じく CPU を取り合わせる
+    for _ in 0..8 {
+        std::thread::spawn(|| loop {
+            std::hint::spin_loop();
+        });
+    }
     run_matrix(&kinds[1..], &cases, true);
 }
 
