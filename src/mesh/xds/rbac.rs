@@ -821,10 +821,19 @@ mod tests {
 
     /// 1 つの条件（permission か principal）だけの DENY のポリシー
     fn deny(rule: Option<permission::Rule>, id: Option<principal::Identifier>) -> Rbac {
+        policy_of(1, rule, id)
+    }
+
+    /// 1 つの条件（permission か principal）だけのポリシー（action は 0 = ALLOW・1 = DENY）
+    fn policy_of(
+        action: i32,
+        rule: Option<permission::Rule>,
+        id: Option<principal::Identifier>,
+    ) -> Rbac {
         let rule = rule.unwrap_or(permission::Rule::Any(true));
         let id = id.unwrap_or(principal::Identifier::Any(true));
         rbac(
-            1,
+            action,
             Policy {
                 permissions: vec![Permission { rule: Some(rule) }],
                 principals: vec![Principal {
@@ -983,5 +992,90 @@ mod tests {
             let status: Vec<u16> = r.iter().map(|r| r.status).collect();
             assert_eq!(status, [403, 403, 200]);
         });
+    }
+
+    /// 条件 1 つのポリシーが、パス・ヘッダ `x`・相手の ID のどれも `v` の要求を通すか
+    fn passes(
+        action: i32,
+        rule: Option<permission::Rule>,
+        id: Option<principal::Identifier>,
+        v: &str,
+    ) -> bool {
+        let cfg = from_rules(Some(&policy_of(action, rule, id)), None).unwrap();
+        let (path, peer) = (format!("/{v}"), format!("spiffe://{v}"));
+        let h = |n: &str| (n == "x").then(|| bytes::Bytes::from(path.clone()));
+        let md = |_: &str, _: &[String]| None;
+        allowed(&cfg, &input(Some(&peer), path.as_bytes(), &h, &md))
+    }
+
+    fn admin_path() -> permission::Rule {
+        permission::Rule::UrlPath(PathMatcher {
+            path: Some(regex("/admin|/admin/x")),
+        })
+    }
+
+    /// B-1024: ALLOW の正規表現は、値の全体に一致する要求だけを通す
+    #[test]
+    fn b1024_allow_regex_is_a_full_match() {
+        for (v, want) in [
+            ("admin", true),
+            ("admin/x", true),
+            ("admin/xy", false),
+            ("z/admin", false),
+        ] {
+            assert_eq!(passes(0, Some(admin_path()), None, v), want, "{v}");
+        }
+    }
+
+    /// B-1024: `not_rule` の下の正規表現も全体一致。否定の ALLOW は `/admin/x` を断り、否定の DENY は通す
+    #[test]
+    fn b1024_not_rule_regex_is_a_full_match() {
+        let not = || {
+            Some(permission::Rule::NotRule(Box::new(Permission {
+                rule: Some(admin_path()),
+            })))
+        };
+        for (v, matched) in [("admin/x", true), ("admin/xy", false), ("z/admin", false)] {
+            assert_eq!(passes(0, not(), None, v), !matched, "ALLOW {v}");
+            assert_eq!(passes(1, not(), None, v), matched, "DENY {v}");
+        }
+    }
+
+    /// B-1024: `not_id` の下の正規表現も全体一致（相手の ID）
+    #[test]
+    fn b1024_not_id_regex_is_a_full_match() {
+        let not = || {
+            let id = principal::Identifier::Authenticated(principal::Authenticated {
+                principal_name: Some(regex("spiffe://admin|spiffe://admin/x")),
+            });
+            Some(principal::Identifier::NotId(Box::new(Principal {
+                identifier: Some(id),
+            })))
+        };
+        for (v, matched) in [("admin/x", true), ("admin/xy", false), ("z/admin", false)] {
+            assert_eq!(passes(0, None, not(), v), !matched, "ALLOW {v}");
+            assert_eq!(passes(1, None, not(), v), matched, "DENY {v}");
+        }
+    }
+
+    /// B-1024: `invert_match` の付いたヘッダの正規表現も全体一致
+    #[test]
+    fn b1024_inverted_header_regex_is_a_full_match() {
+        let not = || {
+            Some(permission::Rule::Header(p::HeaderMatcher {
+                name: "x".into(),
+                invert_match: true,
+                specifier: Some(p::header_matcher::Specifier::SafeRegexMatch(
+                    p::RegexMatcher {
+                        regex: "/admin|/admin/x".into(),
+                    },
+                )),
+                ..Default::default()
+            }))
+        };
+        for (v, matched) in [("admin/x", true), ("admin/xy", false), ("z/admin", false)] {
+            assert_eq!(passes(0, not(), None, v), !matched, "ALLOW {v}");
+            assert_eq!(passes(1, not(), None, v), matched, "DENY {v}");
+        }
     }
 }

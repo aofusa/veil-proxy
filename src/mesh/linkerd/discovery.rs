@@ -1685,4 +1685,67 @@ mod tests {
             assert!(read(re).is_err(), "accepted: {re}");
         }
     }
+
+    /// 左の枝が先に当たる `/a|/a/x` で、全体一致と部分一致が分かれる値。欄ごとの試験で使う
+    const B1024_VALUES: [(&str, bool); 4] = [
+        ("/a", true),
+        ("/a/x", true),
+        ("/a/xy", false),
+        ("/z/a", false),
+    ];
+
+    /// B-1024: ヘッダの欄だけが正規表現（パス・クエリの条件なし）
+    #[test]
+    fn b1024_header_regex_alone_is_a_full_match() {
+        let mut r = base_route("r", RouteAction::NonForwarding);
+        (r.path, r.headers, r.query) = route_match(Some(&p::HttpRouteMatch {
+            headers: vec![p::HeaderMatch {
+                name: "x".into(),
+                value: Some(p::header_match::Value::Regex("/a|/a/x".into())),
+            }],
+            ..Default::default()
+        }))
+        .unwrap();
+        for (v, want) in B1024_VALUES {
+            let h = |n: &str| (n == "x").then(|| Bytes::copy_from_slice(v.as_bytes()));
+            assert_eq!(r.matches(b"/", b"", &h, false), want, "{v}");
+        }
+    }
+
+    /// B-1024: クエリの欄だけが正規表現（パス・ヘッダの条件なし）
+    #[test]
+    fn b1024_query_regex_alone_is_a_full_match() {
+        let mut r = base_route("r", RouteAction::NonForwarding);
+        (r.path, r.headers, r.query) = route_match(Some(&p::HttpRouteMatch {
+            query_params: vec![p::QueryParamMatch {
+                name: "q".into(),
+                value: Some(p::query_param_match::Value::Regex("/a|/a/x".into())),
+            }],
+            ..Default::default()
+        }))
+        .unwrap();
+        let none = |_: &str| None;
+        for (v, want) in B1024_VALUES {
+            let q = format!("q={v}");
+            assert_eq!(r.matches(b"/", q.as_bytes(), &none, false), want, "{v}");
+        }
+    }
+
+    /// B-1024: gRPC のルートのヘッダの正規表現（メソッドの条件なし）
+    #[test]
+    fn b1024_grpc_header_regex_is_a_full_match() {
+        let mut r = base_route("g", RouteAction::NonForwarding);
+        let m = p::GrpcRouteMatch {
+            rpc: None,
+            headers: vec![p::HeaderMatch {
+                name: "x".into(),
+                value: Some(p::header_match::Value::Regex("/a|/a/x".into())),
+            }],
+        };
+        grpc_match(&mut r, &m).unwrap();
+        for (v, want) in B1024_VALUES {
+            let h = |n: &str| (n == "x").then(|| Bytes::copy_from_slice(v.as_bytes()));
+            assert_eq!(r.matches(b"/svc/Get", b"", &h, true), want, "{v}");
+        }
+    }
 }
