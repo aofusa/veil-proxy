@@ -220,7 +220,7 @@ impl FileStreams {
             if sent.bytes == 0 {
                 if let Some(read) = call.wanted.take() {
                     let none = &mut call.nothing_to_take;
-                    self.start_read(streams, id, (level, round.ahead), none, read, waker);
+                    self.start_read(streams, id, (level, round.ahead + call.drained), none, read, waker);
                 }
                 i += 1;
                 continue;
