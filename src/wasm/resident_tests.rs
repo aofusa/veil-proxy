@@ -2002,7 +2002,7 @@ fn mutation_matrix() {
         ("b1065_the_fuel_run_time_starts_over_with_each_callback", super::metering::tests::b1065_the_fuel_run_time_starts_over_with_each_callback),
     ];
     let mut out = String::new();
-    for m in (0..=0u32).chain([13, 29, 30]).chain(52..=70) {
+    for m in 0..=51u32 {
         let mut red = Vec::new();
         for (name, test) in tests {
             if m >= 52
