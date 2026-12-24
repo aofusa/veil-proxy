@@ -64,7 +64,7 @@ fn regex_rewrite(rr: &p::RegexMatchAndSubstitute) -> R<Option<(regex::Regex, Str
                     if d.to_digit(10)
                         .is_some_and(|n| (n as usize) < re.captures_len()) =>
                 {
-                    out.extend(['$', '{', d, '}'])
+                    out.extend(['$', d])
                 }
                 _ => {
                     return Err(format!(
@@ -73,7 +73,7 @@ fn regex_rewrite(rr: &p::RegexMatchAndSubstitute) -> R<Option<(regex::Regex, Str
                     ))
                 }
             },
-            '$' => out.push_str("$$"),
+
             c => out.push(c),
         }
     }

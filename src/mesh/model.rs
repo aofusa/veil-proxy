@@ -29,7 +29,6 @@ impl FullRegex {
         let invalid = |e: regex::Error| format!("invalid regex '{re}': {e}");
         // 書かれたままでも作れる事を先に見る（`a)|(?:b` は、包むと括弧が釣り合って別の意味で作れてしまう）。
         // `(?x)` の行末のコメントで終わる物は、包んだ括弧を飲むので次で断る
-        regex::Regex::new(re).map_err(invalid)?;
         // `\A`・`\z` は `(?m)` の下でも値の端（`^`・`$` は行の端になる）
         regex::Regex::new(&format!(r"\A(?:{re})\z"))
             .map(FullRegex)
