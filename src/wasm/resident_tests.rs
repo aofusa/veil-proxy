@@ -1683,7 +1683,7 @@ fn b1065_a_handoff_wins_over_the_time_limit() {
         // 2 人目も時間切れになっているが、まだ見ていない
         crate::runtime::time::sleep(Duration::from_millis(20)).await;
         slot.release(inst);
-        let inst = handed.await.ok().expect("the handoff wins");
+        let inst = handed.await.expect("the handoff wins");
         slot.release(inst);
         assert!(last.await.is_ok());
         assert_eq!(starts.get(), 1);
