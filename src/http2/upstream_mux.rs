@@ -1606,7 +1606,7 @@ fn credit_connection(g: &mut Inner, writable: bool) {
     }
     if n > CONN_RECV_WINDOW {
         refuse_connection(g);
-    } else if writable {
+    } else if writable || n > 0 {
         g.out.extend_from_slice(&g.fenc.encode_window_update(0, n));
         g.conn_recv_unacked = 0;
     }
