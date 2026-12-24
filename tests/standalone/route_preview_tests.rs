@@ -8107,8 +8107,8 @@ client_body_timeout_secs = {limit}
 /// あった（14 回中 2 回）
 ///
 /// 前半を送ってから `SIGSTOP` までが期限を超えた回は、止める前の 408 が正しいので判定できない。その時だけやり直す（3 回まで。
-/// B-972）。期限と停止は延ばさない: 停止を 2.5 秒にすると、直しを外した veil でも 90 回続けて通り、この試験が何も縛らなく
-/// なった
+/// B-972）。期限（1 秒）と停止（1.5 秒）は前の値のまま: 直しを外した veil がこの試験で赤になるのは確率的で、値を変えると
+/// 捕まえる力が変わり得る（決定的に縛るのは単体の `b983_a_completion_not_reaped_yet_beats_the_expired_timer`）
 #[cfg(unix)]
 #[test]
 fn b983_body_that_arrived_while_veil_was_stopped_is_not_408() {
