@@ -1067,6 +1067,10 @@ fn route_match(
         if w.gen != gen {
             w.targets.clear();
             w.gen = gen;
+            // F-425: 新しい設定のどのルートも使わないモジュールの組のインスタンスを手放す（ワーカーごとに、表が替わるとき
+            // だけ）
+            #[cfg(feature = "wasm")]
+            crate::wasm::release_unused();
         }
         if let Some(Some(t)) = w.targets.get(route_idx) {
             return RouteMatch::Worker(std::rc::Rc::clone(t));

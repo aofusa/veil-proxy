@@ -84,6 +84,15 @@ impl ListenerSpec {
         }
     }
 
+    /// 要求の段を走らせるスレッドの数（TCP・UDS のワーカーと、HTTP/3 のワーカー）
+    #[cfg(feature = "wasm")]
+    pub(super) fn request_threads(listeners: &[Self], default: usize) -> usize {
+        listeners
+            .iter()
+            .map(|l| l.worker_count(default) * (1 + usize::from(l.http3.is_some())))
+            .sum()
+    }
+
     /// 起動時のログの 1 行（`listener "https" 0.0.0.0:8443 tls alpn=h2,http/1.1 http3=0.0.0.0:8443 workers=N`）
     pub fn describe(&self, workers: usize) -> String {
         let mut s = format!("listener \"{}\" {}", self.name, self.addr);
@@ -609,6 +618,16 @@ threads = 4
         let h2c = by("h2c");
         assert!(!h2c.cleartext.allow_http && h2c.cleartext.allow_h2c);
         let https = by("https");
+        // F-425: 要求の段を走らせるスレッドは、各リスナーのワーカーと、HTTP/3 を持つリスナー（`https`）の HTTP/3 のワーカー
+        let tcp: usize = s.iter().map(|l| l.worker_count(8)).sum();
+        assert!(https.http3.is_some());
+        #[cfg(feature = "wasm")]
+        assert_eq!(
+            ListenerSpec::request_threads(&s, 8),
+            tcp + https.worker_count(8)
+        );
+        #[cfg(not(feature = "wasm"))]
+        let _ = tcp;
         // http2 の既定は [server] http2_enabled
         assert!(https.http2);
         assert_eq!(https.http3, Some("0.0.0.0:8443".parse().unwrap()));

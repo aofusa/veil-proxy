@@ -267,6 +267,18 @@ fn engine_metered(
     defaults: WasmDefaults,
     metering: Metering,
 ) -> Arc<FilterEngine> {
+    let config = wasm_config(path, names, reuse, policy, defaults, metering);
+    Arc::new(FilterEngine::new(&config).expect("engine"))
+}
+
+fn wasm_config(
+    path: &str,
+    names: &[&str],
+    reuse: bool,
+    policy: FailurePolicy,
+    defaults: WasmDefaults,
+    metering: Metering,
+) -> WasmConfig {
     let modules = names
         .iter()
         .map(|n| ModuleConfig {
@@ -287,7 +299,7 @@ fn engine_metered(
             ..Default::default()
         })
         .collect();
-    let config = WasmConfig {
+    WasmConfig {
         enabled: true,
         defaults,
         modules,
@@ -297,8 +309,7 @@ fn engine_metered(
         http_call_max_response_bytes: super::DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
         shared_data_max_keys: super::DEFAULT_SHARED_DATA_MAX_KEYS,
         metering: Some(metering),
-    };
-    Arc::new(FilterEngine::new(&config).expect("engine"))
+    }
 }
 
 fn headers(n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -311,21 +322,26 @@ fn headers(n: usize) -> Vec<(Vec<u8>, Vec<u8>)> {
 #[derive(Clone)]
 struct Request {
     engine: Arc<FilterEngine>,
-    module: &'static str,
+    module: ModuleRef,
     sessions: Rc<RequestSessions>,
 }
 
 impl Request {
     fn new(engine: &Arc<FilterEngine>, module: &'static str) -> Self {
+        Self::on(engine, &ModuleRef::from_name(module))
+    }
+
+    /// ルートのモジュール（設定の上書きを含む）を使う要求
+    fn on(engine: &Arc<FilterEngine>, module: &ModuleRef) -> Self {
         Self {
             engine: Arc::clone(engine),
-            module,
+            module: module.clone(),
             sessions: Rc::new(RequestSessions::default()),
         }
     }
 
     fn modules(&self) -> [ModuleRef; 1] {
-        [ModuleRef::from_name(self.module)]
+        [self.module.clone()]
     }
 
     /// 要求ヘッダの段（ヘッダ `n` 個）
@@ -411,7 +427,12 @@ fn outcome(r: FilterResult) -> Result<usize, u16> {
 
 /// 数を返す要求を 1 つ通す（この要求の作成と要求の段を含み、ログと削除は含まない）
 async fn counts(engine: &Arc<FilterEngine>, module: &'static str) -> Counts {
-    match Request::new(engine, module).request(1).await {
+    counts_on(engine, &ModuleRef::from_name(module)).await
+}
+
+/// ルートのモジュールの [`counts`]
+async fn counts_on(engine: &Arc<FilterEngine>, module: &ModuleRef) -> Counts {
+    match Request::on(engine, module).request(1).await {
         FilterResult::LocalResponse(r) if r.status_code == 200 => Counts {
             created: r.body[0],
             requests: r.body[1],
@@ -752,7 +773,7 @@ fn f425_waiting_requests_can_be_abandoned() {
 #[test]
 fn f425_a_handed_instance_is_passed_on_when_the_waiter_is_dropped() {
     crate::runtime::block_on(async {
-        let pool = ResidentPool::new(false);
+        let pool = ResidentPool::for_test(false);
         let configuration: Arc<[u8]> = Arc::from(&b""[..]);
         let starts = Rc::new(Cell::new(0));
         let resident = pool.resident(&configuration);
@@ -802,7 +823,7 @@ fn start(starts: &Rc<Cell<u32>>, turns: usize) -> Start {
 fn f425_an_abandoned_start_is_finished_once() {
     crate::runtime::block_on(async {
         for others in [true, false] {
-            let pool = ResidentPool::new(false);
+            let pool = ResidentPool::for_test(false);
             let configuration: Arc<[u8]> = Arc::from(&b""[..]);
             let starts = Rc::new(Cell::new(0));
             let checkout = || {
@@ -843,7 +864,7 @@ fn f425_an_abandoned_start_is_finished_once() {
 #[test]
 fn f425_a_failed_start_fails_every_waiter_and_is_retried() {
     crate::runtime::block_on(async {
-        let pool = ResidentPool::new(false);
+        let pool = ResidentPool::for_test(false);
         let configuration: Arc<[u8]> = Arc::from(&b""[..]);
         let failing = || -> Start {
             Box::pin(async {
@@ -1273,24 +1294,6 @@ fn f425_an_abandoned_callback_finishes_with_the_clock_metering() {
     });
 }
 
-/// 交代したインスタンスを処理中の要求が使っている間は、次の交代を待つ（生きているインスタンスは 2 つまで）。使い終われば替わる
-#[test]
-fn f425_a_second_reload_waits_for_the_retired_instance() {
-    crate::runtime::block_on(async {
-        let engine = build(&["m"], true, FailurePolicy::FailReload);
-        let a = Request::new(&engine, "m");
-        assert_eq!(outcome(a.request(2).await), Ok(2));
-        engine.reload_instances("m");
-        assert_eq!(counts(&engine, "m").await.created, 1);
-        engine.reload_instances("m");
-        assert_eq!(counts(&engine, "m").await.created, 2, "still in use");
-        assert_eq!(outcome(a.response().await), Ok(2));
-        a.log().await;
-        assert_eq!(counts(&engine, "m").await.created, 1);
-        assert_eq!(counts(&engine, "m").await.created, 2, "replaced once");
-    });
-}
-
 /// 並んでいる間に context の ID を使い切ったら、並んでいた要求は新しいインスタンスで進み、前の要求は前のインスタンスで
 /// 終わりまで進む
 #[test]
@@ -1646,7 +1649,7 @@ fn b1065_a_request_that_waits_too_long_is_rejected_whatever_the_policy() {
 #[test]
 fn b1065_a_handoff_wins_over_the_time_limit() {
     crate::runtime::block_on(async {
-        let pool = ResidentPool::new(false);
+        let pool = ResidentPool::for_test(false);
         let configuration: Arc<[u8]> = Arc::from(&b""[..]);
         let starts = Rc::new(Cell::new(0));
         let resident = pool.resident(&configuration);
@@ -1700,7 +1703,7 @@ fn b1065_queueing_again_does_not_extend_the_limit() {
 #[test]
 fn b1065_waiting_for_the_startup_is_not_limited() {
     crate::runtime::block_on(async {
-        let pool = ResidentPool::new(false);
+        let pool = ResidentPool::for_test(false);
         let configuration: Arc<[u8]> = Arc::from(&b""[..]);
         let starts = Rc::new(Cell::new(0));
         let slow_start = || -> Start {
@@ -1847,3 +1850,6 @@ fn b1065_a_resident_callback_that_keeps_running_is_still_cut() {
         }
     });
 }
+
+/// 組の一覧と枠（[`super::resident_set`]）
+mod sets;

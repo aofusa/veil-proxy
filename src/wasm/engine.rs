@@ -16,6 +16,7 @@ use super::instance_pool::RequestSessions;
 use super::metering::{Limits, Window};
 use super::registry::{LoadedModule, ModuleRegistry};
 use super::resident::{Lease, NoInstance, PooledInstance, QueueWait, Start};
+use super::resident_set::{EngineResidents, InstanceQuota, ResidentSet};
 use super::runner::ChainJob;
 use super::types::{FilterAction, LocalResponse, WasmConfig};
 use crate::wasm_plugin_config::ModuleRef;
@@ -232,9 +233,19 @@ pub struct FilterEngine {
 impl FilterEngine {
     /// Create a new filter engine
     pub fn new(config: &WasmConfig) -> anyhow::Result<Self> {
+        Self::with_residents(config, None, 0)
+    }
+
+    /// 設定のルートが使う、使い回すモジュールの組（`residents`）を、要求の段を走らせる `threads` 本のスレッドが持てるように、
+    /// インスタンスの枠を足して作る（F-425）
+    pub(crate) fn with_residents(
+        config: &WasmConfig,
+        residents: Option<Arc<ResidentSet>>,
+        threads: usize,
+    ) -> anyhow::Result<Self> {
         // B-404: ファイルの印はモジュールを読む前に取る（読んでいる間に置き換えられたら、次のリロードは「変わった」と見る）
         let source = super::source::WasmSource::of(config);
-        let registry = ModuleRegistry::new(config)?;
+        let registry = ModuleRegistry::with_residents(config, residents, threads)?;
         let limits = Limits::new(config);
         let ticker = super::metering::spawn_ticker(registry.engine(), &limits)?;
 
@@ -251,6 +262,11 @@ impl FilterEngine {
     /// その理由（B-404）。設定のリロードのときだけ呼ぶ（ファイルの `stat` を伴う）
     pub fn source_change(&self, config: &WasmConfig) -> Option<String> {
         self.source.change(&super::source::WasmSource::of(config))
+    }
+
+    /// 使い回すインスタンスの組と、インスタンスの枠（F-425）
+    pub(crate) fn residents(&self) -> &EngineResidents {
+        self.registry.residents()
     }
 
     /// Execute on_request_headers callback for all modules (deprecated — no-op)
@@ -736,8 +752,9 @@ impl FilterEngine {
         configuration: &Arc<[u8]>,
         http_ctx: HttpContext,
     ) -> Result<(Store<HostState>, wasmtime::Instance), (anyhow::Error, Box<HttpContext>)> {
+        let quota = &self.residents().quota;
         self.rig()
-            .new_configured_instance(&module.instance_pre, configuration, http_ctx)
+            .new_configured_instance(&module.instance_pre, configuration, http_ctx, Some(quota))
             .await
     }
 
@@ -755,8 +772,9 @@ impl FilterEngine {
                 limits,
                 ticker: &ticker,
             };
+            // 使い回すインスタンスは枠を足してあるので数えない（使い回さないものに埋められても作れる）
             let (store, instance) = rig
-                .new_configured_instance(&instance_pre, &configuration, http_ctx)
+                .new_configured_instance(&instance_pre, &configuration, http_ctx, None)
                 .await
                 .map_err(|(e, _)| e)?;
             Ok(PooledInstance::new(store, instance, &limits))
@@ -2248,6 +2266,15 @@ impl FilterEngine {
         self.registry
             .get_module(name)
             .map(|m| m.pool.len())
+            .unwrap_or(0)
+    }
+
+    /// テスト用: このスレッドで、交代したが処理中の要求がまだ使っているインスタンスの数（F-425）
+    #[cfg(test)]
+    pub(crate) fn retired_instances(&self, name: &str) -> usize {
+        self.registry
+            .get_module(name)
+            .map(|m| m.pool.retired())
             .unwrap_or(0)
     }
 
@@ -3816,18 +3843,44 @@ impl Rig<'_> {
         store
     }
 
-    /// [`FilterEngine::new_configured_instance`] の本体
+    /// [`FilterEngine::new_configured_instance`] の本体。`quota` は使い回さないインスタンスの数の上限（尽きていれば、プールの
+    /// 枠が尽きたときと同じに、上限付きで待つ）
     async fn new_configured_instance(
         &self,
         instance_pre: &wasmtime::InstancePre<HostState>,
         configuration: &Arc<[u8]>,
         http_ctx: HttpContext,
+        quota: Option<&InstanceQuota>,
     ) -> Result<(Store<HostState>, wasmtime::Instance), (anyhow::Error, Box<HttpContext>)> {
         let mut store = self.new_store(HostState::new(http_ctx));
         if let Err(e) = super::metering::arm(&mut store, &self.limits, Window::Lifecycle) {
             return Err((e, Box::new(store.into_data().http_ctx)));
         }
         let mut backoff_ms = 1u64;
+        if let Some(quota) = quota {
+            let permit = loop {
+                match quota.take() {
+                    Some(permit) => break permit,
+                    None if backoff_ms <= INSTANTIATE_RETRY_MAX_MS => {
+                        crate::runtime::time::sleep(std::time::Duration::from_millis(backoff_ms))
+                            .await;
+                        backoff_ms *= 2;
+                    }
+                    None => {
+                        let e = anyhow::anyhow!(
+                            "all {} instances are in use ([wasm.defaults.pooling] total_memories, \
+                             total_tables)",
+                            quota.limit()
+                        );
+                        return Err((
+                            e.context(FailKind("instantiate")),
+                            Box::new(store.into_data().http_ctx),
+                        ));
+                    }
+                }
+            };
+            store.data_mut().permit = Some(permit);
+        }
         let instance = loop {
             match instance_pre.instantiate_async(&mut store).await {
                 Ok(i) => break i,

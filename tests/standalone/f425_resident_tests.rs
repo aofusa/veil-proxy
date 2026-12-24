@@ -369,3 +369,91 @@ fn b1065_a_request_that_waits_too_long_for_the_instance_gets_503() {
         }
     }
 }
+
+/// 実行可能なメモリを作れない（seccomp）リロードはエンジンを引き継ぐ: 中身の同じ設定のルートは 1 つのインスタンスを使い、
+/// 中身の変わらないリロードでは root の数えも残る。設定の替わったルートは新しいインスタンスで数え始める。起動時より組が増える
+/// リロードは断り、前の設定のまま動く
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn f425_a_reload_under_seccomp_keeps_the_instances() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let wat = dir.path().join("m.wat");
+    std::fs::write(&wat, module("m")).unwrap();
+    // `(パス, 設定の上書き)` のルート
+    let config = |routes: &[(&str, &str)]| {
+        // リロードの終わりと seccomp の行は info
+        let mut c =
+            listeners_toml(ports, &cert, &key).replace("level = \"warn\"", "level = \"info\"");
+        c.push_str(&format!(
+            "\n[security]\nenable_seccomp = true\nseccomp_mode = \"filter\"\n\
+             [wasm]\nenabled = true\n[wasm.defaults.pooling]\ntotal_memories = 1\ntotal_tables = 1\n\
+             [[wasm.modules]]\nname = \"m\"\npath = \"{}\"\ninstance_reuse = true\n\
+             configuration = \"base\"\n[wasm.modules.capabilities]\nallow_http_calls = true\n\
+             allow_send_local_response = true\nallow_request_headers_read = true\n",
+            tp(&wat)
+        ));
+        for (path, over) in routes {
+            c.push_str(&format!(
+                "\n[[route]]\nmodules = [\"m\"]\nmodule_configuration = {{ m = \"{over}\" }}\n\
+                 [route.conditions]\npath = \"/{path}\"\n\
+                 [route.action]\ntype = \"Respond\"\nbody = \"{PASSED}\"\n"
+            ));
+        }
+        c
+    };
+    let veil = spawn_config(
+        dir.path(),
+        ports,
+        &config(&[("a", "base"), ("b", "base"), ("c", "c")]),
+    );
+    let log = || veil.log();
+    assert!(log().contains("seccomp: mode=Filter"), "{}", log());
+    let seen = |path: &str| ask(Proto::H1, ports, path, "r");
+    assert_eq!(
+        ["a", "b", "c"].map(seen),
+        ["11", "12", "11"].map(ok),
+        "{}",
+        log()
+    );
+
+    // 起動時の設定ファイルは `spawn_config` が書いた物
+    let path = dir.path().join("config.toml");
+    assert!(path.exists());
+    const DONE: &str = "New requests will use updated routes";
+    let reload = |routes: &[(&str, &str)]| {
+        let before = log().matches(DONE).count();
+        std::fs::write(&path, config(routes)).unwrap();
+        veil.sighup();
+        let ok = wait_until(Duration::from_secs(30), || {
+            log().matches(DONE).count() > before
+        });
+        assert!(ok, "the reload did not finish\n{}", log());
+    };
+    reload(&[("a", "base"), ("b", "base"), ("c", "c")]);
+    assert_eq!(
+        ["a", "b", "c"].map(seen),
+        ["13", "14", "12"].map(ok),
+        "{}",
+        log()
+    );
+    // "c" が "d" に替わる
+    reload(&[("a", "base"), ("d", "d")]);
+    assert_eq!(
+        ["a", "d", "d"].map(seen),
+        ["15", "11", "12"].map(ok),
+        "{}",
+        log()
+    );
+
+    // 組が 3 つになる
+    std::fs::write(&path, config(&[("a", "base"), ("d", "d"), ("e", "e")])).unwrap();
+    veil.sighup();
+    let refused = wait_until(Duration::from_secs(30), || {
+        log().contains("the routes use 3 configurations")
+    });
+    assert!(refused, "the reload was not refused\n{}", log());
+    assert_eq!(["a", "d"].map(seen), ["16", "13"].map(ok), "{}", log());
+    assert_ne!(seen("e").0, 200, "{}", log());
+}
