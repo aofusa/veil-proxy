@@ -1,5 +1,6 @@
 //! B-950: Proxy-Wasm の `http_call` をワーカーのランタイムの上で行う。期限は呼び出しの全体に掛かり、待つ間も同じワーカーが
 //! ほかの要求に答え、溜める応答の量に上限があり、TLS・ホスト名の上流へは上流の設定どおりにつながる。
+//! B-959: 1 つの `http_call` は、上流へ 1 回だけ届く。
 //!
 //! veil は `threads = 1`（呼び出しを待つワーカーと、ほかの要求・自分自身への呼び出しを受けるワーカーが同じ）。
 
@@ -7,12 +8,12 @@ use super::standalone::parity::*;
 use super::standalone::*;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
-/// 要求ヘッダの段で上流 `upstream` へ `GET <path>` を出して待ち、応答の本文をそのまま本文にした 200 のローカル応答を返す
-/// モジュール（失敗した呼び出しの本文は、veil が書いた理由）
-fn module(upstream: &str, path: &str, timeout_ms: u32) -> String {
+/// `GET <path>` の見出しの表（WAT の文字列と長さ）
+fn get_headers(path: &str) -> (String, usize) {
     let mut map = Vec::new();
     let rows = [(":method", "GET"), (":path", path), (":authority", "x")];
     map.extend_from_slice(&(rows.len() as u32).to_le_bytes());
@@ -23,7 +24,14 @@ fn module(upstream: &str, path: &str, timeout_ms: u32) -> String {
     for (k, v) in rows {
         map.extend(k.bytes().chain([0]).chain(v.bytes()).chain([0]));
     }
-    let hex: String = map.iter().map(|b| format!("\\{b:02x}")).collect();
+    let hex = map.iter().map(|b| format!("\\{b:02x}")).collect();
+    (hex, map.len())
+}
+
+/// 要求ヘッダの段で上流 `upstream` へ `GET <path>` を出して待ち、応答の本文をそのまま本文にした 200 のローカル応答を返す
+/// モジュール（失敗した呼び出しの本文は、veil が書いた理由）
+fn module(upstream: &str, path: &str, timeout_ms: u32) -> String {
+    let (hex, map_len) = get_headers(path);
     format!(
         r#"(module
   (import "env" "proxy_send_local_response"
@@ -51,12 +59,48 @@ fn module(upstream: &str, path: &str, timeout_ms: u32) -> String {
       (i32.const 0) (i32.const 0) (i32.const -1))))
 )"#,
         name_len = upstream.len(),
-        map_len = map.len(),
     )
 }
 
-/// 接続ごとに、要求の見出しを読んでから `serve` を呼ぶ上流
-fn spawn_upstream(serve: impl Fn(TcpStream) + Send + Sync + 'static) -> u16 {
+/// 上流 `upstream` へ `/a`・`/b` を出せるモジュール（B-959）。`headers` は要求ヘッダの段（`(call $send 0)` が `/a`、
+/// `(call $send 1)` が `/b`）と戻り値、`log` は `on_log`。`reply_at` 個目の応答で `ok` のローカル応答を返す
+fn counting_module(upstream: &str, headers: &str, reply_at: u32, log: &str) -> String {
+    let ((a, len), (b, _)) = (get_headers("/a"), get_headers("/b"));
+    format!(
+        r#"(module
+  (import "env" "proxy_send_local_response"
+    (func $slr (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_http_call"
+    (func $http_call (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 32) "{upstream}")
+  (data (i32.const 64) "ok")
+  (data (i32.const 256) "{a}")
+  (data (i32.const 512) "{b}")
+  (global $n (mut i32) (i32.const 0))
+  (func $send (param i32)
+    (if (call $http_call (i32.const 32) (i32.const {name_len})
+        (i32.add (i32.const 256) (i32.mul (local.get 0) (i32.const 256))) (i32.const {len})
+        (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 20000) (i32.const 128))
+      (then unreachable)))
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))
+  (func (export "proxy_on_context_create") (param i32 i32) (global.set $n (i32.const 0)))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32) {headers})
+  (func (export "proxy_on_http_call_response") (param i32 i32 i32 i32 i32)
+    (global.set $n (i32.add (global.get $n) (i32.const 1)))
+    (if (i32.eq (global.get $n) (i32.const {reply_at})) (then
+      (drop (call $slr (i32.const 200) (i32.const 0) (i32.const 0) (i32.const 64) (i32.const 2)
+        (i32.const 0) (i32.const 0) (i32.const -1))))))
+  (func (export "proxy_on_log") (param i32) {log})
+)"#,
+        name_len = upstream.len(),
+    )
+}
+
+/// 接続ごとに、要求の見出しを読んでから `serve`（接続と、要求のパス）を呼ぶ上流
+fn spawn_upstream(serve: impl Fn(TcpStream, &str) + Send + Sync + 'static) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let serve = std::sync::Arc::new(serve);
@@ -73,7 +117,8 @@ fn spawn_upstream(serve: impl Fn(TcpStream) + Send + Sync + 'static) -> u16 {
                         _ => return,
                     }
                 }
-                serve(s);
+                let req = String::from_utf8_lossy(&req).into_owned();
+                serve(s, req.split(' ').nth(1).unwrap_or(""));
             });
         }
     });
@@ -96,6 +141,9 @@ fn add(dir: &std::path::Path, wasm: &mut String, routes: &mut String, name: &str
     ));
 }
 
+/// [`add`] のルートの応答（モジュールが答えなかった）
+const NO_REPLY: &str = "the module did not answer";
+
 fn respond(path: &str, body: &str) -> String {
     format!(
         "\n[[route]]\n[route.conditions]\npath = \"{path}\"\n[route.action]\ntype = \"Respond\"\nbody = \"{body}\"\n"
@@ -109,7 +157,7 @@ fn b950_http_call_to_a_trickling_upstream_ends_at_its_timeout() {
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let ports = Ports::alloc();
-    let slow = spawn_upstream(|mut s| {
+    let slow = spawn_upstream(|mut s, _| {
         let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 600\r\n\r\n");
         while s.write_all(b".").is_ok() {
             std::thread::sleep(Duration::from_millis(50));
@@ -145,7 +193,11 @@ fn b950_the_worker_serves_other_requests_while_an_http_call_waits() {
     let (asked, seen) = mpsc::channel::<()>();
     let (go, gate) = mpsc::channel::<()>();
     let (asked, gate) = (std::sync::Mutex::new(asked), std::sync::Mutex::new(gate));
-    let hold = spawn_upstream(move |mut s| {
+    // 上流が受けた呼び出しの数（合図 1 つに 1 回しか答えないので、同じ呼び出しが 2 回届くと、片方は期限まで待つ。B-959）
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let hold = spawn_upstream(move |mut s, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
         let _ = asked.lock().unwrap().send(());
         if gate.lock().unwrap().recv().is_ok() {
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nreleased");
@@ -160,9 +212,11 @@ fn b950_the_worker_serves_other_requests_while_an_http_call_waits() {
         "\n[upstreams.\"hold\"]\nservers = [\"http://127.0.0.1:{hold}\"]\n{routes}"
     ));
     let veil = spawn_config(dir.path(), ports, &config);
+    let start = Instant::now();
     let waiting = std::thread::spawn(move || fetch(Proto::H1, ports, "GET", "/wait", &[], b""));
     seen.recv_timeout(Duration::from_secs(30))
         .unwrap_or_else(|e| panic!("the call did not reach its upstream: {e}\n{}", veil.log()));
+    let mut steps = vec![("the call reached its upstream", start.elapsed())];
     for proto in all_protos() {
         let r = fetch(proto, ports, "GET", "/ok", &[], b"");
         assert_eq!(
@@ -170,15 +224,126 @@ fn b950_the_worker_serves_other_requests_while_an_http_call_waits() {
             (200, &b"ok"[..]),
             "{proto:?}"
         );
+        steps.push(("another request was answered", start.elapsed()));
     }
     go.send(()).unwrap();
-    let r = waiting.join().unwrap();
-    assert_eq!(
-        (r.status, String::from_utf8_lossy(&r.body).as_ref()),
-        (200, "released"),
-        "{}",
+    steps.push(("the upstream was told to answer", start.elapsed()));
+    let r = waiting
+        .join()
+        .map(|r| (r.status, String::from_utf8_lossy(&r.body).into_owned()));
+    steps.push(("the waiting request ended", start.elapsed()));
+    let calls = calls.load(Ordering::SeqCst);
+    assert!(
+        matches!(&r, Ok((200, body)) if body == "released") && calls == 1,
+        "{:?}; the upstream got {calls} call(s); {steps:?}\n{}",
+        r.ok(),
         veil.log()
     );
+}
+
+/// B-959: 1 つの `http_call` は、上流へ 1 回だけ届く。上流は 250ms 待って答えるので、1 つ目を待つ間に tick のスレッド
+/// （100ms ごと）が必ず回る（ワーカーが行う呼び出しが tick のスレッドの登録にも在ると、2 つ目が 2 回届く）
+#[test]
+fn b959_each_http_call_reaches_its_upstream_once() {
+    const REQUESTS: usize = 2;
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    // モジュールの名前（上流の組も分けるので、どのモジュールの呼び出しかが分かる）・中身・上流が受ける `/a`・`/b` の数
+    let both = "(call $send (i32.const 0)) (call $send (i32.const 1))";
+    let cases = [
+        // 2 つとも待つ
+        (
+            "both",
+            format!("{both} (i32.const 1)"),
+            2,
+            "",
+            [REQUESTS, REQUESTS],
+            "ok",
+        ),
+        // 1 つ目の応答で答えを決める: 2 つ目は送らない
+        (
+            "first",
+            format!("{both} (i32.const 1)"),
+            1,
+            "",
+            [REQUESTS, 0],
+            "ok",
+        ),
+        // 待たずに続ける: 2 つとも送る
+        (
+            "forget",
+            format!("{both} (i32.const 0)"),
+            9,
+            "",
+            [REQUESTS, REQUESTS],
+            NO_REPLY,
+        ),
+        // `on_log` から出す
+        (
+            "log",
+            "(i32.const 0)".to_string(),
+            9,
+            "(call $send (i32.const 0))",
+            [REQUESTS, 0],
+            NO_REPLY,
+        ),
+    ];
+    let mut config = listeners_toml(ports, &cert, &key);
+    let mut routes = String::new();
+    config.push_str("\n[wasm]\nenabled = true\n");
+    let mut upstreams = Vec::new();
+    for (name, headers, reply_at, log, expected, body) in &cases {
+        for reuse in [false, true] {
+            let name = format!("{name}-{reuse}");
+            let got = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+            let counted = got.clone();
+            let port = spawn_upstream(move |mut s, path| {
+                counted[usize::from(path == "/b")].fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(250));
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+            });
+            let wat = counting_module(&name, headers, *reply_at, log);
+            add(dir.path(), &mut config, &mut routes, &name, &wat);
+            if reuse {
+                config = config.replace(
+                    &format!("name = \"{name}\"\n"),
+                    &format!("name = \"{name}\"\ninstance_reuse = true\n"),
+                );
+            }
+            routes.push_str(&format!(
+                "\n[upstreams.\"{name}\"]\nservers = [\"http://127.0.0.1:{port}\"]\n"
+            ));
+            upstreams.push((name, got, *expected, *body));
+        }
+    }
+    config.push_str(&routes);
+    let veil = spawn_config(dir.path(), ports, &config);
+    for (name, _, _, body) in &upstreams {
+        for _ in 0..REQUESTS {
+            let r = fetch(Proto::H1, ports, "GET", &format!("/{name}"), &[], b"");
+            assert_eq!(
+                (r.status, String::from_utf8_lossy(&r.body).as_ref()),
+                (200, *body),
+                "{name}\n{}",
+                veil.log()
+            );
+        }
+    }
+    let counts = || -> Vec<(&str, [usize; 2])> {
+        upstreams
+            .iter()
+            .map(|(n, got, ..)| (n.as_str(), [0, 1].map(|i| got[i].load(Ordering::SeqCst))))
+            .collect()
+    };
+    let expected: Vec<_> = upstreams
+        .iter()
+        .map(|(n, _, e, _)| (n.as_str(), *e))
+        .collect();
+    // tick のスレッドは 1 つずつ行うので、届き切るまで待ってから、余分が届かないことを見る
+    wait_until(Duration::from_secs(30), || counts() == expected);
+    std::thread::sleep(Duration::from_millis(700));
+    assert_eq!(counts(), expected, "{}", veil.log());
 }
 
 /// 上流の設定どおりにつながる: 自前の CA と `sni_name` の TLS の上流・ホスト名の上流（どちらも veil 自身）。既定の信頼
