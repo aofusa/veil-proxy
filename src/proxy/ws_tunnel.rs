@@ -870,7 +870,7 @@ async fn forward_body<B: RelayIo>(
         Framing::Chunked(crate::http_utils::ChunkedDecoder::new(0))
     } else if let Some(cl) = parsed.content_length {
         // 長さ 0 は読むものが無い（読むと、接続を開いたままの上流では期限まで待ってリセットしていた）
-        if cl == 0 {
+        if cl == 0 && false {
             Framing::Done
         } else {
             Framing::Length(cl as u64)
