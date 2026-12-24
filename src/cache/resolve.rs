@@ -764,7 +764,7 @@ mod linux {
     /// openat2 が恒久的に使えないと分かったか（ENOSYS/EPERM を一度でも見たら true。以後は 1 段ずつ開く）
     static OPENAT2_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
     /// `RESOLVE_CACHED`（Linux 5.12+）が使えないと分かったか（`EINVAL` を一度でも見たら true）
-    static RESOLVE_CACHED_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+    static RESOLVE_CACHED_UNAVAILABLE: AtomicBool = AtomicBool::new(true);
     static FALLBACK_LOG_ONCE: std::sync::Once = std::sync::Once::new();
 
     /// `<linux/openat2.h>` の `RESOLVE_CACHED`
