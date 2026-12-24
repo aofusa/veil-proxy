@@ -156,6 +156,8 @@ struct DriveCall {
     drained: u32,
     /// 急がない方に、捨てられる塊がもう無い（ほかの urgency のストリームは、回の間変わらない）
     nothing_to_take: bool,
+    /// この回で最初に送れたものを、列の後ろへ回した
+    rotated: bool,
 }
 
 impl PrioLevels {
@@ -250,7 +252,7 @@ impl PrioLevels {
     }
 
     /// 長い本文のストリームを待った順に 1 回ずつ進める（`level` があれば、その urgency の回のものだけ）。`round` は 1 回の
-    /// 駆動の数え（回の順に引き継ぐ）。送れたものは列の後ろへ回し、送れないものは順番を保つ
+    /// 駆動の数え（回の順に引き継ぐ）。最初に送れたものだけを列の後ろへ回し、ほかは順番を保つ
     #[cold]
     #[inline(never)]
     pub(super) fn drive_long(
@@ -290,7 +292,7 @@ impl PrioLevels {
                     round.send_blocked |= ps.send_blocked();
                 }
                 if sent > 0 {
-                    self.long.sent_at(&mut i);
+                    self.long.sent_at(&mut i, &mut call.rotated);
                 } else {
                     i += 1;
                 }
@@ -327,7 +329,7 @@ impl PrioLevels {
                 self.long.remove_at(i);
                 driven.work = true;
             } else {
-                self.long.sent_at(&mut i);
+                self.long.sent_at(&mut i, &mut call.rotated);
             }
         }
         round.ahead += call.drained;
@@ -357,12 +359,15 @@ impl LongStreams {
         }
     }
 
-    /// `at` 番目が送れて、まだ残りが在る: 列の後ろへ回す（短いファイルは先頭に残し、`at` を次へ進める）
-    fn sent_at(&mut self, at: &mut usize) {
-        if *at < self.short {
+    /// `at` 番目が送れて、まだ残りが在る: この回で最初に送れたものなら列の後ろへ回し、ほかは順番を保って `at` を次へ進める
+    /// （送れたものを全部回すと、枠に余りが出て 2 本目以降も送れた時に順番が元へ戻り、先頭の 1 本がいつも枠のほとんどを
+    /// 使う）。短いファイルは先頭に残す
+    fn sent_at(&mut self, at: &mut usize, rotated: &mut bool) {
+        if *at < self.short || *rotated {
             *at += 1;
         } else if let Some(id) = self.waiting.remove(*at) {
             self.waiting.push_back(id);
+            *rotated = true;
         }
     }
 
