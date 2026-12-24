@@ -375,7 +375,7 @@ fn rbac_allows(
 /// 空の項目は数えない。左端（クライアントが自由に書ける）は使わない（以前は左端を使い、IP の規則をヘッダ 1 つで回避できた）。
 // B-1071: 右から数えて、選んだ 1 項目だけを読む（以前は並びの全体を UTF-8 として読み、左の項目に不正なバイトを 1 つ
 // 入れると、接続の相手 = 前段のアドレスで判定した）。選んだ項目を読めないときも接続の相手には戻さない。確保はしない
-fn client_address(
+pub(super) fn client_address(
     peer: std::net::IpAddr,
     headers: &[(Bytes, Bytes)],
     use_remote_address: bool,
@@ -392,12 +392,36 @@ fn client_address(
     headers
         .iter()
         .rev()
-        .filter(|(k, _)| k.eq_ignore_ascii_case(b"x-forwarded-for"))
+        .filter(|(k, _)| k.eq_ignore_ascii_case(XFF))
         .flat_map(|(_, v)| v.rsplit(|&b| b == b','))
         .map(|e| e.trim_ascii())
         .filter(|e| !e.is_empty())
         .nth(from_right as usize)
         .map_or(Ok(peer), forwarded_ip)
+}
+
+/// 元のクライアントのアドレスを運ぶヘッダの名前
+const XFF: &[u8] = b"x-forwarded-for";
+
+/// 複数行の `X-Forwarded-For` を、書かれた順に最初の行（`first`）へまとめる（同名の行は 1 つの並び。RFC 9110 §5.3）。空の行は
+/// 項目を持たないので足さない
+#[cold]
+fn join_forwarded_for(headers: &mut Vec<(Bytes, Bytes)>, first: usize) {
+    let mut joined = BytesMut::new();
+    let mut seen = false;
+    headers.retain(|(k, v)| {
+        if !k.eq_ignore_ascii_case(XFF) {
+            return true;
+        }
+        if !v.trim_ascii().is_empty() {
+            if !joined.is_empty() {
+                joined.extend_from_slice(b", ");
+            }
+            joined.extend_from_slice(v);
+        }
+        !std::mem::replace(&mut seen, true)
+    });
+    headers[first].1 = joined.freeze();
 }
 
 /// `X-Forwarded-For` の項目のアドレス。ポートの付いた形（`1.2.3.4:5678`・`[::1]:5678`）と角括弧だけの形（`[::1]`）も読む
@@ -643,7 +667,8 @@ fn unevaluable_route(ctx: &ConnCtx, is_grpc: bool) -> LocalReply {
     lr
 }
 
-/// 要求に一致する最初のルートの添字。候補の条件を評価できなければ、次のルートへ進まずに `Err`（厳しいルートを外れさせない）。
+/// 要求に一致する最初のルートの添字。候補に一致するかが評価できない値に依るなら、次のルートへ進まずに `Err`（厳しいルートを外れ
+/// させない）。ほかの条件で一致しないと決まる候補は、普通に飛ばす。
 fn select_route(
     vh: &VirtualHost,
     req: &ReqView<'_>,
@@ -1181,21 +1206,26 @@ pub fn upstream_request_headers(
     }
     if ctx.hcm.use_remote_address {
         let ip = ctx.peer.ip().to_string();
-        // 最後の行に足す（同名の行は書かれた順の 1 つの並び。RFC 9110 §5.3）。最初の行に足すと、後ろの行にクライアントが
-        // 書いた値が、次の段で一番右 = 足した項目として読まれ、IP の規則を外せる（B-1071）
-        match out
-            .iter_mut()
-            .rev()
-            .find(|(k, _)| k.eq_ignore_ascii_case(b"x-forwarded-for"))
-        {
-            Some((_, v)) => {
+        let mut lines = out
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (k, _))| k.eq_ignore_ascii_case(XFF).then_some(i));
+        let (first, second) = (lines.next(), lines.next());
+        // 2 行以上なら 1 行にしてから足す。行を残すと、最初の行・最後の行のどちらに足しても、もう片方の行だけを読む相手には
+        // クライアントの書いた値が一番右 = 足した項目として届き、IP の規則を外せる（B-1081）
+        if let (Some(i), Some(_)) = (first, second) {
+            join_forwarded_for(&mut out, i);
+        }
+        match first {
+            Some(i) => {
+                let v = &mut out[i].1;
                 let mut nv = BytesMut::with_capacity(v.len() + ip.len() + 2);
                 nv.extend_from_slice(v);
                 nv.extend_from_slice(b", ");
                 nv.extend_from_slice(ip.as_bytes());
                 *v = nv.freeze();
             }
-            None => out.push((Bytes::from_static(b"x-forwarded-for"), Bytes::from(ip))),
+            None => out.push((Bytes::from_static(XFF), Bytes::from(ip))),
         }
     }
     if !has_req_id && ctx.hcm.generate_request_id {

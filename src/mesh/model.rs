@@ -22,32 +22,61 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unevaluable;
 
-/// 照合の結果（一致・不一致・評価できない）
+/// 照合の結果（一致・不一致・評価できない）。合わせ方は 3 値の論理: AND は 1 つでも偽なら偽、OR は 1 つでも真なら真で、
+/// どちらでも決まらず評価できない値が残ったときだけ評価できない。結果が書かれた順に依らず、評価できない値がどちらに転んでも
+/// 同じ要求は断らない
 pub type Matched = Result<bool, Unevaluable>;
 
-/// 全部に一致するか（AND）。一致でない最初の結果で止める（その後の条件の値は、結果に関わらない）
-// B-1072: `?` と真偽で 2 度分けず、続ける値との 1 回の比べだけにする（要求の経路。前の `Iterator::all` と同じ数）
+/// 全部に一致するか（AND）。一致しない最初の条件で止める
+// B-1072: 普通の値だけの要求は、印を持たず、評価できない値を見た後だけ残りを冷たい関数で見る（要求の経路。前の `Iterator::all` と
+// 同じく、続けるかの比べだけで回る）
 #[inline]
 pub fn match_all<T>(list: &[T], f: impl Fn(&T) -> Matched) -> Matched {
-    for x in list {
+    let mut it = list.iter();
+    while let Some(x) = it.next() {
         match f(x) {
             Ok(true) => {}
-            r => return r,
+            Ok(false) => return Ok(false),
+            Err(Unevaluable) => return settled_by_rest(it.as_slice(), false, f),
         }
     }
     Ok(true)
 }
 
-/// いずれかに一致するか（OR）。不一致でない最初の結果で止める
+/// いずれかに一致するか（OR）。一致する最初の条件で止める
 #[inline]
 pub fn match_any<T>(list: &[T], f: impl Fn(&T) -> Matched) -> Matched {
-    for x in list {
+    let mut it = list.iter();
+    while let Some(x) = it.next() {
         match f(x) {
             Ok(false) => {}
-            r => return r,
+            Ok(true) => return Ok(true),
+            Err(Unevaluable) => return settled_by_rest(it.as_slice(), true, f),
         }
     }
     Ok(false)
+}
+
+/// 評価できない値を見た後の続き: 残りに `decisive`（AND なら偽、OR なら真）が 1 つでも在れば、結果はそれに決まる
+#[cold]
+fn settled_by_rest<T>(rest: &[T], decisive: bool, f: impl Fn(&T) -> Matched) -> Matched {
+    if rest.iter().any(|x| f(x) == Ok(decisive)) {
+        Ok(decisive)
+    } else {
+        Err(Unevaluable)
+    }
+}
+
+/// 2 つの条件の AND（`b` は `a` が偽なら見ない）
+#[inline]
+pub fn match_both(a: Matched, b: impl FnOnce() -> Matched) -> Matched {
+    match a {
+        Ok(false) => a,
+        _ => match b() {
+            Ok(true) => a,
+            b => b,
+        },
+    }
 }
 
 /// 制御プレーンが書いた、値の**全体**に一致する正規表現（xDS の `safe_regex`・Linkerd の `regex`）。メッシュの照合の正規表現は
@@ -769,7 +798,8 @@ pub struct MeshRoute {
 }
 
 impl MeshRoute {
-    /// パス（クエリ抜き）・ヘッダ・クエリで一致するか。評価できない値に当たったら、残りの条件を見ずにそう返す。
+    /// パス（クエリ抜き）・ヘッダ・クエリで一致するか。条件どうしは AND（評価できない条件が在っても、ほかの
+    /// 条件が偽なら一致しない）。
     pub fn matches(
         &self,
         path: &[u8],
@@ -780,57 +810,43 @@ impl MeshRoute {
         if self.grpc_only && !is_grpc {
             return Ok(false);
         }
-        let ok = match &self.path {
-            PathMatch::Any => true,
-            PathMatch::Connect => header(":method").is_some_and(|m| m.as_ref() == b"CONNECT"),
-            PathMatch::Prefix(p) => {
-                path.len() >= p.len()
-                    && if self.case_sensitive {
-                        &path[..p.len()] == p.as_bytes()
-                    } else {
-                        path[..p.len()].eq_ignore_ascii_case(p.as_bytes())
-                    }
-            }
-            PathMatch::Exact(p) => {
-                if self.case_sensitive {
-                    path == p.as_bytes()
+        let by_path = match &self.path {
+            PathMatch::Any => Ok(true),
+            PathMatch::Connect => Ok(header(":method").is_some_and(|m| m.as_ref() == b"CONNECT")),
+            PathMatch::Prefix(p) => Ok(path.len() >= p.len()
+                && if self.case_sensitive {
+                    &path[..p.len()] == p.as_bytes()
                 } else {
-                    path.eq_ignore_ascii_case(p.as_bytes())
-                }
-            }
-            PathMatch::Separated(p) => {
-                path.len() >= p.len()
-                    && &path[..p.len()] == p.as_bytes()
-                    && (path.len() == p.len() || path[p.len()] == b'/')
-            }
-            PathMatch::Regex(re) => re.is_match(path)?,
+                    path[..p.len()].eq_ignore_ascii_case(p.as_bytes())
+                }),
+            PathMatch::Exact(p) => Ok(if self.case_sensitive {
+                path == p.as_bytes()
+            } else {
+                path.eq_ignore_ascii_case(p.as_bytes())
+            }),
+            PathMatch::Separated(p) => Ok(path.len() >= p.len()
+                && &path[..p.len()] == p.as_bytes()
+                && (path.len() == p.len() || path[p.len()] == b'/')),
+            PathMatch::Regex(re) => re.is_match(path),
         };
-        if !ok {
-            return Ok(false);
-        }
-        for h in &self.headers {
-            match h.matches(header(&h.name).as_deref()) {
-                Ok(true) => {}
-                r => return r,
-            }
-        }
-        for q in &self.query {
-            let v = query_value(query, q.name.as_bytes());
-            match (&q.value, v) {
-                (None, Some(_)) => {}
-                (Some(m), Some(v)) => match m.matches(v) {
-                    Ok(true) => {}
-                    r => return r,
-                },
-                (_, None) => return Ok(false),
-            }
-        }
-        if let Some(f) = self.fraction {
-            if crate::mesh::httpcore::rand_u32() % 1_000_000 >= f {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+        let by_headers = || match_all(&self.headers, |h| h.matches(header(&h.name).as_deref()));
+        let by_query = || {
+            match_all(&self.query, |q| {
+                match (&q.value, query_value(query, q.name.as_bytes())) {
+                    (None, Some(_)) => Ok(true),
+                    (Some(m), Some(v)) => m.matches(v),
+                    (_, None) => Ok(false),
+                }
+            })
+        };
+        let by_fraction = || {
+            Ok(self
+                .fraction
+                .is_none_or(|f| crate::mesh::httpcore::rand_u32() % 1_000_000 < f))
+        };
+        match_both(by_path, || {
+            match_both(by_headers(), || match_both(by_query(), by_fraction))
+        })
     }
 }
 

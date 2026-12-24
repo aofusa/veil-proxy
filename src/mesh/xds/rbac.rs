@@ -492,7 +492,7 @@ pub struct RbacInput<'a> {
     /// mTLS の相手の ID（URI SAN）
     pub principal: Option<&'a str>,
     pub direct_remote: Option<std::net::IpAddr>,
-    /// 元のクライアントのアドレス。`X-Forwarded-For` の選んだ項目を読めなければ `Err`（それを見る規則の評価だけが止まる）
+    /// 元のクライアントのアドレス。`X-Forwarded-For` の選んだ項目を読めなければ `Err`（それを見る条件だけが評価できなくなる）
     pub remote: Result<std::net::IpAddr, Unevaluable>,
     /// フィルタのメタデータ（フィルタ名, パス）→ 値（JWT の payload 等）
     pub metadata: &'a dyn Fn(&str, &[String]) -> Option<serde_json::Value>,
@@ -517,7 +517,7 @@ fn header_matches(h: &HeaderMatch, i: &RbacInput<'_>) -> Matched {
     h.matches((i.header)(&h.name).as_deref())
 }
 
-// 評価できない値（`Err`）は、否定の下でも評価できないまま上へ返す。先に結果が決まって見なかった条件の値は関わらない
+// 評価できない値（`Err`）は、否定の下でも評価できないまま上へ返す。AND・OR は [`Matched`] の 3 値の論理で合わせる
 fn eval_perm(x: &RbacPermission, i: &RbacInput<'_>) -> Matched {
     match x {
         RbacPermission::Any => Ok(true),
@@ -561,23 +561,35 @@ fn eval_princ(x: &RbacPrincipal, i: &RbacInput<'_>) -> Matched {
     }
 }
 
-/// ポリシーの名前（一致したもの）。一致するポリシーより前の評価が評価できない値に当たったら `Err`。
+/// ポリシー 1 つ（permissions の OR と、principals の OR の AND）に一致するか。
+fn policy_matches(pol: &RbacPolicy, i: &RbacInput<'_>) -> Matched {
+    match_both(match_any(&pol.permissions, |p| eval_perm(p, i)), || {
+        match_any(&pol.principals, |p| eval_princ(p, i))
+    })
+}
+
+/// ポリシーの名前（一致したもの）。ポリシーの並びは OR なので、評価できないポリシーが在っても、後ろのどれかに一致すればそれを
+/// 返す（ポリシーは名前の順に並ぶ。結果を名前の付け方に依らせない）。一致する物が無く、評価できない物が在れば `Err`。
 pub fn matched_policy<'c>(
     cfg: &'c RbacCfg,
     i: &RbacInput<'_>,
 ) -> Result<Option<&'c str>, Unevaluable> {
+    let mut unevaluable = false;
     for (n, pol) in &cfg.policies {
-        if match_any(&pol.permissions, |p| eval_perm(p, i))?
-            && match_any(&pol.principals, |p| eval_princ(p, i))?
-        {
-            return Ok(Some(n));
+        match policy_matches(pol, i) {
+            Ok(false) => {}
+            Ok(true) => return Ok(Some(n)),
+            Err(Unevaluable) => unevaluable = true,
         }
+    }
+    if unevaluable {
+        return Err(Unevaluable);
     }
     Ok(None)
 }
 
-/// 許可するか（shadow と LOG は常に許可。shadow の判定はログだけ）。評価できない値に依る判定は、ALLOW・DENY のどちらでも
-/// `Err`（呼び出し元は断る）。
+/// 許可するか（shadow と LOG は常に許可。shadow の判定はログだけ）。判定が評価できない値に依って変わり得る
+/// ときだけ、ALLOW・DENY のどちらでも `Err`（呼び出し元は断る）。
 pub fn allowed(cfg: &RbacCfg, i: &RbacInput<'_>) -> Matched {
     let m = matched_policy(cfg, i);
     let allow = match cfg.action {
