@@ -610,14 +610,10 @@ pub(crate) fn read_cached_unsupported() -> bool {
     nowait::unsupported()
 }
 
-/// 試験用: このスレッドでは `RWF_NOWAIT` を受け付けないことにする
-#[cfg(all(
-    test,
-    target_os = "linux",
-    feature = "cache",
-    any(feature = "http2", feature = "http3")
-))]
+/// 試験用: このスレッドでは `RWF_NOWAIT` を受け付けないことにする（Linux 以外はいつもワーカーの上で読まないので何もしない）
+#[cfg(all(test, feature = "cache", any(feature = "http2", feature = "http3")))]
 pub(crate) fn assume_nowait_unsupported() {
+    #[cfg(target_os = "linux")]
     nowait::set_unsupported()
 }
 

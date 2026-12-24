@@ -3104,7 +3104,8 @@ mod static_tests {
         gzip: bool,
         /// この大きさのファイルの全体の読みを失敗させる
         unreadable: Option<u64>,
-        /// `RWF_NOWAIT` を使えないことにする（HTTP/2 の試験と同じ）
+        /// `RWF_NOWAIT` を使えないことにする（Linux。ほかの OS はいつもワーカーの上で読まない）
+        #[cfg(feature = "cache")]
         no_nowait: bool,
     }
 
@@ -3212,7 +3213,7 @@ mod static_tests {
         };
         let run = || {
             cache::test_hooks::fail_reads_of(setup.unreadable);
-            #[cfg(all(target_os = "linux", feature = "cache"))]
+            #[cfg(feature = "cache")]
             if setup.no_nowait {
                 crate::runtime::io::assume_nowait_unsupported();
             }
@@ -3366,6 +3367,7 @@ mod static_tests {
         }
     }
     /// B-960: `RWF_NOWAIT` を使えないプロセスでは、兄弟を開くのは offload の中の 1 回だけ（HTTP/2 と同じ）
+    #[cfg(feature = "cache")]
     #[test]
     // 理由付き allow: テストのフィクスチャ作成（ホットパス外）
     #[allow(clippy::disallowed_methods)]
@@ -3387,9 +3389,8 @@ mod static_tests {
         let (status, _, sent, cost) = get_with(&slot, "GET", "app.js", &br_ok, &["br"], setup);
         assert!((status, sent) == (200, Sent::Whole(br.clone())));
         assert_eq!(cost.sibling_opens, 1, "{cost:?}");
-        #[cfg(feature = "cache")]
         assert_eq!((cost.hops, base.hops), (1, 1), "{cost:?}");
-        #[cfg(all(feature = "cache", feature = "alloc-stats"))]
+        #[cfg(feature = "alloc-stats")]
         {
             let more = cost.allocs - base.allocs;
             assert!(more <= SIBLING_ALLOCS, "{more} more: {cost:?}");
