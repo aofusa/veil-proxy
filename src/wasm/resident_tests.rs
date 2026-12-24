@@ -1967,6 +1967,7 @@ fn mutation_matrix() {
 ("b1065_the_cpu_budget_of_a_resident_is_unchanged", super::metering::tests::b1065_the_cpu_budget_of_a_resident_is_unchanged),
 ("b1065_the_fuel_deadline_is_extended_by_the_time_left", super::metering::tests::b1065_the_fuel_deadline_is_extended_by_the_time_left),
 ("b1080_a_stale_start_does_not_end_a_callback", super::metering::tests::b1080_a_stale_start_does_not_end_a_callback),
+        ("b1065_the_fuel_run_time_starts_over_with_each_callback", super::metering::tests::b1065_the_fuel_run_time_starts_over_with_each_callback),
     ];
     let mut out = String::new();
     for m in 0..=51u32 {
