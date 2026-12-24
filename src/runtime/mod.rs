@@ -307,7 +307,7 @@ pub mod time {
     /// 上げるときは、要求の経路の既定の期限が 1 つも下回らないことを確かめる（待ちごとに時計の読みが足される。最も短い既定は
     /// API のクライアントとメッシュの上流への接続の 5 秒。`pool.rs` の `const` の `assert!` と `b982_` の単体が見る）。
     /// 期限でなく周期の見回りなら、短くても `Sleep::tick`・`timeout_tick` を使う
-    pub(crate) const COARSE_CLOCK_MIN: Duration = Duration::from_secs(5);
+    pub(crate) const COARSE_CLOCK_MIN: Duration = Duration::from_secs(1);
 }
 
 // B-982・B-983: ワーカーが走れなかった後の期限（全部のバックエンド）
