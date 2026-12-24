@@ -36,6 +36,8 @@ struct Setup {
     gzip: bool,
     /// この大きさのファイルの全体の読みを失敗させる
     unreadable: Option<u64>,
+    /// `RWF_NOWAIT` を使えないことにする（Linux。ほかの OS はいつもワーカーの上で読まない）
+    no_nowait: bool,
 }
 
 /// 1 つの応答のためにしたこと（最初の要求で埋まるスレッドごとの覚えを除くため、同じスレッドの 2 回目を数える）
@@ -162,6 +164,10 @@ fn get_with(
     };
     let run = || {
         cache::test_hooks::fail_reads_of(setup.unreadable);
+        #[cfg(all(target_os = "linux", feature = "cache"))]
+        if setup.no_nowait {
+            crate::runtime::io::assume_nowait_unsupported();
+        }
         let _held = setup.exhausted.then(cache::exhaust_worker_stream_budget);
         run_once();
         run_once()
@@ -345,6 +351,39 @@ fn b948_h2_siblings_are_looked_up_in_the_same_job() {
             }
         }
     }
+}
+
+/// B-960: `RWF_NOWAIT` を使えないプロセス（受け付けないファイルを一度読んだ後）では、ワーカーの上で兄弟を開いて捨てず、
+/// offload の仕事の中で 1 回だけ開く。確保の回数の上限もワーカーの上で読める時と同じ
+#[test]
+// 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+#[allow(clippy::disallowed_methods)]
+fn b960_h2_without_nowait_the_sibling_is_opened_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = vec![b'd'; 100 * 1024];
+    let br = vec![b'b'; 90 * 1024];
+    for (name, content) in [("alone.js", &data), ("app.js", &data), ("app.js.br", &br)] {
+        std::fs::write(tmp.path().join(name), content).unwrap();
+    }
+    let slot = cache::RootSlot::opened_for_test(tmp.path(), cache::RootKind::Dir);
+    let setup = Setup {
+        no_nowait: true,
+        ..Default::default()
+    };
+    let br_ok = [("accept-encoding", "br")];
+    let (status, _, sent, base) = get_with(&slot, "GET", "alone.js", &br_ok, &[], setup);
+    assert!((status, sent) == (200, Sent::Whole(data.clone())));
+    let (status, _, sent, cost) = get_with(&slot, "GET", "app.js", &br_ok, &["br"], setup);
+    assert!((status, sent) == (200, Sent::Whole(br.clone())));
+    assert_eq!(cost.sibling_opens, 1, "{cost:?}");
+    #[cfg(feature = "cache")]
+    assert_eq!((cost.hops, base.hops), (1, 1), "{cost:?}");
+    #[cfg(all(feature = "cache", feature = "alloc-stats"))]
+    {
+        let more = cost.allocs - base.allocs;
+        assert!(more <= SIBLING_ALLOCS, "{more} more: {cost:?}");
+    }
+    let _ = (cost, base);
 }
 
 /// 枠が尽きている間、64 KiB 超〜256 KiB のファイルは 503 でなく引き取りで送る（事前圧縮のルートの、兄弟の無い・帯の兄弟の有る
