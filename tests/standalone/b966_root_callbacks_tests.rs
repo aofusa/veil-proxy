@@ -6,6 +6,7 @@
 //! - B-973: `http_call` の応答のコールバックの context_id は root の ID（Go・C++ の SDK は、その ID で root を引く）
 //! - B-974: 起動時（とリロード）の検査は、プラグインの設定の中身を見せる。断られた設定では、起動せず、リロードもしない。検査の
 //!   間の呼び出しは上流へ出ない
+//! - B-971: tick のスレッドを待つ呼び出しは 4096 件まで。出した時に登録する道では、ゲストに失敗を返す
 
 use super::b950_http_call_tests::get_headers;
 use super::standalone::parity::*;
@@ -344,4 +345,150 @@ fn b974_a_rejected_configuration_keeps_the_previous_one_on_reload() {
         s.veil.log()
     );
     assert_eq!(rejected(), 1, "{}", s.veil.log());
+}
+
+/// 上流 `none`（設定に無い）と `u` へ `/hold` を出せる 2 つのモジュール（`m` = `/p`、`flood` = `/flood`）の設定。
+///
+/// - `m`: 要求の段で `u` へ 1 件出して待たない。その応答（tick のスレッドの中）で、断られるまで `none` へ出し、
+///   4096 件の後に INTERNAL_FAILURE（10）で断られたことをログに書く
+/// - `flood`: 要求の段で `none` へ 5000 件出して待たない（1 件でも断られたらトラップ）
+fn limit_toml(dir: &Path, ports: Ports, up: u16) -> String {
+    let (hex, len) = get_headers("/hold");
+    let module = |headers: &str, response: &str| {
+        format!(
+            r#"(module
+  (import "env" "proxy_log" (func $log (param i32 i32 i32) (result i32)))
+  (import "env" "proxy_http_call"
+    (func $http_call (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 32) "u")
+  (data (i32.const 40) "none")
+  (data (i32.const 64) "b971 refused after 4096 calls")
+  (data (i32.const 96) "b971 not refused as expected ")
+  (data (i32.const 256) "{hex}")
+  (func $send (param $name i32) (param $name_len i32) (result i32)
+    (call $http_call (local.get $name) (local.get $name_len) (i32.const 256) (i32.const {len})
+      (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 30000) (i32.const 128)))
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32)
+    (local $n i32) {headers} (i32.const 0))
+  (func (export "proxy_on_http_call_response") (param i32 i32 i32) (param $size i32) (param i32)
+    (local $n i32) (local $status i32) {response})
+)"#
+        )
+    };
+    let fill = r#"(if (i32.ne (local.get $size) (i32.const 2)) (then (return)))
+    (block $refused (loop $next
+      (local.set $status (call $send (i32.const 40) (i32.const 4)))
+      (br_if $refused (local.get $status))
+      (local.set $n (i32.add (local.get $n) (i32.const 1)))
+      (br_if $next (i32.lt_u (local.get $n) (i32.const 10000)))))
+    (drop (call $log (i32.const 4)
+      (select (i32.const 64) (i32.const 96)
+        (i32.and (i32.eq (local.get $n) (i32.const 4096)) (i32.eq (local.get $status) (i32.const 10))))
+      (i32.const 29)))"#;
+    let flood = r#"(loop $next
+      (if (call $send (i32.const 40) (i32.const 4)) (then unreachable))
+      (local.set $n (i32.add (local.get $n) (i32.const 1)))
+      (br_if $next (i32.lt_u (local.get $n) (i32.const 5000))))"#;
+    let wasm = dir.join("m.wat");
+    let send = "(if (call $send (i32.const 32) (i32.const 1)) (then unreachable))";
+    std::fs::write(&wasm, module(send, fill)).unwrap();
+    let flood_wasm = dir.join("flood.wat");
+    std::fs::write(&flood_wasm, module(flood, "")).unwrap();
+    let limits = "allow_logging = true\nmax_http_calls = 100000\nmax_execution_time_ms = 10000";
+    let config =
+        module_toml(dir, ports, &wasm, "", false, up).replace("allow_logging = true", limits);
+    format!(
+        r#"{config}
+[[wasm.modules]]
+name = "flood"
+path = "{flood}"
+[wasm.modules.capabilities]
+allow_http_calls = true
+{limits}
+
+[[route]]
+modules = ["flood"]
+[route.conditions]
+path = "/flood"
+[route.action]
+type = "Respond"
+body = "continued"
+
+[prometheus]
+enabled = true
+"#,
+        flood = tp(&flood_wasm),
+    )
+}
+
+/// 捨てた呼び出しの数（1 件も捨てていなければ系列が無い）
+fn dropped(port: u16) -> u64 {
+    let metrics = http1_get(port, "/__metrics").unwrap().text();
+    metrics
+        .lines()
+        .find_map(|l| l.strip_prefix("veil_wasm_http_calls_dropped_total "))
+        .map_or(0, |v| v.trim().parse().unwrap())
+}
+
+/// 出した時に登録する道（ここでは tick のスレッドの応答のコールバック）では、上限を超えた呼び出しは INTERNAL_FAILURE になる
+#[test]
+fn b971_a_call_over_the_limit_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let ports = Ports::alloc();
+    let (up, calls) = upstream(None);
+    let config = limit_toml(dir.path(), ports, up);
+    let veil = spawn_config(dir.path(), ports, &config);
+    assert_eq!(fetch(Proto::H1, ports, "GET", "/p", &[], b"").status, 200);
+    let line = || {
+        veil.log()
+            .lines()
+            .find(|l| l.contains("b971 "))
+            .map(str::to_string)
+    };
+    assert!(
+        wait_until(Duration::from_secs(30), || line().is_some()),
+        "{:?}\n{}",
+        calls.lock().unwrap(),
+        veil.log()
+    );
+    let line = line().unwrap();
+    assert!(line.contains("b971 refused after 4096 calls"), "{line}");
+    assert_eq!(dropped(ports.clear), 1);
+}
+
+/// 要求の段の終わりに移す道では、上限を超えた分を捨てて数える（要求は続く）。tick のスレッドが遅い上流を待つ間に溜める
+#[test]
+fn b971_calls_left_by_a_phase_are_dropped_over_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let ports = Ports::alloc();
+    let gate = Arc::new(Mutex::new(()));
+    let held = gate.lock().unwrap();
+    let (up, calls) = upstream(Some(("/hold", gate.clone())));
+    let config = limit_toml(dir.path(), ports, up);
+    let veil = spawn_config(dir.path(), ports, &config);
+    assert_eq!(fetch(Proto::H1, ports, "GET", "/p", &[], b"").status, 200);
+    // ここから先、tick のスレッドは答えを待っていて、登録を取り出さない
+    assert!(
+        wait_until(Duration::from_secs(30), || count(&calls, "/hold") == 1),
+        "{}",
+        veil.log()
+    );
+    let r = fetch(Proto::H1, ports, "GET", "/flood", &[], b"");
+    assert_eq!(
+        (r.status, r.text().as_str()),
+        (200, "continued"),
+        "{}",
+        veil.log()
+    );
+    assert_eq!(dropped(ports.clear), 5000 - 4096, "{}", veil.log());
+    assert!(
+        veil.log()
+            .contains("HTTP call dropped: too many calls wait"),
+        "{}",
+        veil.log()
+    );
+    drop(held);
 }

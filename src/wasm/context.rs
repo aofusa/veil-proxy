@@ -928,18 +928,24 @@ impl HttpContext {
     /// - それ以外（起動時の検査・`on_done`・tick・キューの通知・gRPC の応答・L4）: ワーカーは取り出さないので、すぐに
     ///   tick のスレッドの登録へ入れる。ここに残すのは数（`max_http_calls`）のため。
     /// - コールバックのためだけに起こしたインスタンスの起動の間（[`Self::discard_calls`]）: 誰も行わない（B-966）
-    pub(crate) fn add_http_call(&mut self, call: PendingHttpCall) {
+    ///
+    /// tick のスレッドの登録が上限に達していて入れられなければ false（B-971。呼び出しは捨てた）
+    #[must_use]
+    pub(crate) fn add_http_call(&mut self, call: PendingHttpCall) -> bool {
         if self.discard_calls {
-            return;
+            return true;
         }
-        if !self.http_calls_held {
-            super::persistent_context::register_global_pending_call(
+        if !self.http_calls_held
+            && !super::persistent_context::register_global_pending_call(
                 &self.plugin_name,
                 call.token,
                 call.clone(),
-            );
+            )
+        {
+            return false;
         }
         self.pending_http_calls.insert(call.token, call);
+        true
     }
 
     /// 溜めている呼び出しを、出した順に取り出す
@@ -974,7 +980,8 @@ impl HttpContext {
         let pending = self.take_http_calls_in_order();
         if self.http_calls_held {
             for call in queued.into_iter().rev().chain(pending) {
-                super::persistent_context::register_global_pending_call(
+                // B-971: ゲストにはもう OK を返しているので、上限を超えた分は捨てる（数えと警告は登録の側が出す）
+                let _ = super::persistent_context::register_global_pending_call(
                     &self.plugin_name,
                     call.token,
                     call,

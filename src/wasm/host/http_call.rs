@@ -151,7 +151,7 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
             );
 
             // B-959: 実行するのはワーカーか tick のスレッドのどちらか 1 つ（`HttpContext::add_http_call`）
-            state.http_ctx.add_http_call(PendingHttpCall {
+            let accepted = state.http_ctx.add_http_call(PendingHttpCall {
                 token,
                 upstream,
                 // F-282: 負の値を約 49 日にしない（上限は実行時に `[wasm] http_call_max_timeout_ms` で打ち切る）
@@ -160,6 +160,10 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
                 body: body_data,
                 trailers: trailers_data,
             });
+            // B-971: tick のスレッドを待つ呼び出しが上限に達している（Envoy も、送り始められない `httpCall` は InternalFailure）
+            if !accepted {
+                return PROXY_RESULT_INTERNAL_FAILURE;
+            }
 
             // Write token to return pointer
             let memory = match caller.guest_memory() {

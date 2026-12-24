@@ -1426,6 +1426,32 @@ pub fn inc_wasm_failure(_filter: &str, _phase: &str, _reason: &str, _action: &st
 }
 
 #[cfg(all(feature = "metrics", feature = "wasm"))]
+/// 上限を超えて捨てた、tick のスレッドを待つ `http_call` の数（B-971。モジュールの名前のラベルは付けない）
+static WASM_HTTP_CALLS_DROPPED_TOTAL: Lazy<prometheus::IntCounter> = Lazy::new(|| {
+    let counter = prometheus::IntCounter::with_opts(
+        Opts::new(
+            "wasm_http_calls_dropped_total",
+            "Total Proxy-Wasm HTTP calls dropped because too many calls waited to be sent in the background",
+        )
+        .namespace("veil"),
+    )
+    .unwrap();
+    METRICS_REGISTRY
+        .register(Box::new(counter.clone()))
+        .unwrap();
+    counter
+});
+
+/// メトリクス: 上限を超えて捨てた、tick のスレッドを待つ `http_call` を数える（B-971）
+#[inline]
+pub fn inc_wasm_http_call_dropped() {
+    #[cfg(all(feature = "metrics", feature = "wasm"))]
+    if metrics_runtime_enabled() {
+        WASM_HTTP_CALLS_DROPPED_TOTAL.inc();
+    }
+}
+
+#[cfg(all(feature = "metrics", feature = "wasm"))]
 /// WASM fuel 消費量カウンタ（filter, phase。F-48: ベンチ・運用での CPU 消費観測用）
 pub(crate) static WASM_FUEL_CONSUMED_TOTAL: Lazy<CounterVec> = Lazy::new(|| {
     let opts = Opts::new(
