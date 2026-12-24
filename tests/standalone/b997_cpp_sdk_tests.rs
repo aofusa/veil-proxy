@@ -10,10 +10,9 @@ use std::path::Path;
 
 const WASM: &str = "tests/fixtures/wasm/cpp_sdk_filter.wasm";
 
-/// 読み込めて、設定の段（`proxy_get_buffer_status`）と要求の段（メモリの伸長・`proxy_get_header_map_size`・
-/// `proxy_get_log_level`・`pthread_equal`）・応答の段が動く（全プロトコル。インスタンスの使い回しの有無の両方）
-#[test]
-fn b997_a_cpp_sdk_filter_runs() {
+/// `root_id` の行（`None` なら書かない）でフィルタを 1 つ持つ veil を、全プロトコルで叩く。`factory` が `Some` なら、その登録の
+/// フィルタが走り（`Some(印)`）、`None` ならどのコールバックも何もしない。`allowed_properties` は書かない（既定。B-1009）
+fn run(root_id: Option<&str>, factory: Option<&str>) {
     let (up, seen) = spawn_recording_upstream(|_| (200, String::new(), b"ok".to_vec()));
     // 設定のログのレベル（`listeners_toml` の既定は warn）の、Proxy-Wasm の番号
     let log_level = match std::env::var("PARITY_LOG").as_deref() {
@@ -23,6 +22,7 @@ fn b997_a_cpp_sdk_filter_runs() {
         Ok("error") => 4,
         _ => 3,
     };
+    let root_id_line = root_id.map_or_else(String::new, |r| format!("root_id = \"{r}\""));
     for reuse in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let ports = Ports::alloc();
@@ -37,14 +37,13 @@ name = "m"
 path = "{wasm}"
 instance_reuse = {reuse}
 configuration = "the config"
+{root_id_line}
 
 [wasm.modules.capabilities]
 allow_logging = true
 allow_request_headers_read = true
 allow_request_headers_write = true
 allow_response_headers_write = true
-# C++ SDK は root の context を作る時に必ず読み、読めないと abort する（起動しない）
-allowed_properties = ["plugin_root_id"]
 
 [upstreams."u"]
 servers = ["http://127.0.0.1:{up}"]
@@ -82,15 +81,22 @@ upstream = "u"
                 .and_then(|(_, rest)| rest.split(' ').next())
                 .and_then(|n| n.parse().ok())
                 .unwrap_or(0);
+            let ran = match factory {
+                Some(factory) => {
+                    r.header("x-cpp-config") == Some("the config")
+                        && report.starts_with("config=the config big=2097152 last=a ")
+                        && report.ends_with(&format!(
+                            " log-level={log_level} same-thread=1 factory={factory} root-id=[{}]",
+                            root_id.unwrap_or("")
+                        ))
+                        // 送ったヘッダの名前と値より大きい（組の数ではなくバイト数）
+                        && header_bytes > "x-pad".len() + "0123456789".len()
+                }
+                None => r.header("x-cpp-config").is_none() && report.is_empty(),
+            };
             assert!(
-                r.status == 200
-                    && r.text() == "ok"
-                    && r.header("x-cpp-config") == Some("the config")
-                    && report.starts_with("config=the config big=2097152 last=a ")
-                    && report.ends_with(&format!(" log-level={log_level} same-thread=1"))
-                    // 送ったヘッダの名前と値より大きい（組の数ではなくバイト数）
-                    && header_bytes > "x-pad".len() + "0123456789".len(),
-                "{proto:?} reuse={reuse}: {} {report:?}\nresponse headers: {:?}\nupstream saw:\n{}\n{}",
+                r.status == 200 && r.text() == "ok" && ran,
+                "{proto:?} root_id={root_id:?} reuse={reuse}: {} {report:?}\nresponse headers: {:?}\nupstream saw:\n{}\n{}",
                 r.status,
                 r.headers,
                 seen.lock().unwrap().last().map_or("", |s| s.head.as_str()),
@@ -98,4 +104,25 @@ upstream = "u"
             );
         }
     }
+}
+
+/// `root_id` も `allowed_properties` も書かない設定で、名前を付けずに登録したフィルタが動く（B-1008・B-1009）。読み込めて、
+/// 設定の段（`proxy_get_buffer_status`）と要求の段（メモリの伸長・`proxy_get_header_map_size`・`proxy_get_log_level`・
+/// `pthread_equal`）・応答の段が動く（全プロトコル。インスタンスの使い回しの有無の両方）
+#[test]
+fn b997_a_cpp_sdk_filter_runs() {
+    run(None, Some("default"));
+}
+
+/// `root_id` を書くと、その名前で登録したフィルタが動く（B-1008）
+#[test]
+fn b997_a_root_id_picks_the_filter_registered_under_it() {
+    run(Some("named"), Some("named"));
+}
+
+/// 登録の無い `root_id` では、SDK が何もしない context を作り、要求はそのまま通る（Envoy で同じモジュールを使うときと
+/// 同じ。名前の一致は SDK の中で決まり、ホストは確かめない）
+#[test]
+fn b997_an_unregistered_root_id_runs_nothing() {
+    run(Some("missing"), None);
 }
