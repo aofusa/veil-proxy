@@ -417,6 +417,11 @@ impl Resident {
             _ => None,
         };
         let attempt = building.unwrap_or_else(|| {
+            // これから作るものは今の世代のもの（進めておかないと、トラップで捨てられた枠を待っていた要求が作り直した
+            // インスタンスを、次の要求が世代の遅れと見てもう 1 度作り直す）
+            if let (false, Some(generation)) = (mutant(17), &self.reload) {
+                self.generation.set(generation.load(Ordering::Relaxed));
+            }
             let attempt = Rc::new(Attempt {
                 start: RefCell::new(Some(start())),
                 result: RefCell::new(None),
@@ -481,7 +486,7 @@ impl Resident {
             let Some(inst) = slot.acquire().await else {
                 continue;
             };
-            if inst.next_context_id < LAST_CONTEXT_ID {
+            if inst.next_context_id < LAST_CONTEXT_ID || mutant(30) {
                 return Ok((slot, inst));
             }
             // context の ID を使い切った: 静かに新しいものへ替える（処理中の要求は、終わるまで前のものを使う）
@@ -515,7 +520,7 @@ impl Resident {
                 .retired
                 .borrow()
                 .upgrade()
-                .is_some_and(|r| !r.is_dead())
+                .is_some_and(|r| !r.is_dead() && !mutant(29))
             {
                 return;
             }
@@ -570,6 +575,9 @@ pub(crate) fn release_unloaded() {
 /// このスレッドのインスタンスを全部手放す（ワーカーのスレッドの終わりで、ランタイムが生きているうちに呼ぶ。
 /// スレッドローカルの破棄の中で Store を落とさない。B-118 と同じ）
 pub(crate) fn release_local() {
+    if mutant(31) {
+        return;
+    }
     let old = LOCAL
         .try_with(|l| std::mem::take(&mut *l.borrow_mut()))
         .unwrap_or_default();
@@ -762,7 +770,9 @@ impl Abandoned {
         if let Some(e) = done.out.error() {
             let name = &guest.store.data().http_ctx.plugin_name;
             let reason = super::engine::failure_reason(e);
-            crate::metrics::inc_wasm_failure(name, "abandoned", reason, "continued");
+            if !mutant(25) {
+                crate::metrics::inc_wasm_failure(name, "abandoned", reason, "continued");
+            }
             crate::logging::log_throttled!(
                 warn,
                 "[wasm:{}] a callback of an abandoned request failed ({}): {:#}",
@@ -771,7 +781,7 @@ impl Abandoned {
                 e
             );
             if let Some(generation) = slot.0.as_ref().and_then(|s| s.reload.as_ref()) {
-                generation.fetch_add(1, Ordering::Relaxed);
+                generation.fetch_add(u64::from(!mutant(26)), Ordering::Relaxed);
             }
             return;
         }
@@ -782,7 +792,7 @@ impl Abandoned {
             return;
         };
         match (self.one_shot, done.deleted) {
-            (Some(id), None) => slot.end_context(id),
+            (Some(id), None) if !mutant(28) => slot.end_context(id),
             (None, Some(id)) => slot.note_deleted(id),
             _ => {}
         }
@@ -940,9 +950,10 @@ impl Lease {
             home,
         } = self;
         let (guest, out, home) = match home {
-            // 使い回さないモジュールのインスタンスは要求が持ち、落ちたら捨てる
+            // 使い回さないモジュールのインスタンスは要求が持ち、落ちたら捨てる。箱に入れない（コールバックごとの確保を
+            // 足さない。段の入口のフューチャは、もう箱の中に在る。B-240）
             None => {
-                let done = Box::pin(super::runner::run_job(guest, job)).await;
+                let done = super::runner::run_job(guest, job).await;
                 (done.guest, done.out, None)
             }
             Some(mut home) => {
@@ -1065,7 +1076,7 @@ struct OneShot(Option<(Rc<InstanceSlot>, i32)>);
 
 impl Drop for OneShot {
     fn drop(&mut self) {
-        if let Some((slot, id)) = self.0.take() {
+        if let (false, Some((slot, id))) = (mutant(27), self.0.take()) {
             slot.end_context(id);
         }
     }
