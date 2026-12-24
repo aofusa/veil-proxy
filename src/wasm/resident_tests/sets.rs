@@ -259,6 +259,46 @@ fn f425_a_new_configuration_replaces_the_unused_one() {
     });
 }
 
+/// どのルートも使わなくなった組は、新しい組を作らないワーカーでも、ルートの表が替わった最初の要求か、要求の来ない
+/// ワーカーのアイドル点で手放す
+#[test]
+fn f425_a_worker_releases_unused_configurations() {
+    crate::runtime::block_on(async {
+        const ROUTE: &str = "conditions = { path = \"/a\" }\n\
+            action = { type = \"Respond\", status = 200, body = \"ok\" }";
+        let mut router = crate::routing::OptimizedRouter::with_cache_capacity(16);
+        router.add_route(0, None, Some("/a"), None);
+        router.finalize();
+        let config = crate::config::RuntimeConfig {
+            route: Arc::new(vec![toml::from_str(ROUTE).unwrap()]),
+            optimized_router: Arc::new(router),
+            ..Default::default()
+        };
+        let ip = "127.0.0.1:1".parse().unwrap();
+        let request = || {
+            let found =
+                crate::upstream::find_backend_unified(b"h", b"/a", b"GET", &[], b"", &ip, &config);
+            assert!(found.is_some());
+        };
+        for idle in [false, true] {
+            let (site, old) = Site::start(MODULE, &[("m", true)], CLOSED, 0, 1, &[("m", None)]);
+            counts_on(&site.engine, &old[0]).await;
+            request();
+            site.adopt(&[]);
+            request();
+            assert_eq!(site.instances(), (1, 0), "the same route table");
+            if idle {
+                crate::wasm::release_stale_worker_engine(Some(&site.engine));
+            } else {
+                config.optimized_router.clear_cache();
+                request();
+            }
+            assert_eq!(site.instances(), (0, 0), "idle: {idle}");
+        }
+        crate::upstream::release_worker_routes();
+    });
+}
+
 /// 使い回さないインスタンスは設定の値まで作れ（今より早く尽きない・返せばまた作れる）、埋め尽くしても、使い回す
 /// インスタンスの作り直しは成功する
 #[test]
@@ -435,39 +475,39 @@ fn f425_every_worker_has_slots_for_its_residents() {
     let routes = names.map(|n| (n, None));
     let policy = FailurePolicy::FailReload;
     let (site, resolved) = Site::start(MODULE, &modules, policy, 2, WORKERS, &routes);
-    let (engine, barrier) = (&site.engine, &Barrier::new(WORKERS));
+    let barrier = Arc::new(Barrier::new(WORKERS));
     // 途中で落ちるとほかのスレッドが待ち続けるので、結果は最後に見る
-    let seen: Vec<_> = std::thread::scope(|s| {
-        let workers: Vec<_> = (0..WORKERS)
-            .map(|i| {
-                let resolved = resolved.clone();
-                s.spawn(move || {
-                    crate::runtime::block_on(async move {
-                        let mut seen = Vec::new();
-                        let old: Vec<_> = resolved.iter().map(|m| Request::on(engine, m)).collect();
-                        for r in &old {
-                            seen.push(outcome(r.request(2).await));
-                        }
-                        barrier.wait();
-                        if i == 0 {
-                            names.map(|n| engine.reload_instances(n));
-                        }
-                        barrier.wait();
-                        for m in &resolved {
-                            seen.push(outcome(Request::on(engine, m).request(2).await));
-                        }
-                        barrier.wait();
-                        for r in &old {
-                            seen.push(outcome(r.response().await));
-                        }
-                        super::super::resident::release_local();
-                        seen
-                    })
+    let workers: Vec<_> = (0..WORKERS)
+        .map(|i| {
+            let (engine, barrier) = (Arc::clone(&site.engine), Arc::clone(&barrier));
+            let resolved = resolved.clone();
+            std::thread::spawn(move || {
+                crate::runtime::block_on(async move {
+                    let mut seen = Vec::new();
+                    let request = |m| Request::on(&engine, m);
+                    let old: Vec<_> = resolved.iter().map(request).collect();
+                    for r in &old {
+                        seen.push(outcome(r.request(2).await));
+                    }
+                    barrier.wait();
+                    if i == 0 {
+                        names.map(|n| engine.reload_instances(n));
+                    }
+                    barrier.wait();
+                    for m in &resolved {
+                        seen.push(outcome(request(m).request(2).await));
+                    }
+                    barrier.wait();
+                    for r in &old {
+                        seen.push(outcome(r.response().await));
+                    }
+                    super::super::resident::release_local();
+                    seen
                 })
             })
-            .collect();
-        workers.into_iter().map(|w| w.join().unwrap()).collect()
-    });
+        })
+        .collect();
+    let seen: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
     assert_eq!(seen, vec![vec![Ok(2); 9]; WORKERS]);
 }
 
