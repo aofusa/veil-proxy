@@ -1081,6 +1081,9 @@ mod tests {
     // `fuel`: 1 つの仕事で続けて呼ぶ次のコールバックに、前のコールバックが走った時間を持ち越さない
     #[test]
     fn b1065_the_fuel_run_time_starts_over_with_each_callback() {
+        use crate::wasm::capabilities::ModuleCapabilities;
+        use crate::wasm::context::HttpContext;
+
         let config = config(Some(Metering::Fuel), 100, 1_000);
         let engine = crate::wasm::registry::ModuleRegistry::test_engine(&config);
         let limits = Limits::new(&config);
