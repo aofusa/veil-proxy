@@ -1840,16 +1840,22 @@ where
     /// メインループの drive 中は `write_buf` に他ストリームのフレームが積まれていることが
     /// あり、直接 `write_all` すると順序が壊れるため。送出は次回の `flush_write_buf` で行われる。
     pub fn replenish_recv_window(&mut self, stream_id: u32, released: usize, held: usize) {
-        self.recv_held -= released as i32;
+        self.replenish_conn_recv_window(released);
         debug_assert!(self.recv_held >= held as i32);
-        if let Some(credit) = self.take_conn_recv_credit() {
-            let frame = self.frame_encoder.encode_window_update(0, credit as u32);
-            self.write_buf.extend_from_slice(&frame);
-        }
         if let Some(credit) = self.take_stream_recv_credit(stream_id, held as i32) {
             let frame = self
                 .frame_encoder
                 .encode_window_update(stream_id, credit as u32);
+            self.write_buf.extend_from_slice(&frame);
+        }
+    }
+
+    /// [`replenish_recv_window`](Self::replenish_recv_window) の接続のレベルだけ。応答の途中で本文を読むのをやめたストリームの
+    /// 溜まりを捨てる時に使う（ほかのストリームは進め、このストリームには続きを送らせない。B-1047）
+    pub fn replenish_conn_recv_window(&mut self, released: usize) {
+        self.recv_held -= released as i32;
+        if let Some(credit) = self.take_conn_recv_credit() {
+            let frame = self.frame_encoder.encode_window_update(0, credit as u32);
             self.write_buf.extend_from_slice(&frame);
         }
     }

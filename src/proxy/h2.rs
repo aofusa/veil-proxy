@@ -1094,7 +1094,8 @@ where
     conn.flush_write_buf().await?;
     for &id in stalled.iter() {
         if let Some(st) = streams.get(&id) {
-            if st.head_sent || (st.req_streaming && !st.req_pending.is_empty()) {
+            let stopped = st.req_tx.as_ref().is_some_and(|tx| tx.receiver_stopped());
+            if st.head_sent || stopped || (st.req_streaming && !st.req_pending.is_empty()) {
                 conn.touch_stream(id);
                 continue;
             }
@@ -1211,6 +1212,7 @@ where
         // --- リクエストボディを req チャネルへ流す（バックプレッシャ考慮） ---
         {
             let mut released = 0usize;
+            let mut stopped = false;
             while st.req_tx.is_some() {
                 let item = match st.req_pending.pop_front() {
                     Some(it) => it,
@@ -1226,8 +1228,15 @@ where
                     Err(TrySendError::Closed) => {
                         // B-130: 受け手が閉じた。溜めていた本文を捨て、そのぶんのウィンドウを返す
                         st.req_pending.clear();
-                        st.req_tx = None;
                         released = st.req_held;
+                        // B-1047: 上流が先に応えて、中継が読むのをやめた。溜まりの分は接続へだけ返す（ストリームへも返すと、
+                        // 捨てるだけの本文を応答の終わりまで送らせ、上限を超えれば応答を切る）。送信端は残し、この後に届く
+                        // 分もここで捨てる
+                        stopped = st.req_tx.as_ref().unwrap().receiver_stopped();
+                        if stopped {
+                            break;
+                        }
+                        st.req_tx = None;
                     }
                 }
             }
@@ -1243,7 +1252,11 @@ where
             // 受け手が遅い場合に `req_pending` が本文の大きさまで伸びる（B-1038）。
             if released > 0 {
                 st.req_held -= released;
-                conn.replenish_recv_window(sid, released, st.req_held);
+                if stopped {
+                    conn.replenish_conn_recv_window(released);
+                } else {
+                    conn.replenish_recv_window(sid, released, st.req_held);
+                }
             }
         }
 
@@ -6330,6 +6343,7 @@ where
     // （io_uring の可読の待ちは、応答が届けば終わる。先に落とすと取り消しの SQE とシステムコールが要る）
     let mut head_wait = READ_TIMEOUT;
     let mut watch = ReplyWatch::new(true);
+    let mut stopped = true;
     'upload: {
         loop {
             let chunk = match next_upload_chunk(req_rx, backend, &mut watch).await {
@@ -6361,8 +6375,14 @@ where
                 head_wait = crate::pool::EARLY_REPLY_WAIT;
             }
         }
+        stopped = false;
     }
     watch.end_upload();
+    if stopped {
+        // B-1047: 残りの本文は読まない。長い応答（SSE など）の間、溜まりが接続のウィンドウを占めないように捨てさせる
+        req_rx.stop_reading();
+        notify.notify();
+    }
 
     // ストリーミングの経路は Wasm モジュールの無いルートだけ（`h2_route_streaming_plan`）
     let (status, sent, _reusable) = h2_relay_backend_response(
@@ -7315,6 +7335,67 @@ mod b1038_tests {
     #[test]
     fn b1038_backlog_returns_after_an_early_response() {
         backlog_returns_after(Cut::EarlyResponse, 2 * STREAM_WINDOW, 8);
+    }
+
+    /// B-1047: 上流が本文の途中で応え始めて、応答が続いている間、読まれない本文は接続のウィンドウを占めない（ほかの要求の
+    /// 本文は最後まで進む）。読まない本文の続きは送らせない
+    #[test]
+    // 理由付き allow: テスト用の上流の側の同期の書き込み（データプレーン非経由）。
+    #[allow(clippy::disallowed_methods)]
+    fn b1047_an_early_response_releases_the_connection_window() {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let received = Rc::new(RefCell::new(false));
+        let got = received.clone();
+        let sent = run(
+            STREAM_WINDOW,
+            |mut c| {
+                // 試験の終わりに、終わらない応答のストリームがリセットされてもよい
+                c.resets = Some(HashMap::new());
+                c.open(1);
+                while !c.answered.contains(&1) {
+                    c.send_window(1);
+                    c.read_frame();
+                }
+                let sent = c.send_until_blocked(1);
+                c.open(3);
+                c.finish(3);
+                sent
+            },
+            |uploads| async move {
+                let Some(early) = next_upload(&uploads).await else {
+                    return;
+                };
+                // 本文を読まずに応え、応答を終えない上流
+                let (mut backend, mut upstream) = util::plain_pair();
+                upstream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nearly")
+                    .unwrap();
+                crate::runtime::spawn(async move {
+                    h2_run_streaming_upload(
+                        &mut backend,
+                        b"POST / HTTP/1.1\r\nHost: u\r\nTransfer-Encoding: chunked\r\n\r\n"
+                            .to_vec(),
+                        &early.body,
+                        &CompressionConfig::default(),
+                        crate::config::ClientAccept::NONE,
+                        &SecurityConfig::default(),
+                        &early.resp,
+                        &early.notify,
+                    )
+                    .await;
+                });
+                if let Some(other) = next_upload(&uploads).await {
+                    let same = receive(other, 0).await;
+                    *got.borrow_mut() = same;
+                }
+                drop(upstream);
+            },
+        );
+        assert!(*received.borrow(), "the other body did not arrive");
+        assert!(sent < BODY, "the unread body was accepted to the end");
     }
 
     /// 打ち切りまで 3 秒ほどかかるので 1 本だけ（接続のウィンドウを 1 本分にして、1 本の返し忘れで足りなくする）

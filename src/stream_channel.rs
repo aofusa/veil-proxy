@@ -101,6 +101,9 @@ struct Shared<T> {
     cap: usize,
     sender_closed: bool,
     receiver_closed: bool,
+    /// 受信端が [`Receiver::stop_reading`] で読むのをやめた（`receiver_closed` も立つ）
+    #[cfg(feature = "http2")]
+    receiver_stopped: bool,
     /// 送信端を [`Sender::finish`] で閉じた（drop だけで閉じたものは途中で切れた終わり。B-187）
     finished: bool,
     /// 受信端の持ち主（メインループ）が送信端の持ち主（要求のタスク）に代わってクライアントへ応えたステータス
@@ -172,6 +175,8 @@ pub(crate) fn channel_with_side<T, S: Side>(cap: usize) -> (Sender<T, S>, Receiv
             cap,
             sender_closed: false,
             receiver_closed: false,
+            #[cfg(feature = "http2")]
+            receiver_stopped: false,
             finished: false,
             answered_status: 0,
             answered_len: 0,
@@ -207,6 +212,12 @@ impl<T, S: Side> Sender<T, S> {
     /// 受信端が drop 済みか（以後の送信はすべて `Closed` になる）。
     pub fn is_closed(&self) -> bool {
         self.sh.queue.borrow().receiver_closed
+    }
+
+    /// 受信端が [`Receiver::stop_reading`] で読むのをやめたか（drop で閉じただけなら偽）
+    #[cfg(feature = "http2")]
+    pub(crate) fn receiver_stopped(&self) -> bool {
+        self.sh.queue.borrow().receiver_stopped
     }
 
     /// キューが容量上限に達しているか（バックプレッシャ判定）。
@@ -367,6 +378,21 @@ impl<T, S: Side> Receiver<T, S> {
     #[cfg(feature = "http2")]
     pub(crate) fn wake_sender(&self) {
         let waker = self.sh.queue.borrow_mut().send_waker.take();
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
+    /// 受信端を持ったまま、もう読まないと決める（B-1047）。キューの残りを捨て、以後の送信は `Closed` になる。
+    #[cfg(feature = "http2")]
+    pub(crate) fn stop_reading(&self) {
+        let (rest, waker) = {
+            let mut s = self.sh.queue.borrow_mut();
+            s.receiver_closed = true;
+            s.receiver_stopped = true;
+            (std::mem::take(&mut s.queue), s.send_waker.take())
+        };
+        drop(rest);
         if let Some(w) = waker {
             w.wake();
         }
