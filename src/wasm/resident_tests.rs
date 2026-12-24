@@ -40,7 +40,8 @@ pub(super) async fn http_call_gate() {
 /// 1 つ: 数（context の作成・要求の段・削除・起動・ログ・メトリクスの値）を 6 バイトの本文で返す。2 つ: 続ける。
 /// 3 つ: トラップ。4 つ: 長く走って（約 1.8M の燃料。約 1,800 回譲る）から続ける。5 つ: `http_call` を出して止まり、応答で
 /// 再開する。6 つ: 燃料の約 6 割を使い、`http_call` の応答でまた約 6 割を使う。7 つ: 燃料の約 6 割を使って続ける。
-/// 8 つ: 続けるが、ログの段で長く走る。9 つ: 続けるが、削除の段でトラップする
+/// 8 つ: 続けるが、ログの段で長く走る。9 つ: 続けるが、削除の段でトラップする。10: 要求・ログ・削除の段で数回ずつ譲り、数を
+/// 返す
 const MODULE: &str = r#"(module
   (import "env" "proxy_send_local_response"
     (func $slr (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
@@ -62,6 +63,7 @@ const MODULE: &str = r#"(module
   (global $slow_log (mut i32) (i32.const 0))
   (global $trap_del (mut i32) (i32.const 0))
   (global $burn_response (mut i32) (i32.const 0))
+  (global $small (mut i32) (i32.const 0))
   (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))
   ;; context の印の番地（ID の下 12 ビット）
   (func $at (param $c i32) (result i32)
@@ -90,13 +92,15 @@ const MODULE: &str = r#"(module
     (if (i32.eq (local.get $n) (i32.const 3)) (then unreachable))
     (if (i32.eq (local.get $n) (i32.const 4)) (then (call $spin (i32.const 300000))))
     (if (i32.eq (local.get $n) (i32.const 8)) (then (global.set $slow_log (i32.const 1))))
+    (if (i32.eq (local.get $n) (i32.const 10))
+      (then (global.set $small (local.get $c)) (call $spin (i32.const 500))))
     (if (i32.eq (local.get $n) (i32.const 9)) (then (global.set $trap_del (local.get $c))))
     (if (i32.or (i32.eq (local.get $n) (i32.const 6)) (i32.eq (local.get $n) (i32.const 7)))
       (then (call $spin (i32.const 10000000))))
     (i32.store8 (call $at (local.get $c)) (i32.const 2))
     (global.set $reqs (i32.add (global.get $reqs) (i32.const 1)))
     (if (call $inc (global.get $metric) (i64.const 1)) (then unreachable))
-    (if (i32.eq (local.get $n) (i32.const 1))
+    (if (i32.or (i32.eq (local.get $n) (i32.const 1)) (i32.eq (local.get $n) (i32.const 10)))
       (then
         (i32.store8 (i32.const 0) (global.get $create))
         (i32.store8 (i32.const 1) (global.get $reqs))
@@ -124,10 +128,12 @@ const MODULE: &str = r#"(module
     (if (i32.ne (i32.load8_u (call $at (local.get $c))) (i32.const 2)) (then unreachable))
     (if (global.get $slow_log)
       (then (global.set $slow_log (i32.const 0)) (call $spin (i32.const 300000))))
+    (if (i32.eq (global.get $small) (local.get $c)) (then (call $spin (i32.const 500))))
     (global.set $log (i32.add (global.get $log) (i32.const 1))))
   (func (export "proxy_on_delete") (param $c i32)
     (if (i32.eqz (i32.load8_u (call $at (local.get $c)))) (then unreachable))
     (if (i32.eq (global.get $trap_del) (local.get $c)) (then unreachable))
+    (if (i32.eq (global.get $small) (local.get $c)) (then (call $spin (i32.const 500))))
     (i32.store8 (call $at (local.get $c)) (i32.const 0))
     (global.set $del (i32.add (global.get $del) (i32.const 1))))
 )"#;
@@ -150,15 +156,21 @@ fn build(names: &[&str], reuse: bool, policy: FailurePolicy) -> Arc<FilterEngine
     // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
     #[allow(clippy::disallowed_methods)]
     std::fs::write(&path, MODULE).unwrap();
+    engine(path.to_str().unwrap(), names, reuse, policy)
+}
+
+fn engine(path: &str, names: &[&str], reuse: bool, policy: FailurePolicy) -> Arc<FilterEngine> {
     let modules = names
         .iter()
         .map(|n| ModuleConfig {
             name: n.to_string(),
-            path: path.to_str().unwrap().to_string(),
+            path: path.to_string(),
             capabilities: ModuleCapabilities {
                 allow_send_local_response: true,
                 allow_http_calls: true,
                 allow_metrics: true,
+                allow_request_headers_read: true,
+                allowed_properties: vec!["request.*".to_string()],
                 ..Default::default()
             },
             instance_reuse: reuse,
@@ -418,6 +430,104 @@ fn f425_an_abandoned_callback_finishes_without_stalling_the_worker() {
     });
 }
 
+/// `future` を `turns` 回だけ進めて落とす。その前に終わったら真
+async fn finished_within(future: impl Future, turns: usize) -> bool {
+    let mut future = Box::pin(future);
+    for _ in 0..turns {
+        let finished =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx).is_ready()))
+                .await;
+        if finished {
+            return true;
+        }
+        yield_now().await;
+    }
+    false
+}
+
+/// 途中で落とす: 続けて呼ぶ段（作成・要求・ログ・削除）のどの譲りで落としても、作った context は全部 1 回ずつ消え、
+/// インスタンスは替わらない
+#[test]
+fn f425_a_chain_can_be_abandoned_at_every_yield() {
+    crate::runtime::block_on(async {
+        let engine = build(&["m"], true, FailurePolicy::FailClosed);
+        let mut abandoned = 0u8;
+        loop {
+            let r = Request::new(&engine, "m");
+            let finished =
+                finished_within(async move { r.request(10).await }, abandoned as usize + 1);
+            let finished = finished.await;
+            let c = counts(&engine, "m").await;
+            assert_eq!(c.configured, 1, "after {} turns", abandoned + 1);
+            assert_eq!(c.created, c.requests, "after {} turns", abandoned + 1);
+            assert_eq!(c.deleted + 1, c.created, "after {} turns", abandoned + 1);
+            assert_eq!(c.logged, c.deleted, "after {} turns", abandoned + 1);
+            if finished {
+                break;
+            }
+            abandoned += 1;
+            assert!(abandoned < 100, "the request must finish");
+        }
+        assert!(abandoned >= 6, "every phase yields: {abandoned}");
+    });
+}
+
+/// 途中で落とす（Rust の SDK の実物）: SDK の表が作りかけのまま残らず（`RefCell` の借用・知らない context での panic が無い）、
+/// 同じインスタンスで進む
+#[test]
+fn f425_the_rust_sdk_survives_abandoned_callbacks() {
+    const FIXTURE: &str = "tests/fixtures/wasm/baseline_filter.wasm";
+    if !std::path::Path::new(FIXTURE).exists() {
+        eprintln!("wasm fixture missing; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        let engine = engine(FIXTURE, &["m"], true, FailurePolicy::FailClosed);
+        let get = |sessions: Rc<RequestSessions>| {
+            let engine = Arc::clone(&engine);
+            async move {
+                engine
+                    .on_request_headers_with_modules(
+                        &[ModuleRef::from_name("m")],
+                        &Arc::from("/baseline11?a=1"),
+                        &Arc::from("GET"),
+                        headers(10),
+                        &Arc::from("127.0.0.1"),
+                        true,
+                        Some(&sessions),
+                    )
+                    .await
+            }
+        };
+        let mut turns = 1;
+        let mut requests = 0;
+        loop {
+            let finished = finished_within(get(Rc::default()), turns).await;
+            let FilterResult::LocalResponse(r) = get(Rc::default()).await else {
+                panic!("expected a local response after {turns} turns");
+            };
+            requests += 2;
+            let header = |name: &str| {
+                let (_, v) = r
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k == name.as_bytes())
+                    .unwrap();
+                String::from_utf8_lossy(v).into_owned()
+            };
+            assert_eq!(r.status_code, 200, "after {turns} turns");
+            assert_eq!(header("x-configure-count"), "1", "after {turns} turns");
+            assert_eq!(header("x-instance-seq"), requests.to_string());
+            if finished {
+                break;
+            }
+            turns += 1;
+            assert!(turns < 10_000, "the request must finish");
+        }
+        assert!(turns > 3, "the callbacks must yield: {turns}");
+    });
+}
+
 /// 途中で落とす: ログと削除の段の途中で落ちた要求の context は、ちょうど 1 回だけ消える（2 度目の削除はモジュールが
 /// トラップする）。落ちた後に要求の側がログの段をもう 1 度呼んでも、ログは 1 回
 #[test]
@@ -476,7 +586,7 @@ fn f425_waiting_requests_can_be_abandoned() {
     });
 }
 
-/// 手渡されたインスタンスを受け取る前に落ちた要求は、次に待つ要求へ回す
+/// 並んでいる途中で落ちた要求は列から抜け、手渡されたインスタンスを受け取る前に落ちた要求は、次に待つ要求へ回す
 #[test]
 fn f425_a_handed_instance_is_passed_on_when_the_waiter_is_dropped() {
     crate::runtime::block_on(async {
@@ -487,17 +597,19 @@ fn f425_a_handed_instance_is_passed_on_when_the_waiter_is_dropped() {
         let (slot, inst) = resident.checkout(|| start(&starts, 0)).await.unwrap();
         let mut first = Box::pin(slot.acquire());
         let mut second = Box::pin(slot.acquire());
-        let pending = std::future::poll_fn(|cx| {
-            std::task::Poll::Ready(
-                first.as_mut().poll(cx).is_pending() && second.as_mut().poll(cx).is_pending(),
-            )
+        let mut third = Box::pin(slot.acquire());
+        std::future::poll_fn(|cx| {
+            for waiter in [&mut first, &mut second, &mut third] {
+                assert!(waiter.as_mut().poll(cx).is_pending());
+            }
+            std::task::Poll::Ready(())
         })
         .await;
-        assert!(pending);
+        drop(second);
         slot.release(inst);
         // 1 人目に手渡されている
         drop(first);
-        assert!(second.await.is_some());
+        assert!(third.await.is_some());
         assert_eq!(starts.get(), 1);
     });
 }
@@ -693,7 +805,9 @@ fn f425_the_cpu_budget_survives_an_http_call() {
             let order = Rc::new(RefCell::new(Vec::new()));
             let a = Request::new(&engine, "m");
             run(&order, "a", async move {
+                // 要求の中身（ヘッダの数）も context も、待つ間に進んだ要求のものと混ざらない
                 assert_eq!(outcome(a.request(5).await), Ok(5));
+                assert_eq!(outcome(a.response().await).is_ok(), reuse);
             });
             for _ in 0..5 {
                 yield_now().await;

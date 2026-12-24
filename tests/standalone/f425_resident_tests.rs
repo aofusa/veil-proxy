@@ -13,7 +13,7 @@ use std::time::Duration;
 /// 要求ヘッダ `x-do` で振る舞いを変えるモジュール（名前と同じ名前の上流を呼ぶ）。`c`: `http_call` を出して待ち、応答で続ける。
 /// `t`: トラップ。`r`: `on_configure` の回数と要求の段の回数を 2 文字（`'0'` からの差）で返す。ほか: 続ける（ルートの固定の応答）
 fn module(upstream: &str) -> String {
-    let (hex, map_len) = get_headers("/");
+    let (hex, map_len) = get_headers(&format!("/{upstream}"));
     format!(
         r#"(module
   (import "env" "proxy_send_local_response"
@@ -118,11 +118,17 @@ fn start(modules: &[(&str, bool, &str)]) -> (tempfile::TempDir, Ports, Vec<Gate>
             tp(&path)
         ));
         let gate = Gate::new();
+        // `loop` の上流は veil 自身
+        let upstream = if *name == "loop" {
+            ports.clear
+        } else {
+            gate.port
+        };
         rest.push_str(&format!(
             "\n[upstreams.\"{name}\"]\nservers = [\"http://127.0.0.1:{}\"]\n\
              [[route]]\nmodules = [\"{name}\"]\n[route.conditions]\npath = \"/{name}\"\n\
              [route.action]\ntype = \"Respond\"\nbody = \"{PASSED}\"\n",
-            gate.port
+            upstream
         ));
         gates.push(gate);
     }
@@ -264,4 +270,24 @@ fn f425_a_closed_connection_does_not_replace_the_instance() {
     let mut response = String::new();
     s.read_to_string(&mut response).unwrap();
     assert!(response.ends_with("15"), "{response}\n{}", veil.log());
+}
+
+/// `http_call` で自分自身の、同じモジュールのルートを呼べる（ワーカーは 1 本。待つ要求がインスタンスを占有していれば、
+/// 呼ばれた側が進めずに期限切れになる）
+#[test]
+fn f425_an_http_call_can_reach_the_same_module() {
+    let (_dir, ports, _gates, veil) = start(&[("loop", true, "fail_closed")]);
+    for proto in all_protos() {
+        let r = ask(proto, ports, "loop", "c");
+        assert_eq!(r, ok(PASSED), "{proto:?}\n{}", veil.log());
+    }
+    // 呼んだ側と呼ばれた側が、同じインスタンスで 1 回ずつ
+    let seen = char::from(b'0' + 2 * all_protos().len() as u8 + 1);
+    let expected = format!("1{seen}");
+    assert_eq!(
+        ask(Proto::H1, ports, "loop", "r"),
+        ok(&expected),
+        "{}",
+        veil.log()
+    );
 }

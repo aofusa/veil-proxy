@@ -217,3 +217,47 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 同じ名前と型は同じ番号で、値が続く。型が違えば別の番号（F-425）
+    #[test]
+    fn f425_the_same_metric_keeps_its_id() {
+        let mut m = GuestMetrics::default();
+        let define = |m: &mut GuestMetrics, t, n: &str| m.define(t, n.to_string());
+        assert_eq!(define(&mut m, METRIC_TYPE_COUNTER, "a"), Ok(1));
+        assert_eq!(define(&mut m, METRIC_TYPE_COUNTER, "b"), Ok(2));
+        assert_eq!(define(&mut m, METRIC_TYPE_COUNTER, "a"), Ok(1));
+        assert_eq!(define(&mut m, METRIC_TYPE_GAUGE, "a"), Ok(3));
+        assert_eq!(define(&mut m, 9, "a"), Err(PROXY_RESULT_BAD_ARGUMENT));
+        assert!(m.get(3).is_some());
+        for id in [0, 4, -1, i32::MIN] {
+            assert!(m.get(id).is_none(), "{id}");
+        }
+    }
+
+    /// 数と名前の大きさの上限を超える定義は断り、定義済みのものは使える（F-425）
+    #[test]
+    fn f425_metric_definitions_are_limited() {
+        let mut m = GuestMetrics::default();
+        for i in 0..MAX_METRICS {
+            assert_eq!(
+                m.define(METRIC_TYPE_COUNTER, i.to_string()),
+                Ok(i as i32 + 1)
+            );
+        }
+        let over = m.define(METRIC_TYPE_COUNTER, "one more".to_string());
+        assert_eq!(over, Err(PROXY_RESULT_INTERNAL_FAILURE));
+        assert_eq!(m.define(METRIC_TYPE_COUNTER, "0".to_string()), Ok(1));
+
+        let mut m = GuestMetrics::default();
+        assert_eq!(
+            m.define(METRIC_TYPE_COUNTER, "x".repeat(MAX_NAME_BYTES)),
+            Ok(1)
+        );
+        let over = m.define(METRIC_TYPE_COUNTER, "y".to_string());
+        assert_eq!(over, Err(PROXY_RESULT_INTERNAL_FAILURE));
+    }
+}
