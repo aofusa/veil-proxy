@@ -1007,7 +1007,6 @@ pub fn rewritten_path(f: &Forward, path: &[u8]) -> Option<Bytes> {
             None => (path, &b""[..]),
         };
         if let Ok(s) = std::str::from_utf8(p) {
-            let sub = sub.replace("\\", "$");
             let out = re.replace_all(s, sub.as_str());
             let mut b = BytesMut::from(out.as_bytes());
             b.extend_from_slice(q);

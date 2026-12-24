@@ -16,6 +16,38 @@ use std::time::Duration;
 // 文字列・ヘッダの照合
 // ---------------------------------------------------------------------------
 
+/// 制御プレーンが書いた、値の**全体**に一致する正規表現（xDS の `safe_regex`・Linkerd の `regex`）。メッシュの照合の正規表現は
+/// この型だけで持つ（部分一致の `Regex` を置けない。書き換えの `regex_rewrite` だけは全体一致でない）。
+// B-1024: 作る時に `\A(?:…)\z` で包み、照合は `is_match` だけ。`find` の範囲が全体かを見る形は、左の枝・短い一致を優先する
+// ので、`/admin|/admin/x` が `/admin/x` に一致しない（DENY の規則・厳しいルートが外れる）
+#[derive(Debug, Clone)]
+pub struct FullRegex(regex::Regex);
+
+impl FullRegex {
+    /// 作れない物は `Err`（呼び出し元はその設定を拒否する。「一致しない規則」として受けると DENY が効かない）
+    pub fn new(re: &str) -> Result<Self, String> {
+        let invalid = |e: regex::Error| format!("invalid regex '{re}': {e}");
+        // 書かれたままでも作れる事を先に見る（`a)|(?:b` は、包むと括弧が釣り合って別の意味で作れてしまう）。
+        // `(?x)` の行末のコメントで終わる物は、包んだ括弧を飲むので次で断る
+        regex::Regex::new(re).map_err(invalid)?;
+        // `\A`・`\z` は `(?m)` の下でも値の端（`^`・`$` は行の端になる）
+        regex::Regex::new(&format!(r"\A(?:{re})\z"))
+            .map(FullRegex)
+            .map_err(invalid)
+    }
+
+    /// 値の全体に一致するか（UTF-8 でない値には一致しない）
+    #[inline]
+    pub fn is_match(&self, v: &[u8]) -> bool {
+        std::str::from_utf8(v).is_ok_and(|s| self.0.is_match(s))
+    }
+
+    /// 包んだ形（長さの比較・表示用）
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
 /// Envoy の `StringMatcher`。
 #[derive(Debug, Clone)]
 pub enum StrMatch {
@@ -23,7 +55,7 @@ pub enum StrMatch {
     Prefix(String),
     Suffix(String),
     Contains(String),
-    Regex(regex::Regex),
+    Regex(FullRegex),
 }
 
 #[derive(Debug, Clone)]
@@ -63,13 +95,8 @@ impl StringMatcher {
                     memchr::memmem::find(v, s.as_bytes()).is_some()
                 }
             }
-            StrMatch::Regex(re) => match std::str::from_utf8(v) {
-                // Envoy の safe_regex は全体一致
-                Ok(s) => re
-                    .find(s)
-                    .is_some_and(|m| m.start() == 0 && m.end() == s.len()),
-                Err(_) => false,
-            },
+            // `ignore_case` は正規表現には効かない（string.proto）
+            StrMatch::Regex(re) => re.is_match(v),
         }
     }
 }
@@ -673,7 +700,7 @@ pub enum PathMatch {
     Exact(String),
     /// `/a` は `/a` と `/a/...` に一致
     Separated(String),
-    Regex(regex::Regex),
+    Regex(FullRegex),
     Any,
     /// `connect_matcher`（CONNECT の要求だけ）
     Connect,
@@ -736,10 +763,7 @@ impl MeshRoute {
                     && &path[..p.len()] == p.as_bytes()
                     && (path.len() == p.len() || path[p.len()] == b'/')
             }
-            PathMatch::Regex(re) => std::str::from_utf8(path)
-                .ok()
-                .and_then(|s| re.find(s))
-                .is_some_and(|m| m.start() == 0 && m.end() == path.len()),
+            PathMatch::Regex(re) => re.is_match(path),
         };
         if !ok {
             return false;
@@ -801,6 +825,7 @@ pub struct ForwardAction {
     pub idle_timeout: Option<Duration>,
     pub retry: Option<Arc<RetryPolicy>>,
     pub prefix_rewrite: Option<Bytes>,
+    /// 一致した所を全部置き換える（全体一致ではない）。置き換えの文字列は regex クレートの書き方（`${1}`・`$$`）
     pub regex_rewrite: Option<(regex::Regex, String)>,
     pub host_rewrite: Option<Bytes>,
     pub auto_host_rewrite: bool,

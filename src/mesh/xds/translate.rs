@@ -34,7 +34,9 @@ pub fn string_matcher(m: &p::StringMatcher) -> R<StringMatcher> {
         Some(p::string_matcher::Pattern::Prefix(s)) => StrMatch::Prefix(s.clone()),
         Some(p::string_matcher::Pattern::Suffix(s)) => StrMatch::Suffix(s.clone()),
         Some(p::string_matcher::Pattern::Contains(s)) => StrMatch::Contains(s.clone()),
-        Some(p::string_matcher::Pattern::SafeRegex(r)) => StrMatch::Regex(compile_regex(&r.regex)?),
+        Some(p::string_matcher::Pattern::SafeRegex(r)) => {
+            StrMatch::Regex(FullRegex::new(&r.regex)?)
+        }
         None => StrMatch::Prefix(String::new()),
     };
     Ok(StringMatcher {
@@ -43,8 +45,39 @@ pub fn string_matcher(m: &p::StringMatcher) -> R<StringMatcher> {
     })
 }
 
-fn compile_regex(re: &str) -> R<regex::Regex> {
-    regex::Regex::new(re).map_err(|e| format!("invalid regex '{}': {}", re, e))
+/// `RegexMatchAndSubstitute`。正規表現は全体一致にしない（一致した所を全部置き換える）。置き換えの文字列の参照は `\N`（1 桁。
+/// `\0` は一致の全体）と `\\` で、regex クレートの書き方（`${N}`・`$$`）に直しておく。読めない参照は拒否する。
+// B-1024: 以前は要求ごとに `\` を `$` に替えただけで、`\1two` が `1two` という名前の参照になって消えた
+fn regex_rewrite(rr: &p::RegexMatchAndSubstitute) -> R<Option<(regex::Regex, String)>> {
+    let Some(pat) = &rr.pattern else {
+        return Ok(None);
+    };
+    let re = regex::Regex::new(&pat.regex)
+        .map_err(|e| format!("invalid regex '{}': {}", pat.regex, e))?;
+    let mut out = String::with_capacity(rr.substitution.len() + 8);
+    let mut it = rr.substitution.chars();
+    while let Some(c) = it.next() {
+        match c {
+            '\\' => match it.next() {
+                Some('\\') => out.push('\\'),
+                Some(d)
+                    if d.to_digit(10)
+                        .is_some_and(|n| (n as usize) < re.captures_len()) =>
+                {
+                    out.extend(['$', '{', d, '}'])
+                }
+                _ => {
+                    return Err(format!(
+                        "invalid regex substitution '{}' for '{}'",
+                        rr.substitution, pat.regex
+                    ))
+                }
+            },
+            '$' => out.push_str("$$"),
+            c => out.push(c),
+        }
+    }
+    Ok(Some((re, out)))
 }
 
 pub fn header_match(h: &p::HeaderMatcher) -> R<HeaderMatch> {
@@ -64,7 +97,7 @@ pub fn header_match(h: &p::HeaderMatcher) -> R<HeaderMatch> {
             ignore_case: false,
         }),
         Some(S::SafeRegexMatch(r)) => HeaderMatchKind::Str(StringMatcher {
-            pattern: StrMatch::Regex(compile_regex(&r.regex)?),
+            pattern: StrMatch::Regex(FullRegex::new(&r.regex)?),
             ignore_case: false,
         }),
         Some(S::PresentMatch(b)) => HeaderMatchKind::Present(*b),
@@ -1339,7 +1372,7 @@ fn route(r: &p::Route, reg: &mut Registry) -> R<MeshRoute> {
         Some(PS::Prefix(s)) if s.is_empty() || s == "/" => PathMatch::Any,
         Some(PS::Prefix(s)) => PathMatch::Prefix(s.clone()),
         Some(PS::Path(s)) => PathMatch::Exact(s.clone()),
-        Some(PS::SafeRegex(re)) => PathMatch::Regex(compile_regex(&re.regex)?),
+        Some(PS::SafeRegex(re)) => PathMatch::Regex(FullRegex::new(&re.regex)?),
         Some(PS::PathSeparatedPrefix(s)) => PathMatch::Separated(s.clone()),
         Some(PS::ConnectMatcher(_)) => PathMatch::Connect,
         None => PathMatch::Any,
@@ -1463,10 +1496,7 @@ fn forward(ra: &p::RouteAction, reg: &mut Registry) -> R<ForwardAction> {
         None => (None, false),
     };
     let regex_rewrite = match &ra.regex_rewrite {
-        Some(rr) => match &rr.pattern {
-            Some(pat) => Some((compile_regex(&pat.regex)?, rr.substitution.clone())),
-            None => None,
-        },
+        Some(rr) => regex_rewrite(rr)?,
         None => None,
     };
     let hash = ra
@@ -2595,5 +2625,232 @@ mod tests {
         );
         // 0 は HTTP の abort が無い（gRPC の abort だけのもの）
         assert!(fault_cfg(&abort(0)).unwrap().abort_http.is_none());
+    }
+
+    fn regex(re: &str) -> p::RegexMatcher {
+        p::RegexMatcher { regex: re.into() }
+    }
+
+    fn regex_string(re: &str) -> p::StringMatcher {
+        p::StringMatcher {
+            ignore_case: false,
+            pattern: Some(p::string_matcher::Pattern::SafeRegex(regex(re))),
+        }
+    }
+
+    fn regex_route(re: &str) -> p::Route {
+        p::Route {
+            name: "strict".into(),
+            r#match: Some(p::RouteMatch {
+                path_specifier: Some(p::route_match::PathSpecifier::SafeRegex(regex(re))),
+                ..Default::default()
+            }),
+            action: Some(p::route::Action::NonForwardingAction(p::Empty {})),
+            ..Default::default()
+        }
+    }
+
+    /// B-1024: `safe_regex` は値の全体への一致（regex.proto「matched against the full string, not as a partial match」）。
+    /// 枝の順・量指定子の貪欲さ・頭の旗で変わらない
+    #[test]
+    fn b1024_safe_regex_is_a_full_match() {
+        let cases = [
+            ("/admin|/admin/x", "/admin", true),
+            ("/admin|/admin/x", "/admin/x", true),
+            ("/admin/x|/admin", "/admin/x", true),
+            ("/admin|/admin/x", "/admin/xy", false),
+            ("/admin|/admin/x", "/z/admin", false),
+            ("a|b", "ab", false),
+            ("a*?", "aaa", true),
+            ("/a(/b)??", "/a/b", true),
+            ("(?i)/admin|/admin/x", "/ADMIN/X", true),
+            ("(?i)/admin|/admin/x", "/ADMIN/XY", false),
+            ("(?m)/a", "/a\n/b", false),
+            ("(?m)^/a$", "/b\n/a", false),
+            ("(?m)^/a$", "/a", true),
+            ("^/a$", "/a\n", false),
+            ("/a.*", "/a\nb", false),
+            ("(?s)/a.*", "/a\nb", true),
+            ("(?x) /a ", "/a", true),
+            ("", "", true),
+            ("", "a", false),
+        ];
+        let wrong: Vec<_> = cases
+            .iter()
+            .filter(|(re, v, want)| {
+                string_matcher(&regex_string(re))
+                    .unwrap()
+                    .matches(v.as_bytes())
+                    != *want
+            })
+            .collect();
+        assert!(wrong.is_empty(), "wrong: {wrong:?}");
+        assert!(!string_matcher(&regex_string("(?s).*"))
+            .unwrap()
+            .matches(b"\xff"));
+    }
+
+    /// B-1024: 作れない正規表現は、どの欄でもリソースを拒否する（NACK）。括弧が釣り合わない物（包むと別の意味で作れてしまう）と、
+    /// 行末のコメントで終わる物（包んだ括弧を飲む）も
+    #[test]
+    fn b1024_unusable_regex_is_rejected_in_every_field() {
+        let mut reg = Registry::default();
+        let mut accepted = Vec::new();
+        for re in ["(", "\\", "/a)|(?:/b", "(?x)/a # note", "(?=/a)/a"] {
+            let mut check = |what: &str, ok: bool| {
+                if ok {
+                    accepted.push(format!("{what} {re}"));
+                }
+            };
+            check("string", string_matcher(&regex_string(re)).is_ok());
+            let header = p::HeaderMatcher {
+                name: "x".into(),
+                specifier: Some(p::header_matcher::Specifier::SafeRegexMatch(regex(re))),
+                ..Default::default()
+            };
+            check("header", header_match(&header).is_ok());
+            check("path", route(&regex_route(re), &mut reg).is_ok());
+            let mut query = regex_route("/a");
+            query.r#match.as_mut().unwrap().query_parameters = vec![p::QueryParameterMatcher {
+                name: "q".into(),
+                specifier: Some(p::query_parameter_matcher::Specifier::StringMatch(
+                    regex_string(re),
+                )),
+            }];
+            check("query", route(&query, &mut reg).is_ok());
+            let san = p::CertificateValidationContext {
+                match_subject_alt_names: vec![regex_string(re)],
+                ..Default::default()
+            };
+            check("san", san_matchers(Some(&san)).is_ok());
+        }
+        assert!(accepted.is_empty(), "accepted: {accepted:?}");
+    }
+
+    /// B-1024: ルートの正規表現（パス・ヘッダ・クエリ）と SAN の条件も値の全体に一致する（外れると、次の緩いルートに当たる）
+    #[test]
+    fn b1024_route_regex_selects_the_strict_route() {
+        let mut reg = Registry::default();
+        let mut r = regex_route("/admin|/admin/x");
+        let none = |_: &str| None;
+        let path = route(&r, &mut reg).unwrap();
+        for (p, want) in [
+            ("/admin", true),
+            ("/admin/x", true),
+            ("/admin/xy", false),
+            ("/z/admin/x", false),
+        ] {
+            assert_eq!(path.matches(p.as_bytes(), b"", &none, false), want, "{p}");
+        }
+        let m = r.r#match.as_mut().unwrap();
+        m.path_specifier = None;
+        m.headers = vec![p::HeaderMatcher {
+            name: "X-Role".into(),
+            specifier: Some(p::header_matcher::Specifier::StringMatch(regex_string(
+                "ops|ops-admin",
+            ))),
+            ..Default::default()
+        }];
+        m.query_parameters = vec![p::QueryParameterMatcher {
+            name: "v".into(),
+            specifier: Some(p::query_parameter_matcher::Specifier::StringMatch(
+                regex_string("1|10"),
+            )),
+        }];
+        let both = route(&r, &mut reg).unwrap();
+        let role = |v: &'static str| {
+            move |n: &str| (n == "x-role").then(|| Bytes::from_static(v.as_bytes()))
+        };
+        assert!(both.matches(b"/", b"v=10", &role("ops-admin"), false));
+        assert!(!both.matches(b"/", b"v=100", &role("ops-admin"), false));
+        assert!(!both.matches(b"/", b"v=10", &role("ops-admins"), false));
+        let san = san_matchers(Some(&p::CertificateValidationContext {
+            match_subject_alt_names: vec![regex_string("spiffe://td/a|spiffe://td/ab")],
+            ..Default::default()
+        }))
+        .unwrap();
+        assert!(san[0].matches(b"spiffe://td/ab"));
+        assert!(!san[0].matches(b"spiffe://td/abc"));
+    }
+
+    /// `regex_rewrite` の在るルートで書き換えたパス（作れなければ `Err`）
+    fn regex_rewritten(re: &str, substitution: &str, path: &str) -> R<String> {
+        let mut r = regex_route(".*");
+        r.action = Some(p::route::Action::Route(p::RouteAction {
+            cluster_specifier: Some(p::route_action::ClusterSpecifier::Cluster("c".into())),
+            regex_rewrite: Some(p::RegexMatchAndSubstitute {
+                pattern: Some(regex(re)),
+                substitution: substitution.into(),
+            }),
+            ..Default::default()
+        }));
+        let mut reg = Registry::default();
+        let table = route_table(
+            &p::RouteConfiguration {
+                virtual_hosts: vec![p::VirtualHost {
+                    domains: vec!["*".into()],
+                    routes: vec![r],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            &mut reg,
+        )?;
+        let RouteAction::Forward(action) = &table.vhosts[0].routes[0].action else {
+            unreachable!()
+        };
+        let f = crate::mesh::l7::Forward {
+            action: action.clone(),
+            table: Arc::new(table),
+            vh: 0,
+            route: 0,
+            cluster: Arc::new(ClusterSlot::new("c")),
+            weighted: None,
+            hash: None,
+            delay: None,
+            cors: None,
+            jwt_remove: Vec::new(),
+            span: None,
+            #[cfg(feature = "wasm")]
+            wasm: Default::default(),
+        };
+        let out = crate::mesh::l7::rewritten_path(&f, path.as_bytes()).unwrap();
+        Ok(String::from_utf8(out.to_vec()).unwrap())
+    }
+
+    /// B-1024: `regex_rewrite` は全体一致にしない（一致した所を全部置き換える）。置き換えの文字列の `\1` は番号の 1 桁だけで、
+    /// `$` はただの文字（以前は `\1two` を `1two` という名前の参照と読み、その部分がパスから消えた）。最初の 4 つは
+    /// route_components.proto の説明の例
+    #[test]
+    fn b1024_regex_rewrite_replaces_every_match() {
+        for (re, sub, path, want) in [
+            (
+                "^/service/([^/]+)(/.*)$",
+                r"\2/instance/\1",
+                "/service/foo/v1/api",
+                "/v1/api/instance/foo",
+            ),
+            ("one", "two", "/xxx/one/yyy/one/zzz", "/xxx/two/yyy/two/zzz"),
+            (
+                "^(.*?)one(.*)$",
+                r"\1two\2",
+                "/xxx/one/yyy/one/zzz",
+                "/xxx/two/yyy/one/zzz",
+            ),
+            ("(?i)/xxx/", "/yyy/", "/aaa/XxX/bbb", "/aaa/yyy/bbb"),
+            ("(o)ne", r"\10", "/one?x=one", "/o0?x=one"),
+            ("one", "$1", "/one", "/$1"),
+            ("one", r"[\0]\\", "/one", r"/[one]\"),
+        ] {
+            assert_eq!(
+                regex_rewritten(re, sub, path).as_deref(),
+                Ok(want),
+                "{re} -> {sub}"
+            );
+        }
+        // 読めない参照（無い番号・知らないエスケープ）と作れない正規表現は拒否する
+        for (re, sub) in [("(o)ne", r"\2"), ("one", r"\x"), ("one", "\\"), ("(", "")] {
+            assert!(regex_rewritten(re, sub, "/one").is_err(), "{re} -> {sub}");
+        }
     }
 }
