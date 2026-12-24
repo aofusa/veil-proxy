@@ -309,14 +309,6 @@ impl PrioLevels {
         for _ in 0..self.long.waiting.len() {
             let entry = self.long.waiting[i];
             if round.budget == 0 {
-                if self.long.others == 0 {
-                    break;
-                }
-                // 予算の尽きた後のファイルは、順番を保って飛ばす
-                if entry.is_file() {
-                    i += 1;
-                    continue;
-                }
             }
             let id = entry.id();
             let Some(ps) = streams.get_mut(&id) else {
@@ -349,6 +341,10 @@ impl PrioLevels {
                 self.long.remove_at(i);
                 continue;
             };
+            if round.budget == 0 {
+                i += 1;
+                continue;
+            }
             let Ok(sent) = file.send_unit(h3, conn, id, round.budget, &mut call) else {
                 // 切り詰めた本文を完結した応答に見せない
                 let _ = end_stream_on_send_error(conn, id, ps);
@@ -425,9 +421,7 @@ impl LongStreams {
 
     /// 列の `at` 番目を抜く
     fn remove_at(&mut self, at: usize) {
-        if let Some(entry) = self.waiting.remove(at) {
-            self.others -= u32::from(!entry.is_file());
-        }
+        self.waiting.remove(at);
         if at < self.short {
             self.short -= 1;
         }
