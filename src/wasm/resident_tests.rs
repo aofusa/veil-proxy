@@ -115,7 +115,7 @@ const MODULE: &str = r#"(module
           (i32.const 0) (i32.const 0) (i32.const -1)))
         unreachable))
     (if (i32.eq (local.get $n) (i32.const 13)) (then (call $spin (i32.const 300000)) unreachable))
-    (if (i32.eq (local.get $n) (i32.const 17)) (then (call $spin (i32.const 60000000))))
+    (if (i32.eq (local.get $n) (i32.const 17)) (then (call $spin (i32.const 100000000))))
     (if (i32.or (i32.eq (local.get $n) (i32.const 6)) (i32.eq (local.get $n) (i32.const 7)))
       (then (call $spin (i32.const 10000000))))
     (i32.store8 (call $at (local.get $c)) (i32.const 2))
@@ -1268,7 +1268,8 @@ fn f425_context_ids_can_run_out_while_requests_wait() {
 }
 
 /// ワーカーの終わり: 走っている途中・並んでいる途中・`http_call` を待つ途中・落ちた後に引き継いだ途中・作っている途中の
-/// どれが残っていても、スレッドローカルの破棄より前に全部手放す
+/// どれが残っていても、スレッドローカルの破棄より前に全部手放す（`block_on` は譲りながら走るタスクが残る間は戻らないことが
+/// あるので、中で落とす）
 #[test]
 fn f425_a_worker_can_end_with_requests_in_flight() {
     let engine = with_module(&slow_start(3000), |path| {
@@ -1293,9 +1294,9 @@ fn f425_a_worker_can_end_with_requests_in_flight() {
             turns(1).await;
             assert!(order.borrow().is_empty(), "{order:?}");
             assert_eq!(worker.pooled_instances("n"), 0);
+            crate::runtime::shutdown_thread();
+            super::resident::release_local();
         });
-        crate::runtime::shutdown_thread();
-        super::resident::release_local();
         assert_eq!(shared.pooled_instances("m"), 0);
         // 残ったタスクは全部落ちている
         assert_eq!(Arc::strong_count(&shared), 2);
