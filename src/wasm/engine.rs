@@ -4278,7 +4278,7 @@ mod exec_smoke_tests {
 
         // B-56 再現条件: store がこの Pause 状態で「サスペンド」されている間に、
         // 無関係な他リクエストの WASM 呼び出しがエンジン全体で epoch_deadline 回以上
-        // 積み上がる（実運用では offload 待ちの間に他リクエストが WASM を呼ぶことで
+        // 積み上がる（実運用では 呼び出しの応答を待つ間に他リクエストが WASM を呼ぶことで
         // 発生する。ここでは決定的に `increment_epoch()` を直接呼んで再現する）。
         for _ in 0..Window::Callback.fuel_ticks() {
             engine.registry.engine().increment_epoch();
