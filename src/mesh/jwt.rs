@@ -288,7 +288,7 @@ pub fn translate(any: &p::Any) -> Result<JwtCfg, String> {
         let payload_header = if pp.forward_payload_header.is_empty() {
             None
         } else {
-            let h = output_header(name, &pp.forward_payload_header, &mut output_headers)?;
+            let h = output_header(name, &pp.forward_payload_header, &mut Vec::new())?;
             Some((h, pp.pad_forward_payload_header))
         };
         let mut claim_to_headers = Vec::with_capacity(pp.claim_to_headers.len());
