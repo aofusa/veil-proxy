@@ -403,7 +403,7 @@ fn start() -> Env {
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n",
         false,
     );
-    // `http_call` は応答を EOF まで読む
+    // `http_call` の相手（1 接続に 1 応答）
     let hold = spawn_raw_upstream(
         b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
         true,

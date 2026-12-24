@@ -467,6 +467,12 @@ pub struct HttpContext {
     // === HTTP Calls ===
     /// Pending HTTP calls
     pub pending_http_calls: HashMap<u32, PendingHttpCall>,
+    /// 要求の段のインスタンス（エンジンの `Session`）の間だけ真: `proxy_http_call` は `pending_http_calls` だけへ入れ、段の
+    /// 終わりにエンジンが行き先を決める（B-959。[`Self::add_http_call`]）
+    pub(crate) http_calls_held: bool,
+    /// ワーカーが今の巡で行う呼び出し（[`Self::next_http_call_round`]。出した順の逆に並べ、末尾から取る）。まだ始めて
+    /// いないものはここに残るので、段が早く終わっても・フューチャが落ちても、tick のスレッドへ移る（B-959）
+    http_call_queue: Vec<PendingHttpCall>,
     /// HTTP call responses (token -> response)
     pub http_call_responses: HashMap<u32, HttpCallResponse>,
     /// Current HTTP call token being processed
@@ -568,6 +574,17 @@ fn next_unique_id() -> u32 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % (i32::MAX as u32) + 1
 }
 
+/// 要求の段の途中で context が捨てられる道（インスタンスを作る途中の失敗・プールへ戻さないインスタンス・準備の失敗・
+/// フューチャが落ちた）の全部で、始めていない呼び出しを tick のスレッドへ移す（B-959）。プールへ戻すインスタンスは、戻す前に
+/// `release_http_calls` を呼ぶ
+impl Drop for HttpContext {
+    fn drop(&mut self) {
+        if self.http_calls_held {
+            self.flush_http_calls();
+        }
+    }
+}
+
 impl HttpContext {
     /// Create a new HTTP context
     ///
@@ -634,6 +651,8 @@ impl HttpContext {
             close_requested: false,
             stream_resumed: false,
             pending_http_calls: HashMap::new(),
+            http_calls_held: false,
+            http_call_queue: Vec::new(),
             http_call_responses: HashMap::new(),
             current_http_call_token: None,
             metrics: HashMap::new(),
@@ -672,6 +691,7 @@ impl HttpContext {
     /// F-331: 残すものは触らない（以前は要求の段の値を残すときも、メソッド・パスを空の文字列と入れ替えてから全部を戻し、
     /// 元へ戻していた。入れ替えのたびに参照カウントの加算・減算になる）。空の文字列はもう空なら置き直さない
     fn reset_values(&mut self, keep: Keep) {
+        self.flush_http_calls();
         let HttpContext {
             context_id,
             root_context_id,
@@ -715,7 +735,10 @@ impl HttpContext {
             network_conn: _,
             close_requested,
             stream_resumed,
-            pending_http_calls,
+            // 上で空にした。印は `Session` の始まりと終わりだけで変える（B-959）
+            pending_http_calls: _,
+            http_calls_held: _,
+            http_call_queue: _,
             http_call_responses,
             current_http_call_token,
             metrics,
@@ -778,7 +801,6 @@ impl HttpContext {
         *upstream_data_modified = false;
         *close_requested = false;
         *stream_resumed = false;
-        pending_http_calls.clear();
         http_call_responses.clear();
         *current_http_call_token = None;
         metrics.clear();
@@ -887,6 +909,73 @@ impl HttpContext {
     /// Get next HTTP call token
     pub fn allocate_http_call_token(&mut self) -> u32 {
         next_unique_id()
+    }
+
+    /// ゲストの `proxy_http_call` を受ける。1 つの呼び出しは、ワーカーか tick のスレッドのどちらか一方が 1 回だけ行う
+    /// （B-959）。
+    ///
+    /// - 要求の段（[`Self::http_calls_held`]）: この context だけが持つ。Pause した段なら、ワーカーが 1 件ずつ取り出して
+    ///   行う（`FilterEngine::resolve_pending_http_calls_inline`）。ワーカーが始めなかったもの（待たずに続けた段・
+    ///   `on_log` で出したもの・応答のコールバックが答えを決めたかトラップした後の残り・フューチャが落ちた時の残り）は、
+    ///   段の終わりか context を捨てる時に、tick のスレッドの登録へ移す（[`Self::release_http_calls`]）。
+    /// - それ以外（起動時の検査・`on_done`・tick・キューの通知・gRPC の応答・L4）: ワーカーは取り出さないので、すぐに
+    ///   tick のスレッドの登録へ入れる。ここに残すのは数（`max_http_calls`）のため。
+    pub(crate) fn add_http_call(&mut self, call: PendingHttpCall) {
+        if !self.http_calls_held {
+            super::persistent_context::register_global_pending_call(
+                &self.plugin_name,
+                call.token,
+                call.clone(),
+            );
+        }
+        self.pending_http_calls.insert(call.token, call);
+    }
+
+    /// 溜めている呼び出しを、出した順に取り出す
+    fn take_http_calls_in_order(&mut self) -> Vec<PendingHttpCall> {
+        let mut calls: Vec<PendingHttpCall> =
+            self.pending_http_calls.drain().map(|(_, c)| c).collect();
+        calls.sort_unstable_by_key(|c| c.token);
+        calls
+    }
+
+    /// ワーカーが次に行う巡を用意して、その数を返す（巡の中で新しく出した呼び出しは、次の巡。`max_http_calls` が数えるのは
+    /// 次の巡の分だけ）
+    pub(crate) fn next_http_call_round(&mut self) -> usize {
+        if self.http_call_queue.is_empty() && !self.pending_http_calls.is_empty() {
+            self.http_call_queue = self.take_http_calls_in_order();
+            self.http_call_queue.reverse();
+        }
+        self.http_call_queue.len()
+    }
+
+    /// 巡の次の呼び出しを 1 件取り出す（取り出したものは tick のスレッドへは移らない。B-959）
+    pub(crate) fn take_queued_http_call(&mut self) -> Option<PendingHttpCall> {
+        self.http_call_queue.pop()
+    }
+
+    /// 溜めている呼び出しを空にする。要求の段で溜めたものは、tick のスレッドの登録へ、出した順に移す（B-959）
+    fn flush_http_calls(&mut self) {
+        if self.pending_http_calls.is_empty() && self.http_call_queue.is_empty() {
+            return;
+        }
+        let queued = std::mem::take(&mut self.http_call_queue);
+        let pending = self.take_http_calls_in_order();
+        if self.http_calls_held {
+            for call in queued.into_iter().rev().chain(pending) {
+                super::persistent_context::register_global_pending_call(
+                    &self.plugin_name,
+                    call.token,
+                    call,
+                );
+            }
+        }
+    }
+
+    /// 要求の段の終わり: ワーカーが行わなかった呼び出しを tick のスレッドの登録へ移し、溜めるのをやめる（B-959）
+    pub(crate) fn release_http_calls(&mut self) {
+        self.flush_http_calls();
+        self.http_calls_held = false;
     }
 
     /// Get next metric ID

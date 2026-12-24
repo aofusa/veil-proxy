@@ -162,6 +162,11 @@ mod f408_h3_static_streaming_tests;
 #[path = "standalone/b941_connect_tests.rs"]
 mod b941_connect_tests;
 
+// B-950: Proxy-Wasm の http_call（全体の期限・応答の量の上限・待つ間のワーカー・上流の TLS の設定とホスト名）
+#[cfg(feature = "wasm")]
+#[path = "standalone/b950_http_call_tests.rs"]
+mod b950_http_call_tests;
+
 // B-936: 本文を返さない応答のために 64 KiB 超〜256 KiB のファイルを丸ごと読まない（読んだ量は /proc を読むので Linux だけ）
 #[cfg(all(target_os = "linux", feature = "http2"))]
 #[path = "standalone/b936_static_band_tests.rs"]

@@ -693,13 +693,15 @@ impl FilterEngine {
             .map_err(|(e, _)| e)
     }
 
-    /// モジュールのものを入れた空の http context（新しいインスタンス・使い回さないモジュール用）
+    /// モジュールのものを入れた空の http context（`Session` にする新しいインスタンス用）
     fn module_ctx(module: &LoadedModule, configuration: &Arc<[u8]>) -> HttpContext {
         let mut http_ctx = HttpContext::for_module(1, module);
         http_ctx.plugin_name = module.name.clone();
         http_ctx.plugin_root_id = module.root_id.clone();
         http_ctx.plugin_configuration = configuration.clone();
         http_ctx.plugin_data = module.data_files.clone();
+        // B-959: `Session` のインスタンスになる（起動時のコールバックの呼び出しも、最初の段の終わりまで溜める）
+        http_ctx.http_calls_held = true;
         http_ctx
     }
 
@@ -1006,6 +1008,7 @@ impl FilterEngine {
         sessions: Option<&RequestSessions>,
         end: bool,
     ) {
+        sess.store.data_mut().http_ctx.release_http_calls();
         let Some(slot) = sess.slot.take() else {
             return;
         };
@@ -1240,9 +1243,12 @@ impl FilterEngine {
     /// `proxy_on_http_call_response` で同一インスタンスを resume する。
     ///
     /// - 上流解決は `CURRENT_CONFIG` の upstream_groups から行う（tick スレッドと同一規約）
-    /// - ブロッキング HTTP クライアント（http_executor）は `runtime::offload` で
-    ///   専用スレッドへ退避し、**イベントループはブロックしない**（ホットパス絶対規則）
-    /// - 解決済みコールはグローバルレジストリから取り除き、tick スレッドでの二重実行を防ぐ
+    /// - 呼び出しはワーカーのランタイムの上の非同期のクライアント（http_executor）で行い、
+    ///   **イベントループはブロックしない**（ホットパス絶対規則。B-950）
+    /// - 取り出した呼び出しはこのワーカーだけが行う。tick のスレッドの登録には入っていない（B-959。
+    ///   `HttpContext::add_http_call`）。1 件ずつ取り出し、残りは context に置いたままにする: 応答のコールバックが
+    ///   ローカル応答を決めた・失敗した・フューチャが落ちたら、始めていない残りは段の終わり（か context を捨てる時）に
+    ///   tick のスレッドへ移る = どの呼び出しもちょうど 1 回送る。途中で落ちた 1 件は捨てる
     /// - resume 後にモジュールが新たなコールを登録した場合は続けて解決する
     ///   （無限ループ防止のため `max_http_calls` 回で打ち切り）
     ///
@@ -1258,25 +1264,17 @@ impl FilterEngine {
         let max_rounds = module.capabilities.max_http_calls.max(1);
 
         for _ in 0..max_rounds {
-            // pending コールをドレイン（同期スコープ内で完結）
-            let pending: Vec<super::types::PendingHttpCall> = {
-                let ctx = &mut store.data_mut().http_ctx;
-                let tokens: Vec<u32> = ctx.pending_http_calls.keys().copied().collect();
-                tokens
-                    .into_iter()
-                    .filter_map(|t| ctx.pending_http_calls.remove(&t))
-                    .collect()
-            };
-            if pending.is_empty() {
+            let round = store.data_mut().http_ctx.next_http_call_round();
+            if round == 0 {
                 break;
             }
 
-            for call in pending {
+            for _ in 0..round {
+                let Some(call) = store.data_mut().http_ctx.take_queued_http_call() else {
+                    break;
+                };
                 let token = call.token;
-                // tick スレッドの二重実行を防止
-                super::persistent_context::remove_global_pending_call(&module.name, token);
-
-                let response = Self::execute_http_call_offloaded(&module.name, call).await;
+                let response = Self::execute_http_call_inline(&module.name, call).await;
 
                 // B-56: 外部 I/O を待っていた間にエポックが進んで（B-173 以降は時間で）締切が過ぎていると、
                 // resume 直後にトラップする。再開直前に猶予を与え直す。
@@ -1316,7 +1314,7 @@ impl FilterEngine {
                 store.data_mut().http_ctx.current_http_call_token = None;
                 resumed = true;
 
-                // ローカルレスポンスが設定されたら以降のコールは不要
+                // ローカルレスポンスが決まったら、残りは待たない（段の終わりに tick のスレッドが送る）
                 if store.data().http_ctx.local_response.is_some() {
                     return Ok(resumed);
                 }
@@ -1326,24 +1324,27 @@ impl FilterEngine {
         Ok(resumed)
     }
 
-    /// F-62: 上流を解決し、ブロッキング HTTP コールを offload スレッドで実行する。
+    /// F-62: 上流を解決し、HTTP コールをワーカーのランタイムの上で実行する（B-950）。
     /// エラー時は tick スレッド経路と同一規約のエラー応答（502/503/504）を返す。
-    async fn execute_http_call_offloaded(
+    async fn execute_http_call_inline(
         module_name: &str,
         call: super::types::PendingHttpCall,
     ) -> super::types::HttpCallResponse {
         use super::types::HttpCallResponse;
 
-        // 上流解決（ArcSwap ロード、ロックなし。Guard は offload の `.await` へ持ち越さない。B-501）
+        // 上流解決（ArcSwap ロード、ロックなし。Guard は呼び出しの `.await` へ持ち越さない。B-501）
         let resolved = crate::config::CURRENT_CONFIG
             .load()
             .upstream_groups
             .get(&call.upstream)
-            .and_then(|group| group.select("0.0.0.0"))
-            .map(|server| (server.host().to_string(), server.port(), server.use_tls()));
+            .and_then(|group| {
+                let server = group.select("0.0.0.0")?;
+                Some((server.target.clone(), group.tls_profile()))
+            });
 
-        let Some((host, port, use_tls)) = resolved else {
-            ftlog::warn!(
+        let Some((target, tls)) = resolved else {
+            crate::logging::log_throttled!(
+                warn,
                 "[wasm:http_call] Upstream '{}' not resolvable for module '{}' (inline resume)",
                 call.upstream,
                 module_name
@@ -1356,16 +1357,22 @@ impl FilterEngine {
             };
         };
 
-        let pending = super::persistent_context::GlobalPendingCall {
-            module_name: module_name.to_string(),
-            token: call.token,
+        // ランタイムの無いスレッド（tick のスレッドのコールバック・単体試験）は、そのスレッドを止めて行う
+        if !crate::runtime::has_driver() {
+            let pending = super::persistent_context::GlobalPendingCall {
+                module_name: module_name.to_string(),
+                token: call.token,
+                call,
+            };
+            return super::http_executor::execute_http_call_safe(&pending, &target, tls);
+        }
+        // 要求のフューチャに本体（TLS の握手まで含む）を埋め込まない。確保は呼び出しのある要求だけ（B-950）
+        Box::pin(super::http_executor::execute_http_call_on_worker(
+            module_name,
             call,
-        };
-
-        // ブロッキング I/O を専用スレッドへ退避（イベントループを塞がない）
-        crate::runtime::offload::offload_network(move || {
-            super::http_executor::execute_http_call_safe(&pending, &host, port, use_tls)
-        })
+            target,
+            tls,
+        ))
         .await
     }
 
@@ -3762,8 +3769,11 @@ impl Session {
         context_id: i32,
         request_scoped: bool,
     ) -> Self {
+        let mut store = p.store;
+        // B-959: 段の終わり（`release_session`）まで、`http_call` を context に溜める
+        store.data_mut().http_ctx.http_calls_held = true;
         Session {
-            store: p.store,
+            store,
             instance: p.instance,
             context_id,
             slot: SlotGuard(Some(slot)),
@@ -3855,6 +3865,7 @@ mod exec_smoke_tests {
             interpreter,
             grpc_connect_timeout_ms: crate::wasm::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
             http_call_max_timeout_ms: crate::wasm::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
+            http_call_max_response_bytes: crate::wasm::DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
             shared_data_max_keys: crate::wasm::DEFAULT_SHARED_DATA_MAX_KEYS,
             metering: Default::default(),
         };
@@ -3920,6 +3931,7 @@ mod exec_smoke_tests {
             interpreter: false,
             grpc_connect_timeout_ms: crate::wasm::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
             http_call_max_timeout_ms: crate::wasm::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
+            http_call_max_response_bytes: crate::wasm::DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
             shared_data_max_keys: crate::wasm::DEFAULT_SHARED_DATA_MAX_KEYS,
             metering: Default::default(),
         };
@@ -3974,6 +3986,7 @@ mod exec_smoke_tests {
             interpreter: false,
             grpc_connect_timeout_ms: crate::wasm::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
             http_call_max_timeout_ms: crate::wasm::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
+            http_call_max_response_bytes: crate::wasm::DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
             shared_data_max_keys: crate::wasm::DEFAULT_SHARED_DATA_MAX_KEYS,
             // エポックの代わりに時間を進める試験（fuel の方式の締切はエポックのティック数）
             metering: Some(crate::wasm::Metering::Fuel),
@@ -4070,6 +4083,7 @@ mod exec_smoke_tests {
             interpreter: false,
             grpc_connect_timeout_ms: crate::wasm::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
             http_call_max_timeout_ms: crate::wasm::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
+            http_call_max_response_bytes: crate::wasm::DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
             shared_data_max_keys: crate::wasm::DEFAULT_SHARED_DATA_MAX_KEYS,
             // エポックの代わりに時間を進める試験（fuel の方式の締切はエポックのティック数）
             metering: Some(crate::wasm::Metering::Fuel),
@@ -4189,6 +4203,7 @@ mod exec_smoke_tests {
             interpreter: false,
             grpc_connect_timeout_ms: crate::wasm::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
             http_call_max_timeout_ms: crate::wasm::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
+            http_call_max_response_bytes: crate::wasm::DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
             shared_data_max_keys: crate::wasm::DEFAULT_SHARED_DATA_MAX_KEYS,
             // エポックの代わりに時間を進める試験（fuel の方式の締切はエポックのティック数）
             metering: Some(crate::wasm::Metering::Fuel),
@@ -4267,13 +4282,13 @@ mod exec_smoke_tests {
 
         // B-56 再現条件: store がこの Pause 状態で「サスペンド」されている間に、
         // 無関係な他リクエストの WASM 呼び出しがエンジン全体で epoch_deadline 回以上
-        // 積み上がる（実運用では offload 待ちの間に他リクエストが WASM を呼ぶことで
+        // 積み上がる（実運用では 呼び出しの応答を待つ間に他リクエストが WASM を呼ぶことで
         // 発生する。ここでは決定的に `increment_epoch()` を直接呼んで再現する）。
         for _ in 0..Window::Callback.fuel_ticks() {
             engine.registry.engine().increment_epoch();
         }
 
-        // 実運用の resume 経路をそのまま呼ぶ（`execute_http_call_offloaded` は
+        // 実運用の resume 経路をそのまま呼ぶ（`execute_http_call_inline` は
         // upstream 未解決で 502 応答を返すが、`proxy_on_http_call_response` は
         // 必ず呼ばれるため resume 機構自体の検証には十分）。
         let resumed = futures::executor::block_on(
@@ -4294,6 +4309,290 @@ mod exec_smoke_tests {
                 "resume must not trap on stale epoch deadline while suspended (B-56): {}",
                 e
             ),
+        }
+    }
+
+    /// B-959: 段ごとに中身を変えられるモジュール。`(call $send)` が `http_call` を 1 件出し、`(call $reply N)` が状態 N の
+    /// ローカル応答を決める。`$n` は受けた応答の数。上流の組は設定に無いので、ワーカーが行った呼び出しは 502 の応答として
+    /// すぐ届く（tick のスレッドへ渡った呼び出しは、登録に残る）
+    #[derive(Clone, Copy, Default)]
+    struct Calls {
+        create: &'static str,
+        headers: &'static str,
+        /// `proxy_on_request_headers` の戻り値（0 = 続ける、1 = 止める）
+        action: i32,
+        response: &'static str,
+        log: &'static str,
+    }
+
+    fn b959_engine(name: &str, reuse: bool, m: Calls) -> FilterEngine {
+        let wat = format!(
+            r#"(module
+  (import "env" "proxy_send_local_response"
+    (func $slr (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_http_call"
+    (func $http_call (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 32) "no-such-upstream")
+  (global $n (mut i32) (i32.const 0))
+  (func $send
+    (if (call $http_call (i32.const 32) (i32.const 16) (i32.const 0) (i32.const 0) (i32.const 0)
+        (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1000) (i32.const 128))
+      (then unreachable)))
+  (func $reply (param i32)
+    (drop (call $slr (local.get 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
+      (i32.const 0) (i32.const 0) (i32.const -1))))
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_context_create") (param $id i32) (param $parent i32)
+    (if (local.get $parent) (then (global.set $n (i32.const 0)) {create})))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32)
+    {headers} (i32.const {action}))
+  (func (export "proxy_on_http_call_response") (param i32 i32 i32 i32 i32)
+    (global.set $n (i32.add (global.get $n) (i32.const 1)))
+    {response})
+  (func (export "proxy_on_log") (param i32) {log})
+)"#,
+            create = m.create,
+            headers = m.headers,
+            action = m.action,
+            response = m.response,
+            log = m.log,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("m.wat");
+        // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
+        #[allow(clippy::disallowed_methods)]
+        std::fs::write(&path, wat).unwrap();
+        FilterEngine::new(&WasmConfig {
+            enabled: true,
+            defaults: WasmDefaults::default(),
+            modules: vec![ModuleConfig {
+                name: name.to_string(),
+                path: path.to_str().unwrap().to_string(),
+                capabilities: ModuleCapabilities {
+                    allow_send_local_response: true,
+                    allow_http_calls: true,
+                    ..Default::default()
+                },
+                instance_reuse: reuse,
+                ..Default::default()
+            }],
+            interpreter: false,
+            grpc_connect_timeout_ms: crate::wasm::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
+            http_call_max_timeout_ms: crate::wasm::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
+            http_call_max_response_bytes: crate::wasm::DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
+            shared_data_max_keys: crate::wasm::DEFAULT_SHARED_DATA_MAX_KEYS,
+            metering: Default::default(),
+        })
+        .expect("engine")
+    }
+
+    /// B-959: ワーカーが行う呼び出しは、段の途中でも tick のスレッドの登録に無い（登録に入っている間に tick が回ると、
+    /// 同じ呼び出しを両方が上流へ送る）
+    #[test]
+    fn b959_a_held_call_is_never_visible_to_the_tick_thread() {
+        use crate::wasm::persistent_context::global_pending_tokens;
+        for reuse in [false, true] {
+            let name = format!("b959_held_{reuse}");
+            let engine = b959_engine(
+                &name,
+                reuse,
+                Calls {
+                    headers: "(call $send)",
+                    action: 1,
+                    ..Default::default()
+                },
+            );
+            let module = engine.get_module(&name).unwrap();
+            let configuration = module.configuration.clone();
+            let mut sess =
+                futures::executor::block_on(engine.open_session(&module, &configuration, None))
+                    .unwrap_or_else(|e| panic!("open_session: {e:#}"));
+            let action = futures::executor::block_on(engine.run_headers_module(
+                &module,
+                &mut sess,
+                "proxy_on_request_headers",
+                0,
+                true,
+            ))
+            .unwrap();
+            assert_eq!(action, 1);
+            assert_eq!(sess.store.data().http_ctx.pending_http_calls.len(), 1);
+            assert_eq!(
+                global_pending_tokens(&name),
+                Vec::<u32>::new(),
+                "reuse: {reuse}"
+            );
+        }
+    }
+
+    /// B-959: 1 つの呼び出しはワーカーか tick のスレッドの一方だけが行う。`left` は、要求の段の後に tick のスレッドの登録に
+    /// 在る数（ワーカーが行った数は、ローカル応答の状態で見る）
+    #[test]
+    fn b959_each_call_is_run_by_one_side() {
+        use crate::wasm::persistent_context::global_pending_tokens;
+        let two = "(call $send) (call $send)";
+        let headers = |headers, action, response| Calls {
+            headers,
+            action,
+            response,
+            ..Default::default()
+        };
+        let reply_count = "(call $reply (i32.add (i32.const 200) (global.get $n)))";
+        for (name, m, status, left) in [
+            (
+                "one",
+                headers("(call $send)", 1, reply_count),
+                Some(201),
+                0usize,
+            ),
+            (
+                "two",
+                headers(
+                    two,
+                    1,
+                    "(if (i32.eq (global.get $n) (i32.const 2)) (then (call $reply (i32.const 202))))",
+                ),
+                Some(202),
+                0,
+            ),
+            // 1 つ目の応答でローカル応答を決めた: 2 つ目は tick のスレッドが送る
+            ("early", headers(two, 1, reply_count), Some(201), 1),
+            // 応答のコールバックの失敗: 2 つ目は tick のスレッドが送る
+            ("trap", headers(two, 1, "unreachable"), Some(503), 1),
+            // ローカル応答を決めてから失敗した: 同じ
+            (
+                "replytrap",
+                headers(two, 1, "(call $reply (i32.const 401)) unreachable"),
+                Some(401),
+                1,
+            ),
+            // 待たずに続けた（送りっぱなし）: tick のスレッドが送る
+            ("forget", headers(two, 0, ""), None, 2),
+            // 応答を決めてから送りっぱなしにした: ワーカーが 1 つ、tick のスレッドが残り
+            (
+                "deny",
+                headers("(call $send) (call $send) (call $reply (i32.const 403))", 1, ""),
+                Some(403),
+                1,
+            ),
+            // 応答のコールバックでローカル応答と一緒に出した: tick のスレッドが送る
+            (
+                "audit",
+                headers("(call $send)", 1, "(call $send) (call $reply (i32.const 401))"),
+                Some(401),
+                1,
+            ),
+            // context の作成で出し、要求の段は続けた
+            (
+                "create",
+                Calls {
+                    create: "(call $send)",
+                    ..Default::default()
+                },
+                None,
+                1,
+            ),
+        ] {
+            for reuse in [false, true] {
+                let name = format!("b959_{name}_{reuse}");
+                let engine = b959_engine(&name, reuse, m);
+                // 2 回目は（使い回すモジュールでは）同じインスタンスの次の要求
+                for round in 1..=2 {
+                    let r = futures::executor::block_on(engine.on_request_headers_with_modules(
+                        &[ModuleRef::from_name(&name)],
+                        &Arc::from("/"),
+                        &Arc::from("GET"),
+                        Vec::new(),
+                        &Arc::from("127.0.0.1"),
+                        true,
+                        None,
+                    ));
+                    let got = match r {
+                        FilterResult::LocalResponse(l) => Some(l.status_code),
+                        _ => None,
+                    };
+                    assert_eq!(
+                        (got, global_pending_tokens(&name).len()),
+                        (status, left * round),
+                        "{name} round {round}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// B-959: 待っているフューチャが落ちたら、始めていない呼び出しは tick のスレッドが 1 回送る（取り出して行っていた 1 件は
+    /// 捨てる）。応答のコールバックが終わらないので、最初の譲りでフューチャを落とす
+    #[test]
+    fn b959_a_dropped_future_hands_the_unstarted_calls_to_the_tick_thread() {
+        use crate::wasm::persistent_context::global_pending_tokens;
+        use futures::FutureExt;
+        for reuse in [false, true] {
+            let name = format!("b959_dropped_{reuse}");
+            let engine = b959_engine(
+                &name,
+                reuse,
+                Calls {
+                    headers: "(call $send) (call $send) (call $send)",
+                    action: 1,
+                    response: "(loop $spin (br $spin))",
+                    ..Default::default()
+                },
+            );
+            let module = engine.get_module(&name).unwrap();
+            let configuration = module.configuration.clone();
+            let mut sess =
+                futures::executor::block_on(engine.open_session(&module, &configuration, None))
+                    .unwrap_or_else(|e| panic!("open_session: {e:#}"));
+            futures::executor::block_on(engine.run_headers_module(
+                &module,
+                &mut sess,
+                "proxy_on_request_headers",
+                0,
+                true,
+            ))
+            .unwrap();
+            let (instance, ctx_id) = (sess.instance, sess.context_id);
+            let pending = engine
+                .resolve_pending_http_calls_inline(&module, &mut sess.store, instance, ctx_id)
+                .now_or_never();
+            assert!(pending.is_none(), "the response callback must still run");
+            assert_eq!(global_pending_tokens(&name), Vec::<u32>::new());
+            drop(sess);
+            let left = global_pending_tokens(&name);
+            assert_eq!(left.len(), 2, "reuse: {reuse}");
+            assert!(left[0] < left[1], "in the order of issue: {left:?}");
+        }
+    }
+
+    /// B-959: `on_log` の呼び出しは tick のスレッドが行う（同じ段で先に走る `proxy_on_context_create` のものも）
+    #[test]
+    fn b959_calls_from_on_log_go_to_the_tick_thread() {
+        use crate::wasm::persistent_context::global_pending_tokens;
+        for reuse in [false, true] {
+            let name = format!("b959_log_{reuse}");
+            let engine = b959_engine(
+                &name,
+                reuse,
+                Calls {
+                    create: "(call $send)",
+                    log: "(call $send)",
+                    ..Default::default()
+                },
+            );
+            for round in 1..=2 {
+                futures::executor::block_on(
+                    engine.on_log_with_modules(&[ModuleRef::from_name(&name)], None),
+                );
+                assert_eq!(
+                    global_pending_tokens(&name).len(),
+                    2 * round,
+                    "{name} round {round}"
+                );
+            }
         }
     }
 }

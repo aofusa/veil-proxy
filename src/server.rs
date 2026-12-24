@@ -619,19 +619,18 @@ pub fn spawn_wasm_tick_thread() {
                     let response = if let Some(group) = upstream_groups.get(upstream_name) {
                         // Select a backend server
                         if let Some(server) = group.select("0.0.0.0") {
-                            // Get connection info
-                            let host = server.host();
-                            let port = server.port();
-                            let use_tls = server.use_tls();
-
                             debug!(
                                 "[wasm:http_call] Connecting to upstream: {}:{} (tls={})",
-                                host, port, use_tls
+                                server.host(),
+                                server.port(),
+                                server.use_tls()
                             );
 
                             // Execute HTTP call using http_executor
                             crate::wasm::http_executor::execute_http_call_safe(
-                                &pending, host, port, use_tls,
+                                &pending,
+                                &server.target,
+                                group.tls_profile(),
                             )
                         } else {
                             warn!("[wasm:http_call] No healthy servers in upstream '{}' for module '{}'",

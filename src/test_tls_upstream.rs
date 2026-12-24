@@ -1,4 +1,4 @@
-//! close_notify の有無を選べる、TLS の上流の代わり（B-775 の単体試験。メッシュの中継と API のクライアントで使う）
+//! close_notify の有無を選べる、TLS の上流の代わり（B-775 の単体試験。メッシュの中継・API のクライアント・Proxy-Wasm の `http_call` で使う）
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr};

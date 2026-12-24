@@ -1508,6 +1508,12 @@ impl SimpleTlsConnector {
         self
     }
 
+    /// rustls の設定（Proxy-Wasm の `http_call` を tick のスレッドがブロッキングで行うときに使う。B-950）
+    #[cfg(feature = "wasm")]
+    pub(crate) fn client_config(&self) -> Arc<ClientConfig> {
+        self.config.clone()
+    }
+
     pub async fn connect(
         &self,
         stream: TcpStream,

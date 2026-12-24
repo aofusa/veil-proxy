@@ -1726,8 +1726,14 @@ watch = false
 # grpc_connect_timeout_ms = 5000
 
 # proxy_http_call の timeout_ms の上限（ミリ秒。負の値は 0 とみなす）
+# timeout_ms は、接続から応答の終わりまでの全体に掛かる（少しずつ送る相手でもこの時間で終わる）
 # デフォルト: 60000
 # http_call_max_timeout_ms = 60000
+
+# proxy_http_call で溜める応答の本文の上限（バイト）。超えた呼び出しは失敗になる（フィルタは 504 と
+# x-wasm-error: http_call_failed を受ける）。0 は上限なし（勧めない。相手が送った分だけメモリを使う）
+# デフォルト: 16777216（16 MiB）
+# http_call_max_response_bytes = 16777216
 
 # 1 モジュールの shared data のキーの数の上限（超える新しいキーの proxy_set_shared_data は InternalFailure）
 # デフォルト: 100000
