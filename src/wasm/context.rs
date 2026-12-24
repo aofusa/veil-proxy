@@ -474,6 +474,9 @@ pub struct HttpContext {
     /// （`proxy_http_call`・gRPC）は OK と ID を返すだけで送らない（B-966。起動のたびに呼び出しを出すモジュールで、応答を
     /// 届けるための起動がまた呼び出しを出し、終わらずに増え続けた）
     pub(crate) discard_calls: bool,
+    /// [`Self::discard_calls`] の間に捨てた `http_call` の数。`max_http_calls` の判定には数える（[`Self::http_call_count`]。
+    /// 数えないと、上限を超えて出すモジュールが検査を通り、要求の段の起動で失敗する）
+    pub(crate) discarded_http_calls: usize,
     /// ワーカーが今の巡で行う呼び出し（[`Self::next_http_call_round`]。出した順の逆に並べ、末尾から取る）。まだ始めて
     /// いないものはここに残るので、段が早く終わっても・フューチャが落ちても、tick のスレッドへ移る（B-959）
     http_call_queue: Vec<PendingHttpCall>,
@@ -657,6 +660,7 @@ impl HttpContext {
             pending_http_calls: HashMap::new(),
             http_calls_held: false,
             discard_calls: false,
+            discarded_http_calls: 0,
             http_call_queue: Vec::new(),
             http_call_responses: HashMap::new(),
             current_http_call_token: None,
@@ -745,6 +749,7 @@ impl HttpContext {
             http_calls_held: _,
             // 要求の段のインスタンスでは立てない（B-966）
             discard_calls: _,
+            discarded_http_calls: _,
             http_call_queue: _,
             http_call_responses,
             current_http_call_token,
@@ -934,6 +939,7 @@ impl HttpContext {
     #[must_use]
     pub(crate) fn add_http_call(&mut self, call: PendingHttpCall) -> bool {
         if self.discard_calls {
+            self.discarded_http_calls += 1;
             return true;
         }
         if !self.http_calls_held
@@ -947,6 +953,11 @@ impl HttpContext {
         }
         self.pending_http_calls.insert(call.token, call);
         true
+    }
+
+    /// `max_http_calls` と比べる数（溜めている呼び出しと、送らずに捨てた呼び出し）
+    pub(crate) fn http_call_count(&self) -> usize {
+        self.pending_http_calls.len() + self.discarded_http_calls
     }
 
     /// 溜めている呼び出しを、出した順に取り出す

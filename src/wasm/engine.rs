@@ -732,7 +732,10 @@ impl FilterEngine {
                     .await;
             }
         }
-        store.data_mut().http_ctx.discard_calls = false;
+        let http_ctx = &mut store.data_mut().http_ctx;
+        http_ctx.discard_calls = false;
+        // 起動の間に捨てた分は、コールバック自身の呼び出しの上限に数えない
+        http_ctx.discarded_http_calls = 0;
         Ok((store, instance))
     }
 
@@ -4617,6 +4620,31 @@ mod exec_smoke_tests {
             check("on_queue_ready");
             block_on(engine.on_done_with_modules(&[ModuleRef::from_name(&name)]));
             check("on_done");
+        }
+    }
+
+    /// B-966: 送らない呼び出しも `max_http_calls`（既定 10）の数えに入る（検査で 11 件目が失敗し、上限を超えて出すモジュールは
+    /// 起動できない）。起動の間に捨てた分は、コールバック自身の上限には数えない
+    #[test]
+    fn b966_discarded_calls_count_toward_max_http_calls() {
+        use crate::wasm::persistent_context::global_pending_tokens;
+        for (n, accepted) in [(10, true), (11, false)] {
+            let name = format!("b966_limit_{n}");
+            let calls: &'static str = Box::leak("(call $send) ".repeat(n).into_boxed_str());
+            let engine = b959_engine(
+                &name,
+                false,
+                Calls {
+                    configure: calls,
+                    other: calls,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(engine.validate().is_ok(), accepted, "{n}");
+            if accepted {
+                futures::executor::block_on(engine.on_tick(&name));
+                assert_eq!(global_pending_tokens(&name).len(), n, "on_tick");
+            }
         }
     }
 

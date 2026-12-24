@@ -56,9 +56,7 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
                 }
 
                 // Check max calls
-                if state.http_ctx.pending_http_calls.len()
-                    >= state.http_ctx.capabilities.max_http_calls
-                {
+                if state.http_ctx.http_call_count() >= state.http_ctx.capabilities.max_http_calls {
                     crate::logging::log_throttled!(
                         warn,
                         "[wasm:{}] HTTP call denied: max_http_calls exceeded",
