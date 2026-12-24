@@ -1873,11 +1873,11 @@ where
     fn take_conn_recv_credit(&mut self) -> Option<i32> {
         let target = self.local_settings.connection_window_size;
         let credit = target as i32 - self.conn_recv_window - self.recv_held;
-        let floor = (self.local_settings.initial_window_size.min(target) / 2) as i32;
+        let floor = (self.local_settings.initial_window_size / 2) as i32;
         if credit <= self.conn_recv_window || credit <= floor {
             return None;
         }
-        if self.conn_recv_window_exhausted() {
+        if self.conn_recv_window != i32::MIN {
             self.conn_window_reopened = std::time::Instant::now();
         }
         self.conn_recv_window += credit;

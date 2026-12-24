@@ -1089,7 +1089,7 @@ fn warn_narrow_connection_window(stage: LoadStage, config: &Config) {
 #[cfg(feature = "http2")]
 fn narrow_connection_window(h2: &Http2ConfigSection) -> Option<String> {
     let conn = crate::http2::connection::effective_connection_window(h2.connection_window_size);
-    (u64::from(conn) < 2 * u64::from(h2.initial_window_size)).then(|| {
+    (u64::from(conn) <= 2 * u64::from(h2.initial_window_size)).then(|| {
         format!(
             "[http2] connection_window_size ({conn}) is less than twice initial_window_size ({}): one request body \
              with a slow upstream or handler can hold back the other request bodies on the same connection; \
