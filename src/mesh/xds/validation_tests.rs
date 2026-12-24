@@ -102,7 +102,7 @@ fn listener_socket(
         }],
         ..Default::default()
     };
-    translate::listener(&l, &mut crate::mesh::model::Registry::default())
+    translate::listener(&l, &mut crate::mesh::state::Registry::default())
         .map(|l| l.chains[0].tls.clone())
 }
 
