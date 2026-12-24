@@ -4976,6 +4976,209 @@ mod tests {
         srv.join().unwrap();
     }
 
+    /// B-1043 の偽の上流: ウィンドウを守って送り、返された接続のクレジットと、送った DATA の量を数える
+    struct B1043Sender {
+        p: Peer<B836Pumped>,
+        /// 接続とストリームごとの、残りのウィンドウ
+        conn: usize,
+        streams: HashMap<u32, usize>,
+        /// 送った DATA の合計と、WINDOW_UPDATE(0) で返された合計
+        sent: usize,
+        returned: usize,
+        out: Vec<u8>,
+    }
+
+    impl B1043Sender {
+        /// `streams` 本の要求を受け、応答の見出しを積む。戻りはストリーム ID（受けた順）
+        fn accept(server: UnixStream, streams: usize) -> (Self, Vec<u32>) {
+            let mut p = b836_peer(server);
+            let ids: Vec<u32> = (0..streams).map(|_| p.read_headers().0).collect();
+            let mut out = Vec::new();
+            for &id in &ids {
+                b790_head(&mut p, &mut out, id);
+            }
+            let this = Self {
+                p,
+                conn: CONN_RECV_WINDOW as usize,
+                streams: ids
+                    .iter()
+                    .map(|&id| (id, STREAM_RECV_WINDOW as usize))
+                    .collect(),
+                sent: 0,
+                returned: 0,
+                out,
+            };
+            (this, ids)
+        }
+
+        /// ウィンドウの残りの分だけ（最大 `len` と 16 KiB）DATA を積む。戻りは積んだ量（0 = ウィンドウが無い）
+        fn data(&mut self, id: u32, len: usize) -> usize {
+            let stream = self.streams.get_mut(&id).unwrap();
+            let n = len.min(16_384).min(self.conn).min(*stream);
+            if n > 0 {
+                *stream -= n;
+                self.conn -= n;
+                self.sent += n;
+                self.p
+                    .enc
+                    .encode_data_into(&mut self.out, id, &[b'x'; 16_384][..n], false);
+            }
+            n
+        }
+
+        /// 積んだものを送り、veil が全部を処理するまでに返したウィンドウを足す
+        fn sync(&mut self) {
+            let out = std::mem::take(&mut self.out);
+            let seen = b790_exchange(&mut self.p, out);
+            assert!(
+                b790_resets(&seen).is_empty(),
+                "a conforming upstream was refused: {seen:?}"
+            );
+            for f in seen {
+                if let Frame::WindowUpdate {
+                    stream_id,
+                    increment,
+                } = f
+                {
+                    if stream_id == 0 {
+                        self.conn += increment as usize;
+                        self.returned += increment as usize;
+                    } else if let Some(w) = self.streams.get_mut(&stream_id) {
+                        *w += increment as usize;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 応答を終わりまで読み、読んだ本文の量を `got` に足す。戻りは `(本文の長さ, 終わりの種類)`
+    async fn b1043_read(
+        s: &UpStream,
+        got: &std::sync::atomic::AtomicUsize,
+    ) -> (usize, Option<UpResp>) {
+        let mut len = 0;
+        loop {
+            let m = crate::runtime::time::timeout(2 * B790_LIMIT, s.resp_rx.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no end of the response after {len} bytes"));
+            match m {
+                Some(UpResp::Head { status, .. }) => assert_eq!(status, 200),
+                Some(UpResp::Data(b)) => {
+                    len += b.len();
+                    got.fetch_add(b.len(), Ordering::SeqCst);
+                }
+                end => return (len, end),
+            }
+        }
+    }
+
+    /// `stopped` 本の応答を読まずに（ストリームのウィンドウの分だけ溜めて）置き、もう 1 本を読む。読む 1 本は、接続のウィンドウの
+    /// 半分より長い応答を最後まで受け取る。その後に溜まりを読んでも、接続のクレジットを二重に返さない。
+    ///
+    /// 止まったかどうかは時間で決めない: 受け手が送った分を全部受け取った後に PING を往復させても、ウィンドウが返らなければ、
+    /// もう返るきっかけが無い
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b1043_read_beside_stopped_streams(stopped: usize) {
+        use std::sync::atomic::AtomicUsize;
+        const TOTAL: usize = 3 * 1024 * 1024;
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let got = Arc::new(AtomicUsize::new(0));
+        let (client, server) = pair();
+        let seen = got.clone();
+        let srv = std::thread::spawn(move || {
+            let wait_read = |n: usize| {
+                let t = Instant::now();
+                while seen.load(Ordering::SeqCst) < n {
+                    assert!(t.elapsed() < B790_LIMIT, "the response is not delivered");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            let (mut up, ids) = B1043Sender::accept(server, stopped + 1);
+            for &id in &ids[..stopped] {
+                for _ in 0..B790_FULL {
+                    assert_eq!(up.data(id, 16_384), 16_384);
+                }
+            }
+            up.sync();
+            let id = ids[stopped];
+            let mut off = 0;
+            while off < TOTAL {
+                let n = up.data(id, TOTAL - off);
+                off += n;
+                if n == 0 {
+                    up.sync();
+                    wait_read(off);
+                    up.sync();
+                    if up.conn.min(up.streams[&id]) == 0 {
+                        // 止まった。接続を閉じて終える
+                        return (off, up.sent, up.returned);
+                    }
+                }
+            }
+            for &id in &ids {
+                up.p.enc.encode_data_into(&mut up.out, id, &[], true);
+            }
+            up.sync();
+            wait_read(up.sent);
+            up.sync();
+            (off, up.sent, up.returned)
+        });
+        run(async move {
+            let mux = H2Mux::start(client, false, Duration::from_secs(600));
+            let mut streams: Vec<UpStream> = (0..=stopped).map(|_| b790_open(&mux)).collect();
+            let reading = streams.pop().unwrap();
+            let read = b1043_read(&reading, &got).await;
+            // 溜まりは、どのストリームも自分のウィンドウまで
+            for st in mux.sh.inner.borrow().streams.values() {
+                let queued: usize = st
+                    .resp_queue
+                    .iter()
+                    .map(|m| if let UpResp::Data(b) = m { b.len() } else { 0 })
+                    .sum();
+                assert!(queued <= STREAM_RECV_WINDOW as usize, "{queued} bytes");
+            }
+            let mut rest = Vec::new();
+            for s in &streams {
+                rest.push(b1043_read(s, &got).await);
+            }
+            b790_wait_dead(&mux).await;
+            let (off, sent, returned) = srv.join().unwrap();
+            assert_eq!(
+                off, TOTAL,
+                "the response stopped beside {stopped} unread streams: \
+                 {returned} of {sent} bytes were returned to the connection window"
+            );
+            assert_eq!(read.0, TOTAL);
+            assert!(read.1.is_none(), "{:?}", read.1);
+            for (len, end) in rest {
+                assert_eq!(len, STREAM_RECV_WINDOW as usize);
+                assert!(end.is_none(), "{end:?}");
+            }
+            // 受けた分は 1 回ずつ返る（返していないのは、まとめる途中の分だけ）
+            assert!(returned <= sent, "{returned} of {sent} bytes were returned");
+            assert!(
+                sent - returned < CONN_RECV_WINDOW as usize / 2,
+                "{returned} of {sent} bytes were returned"
+            );
+        });
+    }
+
+    /// B-1043: 読まないストリームの溜まりが接続のウィンドウの半分を超えても（9 本 = 2.25 MiB）、ほかのストリームは止まらない
+    #[test]
+    fn b1043_nine_unread_streams_do_not_stop_another_stream() {
+        b1043_read_beside_stopped_streams(9);
+    }
+
+    /// B-1043: 読まないストリームの溜まりが接続のウィンドウの全部と同じ量になっても（16 本 = 4 MiB）、ほかのストリームは止まらない
+    #[test]
+    fn b1043_unread_streams_worth_the_connection_window_do_not_stop_another_stream() {
+        b1043_read_beside_stopped_streams((CONN_RECV_WINDOW / STREAM_RECV_WINDOW) as usize);
+    }
+
     /// B-793 の試験の接続の、書き込みの振る舞い
     #[derive(Clone, Copy, PartialEq)]
     enum B793Write {
