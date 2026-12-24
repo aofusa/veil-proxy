@@ -21,6 +21,7 @@
 ## 確かめ
 
 - `python3 tools/perf/test_proxy_ab.py`（58 件、OK）・`proxy_ab.py --help`。
+- 親が差分を読んで確かめた（道具だけ。`load_cmd` は無変更）。
 
 ## 確かめていないこと
 
