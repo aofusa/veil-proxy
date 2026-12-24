@@ -399,7 +399,7 @@ fn open_and_read_cached<const STREAM: bool>(
     };
     // B-960: `RWF_NOWAIT` を使えないプロセスでは、下の読みは必ず失敗して offload で開き直す。捨てるだけの支度（兄弟を開く・
     // 本体の大きさのバッファの確保）をしない（予約はここで戻る）。長さ 0 は読まずに空を返せるので、ここで回さない
-    if st.len != 0 && crate::runtime::io::read_cached_unsupported() {
+    if st.len != 0 && look.is_some() && crate::runtime::io::read_cached_unsupported() {
         return None;
     }
     // B-948: 兄弟の有無も本体もここで決まれば、往復は 0。1 つでも決まらなければ、開き直しも含めて全部を 1 回の offload で行う
