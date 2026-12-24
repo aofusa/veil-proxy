@@ -106,12 +106,47 @@ impl Drop for ConnRead {
     }
 }
 
+/// [`Waiting`] の、本文がファイルの印。QUIC のストリームの ID は 62 ビットなので、最上位ビットは空いている
+const WAITING_FILE: u64 = 1 << 63;
+
+/// 長い本文の列の要素: ストリームの ID と、本文がファイルかの印。素の `u64` と比べないように包む（ID は [`Self::id`] で
+/// 取り出す）。列に居る間に種類は変わらない: ファイルの本文は見出しの後のただ 1 つの本文で、ほかの本文を送ったストリーム
+/// （`ProxyStream::in_turn`）には来ない
+#[derive(Clone, Copy)]
+struct Waiting(u64);
+
+impl Waiting {
+    #[inline]
+    fn file(id: u64) -> Self {
+        debug_assert!(id < WAITING_FILE);
+        Self(id | WAITING_FILE)
+    }
+
+    #[inline]
+    fn other(id: u64) -> Self {
+        debug_assert!(id < WAITING_FILE);
+        Self(id)
+    }
+
+    #[inline]
+    fn id(self) -> u64 {
+        self.0 & !WAITING_FILE
+    }
+
+    #[inline]
+    fn is_file(self) -> bool {
+        self.0 & WAITING_FILE != 0
+    }
+}
+
 /// 1 つの接続の、長い本文を送っているストリーム: ファイル（[`BodyPending::File`]。長さと信号に依らない）と、送れる量が
 /// 足りずに残ったほかの長い本文（`ProxyStream::in_turn`）
 #[derive(Default)]
 pub(super) struct LongStreams {
-    /// 待った順の ID。どれも表に在る（外す所が [`PrioLevels::forget_long`] で抜く）
-    waiting: VecDeque<u64>,
+    /// 待った順の ID（種類の印つき）。どれも表に在る（外す所が [`PrioLevels::forget_long`] で抜く）
+    waiting: VecDeque<Waiting>,
+    /// `waiting` の、ファイルでない要素の数。0 なら、ファイルの読み量の予算が尽きた駆動は、列の残りを見ない
+    others: u32,
     /// `waiting` の先頭の、信号の無い短いファイル（大きいファイルの短い範囲など）の数。長い本文より先に送り、後ろへ回さない
     short: usize,
     /// quiche のストリームをまだ incremental にしていないものが、列に在るかもしれない
@@ -173,7 +208,7 @@ impl PrioLevels {
         start: u64,
         len: u64,
     ) {
-        debug_assert!(ps.resp_started && len > 0);
+        debug_assert!(ps.resp_started && len > 0 && !ps.in_turn);
         ps.body_pending = BodyPending::File(FileBody {
             file,
             offset: start,
@@ -181,10 +216,9 @@ impl PrioLevels {
             reading: None,
         });
         if ps.prio == H3_PRIORITY_DEFAULT && len <= LONG_BODY {
-            self.long.waiting.insert(self.long.short, stream_id);
-            self.long.short += 1;
+            self.long.push_short(stream_id);
         } else {
-            self.join_long(stream_id, ps);
+            self.join_long(Waiting::file(stream_id), ps);
         }
         self.bits |= PRIO_LONG;
     }
@@ -198,12 +232,12 @@ impl PrioLevels {
         }
         debug_assert!(ps.resp_started);
         ps.in_turn = true;
-        self.join_long(stream_id, ps);
+        self.join_long(Waiting::other(stream_id), ps);
         self.bits |= PRIO_LONG;
     }
 
-    fn join_long(&mut self, stream_id: u64, ps: &mut ProxyStream) {
-        self.long.waiting.push_back(stream_id);
+    fn join_long(&mut self, entry: Waiting, ps: &mut ProxyStream) {
+        self.long.push_back(entry);
         if ps.prio == H3_PRIORITY_DEFAULT {
             ps.unshared = true;
             self.long.unshared = true;
@@ -224,10 +258,10 @@ impl PrioLevels {
             }
         } else if ps.body_pending.file().is_some() {
             // 先頭に置いた短いファイルは、ほかのファイルと同じ順にする
-            let at = self.long.waiting.iter().position(|&id| id == stream_id);
+            let at = self.long.position(stream_id);
             if let Some(at) = at.filter(|&at| at < self.long.short) {
                 self.long.remove_at(at);
-                self.long.waiting.push_back(stream_id);
+                self.long.push_back(Waiting::file(stream_id));
             }
         } else if ps.resp_started && ps.long_body() {
             // 見出しの前は、本文を先に載せた決まった応答（`canned`）
@@ -239,7 +273,7 @@ impl PrioLevels {
     #[cold]
     #[inline(never)]
     pub(super) fn forget_long(&mut self, stream_id: u64) {
-        if let Some(at) = self.long.waiting.iter().position(|&id| id == stream_id) {
+        if let Some(at) = self.long.position(stream_id) {
             self.long.remove_at(at);
         }
         self.settle_long();
@@ -256,7 +290,8 @@ impl PrioLevels {
     /// 駆動の数え（回の順に引き継ぐ）。最初に送れたものだけを列の後ろへ回し、ほかは順番を保つ。
     ///
     /// [`LongRound::budget`] はファイルだけが減らし、尽きて止まるのもファイルだけ。ほかの長い本文は、ここで駆動しないと
-    /// 表を回す輪も駆動しない（応答の送り・要求の本文・fin・トレーラが止まる）ので、予算に依らず駆動する
+    /// 表を回す輪も駆動しない（応答の送り・要求の本文・fin・トレーラが止まる）ので、予算に依らず駆動する。予算が尽きた後は、
+    /// ほかの長い本文が列に無ければ抜け、在ればファイルを表を引かずに飛ばす
     #[cold]
     #[inline(never)]
     pub(super) fn drive_long(
@@ -272,7 +307,18 @@ impl PrioLevels {
         let mut call = DriveCall::default();
         let mut i = 0;
         for _ in 0..self.long.waiting.len() {
-            let id = self.long.waiting[i];
+            let entry = self.long.waiting[i];
+            if round.budget == 0 {
+                if self.long.others == 0 {
+                    break;
+                }
+                // 予算の尽きた後のファイルは、順番を保って飛ばす
+                if entry.is_file() {
+                    i += 1;
+                    continue;
+                }
+            }
+            let id = entry.id();
             let Some(ps) = streams.get_mut(&id) else {
                 self.long.remove_at(i);
                 continue;
@@ -303,11 +349,6 @@ impl PrioLevels {
                 self.long.remove_at(i);
                 continue;
             };
-            // 予算の尽きた後のファイルは、順番を保って飛ばす
-            if round.budget == 0 {
-                i += 1;
-                continue;
-            }
             let Ok(sent) = file.send_unit(h3, conn, id, round.budget, &mut call) else {
                 // 切り詰めた本文を完結した応答に見せない
                 let _ = end_stream_on_send_error(conn, id, ps);
@@ -354,15 +395,52 @@ impl LongStreams {
     /// 待った順の ID
     #[cfg(all(test, unix))]
     pub(super) fn order(&self) -> Vec<u64> {
-        self.waiting.iter().copied().collect()
+        self.waiting.iter().map(|w| w.id()).collect()
+    }
+
+    /// ファイルでない要素の数え
+    #[cfg(all(test, unix))]
+    pub(super) fn others(&self) -> u32 {
+        self.others
+    }
+
+    /// `id` の、列の中の位置
+    fn position(&self, id: u64) -> Option<usize> {
+        self.waiting.iter().position(|w| w.id() == id)
+    }
+
+    /// 列の後ろへ入れる
+    fn push_back(&mut self, entry: Waiting) {
+        self.others += u32::from(!entry.is_file());
+        self.waiting.push_back(entry);
+        self.debug_check();
+    }
+
+    /// 信号の無い短いファイルを、先に入れた短いファイルの後ろ（長い本文の前）へ入れる
+    fn push_short(&mut self, id: u64) {
+        self.waiting.insert(self.short, Waiting::file(id));
+        self.short += 1;
+        self.debug_check();
     }
 
     /// 列の `at` 番目を抜く
     fn remove_at(&mut self, at: usize) {
-        self.waiting.remove(at);
+        if let Some(entry) = self.waiting.remove(at) {
+            self.others -= u32::from(!entry.is_file());
+        }
         if at < self.short {
             self.short -= 1;
         }
+        self.debug_check();
+    }
+
+    /// 数えは、列のファイルでない要素の数
+    #[inline]
+    fn debug_check(&self) {
+        debug_assert_eq!(
+            self.waiting.iter().filter(|w| !w.is_file()).count(),
+            self.others as usize
+        );
     }
 
     /// `at` 番目が送れて、まだ残りが在る: この回で最初に送れたものなら列の後ろへ回し、ほかは順番を保って `at` を次へ進める
@@ -371,8 +449,8 @@ impl LongStreams {
     fn sent_at(&mut self, at: &mut usize, rotated: &mut bool) {
         if *at < self.short || *rotated {
             *at += 1;
-        } else if let Some(id) = self.waiting.remove(*at) {
-            self.waiting.push_back(id);
+        } else if let Some(entry) = self.waiting.remove(*at) {
+            self.waiting.push_back(entry);
             *rotated = true;
         }
     }
@@ -392,10 +470,10 @@ impl LongStreams {
     #[inline(never)]
     fn share_all(&mut self, conn: &mut H3Conn, streams: &mut StreamMap<ProxyStream>) {
         self.unshared = false;
-        for id in &self.waiting {
-            if let Some(ps) = streams.get_mut(id).filter(|ps| ps.unshared) {
+        for id in self.waiting.iter().map(|w| w.id()) {
+            if let Some(ps) = streams.get_mut(&id).filter(|ps| ps.unshared) {
                 ps.unshared = false;
-                set_stream_priority(conn, *id, ps.prio | H3_PRIORITY_INCREMENTAL);
+                set_stream_priority(conn, id, ps.prio | H3_PRIORITY_INCREMENTAL);
             }
         }
     }
@@ -462,7 +540,8 @@ impl LongStreams {
             // いちばん急がないもの。同じなら順番がいちばん後のもの
             let from = waiting
                 .iter()
-                .filter_map(|&id| {
+                .filter_map(|w| {
+                    let id = w.id();
                     let ps = streams.get(&id)?;
                     let l = ps.drive_level();
                     (l > level && ps.body_pending.holds_unit()).then_some((l, id))
@@ -651,4 +730,34 @@ fn log_read_error(stream_id: u64, e: &io::Error) {
         stream_id,
         e
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 列の要素の種類の印は、大きいストリームの ID と混ざらない。数えは、入れても抜いてもファイルでない要素の数（B-938）
+    #[test]
+    fn b938_long_order_keeps_the_kind_apart_from_the_id() {
+        for big in [(1u64 << 61) + 4, (1 << 62) - 12] {
+            let mut long = LongStreams::default();
+            long.push_back(Waiting::other(big));
+            long.push_back(Waiting::file(big + 4));
+            long.push_short(big + 8);
+            let entries: Vec<_> = long.waiting.iter().map(|w| (w.id(), w.is_file())).collect();
+            assert_eq!(
+                entries,
+                [(big + 8, true), (big, false), (big + 4, true)],
+                "{big}"
+            );
+            assert_eq!((long.others, long.short), (1, 1));
+            for (id, others) in [(big + 4, 1), (big, 0), (big + 8, 0)] {
+                let at = long.position(id).expect("not in the order");
+                long.remove_at(at);
+                assert_eq!(long.others, others, "after removing {id}");
+                assert_eq!(long.position(id), None);
+            }
+            assert_eq!((long.short, long.waiting.len()), (0, 0));
+        }
+    }
 }

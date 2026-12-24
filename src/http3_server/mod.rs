@@ -10187,5 +10187,175 @@ mod tests {
             "precondition: the stream is not done"
         );
         assert_eq!(hp.h.prio_levels.long.order(), [stays]);
+        assert_eq!(hp.h.prio_levels.long.others(), 1);
+    }
+
+    /// `sid` で 2 MiB を送って、輻輳の窓を広げる（送り終えて、表から外れる）
+    #[cfg(unix)]
+    fn b938_widen_window(hp: &mut HandlerPair, sid: u64, got: &mut B938Got) {
+        use crate::http3_stream::RespMsg;
+        let tx = b934_head(hp, sid, H3_PRIORITY_DEFAULT);
+        let body = Bytes::from(vec![b'w'; 2 << 20]);
+        assert!(tx.try_send(RespMsg::Body(body)).is_ok());
+        drop(tx);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !got.get(&sid).is_some_and(|g| g.1) {
+            assert!(Instant::now() < deadline, "timed out: {got:?}");
+            hp.turn();
+            b938_flight(hp, 0);
+            b938_receive(hp, got);
+        }
+        assert!(!hp.h.proxy_streams.contains_key(&sid));
+    }
+
+    /// 送った分を届けて ACK を返し、輻輳の窓を空ける（駆動はしない）。次の駆動が 2 塊より多く送れることを確かめる
+    #[cfg(unix)]
+    fn b938_drain(hp: &mut HandlerPair, sid: u64, got: &mut B938Got) {
+        for _ in 0..20 {
+            b938_flight(hp, 0);
+            b938_receive(hp, got);
+        }
+        assert!(
+            hp.h.conn.stream_capacity(sid).unwrap() > 2 * crate::file_reads::PULL_UNIT,
+            "precondition: the send window is too small"
+        );
+    }
+
+    /// ファイルだけの列は、読み量の予算を使い切った駆動で残りを見ない: 後ろのファイルは 1 バイトも進まず、順番は、送った
+    /// 1 本が後ろへ回るだけ。表を引かないことは、列に残したまま表から外したストリームが、列から捨てられないことで見る（B-938）
+    #[cfg(unix)]
+    #[test]
+    fn b938_h3_files_only_stop_at_the_budget() {
+        use crate::runtime::io::chunk_reads::AllOffloaded;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            const UNIT: u64 = crate::file_reads::PULL_UNIT as u64;
+            let _all = AllOffloaded::start();
+            let file = b938_file(B938_LONG);
+            let mut p = BlockedPair::new(40 << 20);
+            let warm = p.request();
+            let ids = [p.request(), p.request(), p.request()];
+            let mut hp = HandlerPair::new(p);
+            let mut got = B938Got::new();
+            b938_widen_window(&mut hp, warm, &mut got);
+            for sid in ids {
+                f408_respond(&mut hp, sid, &file, 0, B938_LONG as u64);
+            }
+            // 見出しと、列の先頭の 2 本の読み
+            hp.turn();
+            hp.turn();
+            let order = hp.h.prio_levels.long.order();
+            let &[first, second, third] = &order[..] else {
+                panic!("precondition: {order:?}");
+            };
+            for sid in [first, second] {
+                f408_settle(&hp, sid).await;
+                assert!(
+                    hp.h.proxy_streams[&sid].body_pending.holds_unit(),
+                    "precondition: no unit was read"
+                );
+            }
+            b938_drain(&mut hp, first, &mut got);
+            let sent = |hp: &HandlerPair, sid: u64| hp.h.proxy_streams[&sid].send_watch.sent;
+            let (first_had, second_had) = (sent(&hp, first), sent(&hp, second));
+            // 表を引けば捨てられる要素
+            assert!(hp.h.proxy_streams.remove(&third).is_some());
+            hp.turn();
+            assert_eq!(
+                sent(&hp, first) - first_had,
+                UNIT,
+                "precondition: the first file did not use up the budget"
+            );
+            assert_eq!(sent(&hp, second), second_had);
+            assert_eq!(
+                hp.h.prio_levels.long.order(),
+                [second, third, first],
+                "the files behind the budget were looked up"
+            );
+            assert_eq!(hp.h.prio_levels.long.others(), 0);
+        });
+    }
+
+    /// ファイルでない長い本文が列に在れば、予算を使い切った後も駆動し、ファイルは表を引かずに飛ばして順番を保つ。数えは、
+    /// ストリームを表から外すと戻る（B-938）
+    #[cfg(unix)]
+    #[test]
+    fn b938_h3_files_behind_the_budget_are_skipped_around_a_relay() {
+        use crate::http3_stream::RespMsg;
+        use crate::runtime::io::chunk_reads::AllOffloaded;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            const UNIT: u64 = crate::file_reads::PULL_UNIT as u64;
+            const PART: u64 = 4 * 1024;
+            let _all = AllOffloaded::start();
+            let file = b938_file(B938_LONG);
+            let mut p = BlockedPair::new(40 << 20);
+            let warm = p.request();
+            let relay = p.request();
+            let ids = [p.request(), p.request(), p.request()];
+            let mut hp = HandlerPair::new(p);
+            let mut got = B938Got::new();
+            b938_widen_window(&mut hp, warm, &mut got);
+            // 中継を先に列へ入れる（送る量は、渡す断片の大きさで決める）
+            let tx = b934_head(&mut hp, relay, H3_PRIORITY_DEFAULT);
+            let ps = hp.h.proxy_streams.get_mut(&relay).unwrap();
+            hp.h.prio_levels.take_turns(relay, ps);
+            let part = || RespMsg::Body(Bytes::from(vec![b'r'; PART as usize]));
+            for sid in ids {
+                f408_respond(&mut hp, sid, &file, 0, B938_LONG as u64);
+            }
+            hp.turn();
+            hp.turn();
+            let order = hp.h.prio_levels.long.order();
+            let &[head, first, second, third] = &order[..] else {
+                panic!("precondition: {order:?}");
+            };
+            assert_eq!(head, relay, "precondition: the relay is not first");
+            assert_eq!(hp.h.prio_levels.long.others(), 1);
+            for sid in [first, second] {
+                f408_settle(&hp, sid).await;
+                assert!(
+                    hp.h.proxy_streams[&sid].body_pending.holds_unit(),
+                    "precondition: no unit was read"
+                );
+            }
+            b938_drain(&mut hp, first, &mut got);
+            let sent = |hp: &HandlerPair, sid: u64| hp.h.proxy_streams[&sid].send_watch.sent;
+            let had = [sent(&hp, relay), sent(&hp, first), sent(&hp, second)];
+            // 表を引けば捨てられる要素
+            assert!(hp.h.proxy_streams.remove(&third).is_some());
+            assert!(tx.try_send(part()).is_ok());
+            hp.turn();
+            assert_eq!(sent(&hp, relay) - had[0], PART);
+            assert_eq!(sent(&hp, first) - had[1], UNIT);
+            assert_eq!(sent(&hp, second), had[2]);
+            assert_eq!(
+                hp.h.prio_levels.long.order(),
+                [first, second, third, relay],
+                "the files behind the budget were looked up"
+            );
+            // 予算を使い切ったファイルより後ろの中継も進む
+            b938_drain(&mut hp, second, &mut got);
+            let had = [sent(&hp, relay), sent(&hp, second)];
+            assert!(tx.try_send(part()).is_ok());
+            hp.turn();
+            assert_eq!(sent(&hp, second) - had[1], UNIT);
+            assert_eq!(sent(&hp, relay) - had[0], PART);
+            assert_eq!(
+                hp.h.prio_levels.long.order(),
+                [first, third, relay, second],
+                "the files behind the budget were looked up"
+            );
+            for sid in [relay, first, second, third] {
+                let _ = hp.h.remove_proxy_stream(sid);
+            }
+            assert!(hp.h.prio_levels.long.order().is_empty());
+            assert_eq!(hp.h.prio_levels.long.others(), 0);
+            assert_eq!(hp.h.prio_levels.bits, 0);
+        });
     }
 }
