@@ -1,4 +1,14 @@
-//! 大きい静的ファイルの本文（F-408）。接続の駆動が、送れる量だけをファイルから読んで、その場で quiche へ渡す。
+//! 長い本文を送っているストリームの列（[`LongStreams`]）と、大きい静的ファイルの本文（F-408）。
+//!
+//! 優先度の信号の無い応答は、本文の長さで分ける（B-938）。長い本文（[`LONG_BODY`] より長い。ファイル・中継・丸ごとの区別は
+//! 無い）どうしは帯域を分け合い、短い応答は長い本文を追い越して先に終わる。信号の在る応答は、その値のとおり。順は 2 か所で
+//! 決まるので、両方を合わせる:
+//! - veil の駆動（どの本文から接続の送信の枠を使うか）: 長い本文は列に入り、同じ urgency のほかの応答の後に、待った順に送る。
+//! - quiche の中（渡した後のバイトをパケットに詰める順）: 長い本文のストリームを incremental にする（[`LongStreams::share`]）。
+//!   送り残しが在る間も、駆動は枠の分を足し続けるので、送り残しは無くならない。番号の順のままだと、後から来た応答が
+//!   先の長い本文の終わりまで待つ。
+//!
+//! ファイルの本文は、接続の駆動が、送れる量だけをファイルから読んで、その場で quiche へ渡す。
 //!
 //! 要求のタスクは見出しの後に開いたファイル（`RespMsg::File`）を渡して終わる。送れるのを待つストリームが持つのは fd と
 //! [`FileBody`] だけで、待たずに読んだ本文は持たない（offload で読んだ塊の余りは持つ。下）。QUIC の枠は ACK ごとに
@@ -7,15 +17,20 @@
 //! ページキャッシュに無い塊（Linux 以外と、`RWF_NOWAIT` を受け付けない overlayfs などでは全部の塊）だけは、短命のタスクが
 //! offload で読む。読む間に枠が減って送り切れない余りは、読み直さずに、接続の読みの数えごと次の枠まで持つ。数えが
 //! 尽きていれば、急ぐファイル（urgency の小さい方）は、急がないファイルが持つ読んだ塊を捨てさせて読む。急ぐファイルが
-//! 塊を送り切った駆動では、急がないファイルは、急ぐファイルが次の駆動で出す読みの分を取らない（[`FileRound`]）。
+//! 塊を送り切った駆動では、急がないファイルは、急ぐファイルが次の駆動で出す読みの分を取らない（[`LongRound`]）。
 // B-893: 以前は本文を丸ごと読んで送り終えるまで持った
 // B-934: 以前は余りを捨てて読み直し、急がないファイルの塊が急ぐファイルの読みを止めた
+// B-938: 以前はファイルだけを incremental にし、中継と丸ごとの本文の後ろに回した
 
 use super::*;
 use crate::file_reads::{ReadSlot, PULL_UNIT};
 use crate::http3_stream::ConnWaker;
 use crate::stream_channel::{Receiver, Sender, TryRecv};
 use bytes::Buf;
+
+/// 優先度の信号の無い応答の本文を「長い」とみなす大きさ（これを超えたら長い）。静的ファイルを塊で送り得る大きさの下限と
+/// 同じ（それ以下のファイルはいつも丸ごと読む）
+pub(crate) const LONG_BODY: u64 = crate::cache::WHOLE_READ_MAX;
 
 /// 1 接続が offload へ出しておく読みの数（読み終えて、まだ quiche へ渡していない塊も数える）。1 接続が持つ読んだ本文は、
 /// ストリームの数に依らず `CONN_READS * PULL_UNIT`（512 KiB）まで
@@ -28,7 +43,7 @@ pub(super) enum BodyPending {
     None,
     /// `(buf, 送信済みオフセット, fin)`。`fin` は最後の断片に終端を載せたもの（送り切ったら応答完了）
     Bytes(Bytes, usize, bool),
-    /// ファイルの続き。[`FileStreams::drive`] が送る（`drive_response_flush` は触らない）
+    /// ファイルの続き。[`PrioLevels::drive_long`] が送る（`drive_response_flush` は触らない）
     File(FileBody),
 }
 
@@ -87,20 +102,25 @@ impl Drop for ConnRead {
     }
 }
 
-/// 1 つの接続の、ファイルを送っているストリーム
+/// 1 つの接続の、長い本文を送っているストリーム: ファイル（[`BodyPending::File`]。長さと信号に依らない）と、送れる量が
+/// 足りずに残ったほかの長い本文（`ProxyStream::in_turn`）
 #[derive(Default)]
-pub(super) struct FileStreams {
-    /// 待った順の ID。どれも表に在る（外す所が [`PrioLevels::forget_file`] で抜く）
+pub(super) struct LongStreams {
+    /// 待った順の ID。どれも表に在る（外す所が [`PrioLevels::forget_long`] で抜く）
     waiting: VecDeque<u64>,
+    /// `waiting` の先頭の、信号の無い短いファイル（大きいファイルの短い範囲など）の数。長い本文より先に送り、後ろへ回さない
+    short: usize,
+    /// quiche のストリームをまだ incremental にしていないものが、列に在るかもしれない
+    unshared: bool,
     /// offload の読みの数え（最初に要る時に作る）
     reads: Option<Rc<Cell<u32>>>,
     /// 次の駆動では、ほかの応答より先に送る（最後に何かを送れた駆動で、ほかの応答だけが枠を使った）
     pub(super) first: bool,
 }
 
-/// [`FileStreams::drive`] の結果
+/// [`PrioLevels::drive_long`] の結果
 #[derive(Default)]
-pub(super) struct FilesDriven {
+pub(super) struct LongDriven {
     /// 続けて駆動すれば、まだ進む
     pub(super) work: bool,
     /// 送った量
@@ -110,21 +130,25 @@ pub(super) struct FilesDriven {
 /// offload へ出す読み: 待たずに読もうとして確保した空のバッファ（在れば）と、読む量
 type WantedRead = (BytesMut, usize);
 
-/// 1 回の駆動（urgency の小さい順の回）を通して持つ、ファイルの送りの数え
-pub(super) struct FileRound {
+/// 1 回の駆動（urgency の小さい順の回）を通して持つ、長い本文の送りの数え
+pub(super) struct LongRound {
     /// この駆動で接続がファイルから送る量の残り
     pub(super) budget: usize,
     /// 済んだ回（自分より急ぐ urgency）で、offload で読んだ塊を送り切り、まだ残りが在るファイルの数。どれも次の駆動で
     /// 次の読みを出すので、接続の読みの数えをその分だけ空けておく
     pub(super) ahead: u32,
+    /// 終わったストリーム（表から外すのは、回を全部終えた後）
+    pub(super) done: Vec<u64>,
+    /// 送れる量を待つ応答が、列に在る
+    pub(super) send_blocked: bool,
 }
 
-/// [`FileStreams::drive`] の 1 回（1 つの urgency の回）の中の状態
+/// [`PrioLevels::drive_long`] の 1 回（1 つの urgency の回）の中の状態
 #[derive(Default)]
 struct DriveCall {
     /// offload へ出す読み
     wanted: Option<WantedRead>,
-    /// この回で、offload で読んだ塊を送り切り、まだ残りが在るファイルの数。回を出る時に [`FileRound::ahead`] へ足す
+    /// この回で、offload で読んだ塊を送り切り、まだ残りが在るファイルの数。回を出る時に [`LongRound::ahead`] へ足す
     /// （同じ urgency のファイルからは、空きを取り上げない）
     drained: u32,
     /// 急がない方に、捨てられる塊がもう無い（ほかの urgency のストリームは、回の間変わらない）
@@ -150,69 +174,134 @@ impl PrioLevels {
             remaining: len,
             reading: None,
         });
-        self.files.waiting.push_back(stream_id);
-        self.bits |= PRIO_FILES;
+        if ps.prio == H3_PRIORITY_DEFAULT && len <= LONG_BODY {
+            self.long.waiting.insert(self.long.short, stream_id);
+            self.long.short += 1;
+        } else {
+            self.join_long(stream_id, ps);
+        }
+        self.bits |= PRIO_LONG;
     }
 
-    /// 表から外したストリームを忘れる
+    /// 送れる量が足りずに残った長い本文を、列の最後に入れる（incremental でない信号の在る応答は、表の順のまま）
     #[cold]
     #[inline(never)]
-    pub(super) fn forget_file(&mut self, stream_id: u64) {
-        self.files.waiting.retain(|&id| id != stream_id);
-        self.settle_files();
+    pub(super) fn take_turns(&mut self, stream_id: u64, ps: &mut ProxyStream) {
+        if ps.in_turn || !ps.shares() {
+            return;
+        }
+        debug_assert!(ps.resp_started);
+        ps.in_turn = true;
+        self.join_long(stream_id, ps);
+        self.bits |= PRIO_LONG;
     }
 
-    /// ファイルのストリームが残っていなければ印を下ろす（表を 1 回回す駆動へ戻る）
-    pub(super) fn settle_files(&mut self) {
-        if self.files.waiting.is_empty() {
-            self.bits &= !PRIO_FILES;
+    fn join_long(&mut self, stream_id: u64, ps: &mut ProxyStream) {
+        self.long.waiting.push_back(stream_id);
+        if ps.prio == H3_PRIORITY_DEFAULT {
+            ps.unshared = true;
+            self.long.unshared = true;
         }
     }
-}
 
-impl FileStreams {
-    /// offload の読みの数え（使う試験は unix だけ）
-    #[cfg(all(test, unix))]
-    pub(super) fn reads(&self) -> u32 {
-        self.reads.as_ref().map_or(0, |r| r.get())
+    /// PRIORITY_UPDATE で優先度が変わったストリームを、信号のとおりに扱う（長さで分けるのをやめる）。quiche のストリームの
+    /// 優先度は呼び出し側が変える
+    #[cold]
+    #[inline(never)]
+    pub(super) fn follow_signal(&mut self, stream_id: u64, ps: &mut ProxyStream) {
+        debug_assert!(ps.prio != H3_PRIORITY_DEFAULT);
+        ps.unshared = false;
+        if ps.in_turn {
+            if !ps.shares() {
+                ps.in_turn = false;
+                self.forget_long(stream_id);
+            }
+        } else if ps.body_pending.file().is_some() {
+            // 先頭に置いた短いファイルは、ほかのファイルと同じ順にする
+            let at = self.long.waiting.iter().position(|&id| id == stream_id);
+            if let Some(at) = at.filter(|&at| at < self.long.short) {
+                self.long.remove_at(at);
+                self.long.waiting.push_back(stream_id);
+            }
+        } else if ps.resp_started && ps.long_body() {
+            // 見出しの前は、本文を先に載せた決まった応答（`canned`）
+            self.take_turns(stream_id, ps);
+        }
     }
 
-    /// ファイルのストリームを待った順に 1 回ずつ進める（`level` があれば、その urgency の回のものだけ）。`round` は 1 回の
+    /// 列から抜く（表から外した・長い本文の扱いをやめた）
+    #[cold]
+    #[inline(never)]
+    pub(super) fn forget_long(&mut self, stream_id: u64) {
+        if let Some(at) = self.long.waiting.iter().position(|&id| id == stream_id) {
+            self.long.remove_at(at);
+        }
+        self.settle_long();
+    }
+
+    /// 長い本文が残っていなければ印を下ろす（表を 1 回回す駆動へ戻る）
+    pub(super) fn settle_long(&mut self) {
+        if self.long.waiting.is_empty() {
+            self.bits &= !PRIO_LONG;
+        }
+    }
+
+    /// 長い本文のストリームを待った順に 1 回ずつ進める（`level` があれば、その urgency の回のものだけ）。`round` は 1 回の
     /// 駆動の数え（回の順に引き継ぐ）。送れたものは列の後ろへ回し、送れないものは順番を保つ
-    pub(super) fn drive(
+    #[cold]
+    #[inline(never)]
+    pub(super) fn drive_long(
         &mut self,
         h3: &mut h3::Connection,
         conn: &mut H3Conn,
         streams: &mut StreamMap<ProxyStream>,
         waker: &ConnWaker,
         level: Option<u8>,
-        round: &mut FileRound,
-    ) -> FilesDriven {
-        let mut driven = FilesDriven::default();
+        round: &mut LongRound,
+    ) -> LongDriven {
+        let mut driven = LongDriven::default();
         let mut call = DriveCall::default();
         let mut i = 0;
-        for _ in 0..self.waiting.len() {
+        for _ in 0..self.long.waiting.len() {
             if round.budget == 0 {
                 break;
             }
-            let id = self.waiting[i];
+            let id = self.long.waiting[i];
             let Some(ps) = streams.get_mut(&id) else {
-                self.waiting.remove(i);
+                self.long.remove_at(i);
                 continue;
             };
             if level.is_some_and(|l| l != ps.drive_level()) {
                 i += 1;
                 continue;
             }
+            if ps.in_turn {
+                let before = ps.send_watch.sent;
+                let (work, is_done) = drive_proxy_stream(h3, conn, id, ps, self);
+                let sent = ps.send_watch.sent - before;
+                driven.work |= work;
+                driven.sent += sent;
+                if is_done {
+                    round.done.push(id);
+                } else {
+                    round.send_blocked |= ps.send_blocked();
+                }
+                if sent > 0 {
+                    self.long.sent_at(&mut i);
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
             let BodyPending::File(file) = &mut ps.body_pending else {
-                self.waiting.remove(i);
+                self.long.remove_at(i);
                 continue;
             };
             let Ok(sent) = file.send_unit(h3, conn, id, round.budget, &mut call) else {
                 // 切り詰めた本文を完結した応答に見せない
                 let _ = end_stream_on_send_error(conn, id, ps);
                 ps.body_pending = BodyPending::None;
-                self.waiting.remove(i);
+                self.long.remove_at(i);
                 driven.work = true;
                 continue;
             };
@@ -220,7 +309,8 @@ impl FileStreams {
             if sent.bytes == 0 {
                 if let Some(read) = call.wanted.take() {
                     let none = &mut call.nothing_to_take;
-                    self.start_read(streams, id, (level, round.ahead), none, read, waker);
+                    self.long
+                        .start_read(streams, id, (level, round.ahead), none, read, waker);
                 }
                 i += 1;
                 continue;
@@ -228,18 +318,72 @@ impl FileStreams {
             round.budget -= sent.bytes;
             driven.sent += sent.bytes as u64;
             ps.send_watch.sent += sent.bytes as u64;
-            self.waiting.remove(i);
             if file.remaining == 0 {
                 ps.body_pending = BodyPending::None;
                 ps.resp_fin_sent = true;
+                self.long.remove_at(i);
                 driven.work = true;
             } else {
-                self.waiting.push_back(id);
+                self.long.sent_at(&mut i);
             }
         }
         round.ahead += call.drained;
         driven.work |= round.budget == 0;
         driven
+    }
+}
+
+impl LongStreams {
+    /// offload の読みの数え（使う試験は unix だけ）
+    #[cfg(all(test, unix))]
+    pub(super) fn reads(&self) -> u32 {
+        self.reads.as_ref().map_or(0, |r| r.get())
+    }
+
+    /// 待った順の ID
+    #[cfg(all(test, unix))]
+    pub(super) fn order(&self) -> Vec<u64> {
+        self.waiting.iter().copied().collect()
+    }
+
+    /// 列の `at` 番目を抜く
+    fn remove_at(&mut self, at: usize) {
+        self.waiting.remove(at);
+        if at < self.short {
+            self.short -= 1;
+        }
+    }
+
+    /// `at` 番目が送れて、まだ残りが在る: 列の後ろへ回す（短いファイルは先頭に残し、`at` を次へ進める）
+    fn sent_at(&mut self, at: &mut usize) {
+        if *at < self.short {
+            *at += 1;
+        } else if let Some(id) = self.waiting.remove(*at) {
+            self.waiting.push_back(id);
+        }
+    }
+
+    /// 列の、優先度の信号の無い長い本文のストリームを、quiche の中でも incremental にする（ほかの応答の後に、長い本文どうしは
+    /// 交互に出る）。呼ぶのは、ほかの応答が在る接続の駆動の始めと、メインループが直接の応答を渡す時だけ:
+    /// - 列に入れた駆動の中では変えない。送る前の見出しまで、ほかの長い本文の送り残しの後ろに並ぶ。駆動と駆動の間には
+    ///   パケットの送り出しが 1 回入る。
+    /// - 1 本だけの接続では変えない（incremental のストリームは、quiche がパケットごとに列を並べ替える）。
+    #[inline]
+    pub(super) fn share(&mut self, conn: &mut H3Conn, streams: &mut StreamMap<ProxyStream>) {
+        if self.unshared {
+            self.share_all(conn, streams);
+        }
+    }
+
+    #[inline(never)]
+    fn share_all(&mut self, conn: &mut H3Conn, streams: &mut StreamMap<ProxyStream>) {
+        self.unshared = false;
+        for id in &self.waiting {
+            if let Some(ps) = streams.get_mut(id).filter(|ps| ps.unshared) {
+                ps.unshared = false;
+                set_stream_priority(conn, *id, ps.prio | H3_PRIORITY_INCREMENTAL);
+            }
+        }
     }
 
     /// `id` の読みを offload へ出す（接続の数えが空いていれば）。終わればタスクが接続を起こす
@@ -277,7 +421,7 @@ impl FileStreams {
     /// 捨てて空ける（捨てたファイルは、後で同じ所から読み直す。同じ urgency からは奪わない）。急ぐ方の回が先なので、
     /// 送れずに待っている塊だけでなく、読み終えたばかりでこの駆動で送れたはずの塊も捨てる。
     ///
-    /// `ahead`（[`FileRound::ahead`]）の分は空けておく。空けないと、急ぐファイルが 1 塊を送るたびに急がないファイルが
+    /// `ahead`（[`LongRound::ahead`]）の分は空けておく。空けないと、急ぐファイルが 1 塊を送るたびに急がないファイルが
     /// 空きを取り、次の塊で捨てられる（読みが無駄になり続ける）。数えるのは送り切った出来事なので、自分の窓が尽きて
     /// 止まっているファイルと、ページキャッシュから読めているファイルの分は空けない
     fn free_a_read(

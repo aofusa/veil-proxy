@@ -14,7 +14,7 @@ static UNCACHED_INFLIGHT: AtomicU64 = AtomicU64::new(0);
 const UNCACHED_INFLIGHT_MAX: u64 = 256 * 1024 * 1024;
 
 /// 塊で送る配信（F-408）でも、この大きさまでは丸ごと読む（塊 1 つと同じ大きさなので、枠に数えない）
-const WHOLE_READ_MAX: u64 = crate::pool::BUF_SIZE as u64;
+pub(crate) const WHOLE_READ_MAX: u64 = crate::pool::BUF_SIZE as u64;
 
 /// 塊で送る配信でも、ワーカーの枠（[`StreamBudget`]）が空いていれば、この大きさまでは丸ごと読む（B-932）。引き取りの 1 単位
 /// （`file_reads::PULL_UNIT`）と同じ大きさ: 1 回で送り切れるファイルに、許しを待つ往復を払わせない

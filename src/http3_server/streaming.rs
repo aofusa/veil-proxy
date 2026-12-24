@@ -250,10 +250,10 @@ pub(super) fn log_streamed_request(ps: &mut ProxyStream, client_ip: &str) {
 /// （進捗があれば呼び出し側がダーティのまま再投入する）、`done` が `true` なら呼び出し側が
 /// `proxy_streams` から除去する。
 ///
-/// 呼ぶのは `drive_proxy_streams` の 1 回の駆動と、`#[cold]` の `drive_proxy_streams_by_urgency`（F-360）の 2 か所。
-/// 呼び元が 2 つになると、ここと、ここが呼ぶ `drive_request_pump`・`drive_response_flush` がメインループへ展開され
-/// なくなる（信号の無い要求の命令数が増える。F-360 の計測）ので、3 つとも `#[inline(always)]` にする（`#[cold]` の側は
-/// 自分の写しを持つ）
+/// 呼ぶのは `drive_proxy_streams` の 1 回の駆動と、`#[cold]` の `drive_proxy_streams_by_urgency`（F-360）・
+/// `PrioLevels::drive_long`（B-938）。呼び元が 2 つ以上になると、ここと、ここが呼ぶ `drive_request_pump`・
+/// `drive_response_flush` がメインループへ展開されなくなる（信号の無い要求の命令数が増える。F-360 の計測）ので、3 つとも
+/// `#[inline(always)]` にする（`#[cold]` の側は自分の写しを持つ）
 ///
 /// `levels` は接続の [`PrioLevels`]。内部の urgency 0 の仕事（送り直しを待つ見出し・決まった応答）を作った所だけが
 /// [`PRIO_URGENT_WORK`] を立てる（`drive_response_flush`。駆動のループはストリームごとに数え直さない。F-360）
@@ -600,10 +600,17 @@ pub(super) fn drive_response_flush(
                         // 送れる量を使い切った（上の body_pending の Partial と同じ理由で再投入しない）
                         ps.send_watch.sent += off as u64;
                         ps.body_pending = BodyPending::Bytes(b, off, fin);
+                        // 送れる量が足りない長い本文は、次の駆動から長い本文の列で待つ（B-938）
+                        if ps.long_body() {
+                            levels.take_turns(stream_id, ps);
+                        }
                         return did_work;
                     }
                     BodySend::Blocked => {
                         ps.body_pending = BodyPending::Bytes(b, 0, fin);
+                        if ps.long_body() {
+                            levels.take_turns(stream_id, ps);
+                        }
                         return did_work;
                     }
                     BodySend::Error => return end_stream_on_send_error(conn, stream_id, ps),
@@ -611,13 +618,6 @@ pub(super) fn drive_response_flush(
             }
             TryRecv::Item(RespMsg::File { file, start, len }) => {
                 levels.start_file(stream_id, ps, file, start, len);
-                // 送り直しなどで quiche に送り残しが在る間も、駆動は枠の分を足し続けるので、送り残しは無くならない。送り直しに
-                // 限らず、輻輳の窓が律速なら損失が無くても送り残しは残る。quiche は同じ urgency をストリームの番号の順に出すので、
-                // 後から来た小さい応答がファイルの終わりまで待つ。incremental の
-                // ストリームは、ほかの応答の後に、ファイルどうしは交互に出る（クライアントが信号を送った要求はそのまま）
-                if ps.prio == H3_PRIORITY_DEFAULT {
-                    set_stream_priority(conn, stream_id, ps.prio | H3_PRIORITY_INCREMENTAL);
-                }
                 return true;
             }
             #[cfg(any(feature = "grpc", feature = "handler"))]
@@ -707,7 +707,7 @@ fn flush_pending(
     // 2. 部分送信のボディ断片を flush。
     match std::mem::take(&mut ps.body_pending) {
         BodyPending::None => {}
-        // F-408: ファイルの続きは、この後で `FileStreams::drive` が送る
+        // F-408: ファイルの続きは、この後で `PrioLevels::drive_long` が送る
         file @ BodyPending::File(_) => {
             ps.body_pending = file;
             return Some(*did_work);

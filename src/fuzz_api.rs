@@ -314,10 +314,11 @@ pub fn h3_field_section_smoke(data: &[u8]) {
 // F-360: HTTP/3 の要求の優先度（RFC 9218 の `priority` ヘッダ・PRIORITY_UPDATE の値）
 /// Reads `data` as an RFC 9218 priority field value: as one line on top of every possible earlier value, and split at
 /// `\n` into field lines combined in order. Must not panic; a result always holds an urgency of 0..=7 and the
-/// incremental bit only, and a value without members leaves the earlier value unchanged.
+/// incremental bit only (combined lines also mark a signal equal to the default), and a value without members leaves the
+/// earlier value unchanged.
 #[cfg(any(feature = "http2", feature = "http3"))]
 pub fn h3_priority_smoke(data: &[u8]) {
-    use crate::h3_fields::{h3_priority_parse, H3PriorityLines};
+    use crate::h3_fields::{h3_priority_parse, H3PriorityLines, H3_PRIORITY_SENT};
 
     let blank = data.iter().all(|&b| b == b' ');
     for base in 0..16u8 {
@@ -335,7 +336,8 @@ pub fn h3_priority_smoke(data: &[u8]) {
         .split(|&b| b == b'\n')
         .fold(H3PriorityLines::new(), |acc, line| acc.line(line))
         .value();
-    assert!(acc < 16, "out of range: {acc}");
+    // 既定と同じ値の信号の印（B-938）を除いて、同じ範囲に収まる
+    assert!(acc & !H3_PRIORITY_SENT < 16, "out of range: {acc}");
 }
 
 // F-379: 失効リストを選ぶための印（証明書・失効リストの DER、issuingDistributionPoint と CRL 配布点の突き合わせ）

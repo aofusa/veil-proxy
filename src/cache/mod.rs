@@ -199,6 +199,8 @@ pub(crate) mod test_hooks {
 }
 #[cfg(all(test, unix, feature = "http3"))]
 pub(crate) use inflight::worker_stream_held;
+#[cfg(feature = "http3")]
+pub(crate) use inflight::WHOLE_READ_MAX;
 #[cfg(any(feature = "http2", feature = "http3"))]
 pub(crate) use inflight::{add_stream_workers, read_midsize_file, STREAM_WHOLE_MAX};
 #[cfg(any(feature = "http2", feature = "http3"))]
