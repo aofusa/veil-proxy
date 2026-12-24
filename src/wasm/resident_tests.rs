@@ -1785,29 +1785,48 @@ fn metered(
 /// 全部の要求を失わない。要求が落ちて、ワーカーのタスクが引き継いだものも）。使い回さないモジュールは今までどおり切る
 #[test]
 fn b1065_time_spent_yielding_does_not_end_a_resident_callback() {
-    crate::runtime::block_on(async {
-        for (metering, n, yield_us) in [(Metering::Clock, 17, 1000), (Metering::Fuel, 4, 1)] {
-            let pause = Duration::from_millis(1500);
+    // 1 回目に譲ったところでワーカーを 1.5 秒止める。ゲストは始めてから 1.9 秒まで走る（走るのは約 0.4 秒。止まっている間に
+    // 100 ms ごとへ戻ったエポックの検査が、残りの間に必ず来る）
+    let pause = Duration::from_millis(1500);
+    let spin = "(call $spin (i32.const 100000000))";
+    assert!(MODULE.contains(spin));
+    let module = MODULE.replacen(spin, "(call $busy)", 1).replacen(
+        "(module",
+        r#"(module
+  (import "env" "proxy_get_current_time_nanoseconds" (func $now (param i32) (result i32)))"#,
+        1,
+    );
+    let busy = r#"
+  (func $time (result i64)
+    (if (call $now (i32.const 160)) (then unreachable))
+    (i64.load (i32.const 160)))
+  (func $busy (local $until i64)
+    (local.set $until (i64.add (call $time) (i64.const 1900000000)))
+    (loop $l (br_if $l (i64.lt_u (call $time) (local.get $until)))))
+)"#;
+    let module = format!("{}{busy}", module.strip_suffix(')').unwrap());
+    crate::runtime::block_on(async move {
+        for metering in [Metering::Clock, Metering::Fuel] {
             for dropped in [false, true] {
                 let what = format!("{metering:?}, dropped: {dropped}");
-                let engine = metered(MODULE, true, metering, 10_000, yield_us);
+                let engine = metered(&module, true, metering, 10_000, 1_000);
                 counts(&engine, "m").await;
                 let r = Request::new(&engine, "m");
-                let mut slow = Box::pin(async move { r.request(n).await });
+                let mut slow = Box::pin(async move { r.request(17).await });
                 advance(&mut slow, 1).await;
                 if dropped {
                     drop(slow);
                     stall(pause);
                 } else {
                     stall(pause);
-                    assert_eq!(outcome(slow.await), Ok(n), "{what}");
+                    assert_eq!(outcome(slow.await), Ok(17), "{what}");
                 }
                 let c = counts(&engine, "m").await;
                 assert_eq!((c.created, c.requests, c.configured), (3, 3, 1), "{what}");
             }
-            // 使い回さないモジュール。起動時のコールバック（上限は約 60 秒）で譲ることもあるので、譲るたびに止める
-            let r = Request::new(&metered(MODULE, false, metering, 10_000, yield_us), "m");
-            let mut slow = Box::pin(async move { r.request(n).await });
+            // 使い回さないモジュール（作るときに譲ることもあるので、譲るたびに止める）
+            let r = Request::new(&metered(&module, false, metering, 10_000, 1_000), "m");
+            let mut slow = Box::pin(async move { r.request(17).await });
             let r = std::future::poll_fn(|cx| loop {
                 if let std::task::Poll::Ready(r) = slow.as_mut().poll(cx) {
                     return std::task::Poll::Ready(outcome(r));
