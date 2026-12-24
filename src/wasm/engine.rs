@@ -554,9 +554,8 @@ impl FilterEngine {
     fn validation_store(&self, module: &LoadedModule) -> anyhow::Result<Store<HostState>> {
         // B-974: 設定の中身とモジュール名も見せる（以前は `on_configure` に長さだけを渡し、読むと空だった。設定を断る
         // フィルタを通し、空の設定を断るフィルタを正しい設定でも拒否した）
-        let mut http_ctx = Self::plugin_ctx(module, &module.configuration);
+        let http_ctx = Self::plugin_ctx(module, &module.configuration);
         // 検査の間の外への呼び出しは送らない（このインスタンスはすぐ捨てる。Envoy の検査と同じ。B-966）
-        http_ctx.discard_calls = true;
         let mut store = self.new_store(HostState::new(http_ctx));
         self.arm_lifecycle_store(&mut store)?;
         Ok(store)
