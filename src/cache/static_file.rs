@@ -108,7 +108,7 @@ pub async fn open_static_file(
             // 分かっているのは `original` の版についてだけ（offload の道は開く前に前の版の同一性を渡すので、開いたファイルが
             // 違えば `open_and_read` が開くだけにする）
             BodyNeed::UnlessSibling(s) => {
-                if !precompressed::known_absent(ThisThread, at, original?, s, ofc) {
+                if !absent_by_table(at, original?, s, ofc) {
                     return None;
                 }
                 (Encodings::default(), true)
@@ -120,6 +120,19 @@ pub async fn open_static_file(
         ))
     };
     get_static_file_in::<_, _, true>(ThisThread, at, ofc, content_cfg, whole).await
+}
+
+/// `open_static_file` の、表のあるルートの兄弟の確かめ。
+// B-970: 展開させると「丸ごと読む条件」の閉包が大きくなって呼び出しになり、事前圧縮の無いルートにも費用が載る
+#[cfg(any(feature = "http2", feature = "http3"))]
+#[inline(never)]
+fn absent_by_table(
+    at: At<'_>,
+    original: FileIdent,
+    encodings: Encodings,
+    ofc: Option<&OpenFileCacheConfig>,
+) -> bool {
+    precompressed::known_absent(ThisThread, at, original, encodings, ofc)
 }
 
 /// [`get_static_file_with_content`]・`open_static_file`（`STREAM`）の、使う索引を選べる版（F-361。試験は自分で作った

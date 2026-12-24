@@ -497,8 +497,10 @@ impl<'a> StaticRequest<'a> {
     /// `compression` はルートの事前圧縮とその場の圧縮の設定、`rel` は開くファイルの名前。
     ///
     /// 応答そのものは開いた後に [`plan`] が決めるので、外れても読む順が変わるだけ
+    // B-970: 事前圧縮の無いルートは、要求の見出しの有無の確かめだけで決まる。呼び出し側の「丸ごと読む条件」へ必ず展開し、
+    // 兄弟の方式を決める部分（大きい）は展開させない
     #[cfg(any(feature = "http2", feature = "http3"))]
-    #[inline]
+    #[inline(always)]
     pub fn body_need(
         &self,
         pre: crate::config::Precompressed,
@@ -512,28 +514,40 @@ impl<'a> StaticRequest<'a> {
         {
             return BodyNeed::Unlikely;
         }
-        let Some(ae) = self.accept_encoding.filter(|_| !pre.is_empty()) else {
-            return BodyNeed::Likely;
-        };
-        let client = crate::config::ClientAccept::parse(ae);
-        let mut siblings = order_candidates(client, pre, 0);
-        // B-948: その場の圧縮の方が好まれる方式の兄弟は、有っても使わないので開かない。q に差のある要求だけで見る（型を引くのは
-        // その時だけ）。大きさは、見込みを使う一番小さいもの（64 KiB の次）で見る: それで圧縮するなら、256 KiB まで必ず圧縮する。
-        // `min_size` がそれより大きい設定では外さず、見つけた後の比べ（`precompressed::accept_found`）に任せる
-        if compression.enabled && siblings.iter().flatten().any(|&e| client.q(e) < 1000) {
-            // 応答の型（`FileEntry` の `mime_type`）と同じ決め方
-            let mime = mime_guess::from_path(rel)
-                .first_raw()
-                .unwrap_or("application/octet-stream");
-            let smallest = crate::pool::BUF_SIZE as u64 + 1;
-            let fly_q = on_the_fly_q(client, compression, mime, smallest);
-            siblings = order_candidates(client, pre, fly_q);
+        match self.accept_encoding.filter(|_| !pre.is_empty()) {
+            Some(ae) => sibling_need(ae, pre, compression, rel),
+            None => BodyNeed::Likely,
         }
-        if siblings[0].is_some() {
-            BodyNeed::UnlessSibling(siblings)
-        } else {
-            BodyNeed::Likely
-        }
+    }
+}
+
+/// [`StaticRequest::body_need`] の、事前圧縮のあるルートで `Accept-Encoding` を持つ要求の部分
+#[cfg(any(feature = "http2", feature = "http3"))]
+#[inline(never)]
+fn sibling_need(
+    accept_encoding: &[u8],
+    pre: crate::config::Precompressed,
+    compression: &CompressionConfig,
+    rel: &str,
+) -> BodyNeed {
+    let client = crate::config::ClientAccept::parse(accept_encoding);
+    let mut siblings = order_candidates(client, pre, 0);
+    // B-948: その場の圧縮の方が好まれる方式の兄弟は、有っても使わないので開かない。q に差のある要求だけで見る（型を引くのは
+    // その時だけ）。大きさは、見込みを使う一番小さいもの（64 KiB の次）で見る: それで圧縮するなら、256 KiB まで必ず圧縮する。
+    // `min_size` がそれより大きい設定では外さず、見つけた後の比べ（`precompressed::accept_found`）に任せる
+    if compression.enabled && siblings.iter().flatten().any(|&e| client.q(e) < 1000) {
+        // 応答の型（`FileEntry` の `mime_type`）と同じ決め方
+        let mime = mime_guess::from_path(rel)
+            .first_raw()
+            .unwrap_or("application/octet-stream");
+        let smallest = crate::pool::BUF_SIZE as u64 + 1;
+        let fly_q = on_the_fly_q(client, compression, mime, smallest);
+        siblings = order_candidates(client, pre, fly_q);
+    }
+    if siblings[0].is_some() {
+        BodyNeed::UnlessSibling(siblings)
+    } else {
+        BodyNeed::Likely
     }
 }
 
