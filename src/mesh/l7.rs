@@ -284,9 +284,8 @@ pub struct Forward {
     /// フォルト注入の遅延
     pub delay: Option<Duration>,
     pub cors: Option<Arc<CorsCfg>>,
-    /// JWT の検証で決まった要求ヘッダの変更（トークンの削除・claim のヘッダ）
+    /// 上流へ渡さないヘッダ（JWT の検証に使ったトークン。検証した値のヘッダはフィルタの段で要求に付けてある）
     pub jwt_remove: Vec<Bytes>,
-    pub jwt_add: Vec<(Bytes, Bytes)>,
     /// この hop のスパン（トレースの設定があるときだけ）
     pub span: Option<super::tracing::Span>,
     /// 要求の段で通った Wasm のフィルタ（応答の段で呼ぶ）
@@ -504,9 +503,9 @@ async fn filter_chain(
                 let header = |n: &str| req.header(n);
                 match super::jwt::authenticate(cfg, req.method, req.path, &header) {
                     Ok(o) => {
+                        cfg.apply_headers(rq.headers, o.add_headers);
                         jwt.payloads.extend(o.payloads);
                         jwt.remove_headers.extend(o.remove_headers);
-                        jwt.add_headers.extend(o.add_headers);
                     }
                     Err((status, msg)) => {
                         let mut lr = LocalReply::new(status, ResponseFlag::RbacDenied);
@@ -830,7 +829,6 @@ pub fn decide(
                 delay,
                 cors,
                 jwt_remove: jwt.remove_headers,
-                jwt_add: jwt.add_headers,
                 #[cfg(feature = "wasm")]
                 wasm: std::mem::take(wasm),
                 span: ctx.hcm.tracer.as_ref().map(|t| {
@@ -1229,10 +1227,6 @@ pub fn upstream_request_headers(
     }
     for r in &f.jwt_remove {
         out.retain(|(k, _)| !k.eq_ignore_ascii_case(r));
-    }
-    for (k, v) in &f.jwt_add {
-        out.retain(|(n, _)| !n.eq_ignore_ascii_case(k));
-        out.push((k.clone(), v.clone()));
     }
     // ヘッダ操作（重み付き → ルート → 仮想ホスト → 表 の順。Envoy は具体的な方を後に適用＝勝つ）
     f.table.request_ops.apply(&mut out);

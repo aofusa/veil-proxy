@@ -86,6 +86,15 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
     and the connection is closed; a response with malformed framing is cut off and both connections are closed.
   - JWT `exp` / `nbf` that are present but are not non-negative numbers reject the token; fractional NumericDates are
     accepted.
+  - `outputPayloadToHeader` and `outputClaimToHeaders`: the header names are reserved for verified values. On every
+    request that reaches a workload with a `RequestAuthentication`, veil removes the headers with these names that the
+    client sent — with or without a token, whether or not a rule matches the path, and for CORS preflights — before
+    authorization, WasmPlugins and routing. It then sets them only from a token it verified. The payload header holds
+    the token's payload as is (base64url, padded only with Envoy's `pad_forward_payload_header`). A claim header is set
+    for string, number and boolean claims; a nested claim is written `a.b.c`. If the claim is missing, is an array, an
+    object or null, or contains characters a header value cannot hold, the header is absent. A configuration that uses
+    `host`, `content-length` or a connection header (such as `transfer-encoding`) as an output header, or Envoy's
+    `extract_only_without_validation`, is rejected (NACK), and the previous configuration stays in effect.
   - `remoteIpBlocks` uses Envoy's original client address: the peer with `use_remote_address`, otherwise the
     X-Forwarded-For entry `xff_num_trusted_hops` from the right. The client-controlled leftmost entry is never used.
   - RBAC rules veil cannot evaluate (CEL conditions, `metadata` and `matcher` permissions) fail closed: in an ALLOW

@@ -80,6 +80,14 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
   - HTTP/1.1 の chunked の本文は厳格に読みます（RFC 9112 §7.1）。フレーミングの不正な要求は 400（`DPE`）で接続を閉じ、
     フレーミングの不正な応答は途中で切って両方の接続を閉じます。
   - JWT の `exp`・`nbf` があって負でない数でなければトークンを拒否します（小数の NumericDate は受けます）。
+  - `outputPayloadToHeader`・`outputClaimToHeaders` のヘッダの名前は、検証した値だけに使います。`RequestAuthentication` の
+    あるワークロードへの要求では、クライアントが送った同じ名前のヘッダを、認可・WasmPlugin・ルートの照合の前に必ず消します
+    （トークンの有無、パスが規則に当たるか、CORS のプリフライトかによりません）。付けるのは、検証できたトークンの値だけです。
+    payload のヘッダは、トークンの payload の部分をそのまま渡します（base64url。`=` で詰めるのは Envoy の
+    `pad_forward_payload_header` を設定したときだけ）。claim のヘッダは、文字列・数・真偽値の claim に付け、入れ子の claim は
+    `a.b.c` と書きます。claim が無い・配列・オブジェクト・null・ヘッダの値にできない文字を含むときは、ヘッダは付きません。
+    `host`・`content-length`・接続に関わるヘッダ（`transfer-encoding` など）を出力先にした設定と、Envoy の
+    `extract_only_without_validation` を使う設定は拒否（NACK）し、前の設定を残します。
   - `remoteIpBlocks` は Envoy の「元のクライアントのアドレス」を使います: `use_remote_address` なら接続の相手、そうでなければ
     X-Forwarded-For の右から `xff_num_trusted_hops` 番目です。クライアントが書ける左端は使いません。
   - veil が評価できない RBAC の規則（CEL の条件、permission の `metadata`・`matcher`）は安全側に倒します: ALLOW のポリシーでは
