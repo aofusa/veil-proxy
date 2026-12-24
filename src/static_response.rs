@@ -1409,6 +1409,97 @@ mod tests {
         );
     }
 
+    /// 検証子の鍵（大きさ・更新時刻の秒・型）
+    type ValidatorKey = (u64, Option<u64>, &'static str);
+
+    fn validator_set_of((size, secs, mime): ValidatorKey) -> usize {
+        validator_set(size, secs, mime)
+    }
+
+    /// 表から引き、返った検証子が表を通さない作り方（`for_file`）と中身で同じことを確かめる
+    fn ask_validators(key: ValidatorKey, history: &str) -> std::sync::Arc<Validators> {
+        let (size, secs, mime) = key;
+        let time = secs.map(|s| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s));
+        let got = Validators::shared_for_file(size, time, mime);
+        let want = Validators::for_file(size, time, mime);
+        let fields = |v: &Validators| {
+            (
+                v.etag.clone(),
+                v.weak_etags.clone(),
+                v.last_modified.clone(),
+                v.mtime_secs,
+                v.content_type.clone(),
+                v.full_length.clone(),
+                v.content_encoding.is_some(),
+            )
+        };
+        assert_eq!(fields(&got), fields(&want), "{key:?}: {history}");
+        got
+    }
+
+    /// B-968: 表の同じ組に当たる別の鍵（大きさ・更新時刻・型のどれか 1 つだけが違う）に、前の鍵の検証子を返さない。
+    /// 1 組の 2 つの枠のどちらで当たっても同じ
+    #[test]
+    fn b968_a_key_in_the_same_set_gets_its_own_validators() {
+        let (t, png) = (1_700_000_000u64, "image/png");
+        let base: ValidatorKey = (4096, Some(t), png);
+        let set = validator_set_of(base);
+        let other_size = (4097..)
+            .find(|&n| validator_set_of((n, Some(t), png)) == set)
+            .unwrap();
+        let other_secs = (t + 1..)
+            .find(|&s| validator_set_of((4096, Some(s), png)) == set)
+            .unwrap();
+        for (a, b) in [
+            (base, (other_size, Some(t), png)),
+            (base, (4096, Some(other_secs), png)),
+            // 型は長さだけを混ぜるので、同じ長さの型は同じ組
+            (base, (4096, Some(t), "image/gif")),
+            // 更新時刻の無い鍵と 0 の鍵は、決め方の上で同じ組
+            ((4096, None, png), (4096, Some(0), png)),
+        ] {
+            assert_eq!(validator_set_of(a), validator_set_of(b), "{a:?} {b:?}");
+            let history = format!("{a:?} and {b:?}");
+            let first_a = ask_validators(a, &history);
+            let first_b = ask_validators(b, &history);
+            assert!(!std::sync::Arc::ptr_eq(&first_a, &first_b), "{history}");
+            // 2 つとも表に残る（2 つ目の枠、1 つ目の枠の順に当たる）
+            assert!(
+                std::sync::Arc::ptr_eq(&first_a, &ask_validators(a, &history)),
+                "{history}"
+            );
+            assert!(
+                std::sync::Arc::ptr_eq(&first_b, &ask_validators(b, &history)),
+                "{history}"
+            );
+        }
+    }
+
+    /// B-968: 同じ組の 3 つ目の鍵で追い出された鍵を引き直しても、残っている鍵の検証子を返さない
+    #[test]
+    fn b968_an_evicted_key_gets_its_own_validators_again() {
+        let (t, css) = (1_700_000_000u64, "text/css");
+        let set = validator_set_of((4096, Some(t), css));
+        let mut sizes = (4096..).filter(|&n| validator_set_of((n, Some(t), css)) == set);
+        let [a, b, c] = std::array::from_fn(|_| (sizes.next().unwrap(), Some(t), css));
+        let history = format!("{a:?}, {b:?}, {c:?}");
+        let first_a = ask_validators(a, &history);
+        let first_b = ask_validators(b, &history);
+        let first_c = ask_validators(c, &history);
+        // c が入ると a が追い出される。引き直した a は、残っている b・c の物ではない
+        let again_a = ask_validators(a, &history);
+        assert!(!std::sync::Arc::ptr_eq(&again_a, &first_a), "{history}");
+        assert!(!std::sync::Arc::ptr_eq(&again_a, &first_b), "{history}");
+        assert!(!std::sync::Arc::ptr_eq(&again_a, &first_c), "{history}");
+        assert!(
+            std::sync::Arc::ptr_eq(&first_c, &ask_validators(c, &history)),
+            "{history}"
+        );
+        // a を入れ直すと b が追い出されている
+        let again_b = ask_validators(b, &history);
+        assert!(!std::sync::Arc::ptr_eq(&again_b, &first_b), "{history}");
+    }
+
     /// 同じ大きさ・更新時刻・型の検証子はスレッドの表から使い回し、どれかが違えば作り直す。型の文字列は共有する
     #[test]
     fn shared_validators_and_mime_are_reused_per_thread() {
