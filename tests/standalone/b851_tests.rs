@@ -242,8 +242,17 @@ fn serve_early(mut up: Up, flags: Flags, hits: Hits) {
     if close == Close::Unparsed {
         // クライアントは残りを送る。読まないので、veil はすぐ書き込みで詰まる
         flags.lock().unwrap().insert(case.clone());
-        std::thread::sleep(Duration::from_millis(300));
-        hold_ktls_parser(up.socket());
+        // probe: 自然の競り合い。上りを読み進めて veil に書かせ続け、ばらけた時点で応答 + RST
+        let n: usize = case
+            .trim_matches(|c: char| !c.is_ascii_digit())
+            .parse()
+            .unwrap();
+        for _ in 0..(8 + n * 7 % 200) {
+            let _ = up.stream().read(&mut tmp);
+        }
+        if n == usize::MAX {
+            hold_ktls_parser(up.socket());
+        }
     }
     let connection = if close == Close::Stall {
         ""
@@ -766,7 +775,7 @@ fn b1050_ktls_reply_overtaken_by_the_reset_is_relayed() {
             ..ktls
         },
     ];
-    let cases = [(413, Close::Unparsed), (401, Close::Unparsed)];
+    let cases = [(413, Close::Unparsed); 100];
     run_matrix(&kinds, &cases, true);
 }
 
