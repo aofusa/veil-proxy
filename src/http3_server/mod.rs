@@ -46,7 +46,7 @@ use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use crate::h3_fields::{
-    h3_check_field_section, h3_priority_parse, H3FieldSection, H3PriorityLines,
+    h3_check_field_section, h3_priority_parse, h3_priority_sent, H3FieldSection, H3PriorityLines,
     H3_PRIORITY_DEFAULT, H3_PRIORITY_INCREMENTAL, H3_PRIORITY_URGENCY,
 };
 use crate::udp::QuicUdpSocket;
@@ -79,6 +79,7 @@ use crate::proxy::{check_security, SecurityCheckResult};
 // F-233: 機能ごとのファイル（子モジュールは `use super::*;` で親の名前を見る）
 mod admission;
 mod file_body;
+pub(crate) use self::file_body::LONG_BODY;
 use self::file_body::*;
 mod request_task;
 use self::request_task::*;
@@ -959,6 +960,10 @@ struct ProxyStream {
     /// 上流との往復をしうるタスクの応答（本文を待たずに中継する要求・溜める要求）。表にある間、1 秒ごとの見回りが上流の
     /// 待ちの期限を確かめる（B-901。ネイティブハンドラ・トンネルは偽）
     upstream: bool,
+    /// 長い本文の列（[`LongStreams`]）の順で駆動する、ファイル以外の応答（B-938）
+    in_turn: bool,
+    /// 優先度の信号の無い長い本文で、quiche のストリームをまだ incremental にしていない（B-938）
+    unshared: bool,
 }
 
 impl ProxyStream {
@@ -995,6 +1000,8 @@ impl ProxyStream {
             prio: H3_PRIORITY_DEFAULT,
             canned: false,
             upstream: false,
+            in_turn: false,
+            unshared: false,
         }
     }
 
@@ -1067,6 +1074,23 @@ impl ProxyStream {
         self.head_pending.is_some() || self.body_pending.is_some() || self.need_fin
     }
 
+    /// B-938: 帯域を同じ urgency のほかの長い本文と分け合う応答か（incremental の信号が在るか、信号が無い）
+    #[inline]
+    fn shares(&self) -> bool {
+        self.prio == H3_PRIORITY_DEFAULT || self.prio & H3_PRIORITY_INCREMENTAL != 0
+    }
+
+    /// B-938: 送れる量が尽きて残った本文（`body_pending`）を持つ応答の本文が長いか。長さが分からない応答は、残りと
+    /// 送った量の合計がしきい値を超えた所で長い本文になる
+    #[inline]
+    fn long_body(&self) -> bool {
+        let BodyPending::Bytes(buf, off, _) = &self.body_pending else {
+            return false;
+        };
+        self.send_watch.sent + (buf.len() - off) as u64 > LONG_SENT
+            || self.resp_rx.side().long_body()
+    }
+
     /// F-360: このストリームを丸ごと駆動する urgency の回（`drive_proxy_streams` が urgency ごとに回すとき）。決まった応答は内部の
     /// urgency 0、ほかは要求の urgency
     #[inline]
@@ -1113,6 +1137,8 @@ impl ProxyStream {
             prio: H3_PRIORITY_DEFAULT,
             canned: false,
             upstream: true,
+            in_turn: false,
+            unshared: false,
         }
     }
 }
@@ -1371,14 +1397,14 @@ struct PrioLevels {
     /// 下位 8 ビット: 数が 0 でない urgency（`count`）。[`PRIO_URGENT_WORK`]: 内部の urgency 0 の仕事（送り直しを待つ
     /// 見出し・決まった応答）を残すストリームがあるかもしれない。0 なら表を 1 回回す（信号を送らない接続は普通いつも）
     bits: u16,
-    /// ファイルから本文を送っているストリーム（F-408）
-    files: FileStreams,
+    /// 長い本文を送っているストリーム（F-408・B-938）
+    long: LongStreams,
 }
 
-/// F-408: [`PrioLevels::bits`] の、ファイルから本文を送っているストリーム（[`BodyPending::File`]）が表に在るビット。立つ間は
+/// F-408・B-938: [`PrioLevels::bits`] の、長い本文を送っているストリーム（[`LongStreams`]）が表に在るビット。立つ間は
 /// urgency ごとに回す駆動（`drive_proxy_streams_by_urgency`）が送る。在らない接続の駆動は変わらない（`bits` が 0 かの比較は
 /// F-360 のまま）
-const PRIO_FILES: u16 = 1 << 9;
+const PRIO_LONG: u16 = 1 << 9;
 
 /// F-360: [`PrioLevels::bits`] の、内部の urgency 0 の仕事が残っているかもしれないビット。
 ///
@@ -1654,8 +1680,8 @@ impl Http3Handler {
         if let Some(p) = &ps {
             self.prio_levels.sub(p.prio);
         }
-        if self.prio_levels.bits & PRIO_FILES != 0 {
-            self.prio_levels.forget_file(stream_id);
+        if self.prio_levels.bits & PRIO_LONG != 0 {
+            self.prio_levels.forget_long(stream_id);
         }
         ps
     }
@@ -1687,7 +1713,10 @@ impl Http3Handler {
                 let Ok(value) = h3.take_last_priority_update(id) else {
                     continue;
                 };
-                let Some(prio) = h3_priority_parse(&value, H3_PRIORITY_DEFAULT) else {
+                // 既定と同じ値（`u=3`）でも、信号の無い要求とは分ける（B-938）
+                let Some(prio) =
+                    h3_priority_parse(&value, H3_PRIORITY_DEFAULT).map(h3_priority_sent)
+                else {
                     debug!(
                         "[HTTP/3] PRIORITY_UPDATE for stream {} from {} is not a valid priority; ignored",
                         id, self.peer_addr
@@ -1699,6 +1728,7 @@ impl Http3Handler {
                         self.prio_levels.sub(ps.prio);
                         self.prio_levels.add(prio);
                         ps.prio = prio;
+                        self.prio_levels.follow_signal(id, ps);
                         if ps.resp_started {
                             set_stream_priority(&mut self.conn, id, prio);
                         }
@@ -1730,7 +1760,7 @@ impl Http3Handler {
             return prio;
         };
         match h3_priority_parse(&value, H3_PRIORITY_DEFAULT) {
-            Some(p) => p,
+            Some(p) => h3_priority_sent(p),
             None => {
                 debug!(
                     "[HTTP/3] PRIORITY_UPDATE for stream {} from {} is not a valid priority; ignored",
@@ -2660,6 +2690,7 @@ impl Http3Handler {
                 !(ps.send_blocked() && ps.server_urgent()),
                 "stream {stream_id} brought internal urgent work from an earlier drive into the single pass"
             );
+            debug_assert!(!ps.in_turn);
             let before = ps.send_watch.sent;
             let (work, is_done) = drive_proxy_stream(h3, conn, stream_id, ps, levels);
             progressed += ps.send_watch.sent - before;
@@ -2680,10 +2711,14 @@ impl Http3Handler {
             did_work = true;
         }
         for stream_id in done.drain(..) {
-            // F-360: `bits` が 0 なので表のストリームはどれも優先度の信号が無い（urgency ごとの数は動かない。
-            // `remove_proxy_stream` を通さなくてよい）
+            // F-360: 駆動の始めに `bits` が 0 だったので、表のストリームはどれも優先度の信号が無い（urgency ごとの数は
+            // 動かない。`remove_proxy_stream` を通さなくてよい）
             let ps = self.proxy_streams.remove(&stream_id);
             debug_assert!(ps.as_ref().is_none_or(|p| p.prio == H3_PRIORITY_DEFAULT));
+            // B-938: この駆動の中で長い本文の列に入り、同じ駆動で終わったストリームは、列からも抜く
+            if self.prio_levels.bits & PRIO_LONG != 0 {
+                self.prio_levels.forget_long(stream_id);
+            }
             // B-648: pump が要求の側のリセットを見つけた要求は、リセットのイベントと同じく終える
             if ps.as_ref().is_some_and(|ps| ps.req_reset) {
                 self.end_reset_request(stream_id, ps);
@@ -2715,10 +2750,13 @@ impl Http3Handler {
         };
         let conn = &mut self.conn;
         let levels = &mut self.prio_levels;
-        let mut done = std::mem::take(&mut self.ev_done);
         let mut did_work = false;
         let mut send_blocked = false;
         let mut progressed = 0u64;
+        // B-938: 長い本文の隣にほかの応答が在れば、quiche の中でも後ろへ回す（どれも前の駆動で見出しを送っている）
+        if self.proxy_streams.len() > 1 {
+            levels.long.share(conn, &mut self.proxy_streams);
+        }
         // 回す urgency のビット（小さい順に 1 回ずつ）。0 なら表を 1 回回す（要求の urgency が 1 つだけで、内部の
         // urgency 0 の仕事も無い）
         //
@@ -2733,30 +2771,37 @@ impl Http3Handler {
             // 内部の urgency 0 の仕事は回しながら数え直す（表を 1 回回すときは立っていない）
             levels.set_urgent(false);
         }
-        // F-408: ファイルから送る本文は、同じ urgency のほかの応答の後に、1 回の駆動で合わせて 1 単位まで送る。前に何かを
-        // 送れた駆動で、ほかの応答だけが枠を使っていたら先に送る（途切れない中継の隣でも交互に進む）
-        let mut file_round = FileRound {
+        // F-408・B-938: 長い本文は、同じ urgency のほかの応答の後に、待った順に送る（ファイルからは 1 回の駆動で合わせて
+        // 1 単位まで）。前に何かを送れた駆動で、ほかの応答だけが枠を使っていたら先に送る（incremental でない信号の付いた
+        // 途切れない中継の隣でも交互に進む）
+        let mut round = LongRound {
             budget: crate::file_reads::PULL_UNIT,
             ahead: 0,
+            done: std::mem::take(&mut self.ev_done),
+            send_blocked: false,
         };
-        let files_first = levels.files.first;
-        let mut file_sent = 0u64;
+        let long_first = levels.long.first;
+        let mut long_sent = 0u64;
         loop {
             let level = rest.trailing_zeros() as u8;
-            let file_level = (rest != 0).then_some(level);
-            if files_first && levels.bits & PRIO_FILES != 0 {
-                let driven = levels.files.drive(
+            let long_level = (rest != 0).then_some(level);
+            if long_first && levels.bits & PRIO_LONG != 0 {
+                let driven = levels.drive_long(
                     h3,
                     conn,
                     &mut self.proxy_streams,
                     &self.notify,
-                    file_level,
-                    &mut file_round,
+                    long_level,
+                    &mut round,
                 );
                 did_work |= driven.work;
-                file_sent += driven.sent;
+                long_sent += driven.sent;
             }
             for (&stream_id, ps) in self.proxy_streams.iter_mut() {
+                if ps.in_turn {
+                    // `drive_long` が駆動する（見出しは送り終えている）
+                    continue;
+                }
                 let before = ps.send_watch.sent;
                 if rest != 0 && ps.drive_level() != level {
                     if level == 0 && ps.head_pending.is_some() {
@@ -2769,7 +2814,7 @@ impl Http3Handler {
                 progressed += ps.send_watch.sent - before;
                 did_work |= work;
                 if is_done {
-                    done.push(stream_id);
+                    round.done.push(stream_id);
                 } else if ps.send_blocked() {
                     send_blocked = true;
                     if ps.server_urgent() {
@@ -2778,17 +2823,17 @@ impl Http3Handler {
                     }
                 }
             }
-            if !files_first && levels.bits & PRIO_FILES != 0 {
-                let driven = levels.files.drive(
+            if !long_first && levels.bits & PRIO_LONG != 0 {
+                let driven = levels.drive_long(
                     h3,
                     conn,
                     &mut self.proxy_streams,
                     &self.notify,
-                    file_level,
-                    &mut file_round,
+                    long_level,
+                    &mut round,
                 );
                 did_work |= driven.work;
-                file_sent += driven.sent;
+                long_sent += driven.sent;
             }
             rest &= rest.wrapping_sub(1);
             if rest == 0 {
@@ -2797,15 +2842,16 @@ impl Http3Handler {
         }
         // 何も送れなかった駆動は印を変えない（枠を使い切った駆動の後は、送ったパケット・読みの終わりの通知で、枠が開く前に
         // もう 1 回回る。そこで下ろすと、次の枠もまたほかの応答が先に取る）
-        if file_sent > 0 {
-            levels.files.first = false;
+        if long_sent > 0 {
+            levels.long.first = false;
         } else if progressed > 0 {
-            levels.files.first = true;
+            levels.long.first = true;
         }
-        levels.settle_files();
-        self.send_progress += progressed + file_sent;
+        levels.settle_long();
+        self.send_progress += progressed + long_sent;
         // B-487: 応答を送れないストリームがあれば見回りを始める（張ってあれば何もしない）
-        if send_blocked {
+        let mut done = round.done;
+        if send_blocked || round.send_blocked {
             self.arm_body_check();
         }
         if !done.is_empty() {
@@ -3424,6 +3470,12 @@ impl Http3Handler {
         // ヘッダー送信（要求の優先度で。F-360）
         let has_body = body.is_some() && body.is_some_and(|b| !b.is_empty());
         let prio = self.classify_prio;
+        // B-938: 直接の応答は表に載らないので、quiche の中で長い本文の後ろにならないように、ここで長い本文を後ろへ回す
+        if self.prio_levels.bits & PRIO_LONG != 0 {
+            self.prio_levels
+                .long
+                .share(&mut self.conn, &mut self.proxy_streams);
+        }
         match h3_send_head(
             h3_conn,
             &mut self.conn,
@@ -8344,7 +8396,8 @@ mod tests {
     }
 
     /// 大きな応答 A（既定の優先度）が接続の送信の枠（クライアントの MAX_DATA 16 KiB）を使い切り、その後ろで B（要求の
-    /// 優先度 `b_prio`）の応答（見出し・本文 `small`・終わり）の見出しが送り直しを待つ。表の順は A が先（以前の駆動の順では
+    /// 優先度 `b_prio`）の応答（見出し・本文 `small`・終わり）の見出しが送り直しを待つ。A は長い本文（B-938。[`LONG_BODY`] を
+    /// 超えるもの）にしない。表の順は A が先（以前の駆動の順では
     /// A が空いた枠を先に使う。試験の前提として確かめる）
     fn f360_fill_then_park(b_prio: u8) -> F360Parked {
         use crate::http3_stream::RespMsg;
@@ -8359,7 +8412,7 @@ mod tests {
         };
         assert!(ta.try_send(head()).is_ok());
         assert!(ta
-            .try_send(RespMsg::Body(Bytes::from(vec![b'a'; 256 * 1024])))
+            .try_send(RespMsg::Body(Bytes::from(vec![b'a'; 60 * 1024])))
             .is_ok());
         // A が枠を使い切るまで回す（クライアントは A を読まないので枠は戻らない）
         for _ in 0..16 {
@@ -8404,7 +8457,7 @@ mod tests {
 
     /// F-360: 接続の送信の枠を大きな応答 A が使い切っている間に、urgency 0（RFC 9218 §4.1）の要求 B の応答が送り直しを
     /// 待つと、空いた次の枠は B が先に使う（見出し・本文・終わりが届く）。以前は表の順に駆動し、A が枠を使い切って、B は A の
-    /// 残り（240 KiB）を全部送るまで待った
+    /// 残りを全部送るまで待った
     #[test]
     fn f360_urgent_stream_gets_the_next_credit() {
         let mut t = f360_fill_then_park(0);
@@ -8650,7 +8703,8 @@ mod tests {
         });
     }
 
-    /// 途切れない中継が枠を使い切り、枠が開く前に空の駆動が 1 回挟まっても（送ったパケットが接続を起こすので、往復の時間の
+    /// 途切れない中継（incremental でない信号 `u=3` が付き、長い本文の列に入らない。B-938）が枠を使い切り、枠が開く前に
+    /// 空の駆動が 1 回挟まっても（送ったパケットが接続を起こすので、往復の時間の
     /// ある回線では毎回そうなる）、次に開いた枠はファイルが使う
     #[cfg(unix)]
     #[test]
@@ -8670,7 +8724,7 @@ mod tests {
             let mut p = BlockedPair::with_limits(WINDOW, 0, Some(WINDOW));
             let (relay, sid) = (p.request(), p.request());
             let mut hp = HandlerPair::new(p);
-            let (_req_rx, resp_tx) = hp.stream(relay);
+            let (_req_rx, resp_tx) = hp.stream_prio(relay, h3_priority_sent(H3_PRIORITY_DEFAULT));
             let head = RespMsg::Head {
                 status: 200,
                 headers: Vec::new(),
@@ -8895,7 +8949,7 @@ mod tests {
                     hp.turn();
                     hp.turn();
                     crate::runtime::yield_now().await;
-                    assert!(hp.h.prio_levels.files.reads() <= 2);
+                    assert!(hp.h.prio_levels.long.reads() <= 2);
                     // リセットされた: 出した読みは終わるまで数えたまま
                     assert!(hp.h.remove_proxy_stream(sid).is_some());
                 }
@@ -8931,7 +8985,7 @@ mod tests {
                 f408_wait().await;
             }
             for (hp, _) in &conns {
-                assert_eq!(hp.h.prio_levels.files.reads(), 0);
+                assert_eq!(hp.h.prio_levels.long.reads(), 0);
             }
         });
     }
@@ -9045,14 +9099,14 @@ mod tests {
                     }
                     f408_settle(&hp, sid).await;
                     // 読む間に中継が枠の一部を使う（中継が先に送る駆動でだけ）
-                    if !hp.h.prio_levels.files.first {
+                    if !hp.h.prio_levels.long.first {
                         let body = Bytes::from(vec![b'r'; 1000]);
                         assert!(relay_tx.try_send(RespMsg::Body(body)).is_ok());
                     }
                     hp.turn();
                     if b934_holds(&hp, sid) {
                         kept += 1;
-                        assert_eq!(hp.h.prio_levels.files.reads(), 1);
+                        assert_eq!(hp.h.prio_levels.long.reads(), 1);
                         if reset {
                             break;
                         }
@@ -9072,8 +9126,8 @@ mod tests {
                     assert!(!hp.h.proxy_streams.contains_key(&sid));
                 }
                 assert!(kept > 0, "precondition: no read had a surplus");
-                assert_eq!(hp.h.prio_levels.files.reads(), 0);
-                assert_eq!(hp.h.prio_levels.bits & PRIO_FILES, 0);
+                assert_eq!(hp.h.prio_levels.long.reads(), 0);
+                assert_eq!(hp.h.prio_levels.bits & PRIO_LONG, 0);
                 assert_eq!(f408_slots(), (0, 0));
                 assert_eq!(Arc::strong_count(&file), 1, "a stream kept the file");
             }
@@ -9123,13 +9177,13 @@ mod tests {
                 hp.turn();
                 hp.turn();
                 assert!(stalled.iter().all(|&sid| b934_holds(&hp, sid)));
-                assert_eq!(hp.h.prio_levels.files.reads(), 2);
+                assert_eq!(hp.h.prio_levels.long.reads(), 2);
 
                 // 枠が開いた最初の駆動
                 let mut got: HashMap<u64, B650Received> = HashMap::new();
                 hp.client_receive(&mut got, None);
                 hp.turn();
-                assert!(hp.h.prio_levels.files.reads() <= 2);
+                assert!(hp.h.prio_levels.long.reads() <= 2);
                 if urgency == 1 {
                     assert!(
                         b934_reads(&hp, late),
@@ -9148,7 +9202,7 @@ mod tests {
                     assert!(Instant::now() < deadline, "urgency {urgency}: timed out");
                     hp.turn();
                     hp.client_receive(&mut got, None);
-                    assert!(hp.h.prio_levels.files.reads() <= 2);
+                    assert!(hp.h.prio_levels.long.reads() <= 2);
                     f408_wait().await;
                 }
                 for id in files {
@@ -9161,7 +9215,7 @@ mod tests {
                 } else {
                     assert_eq!(again, 0, "a file lost its read to one of the same urgency");
                 }
-                assert_eq!(hp.h.prio_levels.files.reads(), 0);
+                assert_eq!(hp.h.prio_levels.long.reads(), 0);
             }
         });
     }
@@ -9205,19 +9259,19 @@ mod tests {
             hp.turn();
             hp.turn();
             assert!(b934_holds(&hp, urgent));
-            assert_eq!(hp.h.prio_levels.files.reads(), 1);
+            assert_eq!(hp.h.prio_levels.long.reads(), 1);
 
             // 枠が開く: 急ぐファイルは塊を送り終え、急がないファイルは 1 つだけ読みを出す
             hp.client_receive(&mut HashMap::new(), None);
             hp.turn();
             assert!(!b934_holds(&hp, urgent) && !b934_reads(&hp, urgent));
-            assert_eq!(hp.h.prio_levels.files.reads(), 1);
+            assert_eq!(hp.h.prio_levels.long.reads(), 1);
             hp.turn();
             assert!(
                 b934_reads(&hp, urgent),
                 "the lower files took all the reads"
             );
-            assert_eq!(hp.h.prio_levels.files.reads(), 2);
+            assert_eq!(hp.h.prio_levels.long.reads(), 2);
         });
     }
 
@@ -9252,7 +9306,7 @@ mod tests {
             hp.turn();
             assert_eq!(hp.h.conn.stream_capacity(stalled).unwrap(), 0);
             assert!(!b934_reads(&hp, stalled) && !b934_holds(&hp, stalled));
-            assert_eq!(hp.h.prio_levels.files.reads(), 0);
+            assert_eq!(hp.h.prio_levels.long.reads(), 0);
 
             b934_file(lower_tx, &file, LEN);
             hp.turn();
@@ -9266,7 +9320,7 @@ mod tests {
                 "a window-stalled file held back a read"
             );
             assert!(b934_reads(&hp, lower));
-            assert_eq!(hp.h.prio_levels.files.reads(), 2);
+            assert_eq!(hp.h.prio_levels.long.reads(), 2);
         });
     }
 
@@ -9318,7 +9372,7 @@ mod tests {
                 hp.turn();
                 hp.turn();
                 assert!(urgent.iter().all(|&sid| b934_holds(&hp, sid)));
-                assert_eq!(hp.h.prio_levels.files.reads(), 2);
+                assert_eq!(hp.h.prio_levels.long.reads(), 2);
 
                 // 枠が開く: 急ぐ 2 本が塊を送り終える
                 hp.client_receive(&mut HashMap::new(), None);
@@ -9329,18 +9383,18 @@ mod tests {
                         b934_reads(&hp, third),
                         "a file lost a free read to one of the same urgency"
                     );
-                    assert_eq!(hp.h.prio_levels.files.reads(), 1);
+                    assert_eq!(hp.h.prio_levels.long.reads(), 1);
                     continue;
                 }
                 assert_eq!(
-                    hp.h.prio_levels.files.reads(),
+                    hp.h.prio_levels.long.reads(),
                     0,
                     "the lower file took a read the urgent ones need next"
                 );
                 hp.turn();
                 assert!(urgent.iter().all(|&sid| b934_reads(&hp, sid)));
                 assert!(!b934_reads(&hp, third));
-                assert_eq!(hp.h.prio_levels.files.reads(), 2);
+                assert_eq!(hp.h.prio_levels.long.reads(), 2);
             }
         });
     }
@@ -9444,8 +9498,864 @@ mod tests {
                 }
                 let again = offloaded_bytes() - before - 3 * LEN as u64;
                 assert!(again > 0, "raised = {raised}: nothing was read again");
-                assert_eq!(hp.h.prio_levels.files.reads(), 0);
+                assert_eq!(hp.h.prio_levels.long.reads(), 0);
             }
+        });
+    }
+
+    // --------------------
+    // B-938: 優先度の信号の無い応答を、本文の長さで分ける
+    // --------------------
+
+    /// 応答の本文の作り方
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug)]
+    enum B938Kind {
+        /// 開いたファイル
+        File,
+        /// 丸ごとの本文
+        Whole,
+        /// 16 KiB ずつ届く、長さの分からない中継
+        Relay,
+    }
+
+    #[cfg(unix)]
+    struct B938Response {
+        sid: u64,
+        /// 中継の続き
+        relay: Option<(crate::http3_stream::RespSender, usize)>,
+    }
+
+    /// クライアントが受けた本文の量と終わり
+    #[cfg(unix)]
+    type B938Got = HashMap<u64, (usize, bool)>;
+
+    /// `priority` の行 `prio` を付けた要求を送り（`classify` を通す）、そのストリームの ID と応答の送信端
+    #[cfg(unix)]
+    fn b938_request(hp: &mut HandlerPair, prio: &[&str]) -> (u64, crate::http3_stream::RespSender) {
+        let sid = f360_send_request(hp, prio);
+        hp.deliver_client();
+        hp.turn();
+        let (mut task, _, _) = hp.h.new_buffered.pop().expect("no task for the request");
+        (sid, task.resp_tx.take().unwrap())
+    }
+
+    #[cfg(unix)]
+    impl B938Response {
+        /// 要求を送り、長さ `len` の応答を流し始める（`file` は `len` 以上の大きさ）
+        fn start(
+            hp: &mut HandlerPair,
+            prio: &[&str],
+            kind: B938Kind,
+            file: &Arc<std::fs::File>,
+            len: usize,
+        ) -> Self {
+            use crate::http3_stream::RespMsg;
+            let (sid, tx) = b938_request(hp, prio);
+            let head = RespMsg::Head {
+                status: 200,
+                headers: Vec::new(),
+                own_server: false,
+            };
+            assert!(tx.try_send(head).is_ok());
+            let body = match kind {
+                B938Kind::File => RespMsg::File {
+                    file: Arc::clone(file),
+                    start: 0,
+                    len: len as u64,
+                },
+                B938Kind::Whole => RespMsg::Body(Bytes::from(vec![b'w'; len])),
+                B938Kind::Relay => {
+                    let relay = Some((tx, len));
+                    return Self { sid, relay };
+                }
+            };
+            assert!(tx.try_send(body).is_ok());
+            Self { sid, relay: None }
+        }
+
+        /// 中継の続きを、チャネルの空きの分だけ積む
+        fn feed(&mut self) {
+            use crate::http3_stream::RespMsg;
+            let Some((tx, left)) = &mut self.relay else {
+                return;
+            };
+            while *left > 0 {
+                let n = (*left).min(16 * 1024);
+                if tx
+                    .try_send(RespMsg::Body(Bytes::from(vec![b'r'; n])))
+                    .is_err()
+                {
+                    return;
+                }
+                *left -= n;
+            }
+            self.relay = None;
+        }
+    }
+
+    /// サーバが今送れるパケットを、先頭の `lose` 個を除いて渡し、クライアントの ACK を返す
+    #[cfg(unix)]
+    fn b938_flight(hp: &mut HandlerPair, lose: usize) {
+        let mut buf = [0u8; 1500];
+        let (c, s) = (hp.c, hp.s);
+        let mut n = 0;
+        while let Ok((len, _)) = hp.h.conn.send(&mut buf) {
+            n += 1;
+            if n > lose {
+                let info = quiche::RecvInfo { from: s, to: c };
+                let _ = hp.client.recv(&mut buf[..len], info);
+            }
+        }
+        hp.deliver_client();
+    }
+
+    #[cfg(unix)]
+    fn b938_receive(hp: &mut HandlerPair, got: &mut B938Got) {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match hp.ch3.poll(&mut hp.client) {
+                Ok((id, h3::Event::Data)) => {
+                    while let Ok(n) = hp.ch3.recv_body(&mut hp.client, id, &mut buf) {
+                        got.entry(id).or_default().0 += n;
+                    }
+                }
+                Ok((id, h3::Event::Finished)) => got.entry(id).or_default().1 = true,
+                Ok(_) => {}
+                Err(h3::Error::Done) => return,
+                Err(e) => panic!("client poll: {e:?}"),
+            }
+        }
+    }
+
+    /// 1 往復: 応答を進め、送れるパケットを渡して ACK を返し、クライアントが読む
+    #[cfg(unix)]
+    async fn b938_round(
+        hp: &mut HandlerPair,
+        responses: &mut [B938Response],
+        lose: usize,
+        got: &mut B938Got,
+    ) {
+        for r in responses.iter_mut() {
+            r.feed();
+        }
+        hp.turn();
+        for r in responses.iter() {
+            f408_settle(hp, r.sid).await;
+        }
+        hp.turn();
+        b938_flight(hp, lose);
+        b938_receive(hp, got);
+    }
+
+    /// 5 往復目でパケットを落とし、落ちたと分かるまで回す（この後は quiche に送り残しが在り続け、輻輳の窓が律速になる）
+    #[cfg(unix)]
+    async fn b938_lose(hp: &mut HandlerPair, responses: &mut [B938Response], got: &mut B938Got) {
+        for lose in [0, 0, 0, 0, 3, 0, 0] {
+            b938_round(hp, responses, lose, got).await;
+        }
+        assert!(hp.h.conn.stats().lost > 0, "precondition: nothing was lost");
+    }
+
+    #[cfg(unix)]
+    fn b938_file(len: usize) -> Arc<std::fs::File> {
+        use std::io::Write;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&vec![b'f'; len]).unwrap();
+        Arc::new(file)
+    }
+
+    #[cfg(unix)]
+    const B938_LONG: usize = 4 << 20;
+
+    /// 優先度の信号の無い長い本文どうしは、本文の作り方と求めた順に依らず、帯域を分け合う（片方が終わるまで、もう片方が
+    /// 止まらない）。ファイルをその場で読めない所（Linux 以外と overlayfs など）では、読む間に隣の応答が枠を使うので、ファイルと
+    /// ほかの本文の組は、少ない側が多い側の 1/20 以上であることだけを見る（offload の読みは枠を取り分けない。F-408。
+    /// 中継（先）+ ファイル（後）の組は、直す前は約 3.5%・後は約 7.8%）
+    #[cfg(unix)]
+    #[test]
+    fn b938_h3_long_bodies_share_the_connection() {
+        use crate::runtime::io::chunk_reads::offloaded_bytes;
+        use B938Kind::*;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let file = b938_file(B938_LONG);
+            let mut unfair = Vec::new();
+            for first in [File, Whole, Relay] {
+                for second in [File, Whole, Relay] {
+                    let offloaded = offloaded_bytes();
+                    let mut hp = HandlerPair::new(BlockedPair::new(20 << 20));
+                    let mut got = B938Got::new();
+                    let mut rs = vec![B938Response::start(&mut hp, &[], first, &file, B938_LONG)];
+                    b938_lose(&mut hp, &mut rs, &mut got).await;
+                    rs.push(B938Response::start(&mut hp, &[], second, &file, B938_LONG));
+                    let ids = [rs[0].sid, rs[1].sid];
+                    let had = got[&ids[0]].0;
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    let moved = loop {
+                        assert!(Instant::now() < deadline, "timed out: {got:?}");
+                        b938_round(&mut hp, &mut rs, 0, &mut got).await;
+                        let get = |id| got.get(id).map_or(0, |g: &(usize, bool)| g.0);
+                        let moved = [get(&ids[0]) - had, get(&ids[1])];
+                        if moved.iter().sum::<usize>() >= B938_LONG / 2 {
+                            break moved;
+                        }
+                    };
+                    let one_file = matches!(first, File) != matches!(second, File);
+                    let least = if one_file && offloaded_bytes() > offloaded {
+                        moved[0].max(moved[1]) / 20
+                    } else {
+                        moved[0].max(moved[1]) / 4
+                    };
+                    if moved[0].min(moved[1]) < least {
+                        unfair.push((first, second, moved));
+                    }
+                }
+            }
+            assert!(
+                unfair.is_empty(),
+                "a long body stopped next to another one (first, second, bytes of each): {unfair:?}"
+            );
+        });
+    }
+
+    /// パケットが落ちた後（quiche に長い本文の送り残しが在り続ける）でも、後から始まった短い応答は、長い本文の終わりを待たない
+    #[cfg(unix)]
+    #[test]
+    fn b938_h3_short_responses_pass_long_bodies() {
+        use B938Kind::*;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let file = b938_file(B938_LONG);
+            let mut late = Vec::new();
+            for longs in [&[File][..], &[Whole], &[Relay], &[Relay, File, Whole]] {
+                for (kind, len) in [(Whole, 5), (Relay, 20_000), (File, 40_000)] {
+                    let mut hp = HandlerPair::new(BlockedPair::new(20 << 20));
+                    let mut got = B938Got::new();
+                    let mut rs = Vec::new();
+                    for &long in longs {
+                        rs.push(B938Response::start(&mut hp, &[], long, &file, B938_LONG));
+                    }
+                    b938_lose(&mut hp, &mut rs, &mut got).await;
+                    let total = |got: &B938Got| got.values().map(|g| g.0).sum::<usize>();
+                    let had = total(&got);
+                    rs.push(B938Response::start(&mut hp, &[], kind, &file, len));
+                    let small = rs.last().unwrap().sid;
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    while !got.get(&small).is_some_and(|g| g.1) {
+                        assert!(Instant::now() < deadline, "timed out: {got:?}");
+                        b938_round(&mut hp, &mut rs, 0, &mut got).await;
+                    }
+                    assert_eq!(got[&small].0, len);
+                    let waited = total(&got) - had - len;
+                    if waited > B938_LONG / 4 {
+                        late.push((longs, kind, waited));
+                    }
+                }
+            }
+            assert!(
+                late.is_empty(),
+                "a short response waited for long bodies (long, short, bytes): {late:?}"
+            );
+        });
+    }
+
+    /// クライアントが信号を出したストリームは、本文の長さに依らず値のとおり（既定と同じ `u=3` でも、途中の PRIORITY_UPDATE
+    /// でも）: incremental でない長い本文は、同じ urgency の後の応答より先に終わり、incremental なら後の応答が追い越す
+    #[cfg(unix)]
+    #[test]
+    fn b938_h3_signalled_bodies_follow_the_signal() {
+        use B938Kind::*;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let file = b938_file(B938_LONG);
+            let mut wrong = Vec::new();
+            for kind in [File, Whole, Relay] {
+                // (見出しの `priority`, 途中の PRIORITY_UPDATE, 後の応答が長い本文の終わりを待つ)
+                for (prio, update, waits) in [
+                    (&[][..], None, false),
+                    (&["u=3"][..], None, true),
+                    (&["u=3, i"][..], None, false),
+                    (&[][..], Some((3, false)), true),
+                    (&[][..], Some((3, true)), false),
+                    (&["u=1"][..], Some((3, false)), true),
+                    (&["u=3"][..], Some((3, true)), false),
+                ] {
+                    if waits && matches!(kind, Relay) {
+                        // 中継は送る物が途切れて、後の応答が間に入ることがある
+                        continue;
+                    }
+                    let mut hp = HandlerPair::new(BlockedPair::new(20 << 20));
+                    let mut got = B938Got::new();
+                    let mut rs = vec![B938Response::start(&mut hp, prio, kind, &file, B938_LONG)];
+                    let long = rs[0].sid;
+                    b938_lose(&mut hp, &mut rs, &mut got).await;
+                    if let Some((u, i)) = update {
+                        hp.ch3
+                            .send_priority_update_for_request(
+                                &mut hp.client,
+                                long,
+                                &h3::Priority::new(u, i),
+                            )
+                            .unwrap();
+                        hp.deliver_client();
+                        b938_round(&mut hp, &mut rs, 0, &mut got).await;
+                    }
+                    let had = got[&long].0;
+                    rs.push(B938Response::start(&mut hp, &[], Whole, &file, 5));
+                    let small = rs[1].sid;
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    while !got.get(&small).is_some_and(|g| g.1) {
+                        assert!(Instant::now() < deadline, "timed out: {got:?}");
+                        b938_round(&mut hp, &mut rs, 0, &mut got).await;
+                    }
+                    let waited = got[&long].0 - had;
+                    if (waited > (B938_LONG - had) / 2) != waits {
+                        wrong.push((kind, prio, update, waited));
+                    }
+                }
+            }
+            assert!(
+                wrong.is_empty(),
+                "not sent as signalled (long, priority, PRIORITY_UPDATE, bytes before the later response): {wrong:?}"
+            );
+        });
+    }
+
+    /// 長い本文の送り残しが quiche に在っても、後から始まった長い応答の見出しは、次の送り出しの最初のパケットに載る
+    #[cfg(unix)]
+    #[test]
+    fn b938_h3_head_of_a_long_response_goes_first() {
+        use B938Kind::*;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let file = b938_file(B938_LONG);
+            for kind in [File, Whole] {
+                let mut hp = HandlerPair::new(BlockedPair::new(20 << 20));
+                let mut got = B938Got::new();
+                let mut rs = Vec::new();
+                for _ in 0..3 {
+                    rs.push(B938Response::start(&mut hp, &[], Whole, &file, B938_LONG));
+                }
+                b938_lose(&mut hp, &mut rs, &mut got).await;
+                let last = B938Response::start(&mut hp, &[], kind, &file, B938_LONG).sid;
+                let mut rounds = 0;
+                loop {
+                    // 送り出しの間に駆動は 1 回（メインループと同じ）
+                    hp.turn();
+                    if hp.h.proxy_streams[&last].resp_started {
+                        break;
+                    }
+                    rounds += 1;
+                    assert!(rounds < 20, "the head was not accepted");
+                    b938_flight(&mut hp, 0);
+                    b938_receive(&mut hp, &mut got);
+                }
+                let mut before = 0;
+                let mut buf = [0u8; 1500];
+                let (c, s) = (hp.c, hp.s);
+                while !hp.client.readable().any(|id| id == last) {
+                    let (len, _) = hp.h.conn.send(&mut buf).expect("the head was not sent");
+                    let info = quiche::RecvInfo { from: s, to: c };
+                    let _ = hp.client.recv(&mut buf[..len], info);
+                    before += 1;
+                }
+                assert_eq!(
+                    before, 1,
+                    "{kind:?}: the head was sent behind the bodies of other responses"
+                );
+                let sent = hp.h.conn.stats().sent;
+                b938_flight(&mut hp, 0);
+                assert!(
+                    hp.h.conn.stats().sent > sent + 3,
+                    "precondition: nothing else was waiting"
+                );
+            }
+        });
+    }
+
+    /// 表に載らない直接の応答（431）も、1 本だけの長い本文の終わりを待たない
+    #[cfg(unix)]
+    #[test]
+    fn b938_h3_direct_response_passes_a_long_body() {
+        use B938Kind::*;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let file = b938_file(B938_LONG);
+            let mut late = Vec::new();
+            for kind in [File, Whole, Relay] {
+                let mut hp = HandlerPair::new(BlockedPair::new(20 << 20));
+                let mut got = B938Got::new();
+                let mut rs = vec![B938Response::start(&mut hp, &[], kind, &file, B938_LONG)];
+                b938_lose(&mut hp, &mut rs, &mut got).await;
+                let had = got[&rs[0].sid].0;
+                let mut req = vec![
+                    h3::Header::new(b":method", b"GET"),
+                    h3::Header::new(b":scheme", b"https"),
+                    h3::Header::new(b":authority", b"localhost"),
+                    h3::Header::new(b":path", b"/"),
+                ];
+                req.resize(200, h3::Header::new(b"x-many", b"1"));
+                let direct = hp.ch3.send_request(&mut hp.client, &req, true).unwrap();
+                hp.deliver_client();
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while !got.get(&direct).is_some_and(|g| g.1) {
+                    assert!(Instant::now() < deadline, "timed out: {got:?}");
+                    b938_round(&mut hp, &mut rs, 0, &mut got).await;
+                    assert!(
+                        hp.h.new_buffered.is_empty(),
+                        "precondition: a direct response"
+                    );
+                }
+                let waited = got[&rs[0].sid].0 - had;
+                if waited > B938_LONG / 4 {
+                    late.push((kind, waited));
+                }
+            }
+            assert!(
+                late.is_empty(),
+                "a direct response waited for a long body (long, bytes): {late:?}"
+            );
+        });
+    }
+
+    /// 本文が長いと決まるのは、送れる量が足りずに残った時: 見出しで長さが分かっていれば最初から、分からなければ合計がしきい値を
+    /// 超えた所で 1 回だけ。それまでの接続は表を 1 回回す駆動のまま。quiche のストリームは、ほかの応答が来るまで変えない
+    #[test]
+    fn b938_h3_a_body_becomes_long_past_the_threshold() {
+        use crate::http3_stream::RespMsg;
+        const WINDOW: u64 = 8 * 1024;
+        const CHUNK: usize = 16 * 1024;
+        for declared in [false, true] {
+            let mut p = BlockedPair::with_limits(WINDOW, 0, Some(WINDOW));
+            let (sid, other) = (p.request(), p.request());
+            let mut hp = HandlerPair::new(p);
+            let (_req_rx, tx) = hp.stream(sid);
+            tx.side()
+                .declare_length(if declared { LONG_BODY + 1 } else { LONG_BODY });
+            let head = RespMsg::Head {
+                status: 200,
+                headers: Vec::new(),
+                own_server: false,
+            };
+            assert!(tx.try_send(head).is_ok());
+            let mut queued = 0;
+            while !hp.h.proxy_streams[&sid].in_turn {
+                assert_eq!(
+                    (hp.h.prio_levels.bits, hp.h.urgency_drives),
+                    (0, 0),
+                    "a short body left the single pass ({queued} bytes)"
+                );
+                if !hp.h.proxy_streams[&sid].body_pending.is_some() {
+                    assert!(queued <= LONG_BODY as usize, "{queued} bytes are not long");
+                    let body = Bytes::from(vec![b'r'; CHUNK]);
+                    assert!(tx.try_send(RespMsg::Body(body)).is_ok());
+                    queued += CHUNK;
+                }
+                hp.turn();
+                hp.pump();
+                hp.read_body(sid);
+            }
+            let expected = if declared {
+                CHUNK
+            } else {
+                LONG_BODY as usize + CHUNK
+            };
+            assert_eq!(queued, expected, "declared = {declared}");
+            assert_ne!(hp.h.prio_levels.bits & PRIO_LONG, 0);
+            hp.turn();
+            assert!(hp.h.proxy_streams[&sid].unshared, "changed without a peer");
+            let (_other_rx, _other_tx) = hp.stream(other);
+            hp.turn();
+            assert!(!hp.h.proxy_streams[&sid].unshared);
+            // 終われば、表を 1 回回す駆動へ戻る
+            drop(tx);
+            for _ in 0..20 {
+                hp.turn();
+                hp.pump();
+                hp.read_body(sid);
+            }
+            let ps = hp.h.remove_proxy_stream(sid);
+            assert!(ps.is_none_or(|ps| ps.resp_fin_sent));
+            assert_eq!(hp.h.prio_levels.bits, 0);
+        }
+    }
+
+    /// 大きいファイルの短い範囲は、長い本文の列の先頭で送る。信号が届けば、ほかのファイルと同じ順にする。incremental でない
+    /// 信号の届いた中継は列を抜け、incremental の信号で戻る
+    #[cfg(unix)]
+    #[test]
+    fn b938_h3_order_of_the_long_bodies() {
+        use crate::http3_stream::RespMsg;
+        const WINDOW: u64 = 4 * 1024;
+        let file = b938_file(1 << 20);
+        let mut p = BlockedPair::with_limits(WINDOW, 0, Some(WINDOW));
+        let ids: Vec<u64> = (0..5).map(|_| p.request()).collect();
+        let mut hp = HandlerPair::new(p);
+        let (_req_rx, relay_tx) = hp.stream(ids[0]);
+        let head = RespMsg::Head {
+            status: 200,
+            headers: Vec::new(),
+            own_server: false,
+        };
+        assert!(relay_tx.try_send(head).is_ok());
+        for (&sid, len) in ids[1..].iter().zip([1 << 20, 10_000, 1 << 20, 20_000]) {
+            f408_respond(&mut hp, sid, &file, 0, len);
+        }
+        // 見出しだけを送る
+        hp.turn();
+        let mut order = hp.h.prio_levels.long.order();
+        order[..2].sort_unstable();
+        order[2..].sort_unstable();
+        assert_eq!(order, [ids[2], ids[4], ids[1], ids[3]]);
+        let update = |hp: &mut HandlerPair, sid, u, i| {
+            hp.ch3
+                .send_priority_update_for_request(&mut hp.client, sid, &h3::Priority::new(u, i))
+                .unwrap();
+            hp.deliver_client();
+            hp.h.process_h3_events().unwrap();
+            hp.h.prio_levels.long.order()
+        };
+        let order = update(&mut hp, ids[2], 3, false);
+        assert_eq!((order[0], order[3]), (ids[4], ids[2]), "{order:?}");
+        // 枠の残りより長い中継
+        let body = Bytes::from(vec![b'r'; 1 << 20]);
+        assert!(relay_tx.try_send(RespMsg::Body(body)).is_ok());
+        hp.turn();
+        assert!(hp.h.prio_levels.long.order().contains(&ids[0]));
+        let order = update(&mut hp, ids[0], 3, false);
+        assert!(!order.contains(&ids[0]), "{order:?}");
+        assert!(!hp.h.proxy_streams[&ids[0]].in_turn);
+        let order = update(&mut hp, ids[0], 3, true);
+        assert_eq!(order.last(), Some(&ids[0]), "{order:?}");
+        for sid in ids {
+            assert!(hp.h.remove_proxy_stream(sid).is_some());
+        }
+        assert_eq!(hp.h.prio_levels.bits, 0);
+        assert!(hp.h.prio_levels.long.order().is_empty());
+    }
+
+    /// ファイルが 1 回の駆動の読み量の予算（`LongRound::budget`）を使い切っても、後の urgency の回の長い中継は、応答の送りも
+    /// 要求の本文の受け渡しも止まらない（予算はファイルだけが減らす。B-938）
+    #[cfg(unix)]
+    #[test]
+    fn b938_h3_file_budget_does_not_stop_a_long_relay() {
+        use crate::http3_stream::{RespMsg, TryRecv};
+        use crate::runtime::io::chunk_reads::AllOffloaded;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            const UNIT: usize = crate::file_reads::PULL_UNIT;
+            // どのファイルも offload で読ませる（読みを出す駆動と、塊を送る駆動が、どの OS でも分かれる）
+            let _all = AllOffloaded::start();
+            let file = b938_file(B938_LONG);
+            let mut p = BlockedPair::new(40 << 20);
+            let warm = p.request();
+            let relay = p.request_with(b"POST", false);
+            let urgent = p.request();
+            let mut hp = HandlerPair::new(p);
+            let head = || RespMsg::Head {
+                status: 200,
+                headers: Vec::new(),
+                own_server: false,
+            };
+            let mut got = B938Got::new();
+            // 送った分を届けて ACK を返し、輻輳の窓を空ける（駆動はしない）
+            let drain = |hp: &mut HandlerPair, got: &mut B938Got| {
+                for _ in 0..20 {
+                    b938_flight(hp, 0);
+                    b938_receive(hp, got);
+                }
+            };
+            // 先に 2 MiB を送って、輻輳の窓を広げる
+            let (warm_tx, warm_rx) = crate::http3_stream::resp_channel(4);
+            hp.h.insert_proxy_stream(warm, ProxyStream::new_buffered(warm_rx));
+            assert!(warm_tx.try_send(head()).is_ok());
+            let body = Bytes::from(vec![b'w'; 2 << 20]);
+            assert!(warm_tx.try_send(RespMsg::Body(body)).is_ok());
+            drop(warm_tx);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !got.get(&warm).is_some_and(|g| g.1) {
+                assert!(Instant::now() < deadline, "timed out: {got:?}");
+                hp.turn();
+                b938_flight(&mut hp, 0);
+                b938_receive(&mut hp, &mut got);
+            }
+            // 長い中継: クライアントのストリームの窓より長い断片は、途中で止まって列に入る
+            let (req_rx, relay_tx) = hp.stream(relay);
+            assert!(relay_tx.try_send(head()).is_ok());
+            let body = Bytes::from(vec![b'r'; 16 << 20]);
+            assert!(relay_tx.try_send(RespMsg::Body(body)).is_ok());
+            hp.turn();
+            assert!(
+                hp.h.proxy_streams[&relay].in_turn,
+                "precondition: the relay is not waiting as a long body"
+            );
+            drain(&mut hp, &mut got);
+            // 急ぐ（u=1）大きいファイル。1 回目の駆動は、見出しを送って最初の塊の読みを出す
+            let (urgent_tx, urgent_rx) = crate::http3_stream::resp_channel(4);
+            let mut ps = ProxyStream::new_buffered(urgent_rx);
+            ps.upstream = false;
+            ps.prio = h3_priority_sent(1);
+            hp.h.insert_proxy_stream(urgent, ps);
+            assert!(urgent_tx.try_send(head()).is_ok());
+            let msg = RespMsg::File {
+                file,
+                start: 0,
+                len: B938_LONG as u64,
+            };
+            assert!(urgent_tx.try_send(msg).is_ok());
+            hp.turn();
+            f408_settle(&hp, urgent).await;
+            assert!(
+                hp.h.proxy_streams[&urgent].body_pending.holds_unit(),
+                "precondition: no unit was read"
+            );
+            drain(&mut hp, &mut got);
+            hp.send_client_body(relay, b"ping", false);
+            assert!(
+                hp.h.conn.stream_capacity(relay).unwrap() > 2 * UNIT,
+                "precondition: the send window is too small"
+            );
+            let sent = |hp: &HandlerPair, sid: u64| hp.h.proxy_streams[&sid].send_watch.sent;
+            let (urgent_had, relay_had) = (sent(&hp, urgent), sent(&hp, relay));
+            hp.turn();
+            assert_eq!(
+                sent(&hp, urgent) - urgent_had,
+                UNIT as u64,
+                "precondition: the file did not use up the budget"
+            );
+            assert!(
+                sent(&hp, relay) > relay_had,
+                "the response of the relay stopped behind the file"
+            );
+            assert!(
+                matches!(req_rx.try_recv(), TryRecv::Item(b) if &b[..] == b"ping"),
+                "the request body of the relay was not passed on"
+            );
+        });
+    }
+
+    /// 表を 1 回回す駆動の中で長い本文の列に入り、同じ駆動で終わったストリームは、列に残らない（B-938）
+    #[cfg(unix)]
+    #[test]
+    fn b938_h3_a_stream_done_in_the_single_pass_leaves_the_order() {
+        use crate::http3_stream::RespMsg;
+        // 4 KiB を超える断片が途中で止まる、ストリームの窓
+        let mut p = BlockedPair::with_stream_window(1 << 20, 0, None, 4 * 1024);
+        let ids = [p.request(), p.request()];
+        let mut hp = HandlerPair::new(p);
+        let mut txs = HashMap::new();
+        for sid in ids {
+            let (tx, rx) = crate::http3_stream::resp_channel(4);
+            hp.h.insert_proxy_stream(sid, ProxyStream::new_buffered(rx));
+            let head = RespMsg::Head {
+                status: 200,
+                headers: Vec::new(),
+                own_server: false,
+            };
+            assert!(tx.try_send(head).is_ok());
+            txs.insert(sid, tx);
+        }
+        // 表を回す順の先のストリームが列に入って印を立て、後のストリームは列に入った後、同じ駆動で終わる
+        let order: Vec<u64> = hp.h.proxy_streams.keys().copied().collect();
+        let (stays, ends) = (order[0], order[1]);
+        let long = Bytes::from(vec![b'r'; 2 * LONG_BODY as usize]);
+        assert!(txs[&stays].try_send(RespMsg::Body(long)).is_ok());
+        hp.h.proxy_streams.get_mut(&ends).unwrap().send_watch.sent = LONG_BODY + 1;
+        let tx = txs.remove(&ends).unwrap();
+        for _ in 0..2 {
+            let part = Bytes::from_static(b"end");
+            assert!(tx.try_send(RespMsg::Body(part)).is_ok());
+        }
+        drop(tx);
+        hp.turn();
+        assert_eq!(hp.h.urgency_drives, 0, "precondition: not the single pass");
+        assert!(
+            !hp.h.proxy_streams.contains_key(&ends),
+            "precondition: the stream is not done"
+        );
+        assert_eq!(hp.h.prio_levels.long.order(), [stays]);
+        assert_eq!(hp.h.prio_levels.long.others(), 1);
+    }
+
+    /// `sid` で 2 MiB を送って、輻輳の窓を広げる（送り終えて、表から外れる）
+    #[cfg(unix)]
+    fn b938_widen_window(hp: &mut HandlerPair, sid: u64, got: &mut B938Got) {
+        use crate::http3_stream::RespMsg;
+        let tx = b934_head(hp, sid, H3_PRIORITY_DEFAULT);
+        let body = Bytes::from(vec![b'w'; 2 << 20]);
+        assert!(tx.try_send(RespMsg::Body(body)).is_ok());
+        drop(tx);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !got.get(&sid).is_some_and(|g| g.1) {
+            assert!(Instant::now() < deadline, "timed out: {got:?}");
+            hp.turn();
+            b938_flight(hp, 0);
+            b938_receive(hp, got);
+        }
+        assert!(!hp.h.proxy_streams.contains_key(&sid));
+    }
+
+    /// 送った分を届けて ACK を返し、輻輳の窓を空ける（駆動はしない）。次の駆動が 2 塊より多く送れることを確かめる
+    #[cfg(unix)]
+    fn b938_drain(hp: &mut HandlerPair, sid: u64, got: &mut B938Got) {
+        for _ in 0..20 {
+            b938_flight(hp, 0);
+            b938_receive(hp, got);
+        }
+        assert!(
+            hp.h.conn.stream_capacity(sid).unwrap() > 2 * crate::file_reads::PULL_UNIT,
+            "precondition: the send window is too small"
+        );
+    }
+
+    /// ファイルだけの列は、読み量の予算を使い切った駆動で残りを見ない: 後ろのファイルは 1 バイトも進まず、順番は、送った
+    /// 1 本が後ろへ回るだけ。表を引かないことは、列に残したまま表から外したストリームが、列から捨てられないことで見る（B-938）
+    #[cfg(unix)]
+    #[test]
+    fn b938_h3_files_only_stop_at_the_budget() {
+        use crate::runtime::io::chunk_reads::AllOffloaded;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            const UNIT: u64 = crate::file_reads::PULL_UNIT as u64;
+            let _all = AllOffloaded::start();
+            let file = b938_file(B938_LONG);
+            let mut p = BlockedPair::new(40 << 20);
+            let warm = p.request();
+            let ids = [p.request(), p.request(), p.request()];
+            let mut hp = HandlerPair::new(p);
+            let mut got = B938Got::new();
+            b938_widen_window(&mut hp, warm, &mut got);
+            for sid in ids {
+                f408_respond(&mut hp, sid, &file, 0, B938_LONG as u64);
+            }
+            // 見出しと、列の先頭の 2 本の読み
+            hp.turn();
+            hp.turn();
+            let order = hp.h.prio_levels.long.order();
+            let &[first, second, third] = &order[..] else {
+                panic!("precondition: {order:?}");
+            };
+            for sid in [first, second] {
+                f408_settle(&hp, sid).await;
+                assert!(
+                    hp.h.proxy_streams[&sid].body_pending.holds_unit(),
+                    "precondition: no unit was read"
+                );
+            }
+            b938_drain(&mut hp, first, &mut got);
+            let sent = |hp: &HandlerPair, sid: u64| hp.h.proxy_streams[&sid].send_watch.sent;
+            let (first_had, second_had) = (sent(&hp, first), sent(&hp, second));
+            // 表を引けば捨てられる要素
+            assert!(hp.h.proxy_streams.remove(&third).is_some());
+            hp.turn();
+            assert_eq!(
+                sent(&hp, first) - first_had,
+                UNIT,
+                "precondition: the first file did not use up the budget"
+            );
+            assert_eq!(sent(&hp, second), second_had);
+            assert_eq!(
+                hp.h.prio_levels.long.order(),
+                [second, third, first],
+                "the files behind the budget were looked up"
+            );
+            assert_eq!(hp.h.prio_levels.long.others(), 0);
+        });
+    }
+
+    /// ファイルでない長い本文が列に在れば、予算を使い切った後も駆動し、ファイルは表を引かずに飛ばして順番を保つ。数えは、
+    /// ストリームを表から外すと戻る（B-938）
+    #[cfg(unix)]
+    #[test]
+    fn b938_h3_files_behind_the_budget_are_skipped_around_a_relay() {
+        use crate::http3_stream::RespMsg;
+        use crate::runtime::io::chunk_reads::AllOffloaded;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            const UNIT: u64 = crate::file_reads::PULL_UNIT as u64;
+            const PART: u64 = 4 * 1024;
+            let _all = AllOffloaded::start();
+            let file = b938_file(B938_LONG);
+            let mut p = BlockedPair::new(40 << 20);
+            let warm = p.request();
+            let relay = p.request();
+            let ids = [p.request(), p.request(), p.request()];
+            let mut hp = HandlerPair::new(p);
+            let mut got = B938Got::new();
+            b938_widen_window(&mut hp, warm, &mut got);
+            // 中継を先に列へ入れる（送る量は、渡す断片の大きさで決める）
+            let tx = b934_head(&mut hp, relay, H3_PRIORITY_DEFAULT);
+            let ps = hp.h.proxy_streams.get_mut(&relay).unwrap();
+            hp.h.prio_levels.take_turns(relay, ps);
+            let part = || RespMsg::Body(Bytes::from(vec![b'r'; PART as usize]));
+            for sid in ids {
+                f408_respond(&mut hp, sid, &file, 0, B938_LONG as u64);
+            }
+            hp.turn();
+            hp.turn();
+            let order = hp.h.prio_levels.long.order();
+            let &[head, first, second, third] = &order[..] else {
+                panic!("precondition: {order:?}");
+            };
+            assert_eq!(head, relay, "precondition: the relay is not first");
+            assert_eq!(hp.h.prio_levels.long.others(), 1);
+            for sid in [first, second] {
+                f408_settle(&hp, sid).await;
+                assert!(
+                    hp.h.proxy_streams[&sid].body_pending.holds_unit(),
+                    "precondition: no unit was read"
+                );
+            }
+            b938_drain(&mut hp, first, &mut got);
+            let sent = |hp: &HandlerPair, sid: u64| hp.h.proxy_streams[&sid].send_watch.sent;
+            let had = [sent(&hp, relay), sent(&hp, first), sent(&hp, second)];
+            // 表を引けば捨てられる要素
+            assert!(hp.h.proxy_streams.remove(&third).is_some());
+            assert!(tx.try_send(part()).is_ok());
+            hp.turn();
+            assert_eq!(sent(&hp, relay) - had[0], PART);
+            assert_eq!(sent(&hp, first) - had[1], UNIT);
+            assert_eq!(sent(&hp, second), had[2]);
+            assert_eq!(
+                hp.h.prio_levels.long.order(),
+                [first, second, third, relay],
+                "the files behind the budget were looked up"
+            );
+            // 予算を使い切ったファイルより後ろの中継も進む
+            b938_drain(&mut hp, second, &mut got);
+            let had = [sent(&hp, relay), sent(&hp, second)];
+            assert!(tx.try_send(part()).is_ok());
+            hp.turn();
+            assert_eq!(sent(&hp, second) - had[1], UNIT);
+            assert_eq!(sent(&hp, relay) - had[0], PART);
+            assert_eq!(
+                hp.h.prio_levels.long.order(),
+                [first, third, relay, second],
+                "the files behind the budget were looked up"
+            );
+            for sid in [relay, first, second, third] {
+                let _ = hp.h.remove_proxy_stream(sid);
+            }
+            assert!(hp.h.prio_levels.long.order().is_empty());
+            assert_eq!(hp.h.prio_levels.long.others(), 0);
+            assert_eq!(hp.h.prio_levels.bits, 0);
         });
     }
 }

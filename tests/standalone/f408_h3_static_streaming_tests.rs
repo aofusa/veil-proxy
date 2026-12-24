@@ -14,6 +14,8 @@ use bytes::{Buf, Bytes};
 use h3::error::StreamError;
 use std::cell::Cell;
 use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
@@ -346,35 +348,47 @@ fn f408_h3_small_responses_progress_after_a_packet_loss() {
     let (veil, ports) = spawn(dir.path(), &[("big.bin", &big), ("small.bin", b"small")]);
     for _ in 0..3 {
         run(async {
-            let mut path = ports;
-            path.tls = delayed_path(ports.tls, Duration::from_millis(2), 3000).await;
-            let (_endpoint, _conn, mut send) = open(path, 4 * MIB, 64 * MIB).await;
-            let got = Cell::new(0usize);
-            let mut stream = ask(&mut send, ports, "/plain/big.bin").await;
-            let (mut small, mut lag) = (0, 0);
-            let others = async {
-                while got.get() < big.len() {
-                    let asked_at = got.get();
-                    let body = finish(&mut ask(&mut send, ports, "/plain/small.bin").await).await;
-                    assert_eq!(body, b"small");
-                    small += 1;
-                    lag = lag.max(got.get() - asked_at);
-                }
-            };
-            tokio::select! {
-                () = receive_all(&mut stream, &got) => {}
-                () = others => {}
-            }
-            assert_eq!(got.get(), big.len(), "{}", veil.log());
-            note(format!(
-                "F-408 h3 small responses after a loss: {small} finished, at most {lag} bytes behind"
-            ));
-            assert!(
-                small > 0 && lag <= LAG_LIMIT,
-                "{small} finished, {lag} bytes behind"
-            );
+            small_responses_next_to(&veil, ports, "/plain/big.bin", big.len()).await;
         });
     }
+}
+
+/// 長さ `len` の応答 `big` を受けながら、小さい応答を求め続ける。途中でパケットが 3 個落ち、その後に求めた小さい応答も、大きい
+/// 応答の終わりを待たない
+async fn small_responses_next_to(veil: &VeilProcess, ports: Ports, big: &str, len: usize) {
+    let mut path = ports;
+    let lost;
+    (path.tls, lost) = delayed_path(ports.tls, Duration::from_millis(2), 3000).await;
+    let (_endpoint, _conn, mut send) = open(path, 4 * MIB, 64 * MIB).await;
+    let got = Cell::new(0usize);
+    let mut stream = ask(&mut send, ports, big).await;
+    // 落ちる前・落ちた後に求めて、大きい応答より先に終わった数
+    let (mut small, mut lag) = ([0, 0], 0);
+    let others = async {
+        while got.get() < len {
+            let asked_at = got.get();
+            let after = usize::from(lost.load(Ordering::Relaxed) == LOST);
+            let body = finish(&mut ask(&mut send, ports, "/plain/small.bin").await).await;
+            assert_eq!(body, b"small");
+            small[after] += 1;
+            lag = lag.max(got.get() - asked_at);
+        }
+    };
+    tokio::select! {
+        () = receive_all(&mut stream, &got) => {}
+        () = others => {}
+    }
+    assert_eq!(got.get(), len, "{big}\n{}", veil.log());
+    let dropped = lost.load(Ordering::Relaxed);
+    note(format!(
+        "h3 small responses next to {big}: {small:?} finished before/after {dropped} lost packets, \
+         at most {lag} bytes behind"
+    ));
+    assert_eq!(dropped, LOST, "{big}: the path did not lose the packets");
+    assert!(
+        small[1] > 0 && lag <= LAG_LIMIT,
+        "{big}: {small:?} finished, {lag} bytes behind"
+    );
 }
 
 /// 本文を終わりまで受け、受けた量を `got` へ足す
@@ -433,16 +447,19 @@ fn f408_h3_static_file_progresses_next_to_an_endless_relay_on_a_long_path() {
     check_file_next_to_an_endless_relay(Some(Duration::from_millis(10)));
 }
 
+/// [`delayed_path`] が捨てるパケットの数
+const LOST: usize = 3;
+
 /// `port` への UDP を、どちらの向きも `delay` だけ遅らせて順に渡す中継のポート（クライアントは 1 つ。実行器と一緒に終わる）。
-/// veil からの `lose` 番目からの 3 個は捨てる（0 なら捨てない）
-async fn delayed_path(port: u16, delay: Duration, lose: usize) -> u16 {
-    use std::sync::Arc;
+/// veil からの `lose` 番目からの [`LOST`] 個は捨てる（0 なら捨てない）。2 つ目の値は、捨てた数
+async fn delayed_path(port: u16, delay: Duration, lose: usize) -> (u16, Arc<AtomicUsize>) {
     use tokio::net::UdpSocket;
     let near = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let far = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     far.connect(("127.0.0.1", port)).await.unwrap();
     let near_port = near.local_addr().unwrap().port();
     let client = Arc::new(std::sync::OnceLock::new());
+    let lost = Arc::new(AtomicUsize::new(0));
     for to_veil in [true, false] {
         let (tx, mut rx) =
             tokio::sync::mpsc::unbounded_channel::<(tokio::time::Instant, Vec<u8>)>();
@@ -470,11 +487,13 @@ async fn delayed_path(port: u16, delay: Duration, lose: usize) -> u16 {
             }
         });
         let (near, far, client) = (near.clone(), far.clone(), client.clone());
+        let lost = lost.clone();
         tokio::spawn(async move {
             let mut n = 0;
             while let Some((due, data)) = rx.recv().await {
                 n += 1;
-                if !to_veil && lose > 0 && (lose..lose + 3).contains(&n) {
+                if !to_veil && lose > 0 && (lose..lose + LOST).contains(&n) {
+                    lost.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
                 tokio::time::sleep_until(due).await;
@@ -486,7 +505,7 @@ async fn delayed_path(port: u16, delay: Duration, lose: usize) -> u16 {
             }
         });
     }
-    near_port
+    (near_port, lost)
 }
 
 fn check_file_next_to_an_endless_relay(delay: Option<Duration>) {
@@ -522,7 +541,7 @@ path = "{www}"
     let during = run(async {
         let mut path = ports;
         if let Some(delay) = delay {
-            path.tls = delayed_path(ports.tls, delay, 0).await;
+            path.tls = delayed_path(ports.tls, delay, 0).await.0;
         }
         let (_endpoint, _conn, mut send) = open(path, 64 * KIB, 64 * KIB).await;
         let relayed = Cell::new(0usize);
@@ -556,4 +575,114 @@ path = "{www}"
         (file.len() / 8..max).contains(&during),
         "the relay moved {during} bytes (upper bound {max})"
     );
+}
+
+/// `/sized`（`Content-Length` 付き）・それ以外（chunked）で、[`LONG`] バイトを返す上流
+fn long_upstream() -> u16 {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            std::thread::spawn(move || {
+                let mut req = [0u8; 4096];
+                let n = s.read(&mut req).unwrap_or(0);
+                let sized = req[..n].starts_with(b"GET /sized");
+                let (framing, mut piece) = if sized {
+                    (format!("Content-Length: {LONG}"), Vec::new())
+                } else {
+                    (
+                        "Transfer-Encoding: chunked".to_string(),
+                        b"10000\r\n".to_vec(),
+                    )
+                };
+                let head = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{framing}\r\n\r\n");
+                let _ = s.write_all(head.as_bytes());
+                piece.resize(piece.len() + 64 * KIB, b'x');
+                if !sized {
+                    piece.extend_from_slice(b"\r\n");
+                }
+                for _ in 0..LONG / (64 * KIB) {
+                    if s.write_all(&piece).is_err() {
+                        return;
+                    }
+                }
+                if !sized {
+                    let _ = s.write_all(b"0\r\n\r\n");
+                }
+            });
+        }
+    });
+    port
+}
+
+const LONG: usize = 32 * MIB;
+
+/// 中継の `/sized`・`/chunked` と、静的配信の `/plain/`（`big.bin`・`small.bin`）
+fn spawn_long(dir: &std::path::Path) -> (VeilProcess, Ports) {
+    let (cert, key) = write_self_signed(dir);
+    let www = dir.join("www");
+    put(&www, "big.bin", &noise(LONG, 51));
+    put(&www, "small.bin", b"small");
+    let ports = Ports::alloc();
+    let mut config = listeners_toml(ports, &cert, &key);
+    let up = long_upstream();
+    for path in ["/sized", "/chunked"] {
+        config.push_str(&format!(
+            "[[route]]\n[route.conditions]\npath = \"{path}\"\n[route.action]\ntype = \"Proxy\"\n\
+             url = \"http://127.0.0.1:{up}{path}\"\n"
+        ));
+    }
+    config.push_str(&format!(
+        "[[route]]\n[route.conditions]\npath = \"/plain/*\"\n[route.action]\ntype = \"File\"\npath = \"{}\"\n",
+        tp(&www)
+    ));
+    (spawn_config(dir, ports, &config), ports)
+}
+
+/// 途中でパケットが落ちても、同じ接続の小さい応答は、長い中継の終わりを待たない（長さの分かる中継・分からない中継）
+#[test]
+fn b938_h3_small_responses_pass_a_long_relay_after_a_packet_loss() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = spawn_long(dir.path());
+    for big in ["/sized", "/chunked"] {
+        run(small_responses_next_to(&veil, ports, big, LONG));
+    }
+}
+
+/// 同時の長い応答 2 本は、中継・静的配信のどの組でも、求めた順に依らず両方が進む
+#[test]
+fn b938_h3_long_responses_progress_together() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = spawn_long(dir.path());
+    for pair in [
+        ["/sized", "/sized"],
+        ["/chunked", "/sized"],
+        ["/sized", "/plain/big.bin"],
+        ["/plain/big.bin", "/chunked"],
+    ] {
+        run(async {
+            let mut path = ports;
+            path.tls = delayed_path(ports.tls, Duration::from_millis(2), 3000)
+                .await
+                .0;
+            let (_endpoint, _conn, mut send) = open(path, 4 * MIB, 64 * MIB).await;
+            let got = [Cell::new(0usize), Cell::new(0usize)];
+            let mut a = ask(&mut send, ports, pair[0]).await;
+            let mut b = ask(&mut send, ports, pair[1]).await;
+            tokio::select! {
+                () = receive_all(&mut a, &got[0]) => {}
+                () = receive_all(&mut b, &got[1]) => {}
+            }
+            note(format!("B-938 h3 {pair:?} together: {got:?} bytes"));
+            assert!(
+                got.iter().all(|n| n.get() > LONG / 4),
+                "{pair:?}: {got:?}\n{}",
+                veil.log()
+            );
+        });
+    }
 }

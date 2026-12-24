@@ -46,7 +46,8 @@ File のルート（`/c/`。本体のキャッシュは有効）と `*_cfile_54k
 `--l4` は L4（`[[l4]]`）のリスナー（平文・TLS 終端。上流は同じ nginx の平文）と `l4_proxy_*`・`l4tls_proxy_*` の行を足す。L4 の行は、
 負荷ツールが結果を出さない回・要求が 0 件の回も外す回にする（F-397）。`--dry-run` は設定と負荷の命令を印字して終わる。
 `--h3-tls-upstream` は上流が HTTPS（HTTP/1.1・ユーザー空間の TLS）の転送のルート（`/ts/`）と `h3_tlsup_*` の行、比べる相手の
-平文の POST の `h3_proxy_post*` の行を足す（HTTP/3 の下流。`--h3load` が要る。POST の行は h2load だけ。F-409）。
+平文の POST の `h3_proxy_post*` の行を足す（HTTP/3 の下流。`--h3load` が要る。POST の行は h2load だけ。F-409）。1 MiB の中継の
+`h3_proxy_1m` はいつも在り、`--h3-tls-upstream` は `h3_tlsup_proxy_1m` も足す（F-429）。
 `--static` は veil が自分でファイルを配るルート（`/s/`。本体のキャッシュは無効）と `*_static_{16k..4m}` の行を足し、
 `--static-cache` を重ねると本体のキャッシュを有効にして行の名前に `_cached` を付ける（F-412）。`--static-precompressed` を重ねると、
 open_file_cache も本体のキャッシュも無い 2 つのルート（事前圧縮なし・あり）から 100 KiB のファイルを gzip を受け付ける要求で取る
@@ -170,6 +171,8 @@ def cases(h2_upstream=False, l4=False, h3_tls_upstream=False, static=False, stat
             (f"h2_{kind}_54k", "h2load", tls),
             (f"h3_{kind}_54k", "h3load", tls),
         ]
+    # HTTP/3 の 64 KiB を超える本文の中継（長い本文の列で送る経路。F-429・B-938）
+    out.append(("h3_proxy_1m", "h3load", f"https://127.0.0.1:{TLS}/p/1m.bin"))
     # `--h2-upstream` のときだけ: 上流が h2c の転送（F-395）。クライアントは HTTP/1.1（wrk）と h2c（h2load）
     if h2_upstream:
         for name, tool, prefix, file in (
@@ -189,7 +192,7 @@ def cases(h2_upstream=False, l4=False, h3_tls_upstream=False, static=False, stat
     # `--h3-tls-upstream` のときだけ: HTTP/3 の下流 → HTTPS の上流（F-409）。POST は本文の大きさごとに、平文の上流の行と並べる。
     # 宛先の `post.html` は、nginx が本文を読み切ってから返す（`nginx_post_location`）
     if h3_tls_upstream:
-        for size, name in (("3b", "3b.html"), ("54k", "index.html")):
+        for size, name in (("3b", "3b.html"), ("54k", "index.html"), ("1m", "1m.bin")):
             out.append((f"h3_tlsup_proxy_{size}", "h3load", f"https://127.0.0.1:{TLS}/ts/{name}"))
         for label in ("post100k", "post1m"):
             out += [
@@ -606,6 +609,10 @@ def prepare(work, h2_post=False, compressed=False, precompressed=False, h2_upstr
     for d in [www, up, up / "p", up / "b"] + h2_dirs:
         (d / "3b.html").write_bytes(b"abc")
         (d / "index.html").write_bytes(b"x" * BODY_54K)
+    # `h3_proxy_1m`・`h3_tlsup_proxy_1m` の上流のファイル（圧縮の効かない乱数。F-429）
+    big = os.urandom(STATIC_SIZES["1m"])
+    for d in [up, up / "p"] + ([up / "ts"] if h3_tls_upstream else []):
+        (d / "1m.bin").write_bytes(big)
     subprocess.run(
         ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", work / "key.pem",
          "-out", work / "cert.pem", "-days", "2", "-subj", "/CN=localhost"],

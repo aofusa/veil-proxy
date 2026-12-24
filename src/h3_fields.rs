@@ -157,8 +157,9 @@ where
 // F-360: 要求の優先度（RFC 9218）
 // ====================
 
-/// 優先度の信号の無い要求（と、既定どおりの信号の要求）の優先度: urgency 3・incremental なし（RFC 9218 §4.1・§4.2。§4:
-/// 信号の無い要求は既定の値を指定したものとして扱う）。
+/// 優先度の信号の無い要求の優先度: urgency 3・incremental なし（RFC 9218 §4.1・§4.2。§4: 信号の無い要求は既定の値を
+/// 指定したものとして扱う。長い本文だけは、サーバの裁量〈§10〉で incremental として送る。`http3_server` の `LongStreams`）。
+/// 既定と同じ値の信号を送った要求は [`H3_PRIORITY_SENT`] を足した値になる。
 ///
 /// 優先度は 1 バイトに詰めて持つ: 下位 3 ビットが urgency（0〜7。小さいほど先）、[`H3_PRIORITY_INCREMENTAL`] が
 /// incremental。この値の要求は quiche の `send_response` で応答を送る（以前と同じ）
@@ -166,6 +167,21 @@ pub(crate) const H3_PRIORITY_DEFAULT: u8 = 3;
 
 /// 優先度のバイトの incremental のビット（RFC 9218 §4.2）
 pub(crate) const H3_PRIORITY_INCREMENTAL: u8 = 8;
+
+/// 優先度のバイトの、既定と同じ値（`u=3`）の信号が届いた印（[`h3_priority_sent`]。ほかの値は、既定と違うことで信号が
+/// 届いたと分かるので付けない）。この印の付いた要求は「信号あり」なので、短い応答でも urgency ごとに回す駆動と
+/// `send_response_with_priority` を通る
+pub(crate) const H3_PRIORITY_SENT: u8 = 16;
+
+/// 信号で届いた優先度 `prio` を、信号の無い要求の値（[`H3_PRIORITY_DEFAULT`]）と見分けられる値にする
+#[inline]
+pub(crate) const fn h3_priority_sent(prio: u8) -> u8 {
+    if prio == H3_PRIORITY_DEFAULT {
+        prio | H3_PRIORITY_SENT
+    } else {
+        prio
+    }
+}
 
 /// 優先度のバイトの urgency の部分
 pub(crate) const H3_PRIORITY_URGENCY: u8 = 7;
@@ -260,7 +276,7 @@ impl H3PriorityLines {
         }
     }
 
-    /// 重ねた値（形は [`H3_PRIORITY_DEFAULT`]）
+    /// 重ねた値（形は [`H3_PRIORITY_DEFAULT`]。読める信号が在れば [`h3_priority_sent`] の値）
     #[inline]
     pub(crate) const fn value(self) -> u8 {
         self.value
@@ -283,7 +299,7 @@ impl H3PriorityLines {
         } else {
             match h3_priority_parse(line, self.value) {
                 Some(p) => {
-                    self.value = p;
+                    self.value = h3_priority_sent(p);
                     true
                 }
                 None => false,
@@ -646,6 +662,23 @@ mod f360_priority_tests {
         assert_eq!(lines(&["u=1", "u=2,"]), H3_PRIORITY_DEFAULT);
         assert_eq!(lines(&["u=2,", "u=1"]), H3_PRIORITY_DEFAULT);
         assert_eq!(lines(&["u=1", "u=9x", "i"]), H3_PRIORITY_DEFAULT);
+    }
+
+    /// B-938: 既定と同じ値の信号は、信号の無い要求と見分けられ、urgency・incremental は同じ
+    #[test]
+    fn b938_priority_default_signal_differs_from_no_signal() {
+        for sent in [&["u=3"][..], &["i=?0"], &["u=1", "u=3"], &["foo=bar"]] {
+            let p = lines(sent);
+            assert_eq!(p, H3_PRIORITY_DEFAULT | H3_PRIORITY_SENT, "{sent:?}");
+            assert_eq!(p & H3_PRIORITY_URGENCY, 3);
+            assert_eq!(p & I, 0);
+        }
+        // 印は次の行の値に残らない
+        assert_eq!(lines(&["u=3", "u=5"]), 5);
+        assert_eq!(lines(&["u=3", "i"]), 3 | I);
+        for unsent in [&[][..], &[""], &["u=3,"]] {
+            assert_eq!(lines(unsent), H3_PRIORITY_DEFAULT, "{unsent:?}");
+        }
     }
 
     /// RFC 8941 §4.2: メンバーの無い行は、1 行だけなら空の Dictionary（既定）、ほかの行とつなぐと空のメンバー（`u=0, `・

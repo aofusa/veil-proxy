@@ -381,6 +381,20 @@ class StaticSizesTest(unittest.TestCase):
         self.assertIn("max_file_size_bytes = 4194304", route)
 
 
+class H3LargeProxyTest(unittest.TestCase):
+    """F-429: HTTP/3 の 1 MiB の中継の行（`h3_proxy_1m`・`h3_tlsup_proxy_1m`）。"""
+
+    def test_rows_and_urls(self):
+        plain = {n: u for n, _, u in proxy_ab.cases()}
+        self.assertTrue(plain["h3_proxy_1m"].endswith("/p/1m.bin"))
+        self.assertNotIn("h3_tlsup_proxy_1m", plain)
+        tls = {n: u for n, _, u in proxy_ab.cases(h3_tls_upstream=True)}
+        self.assertTrue(tls["h3_tlsup_proxy_1m"].endswith("/ts/1m.bin"))
+        for name in ("h3_proxy_1m", "h3_tlsup_proxy_1m"):
+            self.assertRegex(name, r"^h3_(tlsup|proxy)_")
+            self.assertTrue(proxy_ab.is_proxied(name))
+
+
 class KernelSideTest(unittest.TestCase):
     """F-413: 核の側の費用の列と集計。"""
 

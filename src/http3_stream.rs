@@ -316,6 +316,8 @@ pub(crate) struct UpstreamWatch {
     end: Cell<Option<WaitEnd>>,
     /// 往復を待っているタスク（[`Self::guard`] の間だけ）
     waker: RefCell<Option<std::task::Waker>>,
+    /// 応答の本文が長いと、見出しの長さで分かった（[`Self::declare_length`]）
+    long_body: Cell<bool>,
 }
 
 impl crate::stream_channel::Side for UpstreamWatch {
@@ -326,6 +328,20 @@ impl crate::stream_channel::Side for UpstreamWatch {
 }
 
 impl UpstreamWatch {
+    /// 中継する本文の長さ。見出しを積む前に呼ぶ（B-938）
+    #[inline]
+    pub(crate) fn declare_length(&self, len: u64) {
+        if len > crate::http3_server::LONG_BODY {
+            self.long_body.set(true);
+        }
+    }
+
+    /// 応答の本文が長いと分かっている（偽は、短いか、長さが分からない）
+    #[inline]
+    pub(crate) fn long_body(&self) -> bool {
+        self.long_body.get()
+    }
+
     #[inline]
     fn progress(&self) {
         self.last.set(Some(crate::runtime::time::coarse_now()));
@@ -1464,10 +1480,11 @@ async fn relay_h2_stream(
                     let is_grpc = content_type
                         .as_deref()
                         .is_some_and(|ct| ct.starts_with(b"application/grpc"));
+                    let mut content_length: Option<usize> = None;
                     let should_compress = if is_grpc || params.no_response_body {
                         None
                     } else {
-                        let content_length = headers
+                        content_length = headers
                             .iter()
                             .find(|(n, _)| n.as_ref() == b"content-length")
                             .and_then(|(_, v)| std::str::from_utf8(v).ok())
@@ -1502,6 +1519,9 @@ async fn relay_h2_stream(
                             headers.iter().map(|(n, v)| (n.as_ref(), v.as_ref())),
                             status,
                         );
+                    }
+                    if let Some(len) = content_length {
+                        resp_tx.side().declare_length(len as u64);
                     }
                     if resp_tx
                         .send(RespMsg::Head {
@@ -2075,6 +2095,9 @@ async fn stream_response(
                 headers.iter().map(|(n, v)| (n.as_ref(), v.as_ref())),
                 status,
             );
+        }
+        if let Framing::Length(len) = framing {
+            watch.declare_length(len as u64);
         }
         before_head.set(false);
         head_sent.set(true);
