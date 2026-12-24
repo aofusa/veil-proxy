@@ -89,6 +89,15 @@ func (h *httpContext) OnHttpRequestHeaders(int, bool) types.Action {
 			done <- 42
 		}()
 		h.reply(fmt.Sprintf("goroutine %d", <-done))
+	case "empty":
+		// 空の値（B-1014）。ホストが確保関数を大きさ 0 で呼ぶと、SDK の確保関数は panic する
+		header, herr := proxywasm.GetHttpRequestHeader("x-empty")
+		query, qerr := proxywasm.GetProperty([]string{"request", "query"})
+		rootID, rerr := proxywasm.GetProperty([]string{"plugin_root_id"})
+		serr := proxywasm.SetSharedData("b1014", nil, 0)
+		shared, _, gerr := proxywasm.GetSharedData("b1014")
+		h.reply(fmt.Sprintf("header=%q %v query=%q %v root_id=%q %v shared=%q %v %v",
+			header, herr, query, qerr, rootID, rerr, shared, serr, gerr))
 	case "stdio":
 		fmt.Println("b975 stdout")
 		fmt.Fprintln(os.Stderr, "b975 stderr")

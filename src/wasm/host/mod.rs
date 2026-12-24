@@ -4,6 +4,8 @@
 
 pub(crate) mod abi;
 mod buffers;
+#[cfg(test)]
+mod empty_value_tests;
 mod emscripten;
 mod foreign;
 // F-160: GrpcMetadataBlob/GrpcMetadataIter を grpc_executor.rs・context.rs から

@@ -177,6 +177,11 @@ mod b966_root_callbacks_tests;
 #[path = "standalone/b997_cpp_sdk_tests.rs"]
 mod b997_cpp_sdk_tests;
 
+// B-1014: 空の値を渡すとき、ゲストの確保関数を呼ばない
+#[cfg(feature = "wasm")]
+#[path = "standalone/b1014_empty_value_tests.rs"]
+mod b1014_empty_value_tests;
+
 // B-975: 公式の Go で組んだ Go の SDK のフィルタ（`go` で組み立てる）
 #[cfg(all(feature = "wasm", target_os = "linux"))]
 #[path = "standalone/b975_go_sdk_tests.rs"]
