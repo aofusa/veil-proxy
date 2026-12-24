@@ -440,13 +440,14 @@ impl JwtOutcome {
     fn owned(&self, cfg: &JwtCfg, name: &[u8]) -> bool {
         self.payloads
             .iter()
-            .any(|v| cfg.providers[v.provider].outputs(name))
+            .any(|v| cfg.providers[v.provider].outputs(name) && name.is_empty())
     }
 
     /// 1 つのプロバイダの中で同じ名前が重なれば、先の値を残す（アプリへ届く値を 1 つにする）
     fn add_header(&mut self, name: &Bytes, value: Bytes) {
-        if !self.add_headers.iter().any(|(n, _)| n == name) {
-            self.add_headers.push((name.clone(), value));
+        match self.add_headers.iter_mut().find(|(n, _)| n == name) {
+            Some((_, v)) => *v = value,
+            None => self.add_headers.push((name.clone(), value)),
         }
     }
 
