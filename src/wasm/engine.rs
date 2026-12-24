@@ -970,6 +970,16 @@ impl FilterEngine {
         let module_key = module_key(module);
         if let Some((slot, context_id)) = sessions.and_then(|r| r.find(module_key, configuration)) {
             let Some(inst) = slot.acquire().await else {
+                if super::resident::mutant(4) {
+                    return Box::pin(self.open_reused(
+                        module,
+                        configuration,
+                        None,
+                        defer_create,
+                        line_by_caller,
+                    ))
+                    .await;
+                }
                 return Err(instance_lost());
             };
             let ended = slot.was_deleted(context_id);
@@ -1007,7 +1017,7 @@ impl FilterEngine {
             match self.prepare_reused(lease).await {
                 Ok(lease) => break lease,
                 // ほかの要求の片付けがトラップした: この要求はまだ何も失っていないので、作り直したもので続ける
-                Err(e) if retries < MAX_PREPARE_RETRIES => {
+                Err(e) if retries < MAX_PREPARE_RETRIES && !super::resident::mutant(14) => {
                     retries += 1;
                     crate::logging::log_throttled!(
                         warn,
