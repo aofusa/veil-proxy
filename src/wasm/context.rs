@@ -576,7 +576,7 @@ fn next_unique_id() -> u32 {
 
 /// 要求の段の途中で context が捨てられる道（インスタンスを作る途中の失敗・プールへ戻さないインスタンス・準備の失敗・
 /// フューチャが落ちた）の全部で、始めていない呼び出しを tick のスレッドへ移す（B-959）。プールへ戻すインスタンスは、戻す前に
-/// [`HttpContext::release_http_calls`] を呼ぶ
+/// `release_http_calls` を呼ぶ
 impl Drop for HttpContext {
     fn drop(&mut self) {
         if self.http_calls_held {
