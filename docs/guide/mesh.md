@@ -87,14 +87,30 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   - JWT `exp` / `nbf` that are present but are not non-negative numbers reject the token; fractional NumericDates are
     accepted.
   - `outputPayloadToHeader` and `outputClaimToHeaders`: the header names are reserved for verified values. On every
-    request that reaches a workload with a `RequestAuthentication`, veil removes the headers with these names that the
-    client sent — with or without a token, whether or not a rule matches the path, and for CORS preflights — before
-    authorization, routing and the filters that run after the JWT check. It then sets them only from a token it verified. The payload header holds
-    the token's payload as is (base64url, padded only with Envoy's `pad_forward_payload_header`). A claim header is set
-    for string, number and boolean claims; a nested claim is written `a.b.c`. If the claim is missing, is an array, an
-    object or null, or contains characters a header value cannot hold, the header is absent. A configuration that uses
-    `host`, `content-length` or a connection header (such as `transfer-encoding`) as an output header, or Envoy's
-    `extract_only_without_validation`, is rejected (NACK), and the previous configuration stays in effect.
+    request that reaches a workload with a `RequestAuthentication`, veil removes the headers with these names before
+    authorization, routing and the filters that run after the JWT check — with or without a token, whether or not a rule
+    matches the path, and for CORS preflights. It then sets them only from a token it verified itself.
+    - Names that differ only in case or in the separator (`x_user` or `x.user` for `x-user`) are removed too, because
+      many application servers read them as the same variable.
+    - A value set by a proxy in front, such as an ingress gateway that already verified the token, is removed as well: the
+      sidecar cannot tell it from a forged one. To use the header behind a gateway, pass the token on
+      (`forwardOriginalToken: true` on the gateway's `RequestAuthentication`) and configure the same output header on the
+      workload, so that the sidecar verifies the token and sets the header.
+    - The payload header holds the token's payload as is (base64url, padded only with Envoy's
+      `pad_forward_payload_header`). A claim header is set for string, number and boolean claims. A name with dots
+      (`a.b.c`) is read as a nested claim first, then as a top-level claim with that exact name.
+    - The claim header is absent when the claim is missing, is an array, an object or null, contains a line break or
+      another control character, or starts or ends with a space or a tab.
+    - When several providers verify a token on one request, a header that more than one of them outputs comes from the
+      first one that succeeded, and so do the claims that authorization sees under the same metadata key. If that token
+      lacks the claim, the header is absent.
+    - veil rejects (NACK) a configuration whose output header is `host`, `content-length`, a connection header (such as
+      `transfer-encoding`) or a header that veil itself rewrites on the way upstream (`expect`, `x-forwarded-for`,
+      `x-forwarded-client-cert`, `x-envoy-attempt-count`, `x-envoy-peer-metadata`, `x-envoy-peer-metadata-id`, `b3`,
+      `x-b3-traceid`, `x-b3-spanid`, `x-b3-parentspanid`, `x-b3-sampled`), and one that uses Envoy's
+      `extract_only_without_validation`. A running pod keeps the previous configuration of that listener, and later
+      updates to the same listener, including authorization and mTLS changes, do not take effect until the setting is
+      fixed. A new pod has no previous configuration, so it refuses inbound traffic.
   - `remoteIpBlocks` uses Envoy's original client address: the peer with `use_remote_address`, otherwise the
     X-Forwarded-For entry `xff_num_trusted_hops` from the right. The client-controlled leftmost entry is never used.
   - RBAC rules veil cannot evaluate (CEL conditions, `metadata` and `matcher` permissions) fail closed: in an ALLOW
