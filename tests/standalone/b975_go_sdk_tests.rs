@@ -203,3 +203,60 @@ fn b975_a_go_sdk_filter_can_reject_its_configuration() {
     assert!(!status.success(), "{status}\n{log}");
     assert!(log.contains("proxy_on_configure returned false"), "{log}");
 }
+
+fn say(line: &str) {
+    let _ = writeln!(std::io::stderr(), "PROBE {line}");
+}
+
+#[test]
+fn b975_probe_more() {
+    let Some(wasm) = filter() else { return };
+    let (up, _calls) = upstream(None);
+    let s = Server::start(wasm, "the config", true, up);
+    for mode in ["pass", "stdio", "call-reply", "gc"] {
+        let (mut bad, t) = (0, Instant::now());
+        for i in 0..5000 {
+            let r = s.get(Proto::H1, mode);
+            if r.status >= 500 {
+                bad += 1;
+                if bad == 1 {
+                    say(&format!("{mode}: first failure at {i}: {}", r.status));
+                }
+            }
+        }
+        say(&format!(
+            "{mode}: 5000 requests, {bad} failures, {:?}",
+            t.elapsed()
+        ));
+    }
+    for line in s.veil.log().lines().take(60) {
+        say(&format!("log {line}"));
+    }
+    // c-shared でない形（`_start`）
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new("go")
+        .args(["build", "-o"])
+        .arg(dir.path().join("m.wasm"))
+        .arg(".")
+        .current_dir(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/b975-go-sdk-filter"),
+        )
+        .env("GOOS", "wasip1")
+        .env("GOARCH", "wasm")
+        .env("GOTOOLCHAIN", GO)
+        .output()
+        .unwrap();
+    say(&format!("command build: {}", out.status));
+    let run = std::panic::catch_unwind(|| {
+        let s = Server::start(&dir.path().join("m.wasm"), "the config", true, up);
+        let r = s.get(Proto::H1, "call-reply");
+        say(&format!("command: {} {}", r.status, r.text()));
+    });
+    if let Err(e) = run {
+        let text = e.downcast_ref::<String>().cloned().unwrap_or_default();
+        let lines: Vec<&str> = text.lines().collect();
+        for line in &lines[lines.len().saturating_sub(25)..] {
+            say(&format!("command failed: {line}"));
+        }
+    }
+}
