@@ -289,6 +289,8 @@ servers = ["https://billing.internal:8443"]
 tls_ca = ["system", "/etc/veil/billing-ca.pem"]
 ```
 
+Proxy-Wasm's `dispatch_http_call` uses the upstream's `tls_ca` too; its gRPC calls do not.
+
 `[vds] ca_cert` is still added on top of `[tls_client] ca`. `tls_insecure = true` takes precedence over
 `[tls_client] ca` (if the upstream sets `tls_client_cert`, `tls_ca` or `expected_san`, those take precedence instead,
 as described above).

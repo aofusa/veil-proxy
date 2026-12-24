@@ -12,6 +12,8 @@ B-948 の形（開くのと同じ仕事の中で兄弟を順に開く）を、�
 
 ## 併せて
 
+Linux 以外では、帯より小さいファイル（64 KiB 以下。長さ 0 も）の事前圧縮のルートも、候補の兄弟ごとに offload がもう 1 回かかる（B-960 の 3 巡目で、Windows・macOS の単体で見えた。単体 `b960_h2_without_nowait_an_empty_file_is_answered_on_the_worker` の Linux 以外の期待は `1 + 候補の数`。この票を直す時に 1 にする）。
+
 先に計測の場合を足して差を見る（`proxy_ab.py --static --static-precompressed` の 16k・1m と h1）。B-948 の担当の起票の案。
 
 索引（`index.html`）の腕の試験の `hops <= 2` は、Linux では「同じ仕事の中で探す」を縛らない（別の仕事で探しても 2 以下）。この票を直す時に、`offload_only_dir` の長い名前で開いて、事前圧縮の無いルートと同じ往復の数を断言する形に強める（B-948 の差分の確認）。

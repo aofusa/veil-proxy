@@ -523,7 +523,8 @@ allowed_properties = ["plugin_data.*"]
 | `interpreter` | Cranelift ネイティブ JIT の代わりに Pulley インタープリタで実行します。OpenBSD・NetBSD・FreeBSD aarch64 では、この値に関わらず Pulley で動きます | false |
 | `metering` | `max_execution_time_ms` と `yield_interval_us` の測り方。`clock`: フィルタが走っている間はスレッドが 10ms ごとに wasmtime のエポックを進め、コールバックが 5ms を超えて走り続けている間は `yield_interval_us` ごと、しばらくフィルタが走っていなければ 100ms ごとに進めます（どの周期も `max_execution_time_ms` の 4 分の 1 まで）。走っているコールバックが関数の入口とループの戻りでそれを見て、前に見たときからそのスレッドが使った CPU 時間を足します。混んだ機械で他のスレッドに CPU を取られていた時間・ページフォールトでディスクを待った時間は数えません（スレッドの CPU 時間を細かく読めない Windows は、見るまでの実時間を 1 回につき 10ms まで数える）。スレッドが起きるたびにワーカーの CPU を 1 つ奪うので、`yield_interval_us` の周期で回すのは長く走るコールバックがいる間だけにしています（要求が流れている間ずっと 1ms ごとに起こすと、veil の計測で epoll のバックエンドの Wasm の 1 要求の CPU が約 15% 多かった）。`fuel`: wasmtime の fuel でゲストの命令を数えます。ゲストのコードが遅くなり（veil の計測で Wasm の 1 要求の CPU が 3〜14% 多い）、`veil_wasm_fuel_consumed_total` はこちらでだけ記録します。既定はネイティブ JIT では `clock`、Pulley インタープリタ（`interpreter = true`。OpenBSD・NetBSD・FreeBSD aarch64 は常に）では `fuel`（ゲストのコードが 10〜30 倍遅く、時間で測ると fuel で収まっていたモジュールが上限を超える）。エンジンの設定なので、`.cwasm` を直接指定するモジュールは同じ方式でコンパイルしたものに限り、変えるとサイドカーのキャッシュを作り直す | `clock`（Pulley では `fuel`） |
 | `grpc_connect_timeout_ms` | `proxy_grpc_call`・`proxy_grpc_stream` で gRPC の上流へ接続する（TCP と TLS）時間の上限。ゲストの `timeout_ms` が長くても接続はこの時間で諦めます（到達できない上流で全プラグインの gRPC が止まらないように）。gRPC のスレッドが取り込む前の呼び出し・ストリームのメッセージはそれぞれ 4096 件までで、超えるとホスト関数は `InternalFailure` を返す | 5000 |
-| `http_call_max_timeout_ms` | `proxy_http_call` にプラグインが渡す `timeout_ms` の上限（負の値は 0 とみなす） | 60000 |
+| `http_call_max_timeout_ms` | `proxy_http_call` にプラグインが渡す `timeout_ms` の上限（負の値は 0 とみなす）。`timeout_ms` は、接続から応答の終わりまでの全体に掛かる | 60000 |
+| `http_call_max_response_bytes` | `proxy_http_call` で溜める応答の本文の上限（バイト）。超えた呼び出しは失敗になる（`x-wasm-error: http_call_failed` 付きの `504`）。`0` は上限なし（使うメモリの量を相手が決めるので勧めない） | 16777216 |
 | `shared_data_max_keys` | 1 モジュールの shared data のキーの数の上限。超える新しいキーの `proxy_set_shared_data` は `InternalFailure` を返す（既存のキーは更新できる） | 100000 |
 
 プラグインの gRPC 呼び出し（`proxy_grpc_call`・`proxy_grpc_stream`・`proxy_grpc_send`）は専用のスレッドで動き、ワーカーでは動きません。
@@ -778,8 +779,7 @@ cp target/wasm32-wasip1/release/my_filter.wasm /etc/veil/wasm/
 
 Proxy-Wasmの`dispatch_http_call`を使用して外部HTTPサービス（Redis用Webdis等）を呼び出せます。
 フィルタが呼び出し後に（HTTP のどのフェーズでも）`Action::Pause`を返すと、Veilはリクエスト経路上で上流コールを
-インライン解決し（ブロッキングHTTPクライアントは専用オフロードスレッドで実行するため
-イベントループはブロックしません）、`proxy_on_http_call_response`で同一WASMインスタンスを
+インライン解決し（ワーカーのイベントループの上で行い、待つ間もほかの要求に答えます）、`proxy_on_http_call_response`で同一WASMインスタンスを
 再開します。動作例は`examples/wasm-filters/http-call-filter/`にあります。
 
 ```rust
@@ -813,3 +813,13 @@ Veil は呼び出しを HTTP/1.1 で送り、`Host`・`Content-Length`・`Connec
 `host`・`content-length`・`transfer-encoding`・`connection` は捨てます）。`:method`・`:path`・ヘッダの名前と値に
 要求を分けられる文字（CR・LF・NUL、`:path` の空白、token でない名前）があると送らず、フィルタには
 `x-wasm-error: http_call_failed` 付きの `504` が返ります。本文はバイト列のまま送ります。
+
+Veil は、その上流へプロキシするときと同じ方法でつなぎます。ホスト名・Unix ドメインソケットの上流と、上流の TLS の設定
+（`sni_name`・`tls_ca`・`expected_san`・`tls_client_cert`・`tls_insecure`）が使えます。フィルタが待たない呼び出し（コールバックが `Continue` を
+返した・`on_log` で出した）は別のスレッドが送り、IP アドレスで書いた上流だけにつながります。
+
+フィルタには最終の応答が届きます。1xx は飛ばし、chunked の本文は復号してトレーラと一緒に、本文は全部揃ってから渡します。期限までに
+終わらない呼び出し・途中で切れた応答・`http_call_max_response_bytes` を超える本文では、`x-wasm-error: http_call_failed` と理由の本文の付いた
+`504` が返ります。正しくない `Content-Length`・chunked の本文、64 KiB を超える応答ヘッダ、頼んでいない `101`、長さが無く TLS の
+`close_notify` も無く切れた応答も同じです。上流とは、`http2` の設定に依らず HTTP/1.1 で話します。1 つの呼び出しは 1 回だけ送ります。
+呼び出しのコールバックがローカル応答を返した・失敗した、またはクライアントが去った場合も、まだ始めていない呼び出しは別のスレッドが送ります。クライアントが去った時、実行の途中の 1 件は打ち切ります。

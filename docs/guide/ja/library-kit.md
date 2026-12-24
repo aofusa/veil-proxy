@@ -184,7 +184,7 @@ let res = client.post("https://api.example.com/v1/items").json(&item).send().awa
 let created: Item = res.error_for_status()?.json()?;
 ```
 
-- ワーカーのランタイムの上で動き（ハンドラ・タスクから呼ぶ）、プロキシの上流の部品を使います: 名前解決は相手の応答を待つ仕事のプール、TLS は
+- ワーカーのランタイムの上で動き（ハンドラ・タスクから呼ぶ）、プロキシの上流の部品を使います: 名前解決は名前解決のプール、TLS は
   上流の TLS クライアント（信頼アンカーは `[tls_client] ca`、または `ClientBuilder::ca(["system", "/etc/ssl/my-ca.pem"])`。mTLS は
   `client_cert(cert, key)`）、HTTP/2 は多重化された上流の接続。
 - `Http2::Auto`（既定）: HTTPS は ALPN で `h2` と `http/1.1` を申し出、平文の HTTP は HTTP/1.1。`Http2::On`: TLS の上の h2、

@@ -45,7 +45,7 @@
   （確かめるのは `path` を含む最も深い 1 つの下だけで、先が別の起動時のディレクトリの中でも断るため）。
 - Landlock は、掛けたスレッドと、その後にそのスレッドが作るスレッドにしか掛からない（seccomp は TSYNC で全スレッド）。外からの
   入力を読むスレッド（ACME の HTTP-01 の応答）は、サンドボックスの後に起動のスレッドが作る。先に作るスレッドのうちファイルを
-  使わないもの（ヘルスチェック・Proxy-Wasm の tick・gRPC・エポック）と offload の 2 つのプール（ファイルの操作・相手の応答を待つ仕事。誰が先に作るか決まらない）は、
+  使わないもの（ヘルスチェック・Proxy-Wasm の tick・gRPC・エポック）と offload の 2 つのプール（ファイルの操作・名前解決。誰が先に作るか決まらない）は、
   `security::landlock_restrict_current_thread` を自分に掛ける。外に残すスレッドは `docs/guide/security.md` の表に書く（B-219/B-514）。
 - 遠くのサーバの応答を解析する制御のスレッド（VDS・ACME の発行）は、`security::landlock_deny_files_current_thread` でファイルを
   何も許さない ruleset を自分に掛け、ファイルの仕事は Landlock の外の手伝いのスレッド（`veil-vds-files`・`veil-acme-files`）へ

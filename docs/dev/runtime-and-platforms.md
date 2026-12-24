@@ -76,8 +76,9 @@
   （B-908）。
 - rustls は空のデータを送らないので、空のレコードを送る相手の試験は、暗号の実装（`Tls13AeadAlgorithm`）を包んで作る
   （`pool::idle_tls_test_util` の `handshake_with_empty_records`・`records_without_plaintext`。B-774・B-880）。
-- ファイルの操作は `runtime::offload::offload`、相手の応答を待つ処理（名前解決・ブロッキングの通信）は `offload_network` へ投げる。
-  プールは全ワーカーで共有で本数が少ないので、混ぜると、応答しない相手がファイルの読みを止める（B-949）。プールを足したら `warmup` でも作る。
+- ファイルの操作は `runtime::offload::offload`、名前解決は `offload_network` へ投げる。プールは全ワーカーで共有で本数が少ないので、
+  混ぜると、応答しない相手がファイルの読みを止める（B-949）。ソケットの送り受けで相手を待つ仕事は、どちらへも投げずにワーカーの
+  ランタイムの上で行う（Proxy-Wasm の `http_call` が 8 本を握ると、名前解決が全ワーカーで待った。B-950）。プールを足したら `warmup` でも作る。
 
 ### io_uring の実行器・Future の待ち方
 

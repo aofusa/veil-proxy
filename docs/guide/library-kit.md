@@ -191,7 +191,7 @@ let created: Item = res.error_for_status()?.json()?;
 ```
 
 - It runs on the worker's runtime (call it from handlers and tasks), with the proxy's upstream building blocks:
-  name resolution on the pool for work that waits on a peer, the upstream TLS client (trust anchors from `[tls_client] ca`, or
+  name resolution on the name resolution pool, the upstream TLS client (trust anchors from `[tls_client] ca`, or
   `ClientBuilder::ca(["system", "/etc/ssl/my-ca.pem"])`; `client_cert(cert, key)` for mTLS), and HTTP/2 over the
   multiplexed upstream connections.
 - `Http2::Auto` (default): HTTPS offers `h2` and `http/1.1` by ALPN; plain HTTP uses HTTP/1.1. `Http2::On`: h2 over

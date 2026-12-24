@@ -279,6 +279,8 @@ servers = ["https://billing.internal:8443"]
 tls_ca = ["system", "/etc/veil/billing-ca.pem"]
 ```
 
+上流の `tls_ca` は Proxy-Wasm の `dispatch_http_call` にも効きます（gRPC の呼び出しには効きません）。
+
 `[vds] ca_cert` は `[tls_client] ca` に足されます。`tls_insecure = true` は `[tls_client] ca` より優先します
 （上流ごとの `tls_client_cert`・`tls_ca`・`expected_san` があれば、上の節のとおりそちらが優先します）。
 `[tls_client]` を書かなければ組み込みの CA を使います。

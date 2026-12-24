@@ -567,7 +567,8 @@ These keys go directly under `[wasm]`, not under `[wasm.defaults]`:
 | `interpreter` | Run Wasm via the Pulley interpreter instead of the Cranelift native JIT. On OpenBSD, NetBSD and FreeBSD aarch64 Pulley is used whatever this value is | false |
 | `metering` | How `max_execution_time_ms` and `yield_interval_us` are measured. `clock`: a thread advances the wasmtime epoch every 10 ms while filters run, every `yield_interval_us` while a callback has been running for more than 5 ms, and every 100 ms when no filter has run for a while (each period at most a quarter of `max_execution_time_ms`); a running callback checks it at function entries and loop back-edges and adds the CPU time its thread used since the last check, so time taken by other threads on a busy machine or spent waiting for the disk on a page fault is not charged (on Windows, which has no precise thread CPU clock, the wall time between checks, up to 10 ms per check). Each wake of the thread takes a CPU from a worker, which is why it runs at `yield_interval_us` only for long callbacks: waking it every millisecond while requests flow cost about 15% more CPU per Wasm request with the epoll backend in veil's measurements. `fuel`: wasmtime fuel counts guest instructions, which makes the guest code run slower (3–14% more CPU per Wasm request in veil's measurements) and is needed for `veil_wasm_fuel_consumed_total`. The default is `clock` with the native JIT and `fuel` on the Pulley interpreter (`interpreter = true`, and always on OpenBSD, NetBSD and FreeBSD aarch64), where guest code is 10–30 times slower and a time budget would cut off modules that fit in fuel. An engine setting: a module given as an explicit `.cwasm` must be compiled with the same metering, and changing it recompiles the sidecar caches | `clock` (`fuel` on Pulley) |
 | `grpc_connect_timeout_ms` | Upper bound on connecting (TCP and TLS) to a gRPC upstream for `proxy_grpc_call`/`proxy_grpc_stream`. A longer guest `timeout_ms` still gives up connecting after this time, so an unreachable upstream does not stall every plugin's gRPC calls. At most 4096 calls and 4096 stream messages wait for the gRPC thread; beyond that the host call returns `InternalFailure` | 5000 |
-| `http_call_max_timeout_ms` | Upper bound on the `timeout_ms` a plugin passes to `proxy_http_call` (a negative value counts as 0) | 60000 |
+| `http_call_max_timeout_ms` | Upper bound on the `timeout_ms` a plugin passes to `proxy_http_call` (a negative value counts as 0). `timeout_ms` covers the whole call, from connecting to the end of the response | 60000 |
+| `http_call_max_response_bytes` | Largest response body `proxy_http_call` buffers. A larger response fails the call (`504` with `x-wasm-error: http_call_failed`). `0` removes the limit (not recommended: the upstream decides how much memory is used) | 16777216 |
 | `shared_data_max_keys` | Maximum number of keys in one module's shared data; `proxy_set_shared_data` with a new key beyond it returns `InternalFailure` (existing keys can still be updated) | 100000 |
 
 Plugin gRPC calls (`proxy_grpc_call`, `proxy_grpc_stream`, `proxy_grpc_send`) run on a dedicated thread, never on a
@@ -838,8 +839,8 @@ filter's own code. What helps:
 
 Use Proxy-Wasm's `dispatch_http_call` to call external HTTP services (e.g., Webdis for Redis).
 When a filter returns `Action::Pause` after dispatching a call (in any HTTP phase), Veil resolves the upstream
-call inline on the request path — the blocking HTTP client runs on a dedicated offload thread
-so the event loop is never blocked — and resumes the same WASM instance via
+call inline on the request path on the worker's own event loop, which keeps serving other requests while the call
+waits, and resumes the same WASM instance via
 `proxy_on_http_call_response`. A runnable example lives at
 `examples/wasm-filters/http-call-filter/`.
 
@@ -875,3 +876,17 @@ Veil sends the call as HTTP/1.1 and sets `Host`, `Content-Length` and `Connectio
 `:method`, `:path` or header names and values could split the request (CR, LF, NUL, a space in `:path`, a name that
 is not a token) is not sent: the filter receives a `504` response with `x-wasm-error: http_call_failed`. The body
 is sent byte for byte.
+
+Veil connects to the upstream the way it does when it proxies to it: host names, Unix domain sockets, and the
+upstream's TLS settings (`sni_name`, `tls_ca`, `expected_san`, `tls_client_cert`, `tls_insecure`) apply. A call the
+filter does not wait for (its callback returned `Continue`, or it was made in `on_log`) is sent by a separate thread, which
+reaches only upstreams given as IP addresses.
+
+The filter gets the final response: interim (1xx) responses are skipped, a chunked body arrives decoded with its
+trailers, and the body is whole. A call that does not finish within its timeout, a response cut short, and a body over
+`http_call_max_response_bytes` give the filter a `504` response with `x-wasm-error: http_call_failed` and the reason in the body.
+So do an invalid `Content-Length` or chunked body, response headers over 64 KiB, an unrequested `101`, and a response
+without a length whose TLS connection ends without `close_notify`. veil speaks HTTP/1.1 to the upstream, whatever its
+`http2` setting. Each call is sent once. If a call's callback sends a local response or fails, or the client goes
+away, the calls that have not started yet are still sent, by the separate thread. A call in progress when the client
+goes away is cancelled.
