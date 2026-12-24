@@ -170,7 +170,9 @@ fn has_group(state: &HostState, group: u8) -> bool {
 pub(crate) fn get_property_value(state: &HostState, path: &str) -> Option<PropertyValue> {
     use PropertyValue::{Owned, Shared, Static, Str, StrPrefix};
     // Check capability
-    if !state.http_ctx.capabilities.is_property_allowed(path) {
+    // B-1009: `plugin_root_id` は `allowed_properties` に関係なく読める（C++ SDK は root の context を作るときに必ず読み、
+    // 失敗を abort にする。Envoy は常に読める。中身は運用者がこのプラグインに書いた設定の値だけ）。名前は断るときにだけ見る
+    if !state.http_ctx.capabilities.is_property_allowed(path) && path != "plugin_root_id" {
         return None;
     }
 
@@ -287,12 +289,11 @@ pub(crate) fn get_property_value(state: &HostState, path: &str) -> Option<Proper
         "plugin_name" => Some(Str(state.http_ctx.plugin_name.clone())),
         // F-347: Envoy の `vm_config.vm_id`。veil に VM の ID の設定は無いので、Envoy の既定（設定しないとき）と同じ空の文字列
         "plugin_vm_id" => Some(Static(b"")),
-        "plugin_root_id" => match &state.http_ctx.plugin_root_id {
-            Some(r) => Some(Str(r.clone())),
-            None => Some(Owned(
-                state.http_ctx.root_context_id.to_string().into_bytes(),
-            )),
-        },
+        // B-1008: 設定しないときは空の文字列（Envoy の既定。C++ SDK は `""` で登録したフィルタをこの名前で引く）
+        "plugin_root_id" => Some(match &state.http_ctx.plugin_root_id {
+            Some(r) => Str(r.clone()),
+            None => Static(b""),
+        }),
 
         // 起動時に読んだファイル（`[[wasm.modules]] data_files`。F-271）。複製しない（B-178）
         p if p.starts_with("plugin_data.") => state
@@ -1478,6 +1479,48 @@ mod tests {
         assert!(parse_path_into(&bad, &mut p));
         assert_eq!(p.as_str(), want);
         assert_eq!(parse_path(&bad).as_deref(), Some(want.as_str()));
+    }
+
+    /// B-1008: `root_id` を設定していないモジュールの `plugin_root_id` は空の文字列（Envoy の既定。以前は `"0"`）
+    #[test]
+    fn b1008_plugin_root_id_is_empty_unless_set() {
+        let mut st = state_with(&["*"]);
+        let read = |st: &HostState| {
+            get_property_value(st, "plugin_root_id").map(|v| v.as_bytes().to_vec())
+        };
+        assert_eq!(read(&st), Some(Vec::new()));
+        st.http_ctx.plugin_root_id = Some(Arc::from("r"));
+        assert_eq!(read(&st), Some(b"r".to_vec()));
+    }
+
+    /// B-1009: `plugin_root_id` は `allowed_properties` に関係なく読める。ほかのパスは今までどおり許可が要る
+    #[test]
+    fn b1009_only_plugin_root_id_needs_no_permission() {
+        for allowed in [&[][..], &["request.method"][..]] {
+            let mut st = state_with(allowed);
+            st.http_ctx.plugin_root_id = Some(Arc::from("r"));
+            st.http_ctx
+                .set_request_line(Arc::from("GET"), Arc::from("/p"));
+            let path = known_property(b"plugin_root_id").unwrap();
+            assert_eq!(
+                get_property_value(&st, path).map(|v| v.as_bytes().to_vec()),
+                Some(b"r".to_vec()),
+                "{allowed:?}"
+            );
+            for denied in [
+                "plugin_name",
+                "plugin_vm_id",
+                "plugin_data.x",
+                "plugin_root_id.x",
+                "request.path",
+                "source.address",
+            ] {
+                assert!(
+                    get_property_value(&st, denied).is_none(),
+                    "{denied} with {allowed:?}"
+                );
+            }
+        }
     }
 
     /// 照合した近道も権限を見る（許していないプロパティは NOT_FOUND と同じく値が無い）

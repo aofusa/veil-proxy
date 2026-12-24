@@ -48,6 +48,27 @@ fn get_buffer(state: &HostState, buffer_type: i32) -> Option<bytes::Bytes> {
     }
 }
 
+/// [`get_buffer`] の長さだけ（中身を写さない）
+fn buffer_len(state: &HostState, buffer_type: i32) -> Option<usize> {
+    let ctx = &state.http_ctx;
+    match buffer_type {
+        HTTP_REQUEST_BODY => Some(ctx.request_body.len()),
+        HTTP_RESPONSE_BODY => Some(ctx.response_body.len()),
+        DOWNSTREAM_DATA => Some(ctx.downstream_data.len()),
+        UPSTREAM_DATA => Some(ctx.upstream_data.len()),
+        HTTP_CALL_RESPONSE_BODY => ctx
+            .current_http_call_token
+            .and_then(|token| ctx.http_call_responses.get(&token))
+            .map(|r| r.body.len()),
+        PLUGIN_CONFIGURATION => Some(ctx.plugin_configuration.len()),
+        VM_CONFIGURATION => Some(ctx.vm_configuration.len()),
+        #[cfg(feature = "grpc")]
+        GRPC_RECEIVE_BUFFER => Some(ctx.grpc_receive_message.len()),
+        CALL_DATA => Some(0),
+        _ => None,
+    }
+}
+
 /// Check read capability for buffer type
 fn check_read_capability(state: &HostState, buffer_type: i32) -> bool {
     match buffer_type {
@@ -224,6 +245,42 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
             data[size_offset..size_offset + 4].copy_from_slice(&(size as i32).to_le_bytes());
 
             Ok(PROXY_RESULT_OK)
+        },
+    )?;
+
+    // proxy_get_buffer_status（B-997。長さと、常に 0 のフラグを返す。意味は proxy-wasm-cpp-host と同じ）
+    linker.func_wrap(
+        "env",
+        "proxy_get_buffer_status",
+        |mut caller: Caller<'_, HostState>,
+         buffer_type: i32,
+         return_length_ptr: i32,
+         return_flags_ptr: i32|
+         -> i32 {
+            if !is_known_buffer_type(buffer_type) {
+                return PROXY_RESULT_BAD_ARGUMENT;
+            }
+            let state = caller.data();
+            if !check_read_capability(state, buffer_type) {
+                return PROXY_RESULT_NOT_ALLOWED;
+            }
+            let Some(length) = buffer_len(state, buffer_type) else {
+                return PROXY_RESULT_NOT_FOUND;
+            };
+            let Some(memory) = caller.guest_memory() else {
+                return PROXY_RESULT_INVALID_MEMORY_ACCESS;
+            };
+            let length = (length as u32).to_le_bytes();
+            if memory
+                .write(&mut caller, return_length_ptr as u32 as usize, &length)
+                .is_err()
+                || memory
+                    .write(&mut caller, return_flags_ptr as u32 as usize, &[0; 4])
+                    .is_err()
+            {
+                return PROXY_RESULT_INVALID_MEMORY_ACCESS;
+            }
+            PROXY_RESULT_OK
         },
     )?;
 

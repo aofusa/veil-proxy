@@ -4,6 +4,9 @@
 
 pub(crate) mod abi;
 mod buffers;
+#[cfg(test)]
+mod empty_value_tests;
+mod emscripten;
 mod foreign;
 // F-160: GrpcMetadataBlob/GrpcMetadataIter を grpc_executor.rs・context.rs から
 // 参照できるよう pub(crate) にする（従来はホスト関数登録のみで完結していた）。
@@ -42,6 +45,7 @@ pub fn add_host_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> 
     foreign::add_functions(linker)?;
     metrics::add_functions(linker)?;
     wasi::add_functions(linker)?;
+    emscripten::add_functions(linker)?;
 
     Ok(())
 }

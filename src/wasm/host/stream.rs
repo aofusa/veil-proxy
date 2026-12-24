@@ -214,12 +214,13 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
             data[ptr..ptr + 4].copy_from_slice(&status_code.to_le_bytes());
 
             // For message, write empty string (no message stored currently)
-            let _msg_ptr = return_status_msg_ptr as u32 as usize;
+            // B-1014: 空の値は番地 0・長さ 0（cpp-host と同じ。以前は番地を書かず、ゲストの変数の値が残った）
+            let msg_ptr = return_status_msg_ptr as u32 as usize;
             let msg_size_ptr = return_status_msg_size_ptr as u32 as usize;
-            if msg_size_ptr + 4 > data.len() {
+            if msg_ptr + 4 > data.len() || msg_size_ptr + 4 > data.len() {
                 return PROXY_RESULT_INVALID_MEMORY_ACCESS;
             }
-            // Write size = 0 (no message)
+            data[msg_ptr..msg_ptr + 4].copy_from_slice(&0u32.to_le_bytes());
             data[msg_size_ptr..msg_size_ptr + 4].copy_from_slice(&0u32.to_le_bytes());
 
             PROXY_RESULT_OK

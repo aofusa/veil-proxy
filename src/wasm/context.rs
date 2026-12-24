@@ -401,7 +401,7 @@ pub struct HttpContext {
     pub client_ip: std::sync::Arc<str>,
     /// Plugin name
     pub plugin_name: Arc<str>,
-    /// Proxy-Wasm の root_id（設定されたモジュールのみ。F-222）
+    /// Proxy-Wasm の root_id（設定されたモジュールのみ。F-222。無いときのプロパティは空の文字列。B-1008）
     pub plugin_root_id: Option<Arc<str>>,
     /// Plugin configuration（ルート単位で実効値が解決されている場合はその値。F-148）
     pub plugin_configuration: Arc<[u8]>,

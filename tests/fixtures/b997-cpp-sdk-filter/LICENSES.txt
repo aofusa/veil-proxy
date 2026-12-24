@@ -1,0 +1,47 @@
+Third-party code inside tests/fixtures/wasm/cpp_sdk_filter.wasm
+
+The module is built by build.sh from filter.cc (part of this repository) with the official Proxy-Wasm C++ SDK and
+Emscripten 4.0.13. It contains code from the projects below. The list of libraries comes from the linker trace of that
+build (wasm-ld --trace; the module built with the trace has the hash in SHA256). The copyright lines and license names
+are the ones in the license files of those versions.
+
+1. Proxy-Wasm C++ SDK
+   Version:   commit 19c45f4df062e383a16bc3ac59c62f1948467866
+   Linked:    proxy_wasm_intrinsics.cc and its headers
+   Copyright: Copyright 2016-2019 Envoy Project Authors
+              Copyright 2020 Google LLC
+   License:   Apache License 2.0 (see LICENSE-APACHE at the root of this repository)
+   Source:    https://github.com/proxy-wasm/proxy-wasm-cpp-sdk
+
+2. Emscripten system libraries and startup code
+   Version:   4.0.13
+   Linked:    crt1_reactor.o, libstandalonewasm, libstubs, libnoexit, and the Emscripten files in libc and libdlmalloc
+              (for example emscripten_memcpy, sbrk)
+   Copyright: Copyright (c) 2010-2014 Emscripten authors, see AUTHORS file.
+   License:   MIT License or University of Illinois/NCSA Open Source License
+   Source:    https://github.com/emscripten-core/emscripten/blob/4.0.13/LICENSE
+
+3. musl (C library, libc.a)
+   Version:   1.2.5, as modified by Emscripten 4.0.13
+   Copyright: Copyright (c) 2005-2020 Rich Felker, et al.
+              Parts of the math code are copyright of Sun Microsystems, David Schultz, Steven G. Kargl, Bruce D. Evans,
+              Stephen L. Moshier and Arm Limited, as stated in the comments of those files.
+              The full list of attributions is in the COPYRIGHT file.
+   License:   MIT License (some files carry other permissive licenses, stated in the files)
+   Source:    https://github.com/emscripten-core/emscripten/blob/4.0.13/system/lib/libc/musl/COPYRIGHT
+
+4. LLVM libc++, libc++abi and compiler-rt
+   Version:   as vendored by Emscripten 4.0.13 (_LIBCPP_VERSION 200100)
+   Linked:    libc++-noexcept.a, libc++abi-noexcept.a, libcompiler_rt.a
+   Copyright: Copyright (c) 2009-2019 by the contributors listed in CREDITS.TXT (legacy license section)
+   License:   Apache License 2.0 with LLVM Exceptions (the legacy terms are the MIT License or the
+              University of Illinois/NCSA Open Source License)
+   Source:    https://github.com/emscripten-core/emscripten/blob/4.0.13/system/lib/libcxx/LICENSE.TXT
+              https://github.com/emscripten-core/emscripten/blob/4.0.13/system/lib/libcxxabi/LICENSE.TXT
+              https://github.com/emscripten-core/emscripten/blob/4.0.13/system/lib/compiler-rt/LICENSE.TXT
+
+5. dlmalloc (libdlmalloc.a)
+   Version:   2.8.6, as modified by Emscripten 4.0.13
+   Copyright: written by Doug Lea
+   License:   public domain (http://creativecommons.org/publicdomain/zero/1.0/), as stated in dlmalloc.c
+   Source:    https://github.com/emscripten-core/emscripten/blob/4.0.13/system/lib/dlmalloc.c

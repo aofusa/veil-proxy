@@ -244,6 +244,12 @@ pub struct ModuleConfig {
     #[serde(default)]
     pub configuration: PluginConfiguration,
 
+    /// The plugin's Proxy-Wasm `root_id` (property `plugin_root_id`). A filter registered under a name
+    /// picks its contexts by it. Unset is the empty string, as in Envoy
+    // B-1008
+    #[serde(default)]
+    pub root_id: Option<String>,
+
     /// Capability settings
     #[serde(default)]
     pub capabilities: ModuleCapabilities,

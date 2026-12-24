@@ -128,6 +128,32 @@ fn b975_a_go_sdk_filter_runs() {
     }
 }
 
+/// B-1014: 空の値（空の値のヘッダ・クエリの無い要求の `request.query`・`root_id` の無い `plugin_root_id`・空の shared data）を
+/// Go の SDK の API が空の値として受け取る。以前は、ホストが確保関数を大きさ 0 で呼び、SDK の確保関数が panic した
+#[test]
+fn b1014_a_go_sdk_filter_reads_empty_values() {
+    let Some(wasm) = filter() else { return };
+    let (up, _calls) = upstream(None);
+    for reuse in [false, true] {
+        let s = Server::start(wasm, "the config", reuse, up);
+        for proto in all_protos().into_iter().chain(all_protos()) {
+            let headers = [("x-mode", "empty"), ("x-empty", "")];
+            let r = fetch(proto, s.ports, "GET", "/p", &headers, b"");
+            assert_eq!(
+                (r.status, r.text().as_str()),
+                (
+                    201,
+                    r#"header="" <nil> query="" <nil> root_id="" <nil> shared="" <nil> <nil>"#
+                ),
+                "{proto:?} reuse={reuse}\n{}",
+                s.veil.log()
+            );
+        }
+        let log = s.veil.log();
+        assert!(!log.contains("panic"), "{log}");
+    }
+}
+
 /// 要求の段の `DispatchHttpCall` の応答がコールバックへ届き、要求に答える・要求を再開する
 #[test]
 fn b975_a_go_sdk_filter_receives_http_call_responses() {

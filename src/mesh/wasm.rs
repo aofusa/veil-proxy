@@ -126,6 +126,8 @@ pub fn load(
             String::from_utf8_lossy(&configuration).into_owned(),
         ),
         capabilities: capabilities(),
+        // 空の root_id は未設定と同じ（`plugin_root_id` は空の文字列。C++ SDK は空の名前で登録したファクトリを引く）
+        root_id: Some(root_id.to_string()),
         failure_policy: Some(failure_policy),
         ..Default::default()
     };
@@ -144,10 +146,7 @@ pub fn load(
         shared_data_max_keys: crate::wasm::DEFAULT_SHARED_DATA_MAX_KEYS,
         metering: Default::default(),
     };
-    let mut engine =
-        FilterEngine::new(&cfg).map_err(|e| format!("wasm plugin {}: {:#}", name, e))?;
-    // 空の root_id もそのまま渡す（C++ SDK は空の名前で登録したファクトリを引く）
-    engine.set_root_id(name, root_id);
+    let engine = FilterEngine::new(&cfg).map_err(|e| format!("wasm plugin {}: {:#}", name, e))?;
     engine
         .validate()
         .map_err(|e| format!("wasm plugin {}: {:#}", name, e))?;
@@ -525,6 +524,26 @@ mod tests {
             .filter(|(k, _)| k.as_ref() == name.as_bytes())
             .map(|(_, v)| v.as_ref())
             .collect()
+    }
+
+    /// B-1008: ECDS の `root_id` が空なら設定しないのと同じ（`plugin_root_id` は空の文字列）。名前はそのまま渡る
+    #[test]
+    fn b1008_an_empty_ecds_root_id_is_unset() {
+        let p = plugins();
+        for (root_id, want) in [("", None), ("x", Some("x"))] {
+            let w = load(
+                "read",
+                p.dir.join("read.wat").to_str().unwrap(),
+                root_id,
+                Vec::new(),
+                crate::wasm::FailurePolicy::FailClosed,
+            )
+            .unwrap();
+            assert_eq!(
+                w.engine.get_module("read").unwrap().root_id.as_deref(),
+                want
+            );
+        }
     }
 
     #[test]
