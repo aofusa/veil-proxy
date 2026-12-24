@@ -6380,7 +6380,6 @@ where
     watch.end_upload();
     if stopped {
         // B-1047: 残りの本文は読まない。応答が続いている間、溜まりが接続のウィンドウを占めないように捨てさせる
-        req_rx.stop_reading();
         notify.notify();
     }
 
