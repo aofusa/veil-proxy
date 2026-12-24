@@ -403,6 +403,48 @@ pub(crate) fn rearm_wall(
     }
 }
 
+/// 外部 I/O を待つ間にインスタンスを返す要求の、CPU の予算の残り（F-425）。待つ間に同じストアを使うほかの要求は自分の
+/// 上限を入れ直すので、取り出しておいて戻す（待った要求の上限を増やさない・ほかの要求が使った分を引かない）
+pub(crate) enum Budget {
+    /// 残りの燃料
+    Fuel(u64),
+    /// 走った時間と上限
+    Clock { run: Duration, budget: Duration },
+}
+
+impl Budget {
+    pub(crate) fn save(store: &Store<HostState>, limits: &Limits) -> Self {
+        match limits.metering {
+            Metering::Fuel => Budget::Fuel(store.get_fuel().unwrap_or(0)),
+            Metering::Clock => {
+                let meter = &store.data().meter;
+                Budget::Clock {
+                    run: meter.run,
+                    budget: meter.budget,
+                }
+            }
+        }
+    }
+
+    /// 予算を戻し、実時間の上限だけを引き直す（[`rearm_wall`]）
+    pub(crate) fn restore(
+        self,
+        store: &mut Store<HostState>,
+        limits: &Limits,
+    ) -> anyhow::Result<()> {
+        match self {
+            Budget::Fuel(left) => store.set_fuel(left)?,
+            Budget::Clock { run, budget } => {
+                let meter = &mut store.data_mut().meter;
+                meter.run = run;
+                meter.budget = budget;
+            }
+        }
+        rearm_wall(store, limits, Window::Callback);
+        Ok(())
+    }
+}
+
 /// 作ったストアにエポックの割り込みの扱いを入れる（ストアごとに 1 回。`fuel` は締切でトラップする wasmtime の既定のまま）
 pub(crate) fn install(store: &mut Store<HostState>, limits: &Limits, ticker: &Arc<Ticker>) {
     if limits.metering != Metering::Clock {

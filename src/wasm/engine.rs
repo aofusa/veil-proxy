@@ -11,10 +11,12 @@ use wasmtime::Store;
 use super::capabilities::attr_group;
 use super::constants::{ACTION_CONTINUE, ACTION_PAUSE};
 use super::context::{HostState, HttpContext};
-use super::exports;
-use super::instance_pool::{InstanceSlot, PooledInstance, RequestSessions};
+use super::exports::{self, Callback};
+use super::instance_pool::RequestSessions;
 use super::metering::{Limits, Window};
 use super::registry::{LoadedModule, ModuleRegistry};
+use super::resident::{InstanceSlot, Lease, PooledInstance, Start};
+use super::runner::ChainJob;
 use super::types::{FilterAction, LocalResponse, WasmConfig};
 use crate::wasm_plugin_config::ModuleRef;
 
@@ -64,7 +66,7 @@ impl std::fmt::Display for FailKind {
 }
 
 /// 失敗の理由（F-293）: `FailKind` が付いていればそれ、wasmtime のトラップなら fuel 切れ・時間切れ・その他を分ける
-fn failure_reason(e: &anyhow::Error) -> &'static str {
+pub(crate) fn failure_reason(e: &anyhow::Error) -> &'static str {
     if let Some(k) = e.downcast_ref::<FailKind>() {
         return k.0;
     }
@@ -72,6 +74,34 @@ fn failure_reason(e: &anyhow::Error) -> &'static str {
         Some(wasmtime::Trap::OutOfFuel) => "fuel",
         Some(wasmtime::Trap::Interrupt) => "timeout",
         _ => "trap",
+    }
+}
+
+/// [`FailKind`]: 要求の context が住んでいたインスタンスが、ほかの要求の失敗で捨てられた（F-425）。前の段を見ていない
+/// context で後の段を呼ぶと、前の段で決めたことが既定の値に戻る（わざとトラップさせて、自分の別の要求の判定を外せる）ので、
+/// 新しい context では続けず、`failure_policy` に従う
+const INSTANCE_LOST: &str = "instance_lost";
+
+/// [`FailKind`]: 要求が途中で落ちた後、そのコールバックを引き継いだタスクが、ログと削除の段まで済ませていた（F-425）
+const CONTEXT_ENDED: &str = "context_ended";
+
+/// [`INSTANCE_LOST`] の失敗
+fn instance_lost() -> anyhow::Error {
+    anyhow::anyhow!(
+        "the instance that held this request's context was discarded after another callback failed"
+    )
+    .context(FailKind(INSTANCE_LOST))
+}
+
+/// 同じ 1 回の作成を待っていた要求で共有する失敗から、要求ごとの失敗を作る（理由は同じ）
+pub(super) fn shared_error(e: &anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref::<FailKind>() {
+        // 先頭は理由の文なので、付け直す分を除く
+        Some(kind) => {
+            let causes: Vec<String> = e.chain().skip(1).map(ToString::to_string).collect();
+            anyhow::anyhow!("{}", causes.join(": ")).context(*kind)
+        }
+        None => anyhow::anyhow!("{e:#}").context(FailKind("instantiate")),
     }
 }
 
@@ -88,10 +118,10 @@ fn failure_response() -> LocalResponse {
 /// ローカル応答を取り出したときに、それを決めたフィルタが `proxy_send_local_response` で context に置いた details
 /// （`response.code_details`）を要求の並びへ渡す（B-564。ローカル応答の値には持たせない。どのモジュールも読めないルートでは
 /// context に置いていないので何もしない）。ローカル応答の経路だけが呼ぶ
-fn hand_over_code_details(sess: &Session, sessions: Option<&RequestSessions>) {
+fn hand_over_code_details(ctx: &HttpContext, sessions: Option<&RequestSessions>) {
     if let Some(s) = sessions {
         if s.attrs() & attr_group::DETAILS != 0 {
-            s.set_code_details(sess.store.data().http_ctx.code_details.clone());
+            s.set_code_details(ctx.code_details.clone());
         }
     }
 }
@@ -107,6 +137,37 @@ enum Settled {
     Local(LocalResponse),
     Failed(anyhow::Error),
 }
+
+/// 段の後の持ち主（[`FilterEngine::settle`]）。どちらからも、段が残した値（ヘッダ・本文）を取り出せる
+enum After {
+    /// 借りているインスタンス
+    Lease(Lease),
+    /// `http_call` を待つ間にインスタンスが捨てられた: 要求の状態だけが残った
+    Lost(Box<HttpContext>),
+}
+
+impl After {
+    fn ctx(&self) -> &HttpContext {
+        match self {
+            After::Lease(lease) => lease.ctx(),
+            After::Lost(ctx) => ctx,
+        }
+    }
+
+    fn ctx_mut(&mut self) -> &mut HttpContext {
+        match self {
+            After::Lease(lease) => lease.ctx_mut(),
+            After::Lost(ctx) => ctx,
+        }
+    }
+}
+
+/// 終わった要求の context を、1 回の利用で消す数の上限（切れた要求の片付けを、次の 1 つの要求に全部払わせない）。
+/// 1 回の利用で増える context は 1 つなので、溜まり続けない
+const MAX_DELETES_PER_USE: usize = 8;
+
+/// 新しい要求が、ほかの要求の片付け（`proxy_on_delete`）のトラップで捨てられたインスタンスを作り直す回数の上限
+const MAX_PREPARE_RETRIES: usize = 2;
 
 /// root（プラグイン）のコンテキストの ID
 const ROOT_CONTEXT_ID: i32 = 1;
@@ -598,9 +659,7 @@ impl FilterEngine {
         // 起動・リロードのスレッドで 1 回だけ（ワーカーのランタイムの外）
         futures::executor::block_on(async {
             let instance = module.instance_pre.instantiate_async(&mut store).await?;
-            Ok(self
-                .run_lifecycle(&mut store, instance, &module.configuration)
-                .await)
+            Ok(run_lifecycle(&mut store, instance, &module.configuration).await)
         })
     }
 
@@ -622,9 +681,15 @@ impl FilterEngine {
 
     /// Store を作り、エポックの割り込みの扱いを入れる（`metering::install`。ストアごとに 1 回）
     fn new_store(&self, state: HostState) -> Store<HostState> {
-        let mut store = Store::new(self.registry.engine(), state);
-        super::metering::install(&mut store, &self.limits, &self.ticker);
-        store
+        self.rig().new_store(state)
+    }
+
+    fn rig(&self) -> Rig<'_> {
+        Rig {
+            engine: self.registry.engine(),
+            limits: self.limits,
+            ticker: &self.ticker,
+        }
     }
 
     /// Store に 1 回のコールバックの上限を入れる
@@ -656,107 +721,31 @@ impl FilterEngine {
         configuration: &Arc<[u8]>,
         http_ctx: HttpContext,
     ) -> Result<(Store<HostState>, wasmtime::Instance), (anyhow::Error, Box<HttpContext>)> {
-        let mut store = self.new_store(HostState::new(http_ctx));
-        if let Err(e) = self.arm_lifecycle_store(&mut store) {
-            return Err((e, Box::new(store.into_data().http_ctx)));
-        }
-        let mut backoff_ms = 1u64;
-        let instance = loop {
-            match module.instance_pre.instantiate_async(&mut store).await {
-                Ok(i) => break i,
-                Err(e)
-                    if backoff_ms <= INSTANTIATE_RETRY_MAX_MS
-                        && e.downcast_ref::<wasmtime::PoolConcurrencyLimitError>()
-                            .is_some() =>
-                {
-                    crate::runtime::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
-                    backoff_ms *= 2;
-                }
-                Err(e) => {
-                    return Err((
-                        e.context(FailKind("instantiate")),
-                        Box::new(store.into_data().http_ctx),
-                    ))
-                }
-            }
-        };
-        if let Err(e) = self
-            .run_lifecycle(&mut store, instance, configuration)
+        self.rig()
+            .new_configured_instance(&module.instance_pre, configuration, http_ctx)
             .await
-        {
-            return Err((
-                e.context(FailKind("lifecycle")),
-                Box::new(store.into_data().http_ctx),
-            ));
-        }
-        // 起動時のコールバックの燃料を要求のコールバックの予算に含めない（B-301）。実時間の締切も 1 回のコールバックの
-        // ものに戻す（B-110）
-        if let Err(e) = self.arm_store(&mut store) {
-            return Err((e, Box::new(store.into_data().http_ctx)));
-        }
-        Ok((store, instance))
     }
 
-    /// Proxy-Wasm SDK のライフサイクル（_start/_initialize → root コンテキスト → vm_start → configure）。
-    /// トラップと、`on_vm_start`・`on_configure` が false（0）を返したことを失敗にする（B-301）。
-    async fn run_lifecycle(
-        &self,
-        store: &mut Store<HostState>,
-        instance: wasmtime::Instance,
-        configuration: &Arc<[u8]>,
-    ) -> anyhow::Result<()> {
-        let root_context_id = ROOT_CONTEXT_ID;
-        // 失敗には段の名前を付ける（起動の検査のログが示す）
-        if let Ok(func) = instance.get_typed_func::<(), ()>(&mut *store, "_start") {
-            func.call_async(&mut *store, ())
+    /// 使い回すインスタンスを作るフューチャ（何も借りない。作っている途中で要求が落ちても、ほかの要求かワーカーのタスクが
+    /// 終わりまで進める）
+    fn resident_start(&self, module: &LoadedModule, configuration: &Arc<[u8]>) -> Start {
+        let engine = self.registry.engine().clone();
+        let (limits, ticker) = (self.limits, Arc::clone(&self.ticker));
+        let instance_pre = module.instance_pre.clone();
+        let configuration = Arc::clone(configuration);
+        let http_ctx = Self::module_ctx(module, &configuration);
+        Box::pin(async move {
+            let rig = Rig {
+                engine: &engine,
+                limits,
+                ticker: &ticker,
+            };
+            let (store, instance) = rig
+                .new_configured_instance(&instance_pre, &configuration, http_ctx)
                 .await
-                .map_err(|e| e.context("_start failed"))?;
-        } else if let Ok(func) = instance.get_typed_func::<(), ()>(&mut *store, "_initialize") {
-            func.call_async(&mut *store, ())
-                .await
-                .map_err(|e| e.context("_initialize failed"))?;
-        }
-        let config_size = configuration.len() as i32;
-        if let Some(r) = exports::call(
-            store,
-            instance,
-            |e| &mut e.on_context_create,
-            "proxy_on_context_create",
-            (root_context_id, 0),
-        )
-        .await
-        {
-            r.map_err(|e| e.context("proxy_on_context_create failed"))?;
-        }
-        if let Ok(func) =
-            instance.get_typed_func::<(i32, i32), i32>(&mut *store, "proxy_on_vm_start")
-        {
-            if func
-                .call_async(&mut *store, (root_context_id, config_size))
-                .await
-                .map_err(|e| e.context(ConfigStage("proxy_on_vm_start failed")))?
-                == 0
-            {
-                return Err(anyhow::Error::msg(ConfigStage(
-                    "proxy_on_vm_start returned false",
-                )));
-            }
-        }
-        if let Ok(func) =
-            instance.get_typed_func::<(i32, i32), i32>(&mut *store, "proxy_on_configure")
-        {
-            if func
-                .call_async(&mut *store, (root_context_id, config_size))
-                .await
-                .map_err(|e| e.context(ConfigStage("proxy_on_configure failed")))?
-                == 0
-            {
-                return Err(anyhow::Error::msg(ConfigStage(
-                    "proxy_on_configure returned false (the plugin rejected its configuration)",
-                )));
-            }
-        }
-        Ok(())
+                .map_err(|(e, _)| e)?;
+            Ok(PooledInstance::new(store, instance))
+        })
     }
 
     /// 新しいインスタンスでライフサイクルを済ませる（要求の外のコールバック用。失敗はエラー）
@@ -806,10 +795,10 @@ impl FilterEngine {
         Ok((store, instance))
     }
 
-    /// モジュールのものを入れた空の http context（`Session` にする新しいインスタンス用）
+    /// モジュールのものを入れた空の http context（[`Lease`] にする新しいインスタンス用）
     fn module_ctx(module: &LoadedModule, configuration: &Arc<[u8]>) -> HttpContext {
         let mut http_ctx = Self::plugin_ctx(module, configuration);
-        // B-959: `Session` のインスタンスになる（起動時のコールバックの呼び出しも、最初の段の終わりまで溜める）
+        // B-959: [`Lease`] のインスタンスになる（起動時のコールバックの呼び出しも、最初の段の終わりまで溜める）
         http_ctx.http_calls_held = true;
         http_ctx
     }
@@ -873,50 +862,50 @@ impl FilterEngine {
 
     /// 1 回の HTTP のコールバックに使うインスタンスと http context を用意する（F-271・B-177）。
     ///
-    /// - `instance_reuse` のモジュール: このスレッドのプールの空いているインスタンス（無ければ新しく作る）に
+    /// - `instance_reuse` のモジュール: このスレッドのインスタンス（無ければ作る。[`Self::open_reused`]）に
     ///   http context を作る。`sessions`（要求ごとの状態）があれば、同じ要求の前のフェーズで作った context を
     ///   同じインスタンスで使い続ける（Envoy と同じ寿命。`proxy_on_delete` は `on_log` の後）。
     /// - 使い回さないモジュール: 新しいインスタンスでライフサイクルを走らせ、HTTP context（ID 2）を作る。
     ///
     /// ストアの http context はモジュールのものだけを入れた空の状態で、要求の属性（B-408）だけを入れて
     /// `proxy_on_context_create` を呼ぶ。段の値（ヘッダ・本文等）は呼び出し元が返った後に入れる（F-318。
-    /// プールの context を作り直さない。Envoy でも context の作成の時点では要求のヘッダは見えない）。
+    /// 使い回すインスタンスの context を作り直さない。Envoy でも context の作成の時点では要求のヘッダは見えない）。
     async fn open_session(
         &self,
         module: &LoadedModule,
         configuration: &Arc<[u8]>,
         sessions: Option<&RequestSessions>,
-    ) -> anyhow::Result<Session> {
+    ) -> anyhow::Result<Lease> {
         self.open_session_with(module, configuration, sessions, false, false)
             .await
     }
 
-    /// [`Self::open_session`] と同じだが、プールのインスタンスで新しい http context を作るとき
-    /// `proxy_on_context_create` を呼ばずに `Session::create_pending` に残す（F-319。その段の最初の
+    /// [`Self::open_session`] と同じだが、使い回すインスタンスで新しい http context を作るとき
+    /// `proxy_on_context_create` を呼ばずに [`Lease::create_pending`] に残す（F-319。その段の最初の
     /// コールバックと 1 回のファイバーの出入りで呼ぶ。[`exports::call_chain`]）
     async fn open_session_deferred(
         &self,
         module: &LoadedModule,
         configuration: &Arc<[u8]>,
         sessions: Option<&RequestSessions>,
-    ) -> anyhow::Result<Session> {
+    ) -> anyhow::Result<Lease> {
         self.open_session_with(module, configuration, sessions, true, false)
             .await
     }
 
     /// 要求ヘッダの段の [`Self::open_session_deferred`]。呼び出し元が返った直後（ゲストを呼ぶ前）に要求のメソッドとパスを
-    /// 置くので、プールの新しい context には置かない（F-331。作る段を後で呼ぶので、`proxy_on_context_create` にも見える）
+    /// 置くので、使い回すインスタンスの新しい context には置かない（F-331。作る段を後で呼ぶので、`proxy_on_context_create` にも見える）
     async fn open_session_for_request(
         &self,
         module: &LoadedModule,
         configuration: &Arc<[u8]>,
         sessions: Option<&RequestSessions>,
-    ) -> anyhow::Result<Session> {
+    ) -> anyhow::Result<Lease> {
         self.open_session_with(module, configuration, sessions, true, true)
             .await
     }
 
-    /// `line_by_caller`: 作る段を後で呼ぶプールの新しい context に要求のメソッドとパスを置かない
+    /// `line_by_caller`: 作る段を後で呼ぶ使い回すインスタンスの新しい context に要求のメソッドとパスを置かない
     /// （[`Self::open_session_for_request`]）
     async fn open_session_with(
         &self,
@@ -925,89 +914,17 @@ impl FilterEngine {
         sessions: Option<&RequestSessions>,
         defer_create: bool,
         line_by_caller: bool,
-    ) -> anyhow::Result<Session> {
-        let root_context_id = ROOT_CONTEXT_ID;
+    ) -> anyhow::Result<Lease> {
         if module.instance_reuse {
-            let module_key = module as *const LoadedModule as usize;
-            // 同じ要求の前のフェーズの context
-            if let Some((slot, context_id)) =
-                sessions.and_then(|r| r.find(module_key, configuration))
-            {
-                match slot.acquire().await {
-                    Some(p) => {
-                        let mut sess = Session::pooled(p, slot, context_id, true);
-                        Self::set_request_attrs(
-                            &mut sess.store.data_mut().http_ctx,
-                            sessions,
-                            true,
-                        );
-                        if let Err(e) = self.prepare_pooled(&mut sess).await {
-                            return Err(self.fail_pooled(sess, sessions, module_key, e));
-                        }
-                        return Ok(sess);
-                    }
-                    // 別の要求のトラップ等でインスタンスが捨てられた: 以後のフェーズは新しい context で続ける
-                    // （フィルタを飛ばさない。前のフェーズで context に持った状態は失われる）
-                    None => {
-                        if let Some(r) = sessions {
-                            r.remove(module_key, &slot);
-                        }
-                    }
-                }
-            }
-
-            // 新しい context（空いているインスタンス、無ければ新しく作る）。プールのインスタンスの http context は
-            // 前の要求の終わりに空へ戻したもの（`close_session`）
-            let (slot, p) = match module.pool.take_free(configuration) {
-                Some(free) => free,
-                None => {
-                    let (store, instance) = self
-                        .new_configured_instance(
-                            module,
-                            configuration,
-                            Self::module_ctx(module, configuration),
-                        )
-                        .await
-                        .map_err(|(e, _)| e)?;
-                    let slot = InstanceSlot::new_in_use(configuration.clone());
-                    module.pool.register(&slot);
-                    let p = PooledInstance {
-                        store,
-                        instance,
-                        next_context_id: 2,
-                    };
-                    (slot, p)
-                }
-            };
-            let context_id = p.next_context_id;
-            let mut sess = Session::pooled(p, slot, context_id, sessions.is_some());
-            sess.next_context_id = context_id.saturating_add(1);
-            Self::set_request_attrs(
-                &mut sess.store.data_mut().http_ctx,
-                sessions,
-                !(defer_create && line_by_caller),
-            );
-            if let Err(e) = self.prepare_pooled(&mut sess).await {
-                return Err(self.fail_pooled(sess, None, module_key, e));
-            }
-            if defer_create {
-                // 作る段のエラーは呼んだ段の失敗として扱う（インスタンスを捨て、`sessions` からも外す）
-                sess.create_pending = Some((context_id, root_context_id));
-            } else if let Some(Err(e)) = exports::call(
-                &mut sess.store,
-                sess.instance,
-                |e| &mut e.on_context_create,
-                "proxy_on_context_create",
-                (context_id, root_context_id),
-            )
-            .await
-            {
-                return Err(self.fail_pooled(sess, None, module_key, e));
-            }
-            if let (Some(r), Some(slot)) = (sessions, sess.slot.as_ref()) {
-                r.insert(module_key, slot.clone(), context_id);
-            }
-            return Ok(sess);
+            return self
+                .open_reused(
+                    module,
+                    configuration,
+                    sessions,
+                    defer_create,
+                    line_by_caller,
+                )
+                .await;
         }
 
         let (mut store, instance) = self
@@ -1026,131 +943,188 @@ impl FilterEngine {
             instance,
             |e| &mut e.on_context_create,
             "proxy_on_context_create",
-            (http_context_id, root_context_id),
+            (http_context_id, ROOT_CONTEXT_ID),
         )
         .await
         {
             return Err(e.context(FailKind("lifecycle")));
         }
 
-        Ok(Session {
-            store,
-            instance,
-            context_id: http_context_id,
-            slot: SlotGuard(None),
-            request_scoped: false,
-            next_context_id: 0,
-            create_pending: None,
-        })
+        Ok(Lease::fresh(store, instance, http_context_id))
     }
 
-    /// プールのインスタンスでコールバックを呼ぶ前の準備（燃料・締切と、捨てられた要求の context の後始末）
-    async fn prepare_pooled(&self, sess: &mut Session) -> anyhow::Result<()> {
-        self.arm_store(&mut sess.store)?;
-        let pending = match sess.slot.as_ref() {
-            Some(slot) => slot.take_pending_deletes(),
-            None => return Ok(()),
-        };
-        if pending.is_empty() {
-            return Ok(());
-        }
-        exports::call_each(
-            &mut sess.store,
-            sess.instance,
-            |e| &mut e.on_delete,
-            "proxy_on_delete",
-            pending,
-        )
-        .await
-    }
-
-    /// プールのインスタンスの準備に失敗した: インスタンスを捨てる
-    fn fail_pooled(
+    /// 使い回すインスタンスを借りて、要求の http context を用意する（F-425）。塞がっていたら先着順で待つ。
+    ///
+    /// - 前の段の context があれば、それを使う。その間にインスタンスが捨てられていたら [`INSTANCE_LOST`]（新しい context で
+    ///   続けない）。
+    /// - 無ければ新しい context を作る。作る段を呼ぶ**前に**要求の並びへ載せる（呼んでいる途中で要求が落ちても、作った
+    ///   context を次の利用で消せる）。インスタンスを借りられなかった要求も「失った」として載せ、以後の段を呼ばない。
+    async fn open_reused(
         &self,
-        sess: Session,
+        module: &LoadedModule,
+        configuration: &Arc<[u8]>,
         sessions: Option<&RequestSessions>,
-        module_key: usize,
-        e: anyhow::Error,
-    ) -> anyhow::Error {
-        if let Some(slot) = sess.slot.as_ref() {
-            slot.discard();
-            if let Some(r) = sessions {
-                r.remove(module_key, slot);
+        defer_create: bool,
+        line_by_caller: bool,
+    ) -> anyhow::Result<Lease> {
+        let module_key = module_key(module);
+        if let Some((slot, context_id)) = sessions.and_then(|r| r.find(module_key, configuration)) {
+            let Some(inst) = slot.acquire().await else {
+                return Err(instance_lost());
+            };
+            let ended = slot.was_deleted(context_id);
+            let lease = Lease::resume_context(slot, inst, context_id);
+            if ended {
+                lease.release();
+                return Err(
+                    anyhow::anyhow!("the context of this request has already ended")
+                        .context(FailKind(CONTEXT_ENDED)),
+                );
             }
+            // 要求の属性は、ほかの要求の後始末の後に置く
+            let mut lease = self.prepare_reused(lease).await?;
+            Self::set_request_attrs(lease.ctx_mut(), sessions, true);
+            return Ok(lease);
         }
-        e
+
+        let mut retries = 0;
+        let mut lease = loop {
+            let borrowed = module
+                .pool
+                .resident(configuration)
+                .checkout(|| self.resident_start(module, configuration))
+                .await;
+            let (slot, inst) = match borrowed {
+                Ok(b) => b,
+                Err(e) => {
+                    if let Some(r) = sessions {
+                        r.insert(module_key, InstanceSlot::lost(Arc::clone(configuration)), 0);
+                    }
+                    return Err(e);
+                }
+            };
+            let lease = Lease::new_context(slot, inst, sessions.is_some());
+            match self.prepare_reused(lease).await {
+                Ok(lease) => break lease,
+                // ほかの要求の片付けがトラップした: この要求はまだ何も失っていないので、作り直したもので続ける
+                Err(e) if retries < MAX_PREPARE_RETRIES => {
+                    retries += 1;
+                    crate::logging::log_throttled!(
+                        warn,
+                        "[wasm:{}] proxy_on_delete of a finished request failed; the instance is recreated: {:#}",
+                        module.name,
+                        e
+                    );
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        // ここから作る段を呼ぶまで await を置かない（要求の並びに載せた context が、作られないまま消されないように）
+        Self::set_request_attrs(lease.ctx_mut(), sessions, !(defer_create && line_by_caller));
+        let context_id = lease.context_id;
+        if let (Some(r), Some(slot)) = (sessions, lease.slot()) {
+            r.insert(module_key, std::rc::Rc::clone(slot), context_id);
+        }
+        if defer_create {
+            // 作る段のエラーは呼んだ段の失敗として扱う（インスタンスを捨てる）
+            lease.create_pending = Some((context_id, ROOT_CONTEXT_ID));
+            return Ok(lease);
+        }
+        let (lease, created) = lease
+            .call(Callback::ContextCreate(context_id, ROOT_CONTEXT_ID))
+            .await;
+        if let Some(Err(e)) = created {
+            lease.fail();
+            return Err(e);
+        }
+        Ok(lease)
+    }
+
+    /// 使い回すインスタンスでコールバックを呼ぶ前の準備（上限を入れる・終わった要求の context の後始末）。失敗したら
+    /// インスタンスを捨てる
+    async fn prepare_reused(&self, mut lease: Lease) -> anyhow::Result<Lease> {
+        let pending = lease
+            .slot()
+            .map(|slot| slot.take_pending_deletes(MAX_DELETES_PER_USE))
+            .unwrap_or_default();
+        if let Err(e) = self.arm_store(lease.store_mut()) {
+            lease.fail();
+            return Err(e);
+        }
+        if pending.is_empty() {
+            return Ok(lease);
+        }
+        let (mut lease, deleted) = lease.delete_contexts(pending).await;
+        // ほかの要求の後始末に使った分を、この要求の上限から引かない
+        if let Err(e) = deleted.and_then(|()| self.arm_store(lease.store_mut())) {
+            lease.fail();
+            return Err(e);
+        }
+        Ok(lease)
     }
 
     /// コールバックが済んだインスタンスを片付ける（F-271・B-177）。`ok` はコールバックが成功したか。
     ///
-    /// - `instance_reuse` のモジュール: 成功したらプールに戻す。要求ごとの状態の無い呼び出し、または
-    ///   `end_context`（`on_log` の後）のときは http context を消す（`proxy_on_delete`）。トラップ・エラーの
-    ///   インスタンスは捨てる（そこに context を持つ要求の以後のフェーズはエラーになる）。
+    /// - `instance_reuse` のモジュール: 成功したら返す。要求ごとの状態の無い呼び出し、または `end_context`（`on_log` の後）
+    ///   のときは http context を消す（`proxy_on_delete`）。トラップ・エラーのインスタンスは捨てる（そこに context を持つ
+    ///   要求の以後の段は [`INSTANCE_LOST`] になる）。
     /// - 使い回さないモジュール: 捨てる。
     async fn close_session(
         &self,
         module: &LoadedModule,
-        mut sess: Session,
-        ok: bool,
+        mut lease: Lease,
+        mut ok: bool,
         sessions: Option<&RequestSessions>,
         end_context: bool,
     ) {
-        if sess.slot.as_ref().is_none() {
+        if lease.slot().is_none() {
             return;
         }
-        let end = end_context || !sess.request_scoped;
-        let mut ok = ok && sess.next_context_id < i32::MAX - 1;
+        let end = end_context || !lease.request_scoped;
         if ok && end {
-            if let Some(func) = exports::take(
-                &mut sess.store,
-                sess.instance,
-                |e| &mut e.on_delete,
-                "proxy_on_delete",
-            ) {
-                ok = self.arm_store(&mut sess.store).is_ok()
-                    && func
-                        .call_async(&mut sess.store, sess.context_id)
-                        .await
-                        .is_ok();
-                exports::put(&mut sess.store, |e| &mut e.on_delete, func);
+            ok = self.arm_store(lease.store_mut()).is_ok();
+            if ok {
+                let id = lease.context_id;
+                let (l, deleted) = lease.call(Callback::Delete(id)).await;
+                lease = l;
+                ok = !matches!(deleted, Some(Err(_)));
             }
         }
-        Self::release_session(module, sess, ok, sessions, end);
+        Self::release_session(module, lease, ok, sessions, end);
+    }
+
+    /// [`Self::settle`] の後の [`Self::close_session`]（段の終わり。context は要求の終わりまで残す）
+    async fn close_after(
+        &self,
+        module: &LoadedModule,
+        after: After,
+        ok: bool,
+        sessions: Option<&RequestSessions>,
+    ) {
+        match after {
+            After::Lease(lease) => self.close_session(module, lease, ok, sessions, false).await,
+            // 要求の状態だけが残っている（始めていない `http_call` は tick のスレッドへ移る）
+            After::Lost(ctx) => drop(ctx),
+        }
     }
 
     /// `proxy_on_delete` の後（または呼ばずに）インスタンスを片付ける（[`Self::close_session`]）。`end` は http context を
-    /// 消した（`sessions` から外す）
+    /// 消した（`sessions` から外す）。捨てたインスタンスの context は、要求の終わりまで並びに残す（以後の段を呼ばない印）
     fn release_session(
         module: &LoadedModule,
-        mut sess: Session,
+        lease: Lease,
         ok: bool,
         sessions: Option<&RequestSessions>,
         end: bool,
     ) {
-        sess.store.data_mut().http_ctx.release_http_calls();
-        let Some(slot) = sess.slot.take() else {
-            return;
-        };
-        let module_key = module as *const LoadedModule as usize;
         if !ok {
-            slot.discard();
-            if let Some(r) = sessions {
-                r.remove(module_key, &slot);
-            }
+            lease.fail();
             return;
         }
-        if end && sess.request_scoped {
-            if let Some(r) = sessions {
-                r.remove(module_key, &slot);
-            }
+        if let (true, Some(r), Some(slot)) = (end && lease.request_scoped, sessions, lease.slot()) {
+            r.remove(module_key(module), slot);
         }
-        // 要求の中身（ヘッダ・本文）をプールの間に持ち続けない。モジュールのものは残す（F-318）
-        sess.store.data_mut().http_ctx.recycle();
-        slot.release(PooledInstance {
-            store: sess.store,
-            instance: sess.instance,
-            next_context_id: sess.next_context_id,
-        });
+        lease.release();
     }
 
     /// コールバックの結果をまとめる（F-293・B-299）。
@@ -1159,57 +1133,52 @@ impl FilterEngine {
     ///   （以前は成功扱いで続けていた）。
     /// - `send_local_response` 済みなら、その後でトラップしても返す（以前は失敗の側で捨てていた）。
     ///
-    /// 戻り値の bool はインスタンスをプールへ戻してよいか（トラップ・エラーのインスタンスは捨てる）。
+    /// 戻り値の bool はインスタンスを返してよいか（トラップ・エラーのインスタンスは捨てる）。
     async fn settle(
         &self,
         module: &LoadedModule,
-        sess: &mut Session,
+        mut lease: Lease,
         run: anyhow::Result<i32>,
-    ) -> (bool, Settled) {
-        let result = match run {
-            Ok(action) => match FilterAction::from(action) {
-                FilterAction::Continue => Ok(false),
-                FilterAction::Pause => {
-                    let instance = sess.instance;
-                    sess.store.data_mut().http_ctx.stream_resumed = false;
-                    match self
-                        .resolve_pending_http_calls_inline(module, &mut sess.store, instance)
-                        .await
-                    {
-                        // 応答を受けたモジュールが再開した（`proxy_continue_stream`）か、ローカル応答を決めた。
-                        // B-320: どちらでもない（再開も拒否もしない・`max_http_calls` 回を超えてコールが
-                        // 残った）なら Pause のまま（以前は続けていて、決めていない Pause が許可になった。F20）
-                        Ok(true)
-                            if sess.store.data().http_ctx.stream_resumed
-                                || sess.store.data().http_ctx.local_response.is_some() =>
-                        {
-                            Ok(false)
-                        }
-                        Ok(true) => Ok(true),
-                        // インラインで待てるものが無い Pause
-                        Ok(false) => Ok(true),
-                        Err(e) => Err(e.context(FailKind("http_call_resume"))),
+    ) -> (After, bool, Settled) {
+        let (mut after, result) = match run.map(FilterAction::from) {
+            Ok(FilterAction::Continue) => (After::Lease(lease), Ok(false)),
+            Ok(FilterAction::Pause) => {
+                lease.ctx_mut().stream_resumed = false;
+                let (after, resolved) = self.resolve_pending_http_calls_inline(module, lease).await;
+                let result = match resolved {
+                    // 応答を受けたモジュールが再開した（`proxy_continue_stream`）か、ローカル応答を決めた。
+                    // B-320: どちらでもない（再開も拒否もしない・`max_http_calls` 回を超えてコールが
+                    // 残った）なら Pause のまま（以前は続けていて、決めていない Pause が許可になった。F20）
+                    Ok(true) => {
+                        let ctx = after.ctx();
+                        Ok(!(ctx.stream_resumed || ctx.local_response.is_some()))
                     }
-                }
-            },
-            Err(e) => Err(e),
+                    // インラインで待てるものが無い Pause
+                    Ok(false) => Ok(true),
+                    Err(e) if matches!(after, After::Lost(_)) => Err(e),
+                    Err(e) => Err(e.context(FailKind("http_call_resume"))),
+                };
+                (after, result)
+            }
+            Err(e) => (After::Lease(lease), Err(e)),
         };
         let ok = result.is_ok();
-        // 本文を複製しない（コンテキストはこの後プールへ戻すか捨てるだけ。B-175）
-        if let Some(local) = sess.store.data_mut().http_ctx.local_response.take() {
-            return (ok, Settled::Local(local));
+        // 本文を複製しない（コンテキストはこの後返すか捨てるだけ。B-175）
+        if let Some(local) = after.ctx_mut().local_response.take() {
+            return (after, ok, Settled::Local(local));
         }
-        match result {
-            Ok(false) => (ok, Settled::Continue),
+        let settled = match result {
+            Ok(false) => Settled::Continue,
             Ok(true) => {
                 #[cfg(feature = "grpc")]
-                let grpc = !sess.store.data().http_ctx.pending_grpc_calls.is_empty();
+                let grpc = !after.ctx().pending_grpc_calls.is_empty();
                 #[cfg(not(feature = "grpc"))]
                 let grpc = false;
-                (ok, Settled::Pause { grpc })
+                Settled::Pause { grpc }
             }
-            Err(e) => (ok, Settled::Failed(e)),
-        }
+            Err(e) => Settled::Failed(e),
+        };
+        (after, ok, settled)
     }
 
     /// モジュールの失敗を数えて記録し、拒否するなら返す応答を返す（F-293）
@@ -1220,14 +1189,48 @@ impl FilterEngine {
         e: &anyhow::Error,
         sessions: Option<&RequestSessions>,
     ) -> Option<LocalResponse> {
-        self.record_failure(module, phase, failure_reason(e), Some(e), sessions)
+        self.on_failure_of(module, phase, e, sessions, sessions)
+    }
+
+    /// [`Self::on_failure`] の本体。`request` は要求の並び、`respond` は断るときに応答の出どころを置く先
+    /// （[`Self::record_failure`]）
+    ///
+    /// インスタンスが捨てられた要求は、1 つのモジュールについて 1 回だけ数える（以後の段は、同じ失敗の続き）
+    fn on_failure_of(
+        &self,
+        module: &LoadedModule,
+        phase: &'static str,
+        e: &anyhow::Error,
+        request: Option<&RequestSessions>,
+        respond: Option<&RequestSessions>,
+    ) -> Option<LocalResponse> {
+        let reason = failure_reason(e);
+        let counted = request.is_some_and(|r| r.lost_counted(module_key(module)));
+        if counted && reason == INSTANCE_LOST {
+            return module
+                .failure_policy
+                .rejects()
+                .then(|| Self::reject(respond));
+        }
+        self.record_failure(module, phase, reason, Some(e), respond)
+    }
+
+    /// 失敗した要求を断る応答。応答の出どころも置く（B-564）
+    fn reject(sessions: Option<&RequestSessions>) -> LocalResponse {
+        if let Some(s) = sessions {
+            s.set_code_details(Some(super::types::CodeDetails::Static(
+                super::types::code_details::WASM_FAIL_STREAM,
+            )));
+        }
+        failure_response()
     }
 
     /// 失敗の扱い（`failure_policy`）を適用する（F-293）。
     ///
     /// - `fail_closed`: 503 を返す（既定）。
     /// - `fail_open`: このモジュールを飛ばして次へ進む。
-    /// - `fail_reload`: 503 を返し、使い回しているインスタンスを捨てて次の要求から作り直す。
+    /// - `fail_reload`: 503 を返し、使い回しているインスタンスを全ワーカーで次の要求から作り直す（ほかの要求の失敗で
+    ///   インスタンスを失った要求は、もう作り直しているので何もしない）。
     ///
     /// 断るときは、要求の並び（`sessions`。応答を送らない段〈応答トレーラ〉・要求の無い呼び出しは `None`）の応答の出どころを
     /// `wasm_fail_stream` にする（B-564。Envoy の `Context::failStream`）
@@ -1262,86 +1265,66 @@ impl FilterEngine {
                 policy.as_str()
             ),
         }
-        if policy == super::types::FailurePolicy::FailReload {
+        if policy == super::types::FailurePolicy::FailReload && reason != INSTANCE_LOST {
             module.pool.reload();
         }
-        if !rejects {
-            return None;
-        }
-        if let Some(s) = sessions {
-            s.set_code_details(Some(super::types::CodeDetails::Static(
-                super::types::code_details::WASM_FAIL_STREAM,
-            )));
-        }
-        Some(failure_response())
+        rejects.then(|| Self::reject(sessions))
     }
 
-    /// 指定ヘッダコールバックを呼んで action を返す（ヘッダ系フィルタ共通）。
+    /// 要求ヘッダ（`request`）・応答ヘッダのコールバックを呼んで action を返す。
     async fn run_headers_module(
         &self,
         module: &LoadedModule,
-        sess: &mut Session,
-        callback_name: &str,
+        mut lease: Lease,
+        request: bool,
         num_headers: i32,
         end_of_stream: bool,
-    ) -> anyhow::Result<i32> {
-        let request = callback_name == "proxy_on_request_headers";
-        let pick: exports::Pick<(i32, i32, i32), i32> = if request {
-            |e| &mut e.on_request_headers
-        } else {
-            |e| &mut e.on_response_headers
-        };
+    ) -> (Lease, anyhow::Result<i32>) {
         let eos = i32::from(end_of_stream);
-        let action = match sess.create_pending.take() {
+        let context_id = lease.context_id;
+        let (lease, action) = match lease.create_pending.take() {
             // F-319: 作ったばかりの context は `proxy_on_context_create` と 1 回のファイバーの出入りで呼ぶ
-            Some((context_id, parent)) if request => {
-                let chain = exports::call_chain(
-                    &mut sess.store,
-                    sess.instance,
-                    &[
-                        exports::Step::ContextCreate(context_id, parent),
-                        exports::Step::RequestHeaders(sess.context_id, num_headers, eos),
-                    ],
-                    (self.limits, Window::Callback),
-                    None,
-                )
-                .await;
-                if let Some(e) = chain.error {
-                    return Err(e);
+            Some((created, parent)) if request => {
+                let mut steps = [exports::Step::Log(context_id); exports::MAX_STEPS];
+                steps[0] = exports::Step::ContextCreate(created, parent);
+                steps[1] = exports::Step::RequestHeaders(context_id, num_headers, eos);
+                let (lease, chain) = lease
+                    .call_chain(ChainJob {
+                        steps,
+                        n: 2,
+                        arm: (self.limits, Window::Callback),
+                        body: None,
+                        log: exports::LogView::default(),
+                    })
+                    .await;
+                match chain.error {
+                    Some(e) => return (lease, Err(e)),
+                    None => (lease, chain.values[1]),
                 }
-                chain.values[1].unwrap_or(0)
             }
             pending => {
-                if let Some((context_id, parent)) = pending {
-                    if let Some(Err(e)) = exports::call(
-                        &mut sess.store,
-                        sess.instance,
-                        |e| &mut e.on_context_create,
-                        "proxy_on_context_create",
-                        (context_id, parent),
-                    )
-                    .await
-                    {
-                        return Err(e);
+                if let Some((created, parent)) = pending {
+                    let (l, r) = lease.call(Callback::ContextCreate(created, parent)).await;
+                    lease = l;
+                    if let Some(Err(e)) = r {
+                        return (lease, Err(e));
                     }
                 }
-                match exports::call(
-                    &mut sess.store,
-                    sess.instance,
-                    pick,
-                    callback_name,
-                    (sess.context_id, num_headers, eos),
-                )
-                .await
-                {
-                    Some(r) => r?,
-                    None => 0, // Callback not exported, continue
+                let callback = if request {
+                    Callback::RequestHeaders(context_id, num_headers, eos)
+                } else {
+                    Callback::ResponseHeaders(context_id, num_headers, eos)
+                };
+                match lease.call(callback).await {
+                    (lease, Some(Err(e))) => return (lease, Err(e)),
+                    (lease, Some(Ok(action))) => (lease, Some(action)),
+                    (lease, None) => (lease, None),
                 }
             }
         };
 
         // F-48: fuel 消費量を記録（ライフサイクル + コールバック 1 実行分。`metering = "fuel"` のときだけ）。
-        if let Some(consumed) = super::metering::fuel_consumed(&sess.store, &self.limits) {
+        if let Some(consumed) = super::metering::fuel_consumed(lease.store(), &self.limits) {
             let phase = if request {
                 "request_headers"
             } else {
@@ -1350,7 +1333,8 @@ impl FilterEngine {
             crate::metrics::observe_wasm_fuel_consumed(&module.name, phase, consumed);
         }
 
-        Ok(action)
+        // エクスポートが無ければ続ける
+        (lease, Ok(action.unwrap_or(0)))
     }
 
     /// F-62: Pause 中に登録された HTTP コールをインラインで解決し、
@@ -1366,34 +1350,42 @@ impl FilterEngine {
     /// - resume 後にモジュールが新たなコールを登録した場合は続けて解決する
     ///   （無限ループ防止のため `max_http_calls` 回で打ち切り）
     ///
+    /// - 使い回すインスタンスは、待つ間は返す（F-425。同じワーカーのほかの要求が、外の応答を待たずに進む）。待つ間に
+    ///   インスタンスが捨てられたら [`INSTANCE_LOST`]（要求の状態は [`After::Lost`] で返す）
+    ///
     /// 戻り値: 1 件でもコールを解決して resume した場合 true。
     async fn resolve_pending_http_calls_inline(
         &self,
         module: &LoadedModule,
-        store: &mut Store<HostState>,
-        instance: wasmtime::Instance,
-    ) -> anyhow::Result<bool> {
+        mut lease: Lease,
+    ) -> (After, anyhow::Result<bool>) {
         let mut resumed = false;
         let max_rounds = module.capabilities.max_http_calls.max(1);
 
         for _ in 0..max_rounds {
-            let round = store.data_mut().http_ctx.next_http_call_round();
+            let round = lease.ctx_mut().next_http_call_round();
             if round == 0 {
                 break;
             }
 
             for _ in 0..round {
-                let Some(call) = store.data_mut().http_ctx.take_queued_http_call() else {
-                    break;
+                let (parked, call) = match lease.park(&self.limits) {
+                    Ok(p) => p,
+                    Err(l) => {
+                        lease = l;
+                        break;
+                    }
                 };
                 let token = call.token;
                 let response = Self::execute_http_call_inline(&module.name, call).await;
 
                 // B-56: 外部 I/O を待っていた間にエポックが進んで（B-173 以降は時間で）締切が過ぎていると、
-                // resume 直後にトラップする。再開直前に猶予を与え直す。
-                // （外部 I/O の待ち時間はゲストの CPU 時間ではないため、これは制限の回避ではない。専用スレッドが
-                // 眠っていれば `rearm_wall` が起こす）
-                super::metering::rearm_wall(&mut *store, &self.limits, Window::Callback);
+                // resume 直後にトラップする。再開直前に猶予を与え直す（`Parked::resume`）。
+                // （外部 I/O の待ち時間はゲストの CPU 時間ではないため、これは制限の回避ではない。CPU の上限は残りのまま）
+                lease = match parked.resume(&self.limits).await {
+                    Ok(lease) => lease,
+                    Err(ctx) => return (After::Lost(ctx), Err(instance_lost())),
+                };
 
                 // 応答をコンテキストへ格納して proxy_on_http_call_response を呼ぶ
                 let (num_headers, body_size, num_trailers) = (
@@ -1402,41 +1394,37 @@ impl FilterEngine {
                     response.trailers.len() as i32,
                 );
                 {
-                    let ctx = &mut store.data_mut().http_ctx;
+                    let ctx = lease.ctx_mut();
                     ctx.http_call_responses.insert(token, response);
                     ctx.current_http_call_token = Some(token);
                 }
 
-                if let Some(r) = exports::call(
-                    store,
-                    instance,
-                    |e| &mut e.on_http_call_response,
-                    "proxy_on_http_call_response",
-                    // B-973: 引数は要求でなく root の ID（ABI の plugin_context_id。Envoy と同じ）。ホスト関数が働く先は、
-                    // この ID によらず store の context（この要求）
-                    (
+                // B-973: 引数は要求でなく root の ID（ABI の plugin_context_id。Envoy と同じ）。ホスト関数が働く先は、
+                // この ID によらず store の context（この要求）
+                let (l, r) = lease
+                    .call(Callback::HttpCallResponse(
                         ROOT_CONTEXT_ID,
                         token as i32,
                         num_headers,
                         body_size,
                         num_trailers,
-                    ),
-                )
-                .await
-                {
-                    r?;
+                    ))
+                    .await;
+                lease = l;
+                if let Some(Err(e)) = r {
+                    return (After::Lease(lease), Err(e));
                 }
-                store.data_mut().http_ctx.current_http_call_token = None;
+                lease.ctx_mut().current_http_call_token = None;
                 resumed = true;
 
                 // ローカルレスポンスが決まったら、残りは待たない（段の終わりに tick のスレッドが送る）
-                if store.data().http_ctx.local_response.is_some() {
-                    return Ok(resumed);
+                if lease.ctx().local_response.is_some() {
+                    return (After::Lease(lease), Ok(resumed));
                 }
             }
         }
 
-        Ok(resumed)
+        (After::Lease(lease), Ok(resumed))
     }
 
     /// F-62: 上流を解決し、HTTP コールをワーカーのランタイムの上で実行する（B-950）。
@@ -1506,7 +1494,7 @@ impl FilterEngine {
     ) -> (Vec<(Vec<u8>, Vec<u8>)>, anyhow::Result<ModuleAction>) {
         let num_headers = headers.len() as i32;
 
-        let mut sess = match self
+        let mut lease = match self
             .open_session_for_request(module, configuration, sessions)
             .await
         {
@@ -1514,29 +1502,23 @@ impl FilterEngine {
             Err(e) => return (headers, Err(e)),
         };
         // 文字列は Arc 共有、ヘッダはムーブ
-        sess.store.data_mut().http_ctx.set_request(
+        lease.ctx_mut().set_request(
             req.method.clone(),
             req.path.clone(),
             headers,
             req.client_ip.clone(),
         );
 
-        let run = self
-            .run_headers_module(
-                module,
-                &mut sess,
-                "proxy_on_request_headers",
-                num_headers,
-                end_of_stream,
-            )
+        let (lease, run) = self
+            .run_headers_module(module, lease, true, num_headers, end_of_stream)
             .await;
 
-        let (ok, settled) = self.settle(module, &mut sess, run).await;
+        let (mut after, ok, settled) = self.settle(module, lease, run).await;
         let result = match settled {
             Settled::Continue => Ok(ModuleAction::Continue),
             Settled::Pause { grpc } => Ok(ModuleAction::Pause { grpc }),
             Settled::Local(r) => {
-                hand_over_code_details(&sess, sessions);
+                hand_over_code_details(after.ctx(), sessions);
                 Ok(ModuleAction::LocalResponse(r))
             }
             Settled::Failed(e) => Err(e),
@@ -1544,14 +1526,14 @@ impl FilterEngine {
 
         // ヘッダをコンテキストから回収（ゼロコピー・ムーブ。resume 中の変更も反映される。B-746: 枠付け・接続の行は
         // フィルタが触れる前のものに戻る）
-        let headers = sess.store.data_mut().http_ctx.take_request_headers();
-        self.close_session(module, sess, ok, sessions, false).await;
+        let headers = after.ctx_mut().take_request_headers();
+        self.close_after(module, after, ok, sessions).await;
         (headers, result)
     }
 
     /// `instance_reuse` のモジュールの要求の段を 1 回のファイバーの出入りで続けて呼ぶ（F-329。
-    /// [`Self::single_module_request`]）。段は `[ContextCreate?, RequestHeaders, RequestBody?, LogLocal, Delete?]`
-    /// （[`exports::Step`]。本文の段は `body` があるときだけ、削除の段は context の ID が残っているときだけ）。
+    /// [`Self::single_module_request`]）。段は `[ContextCreate?, RequestHeaders, RequestBody?, LogLocal, Delete]`
+    /// （[`exports::Step`]。本文の段は `body` があるときだけ）。
     ///
     /// - 本文の段は、ヘッダの段がローカル応答を決めず、保留の外部呼び出しが無いときだけ呼ばれる（本文を待つ Pause・
     ///   Continue のどちらでも。別に呼んでいたときもどちらでも本文の段へ進んだ）。
@@ -1571,7 +1553,7 @@ impl FilterEngine {
         sessions: &RequestSessions,
     ) -> (Vec<(Vec<u8>, Vec<u8>)>, RequestStep) {
         let num_headers = headers.len() as i32;
-        let mut sess = match self
+        let mut lease = match self
             .open_session_for_request(module, configuration, Some(sessions))
             .await
         {
@@ -1579,46 +1561,43 @@ impl FilterEngine {
             Err(e) => return (headers, RequestStep::Headers(Err(e))),
         };
         // 文字列は Arc 共有、ヘッダはムーブ
-        sess.store.data_mut().http_ctx.set_request(
+        lease.ctx_mut().set_request(
             req.method.clone(),
             req.path.clone(),
             headers,
             req.client_ip.clone(),
         );
 
-        let mut steps = [exports::Step::Log(sess.context_id); exports::MAX_STEPS];
+        let mut steps = [exports::Step::Log(lease.context_id); exports::MAX_STEPS];
         let mut n = 0;
-        if let Some((context_id, parent)) = sess.create_pending.take() {
+        if let Some((context_id, parent)) = lease.create_pending.take() {
             steps[n] = exports::Step::ContextCreate(context_id, parent);
             n += 1;
         }
         let headers_at = n;
         steps[n] =
-            exports::Step::RequestHeaders(sess.context_id, num_headers, i32::from(end_of_stream));
+            exports::Step::RequestHeaders(lease.context_id, num_headers, i32::from(end_of_stream));
         n += 1;
         let mut body_at = None;
         if let Some(b) = &body {
             body_at = Some(n);
-            steps[n] = exports::Step::RequestBody(sess.context_id, b.len() as i32);
+            steps[n] = exports::Step::RequestBody(lease.context_id, b.len() as i32);
             n += 1;
         }
         let log_at = n;
-        steps[n] = exports::Step::LogLocal(sess.context_id);
+        steps[n] = exports::Step::LogLocal(lease.context_id);
         n += 1;
-        // `close_session` と同じ: context の ID を使い切ったインスタンスは消さずに捨てる
-        let delete = sess.next_context_id < i32::MAX - 1;
-        if delete {
-            steps[n] = exports::Step::Delete(sess.context_id);
-            n += 1;
-        }
-        let mut chain = exports::call_chain(
-            &mut sess.store,
-            sess.instance,
-            &steps[..n],
-            (self.limits, Window::Callback),
-            body,
-        )
-        .await;
+        steps[n] = exports::Step::Delete(lease.context_id);
+        n += 1;
+        let (lease, mut chain) = lease
+            .call_chain(ChainJob {
+                steps,
+                n,
+                arm: (self.limits, Window::Callback),
+                body,
+                log: exports::LogView::default(),
+            })
+            .await;
 
         // F-48: 燃料のメトリクス（`fuel` のときだけ。今までと同じ段の名前で、別に呼んでいたときと同じく、ヘッダの段は
         // 終えたときだけ、本文の段はトラップしても）
@@ -1638,9 +1617,9 @@ impl FilterEngine {
                     ftlog::debug!(
                         "[wasm:{}] proxy_on_log({}) OK",
                         module.name,
-                        sess.context_id
+                        lease.context_id
                     );
-                    delete
+                    true
                 }
                 Some(e) => {
                     if chain.done == log_at {
@@ -1649,8 +1628,8 @@ impl FilterEngine {
                     false
                 }
             };
-            hand_over_code_details(&sess, Some(sessions));
-            Self::release_session(module, sess, ok, Some(sessions), true);
+            hand_over_code_details(lease.ctx(), Some(sessions));
+            Self::release_session(module, lease, ok, Some(sessions), true);
             sessions.set_logged();
             sessions.set_response_status(local.status_code);
             return (Vec::new(), RequestStep::Logged(local));
@@ -1661,18 +1640,18 @@ impl FilterEngine {
             Some(e) => Err(e),
             None => Ok(chain.values[body_step.unwrap_or(headers_at)].unwrap_or(0)),
         };
-        let (ok, settled) = self.settle(module, &mut sess, run).await;
+        let (mut after, ok, settled) = self.settle(module, lease, run).await;
         let (headers, step) = if body_step.is_some() {
             let result = match settled {
                 Settled::Local(r) => {
-                    hand_over_code_details(&sess, Some(sessions));
+                    hand_over_code_details(after.ctx(), Some(sessions));
                     Ok(BodyModuleResult::LocalResponse(r))
                 }
                 Settled::Failed(e) => Err(e),
                 Settled::Pause { .. } => Ok(BodyModuleResult::Pause),
                 Settled::Continue => {
                     // F-61: 変更時は store からムーブで取り出す
-                    let ctx = &mut sess.store.data_mut().http_ctx;
+                    let ctx = after.ctx_mut();
                     let modified_body = ctx
                         .request_body_modified
                         .then(|| std::mem::take(&mut ctx.request_body).into_bytes());
@@ -1683,10 +1662,8 @@ impl FilterEngine {
             // 取り出す）
             let headers = match chain.upstream_headers.take() {
                 Some(h) => h,
-                None => sess
-                    .store
-                    .data_mut()
-                    .http_ctx
+                None => after
+                    .ctx_mut()
                     .take_upstream_request_headers()
                     .unwrap_or_default(),
             };
@@ -1696,17 +1673,16 @@ impl FilterEngine {
                 Settled::Continue => Ok(ModuleAction::Continue),
                 Settled::Pause { grpc } => Ok(ModuleAction::Pause { grpc }),
                 Settled::Local(r) => {
-                    hand_over_code_details(&sess, Some(sessions));
+                    hand_over_code_details(after.ctx(), Some(sessions));
                     Ok(ModuleAction::LocalResponse(r))
                 }
                 Settled::Failed(e) => Err(e),
             };
             // ヘッダをコンテキストから回収（ゼロコピー・ムーブ。resume 中の変更も反映される）
-            let headers = sess.store.data_mut().http_ctx.take_request_headers();
+            let headers = after.ctx_mut().take_request_headers();
             (headers, RequestStep::Headers(result))
         };
-        self.close_session(module, sess, ok, Some(sessions), false)
-            .await;
+        self.close_after(module, after, ok, Some(sessions)).await;
         (headers, step)
     }
 
@@ -1865,28 +1841,22 @@ impl FilterEngine {
         let num_headers = headers.len() as i32;
 
         // Create context（ヘッダはムーブ）
-        let mut sess = match self.open_session(module, configuration, sessions).await {
+        let mut lease = match self.open_session(module, configuration, sessions).await {
             Ok(s) => s,
             Err(e) => return (headers, Err(e)),
         };
-        sess.store.data_mut().http_ctx.set_response(status, headers);
+        lease.ctx_mut().set_response(status, headers);
 
-        let run = self
-            .run_headers_module(
-                module,
-                &mut sess,
-                "proxy_on_response_headers",
-                num_headers,
-                end_of_stream,
-            )
+        let (lease, run) = self
+            .run_headers_module(module, lease, false, num_headers, end_of_stream)
             .await;
 
-        let (ok, settled) = self.settle(module, &mut sess, run).await;
+        let (mut after, ok, settled) = self.settle(module, lease, run).await;
         let result = match settled {
             Settled::Continue => Ok(ModuleAction::Continue),
             Settled::Pause { grpc } => Ok(ModuleAction::Pause { grpc }),
             Settled::Local(r) => {
-                hand_over_code_details(&sess, sessions);
+                hand_over_code_details(after.ctx(), sessions);
                 Ok(ModuleAction::LocalResponse(r))
             }
             Settled::Failed(e) => Err(e),
@@ -1894,12 +1864,8 @@ impl FilterEngine {
 
         // ヘッダをコンテキストから回収（ゼロコピー・ムーブ。resume 中の変更も反映される）
         // B-746: 枠付け・接続の行はフィルタが触れる前のものに戻る
-        let headers = sess
-            .store
-            .data_mut()
-            .http_ctx
-            .take_response_headers(sessions);
-        self.close_session(module, sess, ok, sessions, false).await;
+        let headers = after.ctx_mut().take_response_headers(sessions);
+        self.close_after(module, after, ok, sessions).await;
         (headers, result)
     }
 
@@ -2237,8 +2203,8 @@ impl FilterEngine {
         }
 
         // Create context（F-271: 要求のメソッド・パス・ヘッダも見えるようにする）
-        let mut sess = self.open_session(module, configuration, sessions).await?;
-        let http_ctx = &mut sess.store.data_mut().http_ctx;
+        let mut lease = self.open_session(module, configuration, sessions).await?;
+        let http_ctx = lease.ctx_mut();
         if let Some(r) = request {
             http_ctx.set_request(
                 r.method.clone(),
@@ -2253,31 +2219,25 @@ impl FilterEngine {
         // Call proxy_on_request_body
         // Signature: (context_id, body_size, end_of_stream) -> action
         let eos = i32::from(end_of_stream);
-        let run = exports::call(
-            &mut sess.store,
-            sess.instance,
-            |e| &mut e.on_request_body,
-            "proxy_on_request_body",
-            (sess.context_id, body_len as i32, eos),
-        )
-        .await
-        .unwrap_or(Ok(0)); // Continue if not exported
-        if let Some(consumed) = super::metering::fuel_consumed(&sess.store, &self.limits) {
+        let callback = Callback::RequestBody(lease.context_id, body_len as i32, eos);
+        let (lease, run) = lease.call(callback).await;
+        let run = run.unwrap_or(Ok(0)); // Continue if not exported
+        if let Some(consumed) = super::metering::fuel_consumed(lease.store(), &self.limits) {
             crate::metrics::observe_wasm_fuel_consumed(&module.name, "request_body", consumed);
         }
 
         // Check for local response / modifications（B-299: トラップの前のローカルレスポンスも返す）
-        let (ok, settled) = self.settle(module, &mut sess, run).await;
+        let (mut after, ok, settled) = self.settle(module, lease, run).await;
         let result = match settled {
             Settled::Local(r) => {
-                hand_over_code_details(&sess, sessions);
+                hand_over_code_details(after.ctx(), sessions);
                 Ok(BodyModuleResult::LocalResponse(r))
             }
             Settled::Failed(e) => Err(e),
             Settled::Pause { .. } => Ok(BodyModuleResult::Pause),
             Settled::Continue => {
                 // F-61: 変更時は store からムーブで取り出す（clone による deep copy を排除）
-                let ctx = &mut sess.store.data_mut().http_ctx;
+                let ctx = after.ctx_mut();
                 let modified_body = if ctx.request_body_modified {
                     Some(std::mem::take(&mut ctx.request_body).into_bytes())
                 } else {
@@ -2286,7 +2246,7 @@ impl FilterEngine {
                 Ok(BodyModuleResult::Continue { modified_body })
             }
         };
-        self.close_session(module, sess, ok, sessions, false).await;
+        self.close_after(module, after, ok, sessions).await;
         result
     }
 
@@ -2409,41 +2369,32 @@ impl FilterEngine {
         }
 
         // Create context
-        let mut sess = self.open_session(module, configuration, sessions).await?;
+        let mut lease = self.open_session(module, configuration, sessions).await?;
         let body_len = body.len();
-        sess.store
-            .data_mut()
-            .http_ctx
-            .set_response_body(body, end_of_stream);
+        lease.ctx_mut().set_response_body(body, end_of_stream);
 
         // Call proxy_on_response_body
         // Signature: (context_id, body_size, end_of_stream) -> action
         let eos = i32::from(end_of_stream);
-        let run = exports::call(
-            &mut sess.store,
-            sess.instance,
-            |e| &mut e.on_response_body,
-            "proxy_on_response_body",
-            (sess.context_id, body_len as i32, eos),
-        )
-        .await
-        .unwrap_or(Ok(0)); // Continue if not exported
-        if let Some(consumed) = super::metering::fuel_consumed(&sess.store, &self.limits) {
+        let callback = Callback::ResponseBody(lease.context_id, body_len as i32, eos);
+        let (lease, run) = lease.call(callback).await;
+        let run = run.unwrap_or(Ok(0)); // Continue if not exported
+        if let Some(consumed) = super::metering::fuel_consumed(lease.store(), &self.limits) {
             crate::metrics::observe_wasm_fuel_consumed(&module.name, "response_body", consumed);
         }
 
         // Check for local response / modifications（B-299: トラップの前のローカルレスポンスも返す）
-        let (ok, settled) = self.settle(module, &mut sess, run).await;
+        let (mut after, ok, settled) = self.settle(module, lease, run).await;
         let result = match settled {
             Settled::Local(r) => {
-                hand_over_code_details(&sess, sessions);
+                hand_over_code_details(after.ctx(), sessions);
                 Ok(BodyModuleResult::LocalResponse(r))
             }
             Settled::Failed(e) => Err(e),
             Settled::Pause { .. } => Ok(BodyModuleResult::Pause),
             Settled::Continue => {
                 // F-61: 変更時は store からムーブで取り出す（clone による deep copy を排除）
-                let ctx = &mut sess.store.data_mut().http_ctx;
+                let ctx = after.ctx_mut();
                 let modified_body = if ctx.response_body_modified {
                     Some(std::mem::take(&mut ctx.response_body).into_bytes())
                 } else {
@@ -2452,7 +2403,7 @@ impl FilterEngine {
                 Ok(BodyModuleResult::Continue { modified_body })
             }
         };
-        self.close_session(module, sess, ok, sessions, false).await;
+        self.close_after(module, after, ok, sessions).await;
         result
     }
 
@@ -2552,35 +2503,48 @@ impl FilterEngine {
     ) -> anyhow::Result<()> {
         // F-148: `config_size` に `configuration.len()` を渡すため、実体のバッファも必ず同じものを積む
         // （サイズだけ非ゼロで中身が空だと、モジュールが proxy_get_buffer(PluginConfiguration) で空を読む）。
-        let mut sess = self
+        let mut lease = match self
             .open_session_deferred(module, configuration, sessions)
-            .await?;
-        if sess.slot.as_ref().is_some() {
-            return self.log_pooled(module, sess, sessions, status, lent).await;
+            .await
+        {
+            Ok(lease) => lease,
+            Err(e) => {
+                return match failure_reason(&e) {
+                    // F-425: インスタンスを失った要求の `on_log` は呼ばない（要求を見ていない context で記録しない）。
+                    // まだ数えていなければ数える
+                    INSTANCE_LOST => {
+                        if !sessions.is_some_and(|r| r.lost_counted(module_key(module))) {
+                            crate::metrics::inc_wasm_failure(
+                                &module.name,
+                                "log",
+                                INSTANCE_LOST,
+                                "continued",
+                            );
+                        }
+                        Ok(())
+                    }
+                    // 落ちた要求の段の続きで、もう呼んである
+                    CONTEXT_ENDED => Ok(()),
+                    _ => Err(e),
+                };
+            }
+        };
+        if lease.slot().is_some() {
+            return self.log_pooled(module, lease, sessions, status, lent).await;
         }
 
         // Call proxy_on_log
         // Signature: (context_id) -> void
         // F-336: 呼ぶ間だけ応答のステータスとヘッダを貸す（トラップ・燃料切れ・締切でも戻す）
-        sess.store.data_mut().http_ctx.enter_log_phase(status, lent);
-        let called = exports::call(
-            &mut sess.store,
-            sess.instance,
-            |e| &mut e.on_log,
-            "proxy_on_log",
-            sess.context_id,
-        )
-        .await;
-        sess.store.data_mut().http_ctx.leave_log_phase(lent);
+        lease.ctx_mut().enter_log_phase(status, lent);
+        let context_id = lease.context_id;
+        let (mut lease, called) = lease.call(Callback::Log(context_id)).await;
+        lease.ctx_mut().leave_log_phase(lent);
         let mut ok = true;
         if let Some(r) = called {
             match r {
-                Ok(()) => {
-                    ftlog::debug!(
-                        "[wasm:{}] proxy_on_log({}) OK",
-                        module.name,
-                        sess.context_id
-                    )
+                Ok(_) => {
+                    ftlog::debug!("[wasm:{}] proxy_on_log({}) OK", module.name, context_id)
                 }
                 Err(e) => {
                     ok = false;
@@ -2588,7 +2552,7 @@ impl FilterEngine {
                 }
             }
         }
-        self.close_session(module, sess, ok, sessions, true).await;
+        self.close_session(module, lease, ok, sessions, true).await;
 
         Ok(())
     }
@@ -2599,59 +2563,55 @@ impl FilterEngine {
     async fn log_pooled(
         &self,
         module: &LoadedModule,
-        mut sess: Session,
+        mut lease: Lease,
         sessions: Option<&RequestSessions>,
         status: u16,
         lent: &mut Vec<(Vec<u8>, Vec<u8>)>,
     ) -> anyhow::Result<()> {
-        let mut steps = [exports::Step::Log(sess.context_id); exports::MAX_STEPS];
+        let mut steps = [exports::Step::Log(lease.context_id); exports::MAX_STEPS];
         let mut n = 0;
-        if let Some((context_id, parent)) = sess.create_pending.take() {
+        if let Some((context_id, parent)) = lease.create_pending.take() {
             steps[n] = exports::Step::ContextCreate(context_id, parent);
             n += 1;
         }
         let log_at = n;
-        steps[n] = exports::Step::Log(sess.context_id);
+        steps[n] = exports::Step::Log(lease.context_id);
         n += 1;
-        // `close_session` と同じ: context の ID を使い切ったインスタンスは消さずに捨てる
-        let delete = sess.next_context_id < i32::MAX - 1;
-        if delete {
-            steps[n] = exports::Step::Delete(sess.context_id);
-            n += 1;
-        }
+        steps[n] = exports::Step::Delete(lease.context_id);
+        n += 1;
         // F-336: ログの段の間だけ応答を貸す（段が失敗しても返る）
         let log = exports::LogView {
             status,
             headers: std::mem::take(lent),
         };
-        let mut chain = exports::call_chain_with(
-            &mut sess.store,
-            sess.instance,
-            &steps[..n],
-            (self.limits, Window::Callback),
-            None,
-            log,
-        )
-        .await;
+        let (lease, mut chain) = lease
+            .call_chain(ChainJob {
+                steps,
+                n,
+                arm: (self.limits, Window::Callback),
+                body: None,
+                log,
+            })
+            .await;
         *lent = std::mem::take(&mut chain.log_headers);
         match chain.error {
             Some(e) if chain.done < log_at => {
-                Self::release_session(module, sess, false, sessions, true);
+                Self::release_session(module, lease, false, sessions, true);
                 return Err(e);
             }
             Some(e) => {
                 if chain.done == log_at {
                     ftlog::debug!("[wasm:{}] proxy_on_log error: {}", module.name, e);
                 }
-                Self::release_session(module, sess, false, sessions, true);
+                Self::release_session(module, lease, false, sessions, true);
             }
             None => {
                 ftlog::debug!(
                     "[wasm:{}] proxy_on_log({}) OK",
                     module.name,
-                    sess.context_id
+                    lease.context_id
                 );
-                Self::release_session(module, sess, delete, sessions, true);
+                Self::release_session(module, lease, true, sessions, true);
             }
         }
         Ok(())
@@ -2857,32 +2817,26 @@ impl FilterEngine {
         sessions: Option<&RequestSessions>,
     ) -> anyhow::Result<ModuleResult> {
         // Create context
-        let mut sess = self.open_session(module, configuration, sessions).await?;
-        sess.store.data_mut().http_ctx.request_trailers = trailers.to_vec();
+        let mut lease = self.open_session(module, configuration, sessions).await?;
+        lease.ctx_mut().request_trailers = trailers.to_vec();
 
         // Call proxy_on_request_trailers
         // Signature: (context_id, num_trailers) -> action
-        let run = exports::call(
-            &mut sess.store,
-            sess.instance,
-            |e| &mut e.on_request_trailers,
-            "proxy_on_request_trailers",
-            (sess.context_id, trailers.len() as i32),
-        )
-        .await
-        .unwrap_or(Ok(0));
+        let callback = Callback::RequestTrailers(lease.context_id, trailers.len() as i32);
+        let (lease, run) = lease.call(callback).await;
+        let run = run.unwrap_or(Ok(0)); // Continue if not exported
 
         // B-299: トラップの前のローカルレスポンスも返す
-        let (ok, settled) = self.settle(module, &mut sess, run).await;
+        let (mut after, ok, settled) = self.settle(module, lease, run).await;
         let result = match settled {
             Settled::Local(r) => {
-                hand_over_code_details(&sess, sessions);
+                hand_over_code_details(after.ctx(), sessions);
                 Ok(ModuleResult::LocalResponse(r))
             }
             Settled::Failed(e) => Err(e),
             Settled::Pause { .. } => Ok(ModuleResult::Pause),
             Settled::Continue => {
-                let ctx = &mut sess.store.data_mut().http_ctx;
+                let ctx = after.ctx_mut();
                 let modified_headers = if ctx.request_headers_modified {
                     Some(std::mem::take(&mut ctx.request_trailers))
                 } else {
@@ -2891,7 +2845,7 @@ impl FilterEngine {
                 Ok(ModuleResult::Continue { modified_headers })
             }
         };
-        self.close_session(module, sess, ok, sessions, false).await;
+        self.close_after(module, after, ok, sessions).await;
         result
     }
 
@@ -2948,7 +2902,9 @@ impl FilterEngine {
                     return FilterResult::LocalResponse(resp);
                 }
                 Err(e) => {
-                    if let Some(resp) = self.on_failure(module, "response_trailers", &e, None) {
+                    if let Some(resp) =
+                        self.on_failure_of(module, "response_trailers", &e, sessions, None)
+                    {
                         return FilterResult::LocalResponse(resp);
                     }
                 }
@@ -2970,29 +2926,23 @@ impl FilterEngine {
         sessions: Option<&RequestSessions>,
     ) -> anyhow::Result<ModuleResult> {
         // Create context
-        let mut sess = self.open_session(module, configuration, sessions).await?;
-        sess.store.data_mut().http_ctx.response_trailers = trailers.to_vec();
+        let mut lease = self.open_session(module, configuration, sessions).await?;
+        lease.ctx_mut().response_trailers = trailers.to_vec();
 
         // Call proxy_on_response_trailers
         // Signature: (context_id, num_trailers) -> action
-        let run = exports::call(
-            &mut sess.store,
-            sess.instance,
-            |e| &mut e.on_response_trailers,
-            "proxy_on_response_trailers",
-            (sess.context_id, trailers.len() as i32),
-        )
-        .await
-        .unwrap_or(Ok(0));
+        let callback = Callback::ResponseTrailers(lease.context_id, trailers.len() as i32);
+        let (lease, run) = lease.call(callback).await;
+        let run = run.unwrap_or(Ok(0)); // Continue if not exported
 
         // B-299: トラップの前のローカルレスポンスも返す
-        let (ok, settled) = self.settle(module, &mut sess, run).await;
+        let (mut after, ok, settled) = self.settle(module, lease, run).await;
         let result = match settled {
             Settled::Local(r) => Ok(ModuleResult::LocalResponse(r)),
             Settled::Failed(e) => Err(e),
             Settled::Pause { .. } => Ok(ModuleResult::Pause),
             Settled::Continue => {
-                let ctx = &mut sess.store.data_mut().http_ctx;
+                let ctx = after.ctx_mut();
                 let modified_headers = if ctx.response_headers_modified {
                     Some(std::mem::take(&mut ctx.response_trailers))
                 } else {
@@ -3001,7 +2951,7 @@ impl FilterEngine {
                 Ok(ModuleResult::Continue { modified_headers })
             }
         };
-        self.close_session(module, sess, ok, sessions, false).await;
+        self.close_after(module, after, ok, sessions).await;
         result
     }
 
@@ -3727,6 +3677,125 @@ impl FilterEngine {
     }
 }
 
+/// インスタンスを作るのに要るもの（エンジンから借りる。使い回すインスタンスを作るフューチャは、自分の複製から借りる）
+#[derive(Clone, Copy)]
+struct Rig<'a> {
+    engine: &'a wasmtime::Engine,
+    limits: Limits,
+    ticker: &'a Arc<super::metering::Ticker>,
+}
+
+impl Rig<'_> {
+    fn new_store(&self, state: HostState) -> Store<HostState> {
+        let mut store = Store::new(self.engine, state);
+        super::metering::install(&mut store, &self.limits, self.ticker);
+        store
+    }
+
+    /// [`FilterEngine::new_configured_instance`] の本体
+    async fn new_configured_instance(
+        &self,
+        instance_pre: &wasmtime::InstancePre<HostState>,
+        configuration: &Arc<[u8]>,
+        http_ctx: HttpContext,
+    ) -> Result<(Store<HostState>, wasmtime::Instance), (anyhow::Error, Box<HttpContext>)> {
+        let mut store = self.new_store(HostState::new(http_ctx));
+        if let Err(e) = super::metering::arm(&mut store, &self.limits, Window::Lifecycle) {
+            return Err((e, Box::new(store.into_data().http_ctx)));
+        }
+        let mut backoff_ms = 1u64;
+        let instance = loop {
+            match instance_pre.instantiate_async(&mut store).await {
+                Ok(i) => break i,
+                Err(e)
+                    if backoff_ms <= INSTANTIATE_RETRY_MAX_MS
+                        && e.downcast_ref::<wasmtime::PoolConcurrencyLimitError>()
+                            .is_some() =>
+                {
+                    crate::runtime::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    backoff_ms *= 2;
+                }
+                Err(e) => {
+                    return Err((
+                        e.context(FailKind("instantiate")),
+                        Box::new(store.into_data().http_ctx),
+                    ))
+                }
+            }
+        };
+        if let Err(e) = run_lifecycle(&mut store, instance, configuration).await {
+            return Err((
+                e.context(FailKind("lifecycle")),
+                Box::new(store.into_data().http_ctx),
+            ));
+        }
+        // 起動時のコールバックの燃料を要求のコールバックの予算に含めない（B-301）。実時間の締切も 1 回のコールバックの
+        // ものに戻す（B-110）
+        if let Err(e) = super::metering::arm(&mut store, &self.limits, Window::Callback) {
+            return Err((e, Box::new(store.into_data().http_ctx)));
+        }
+        Ok((store, instance))
+    }
+}
+
+/// Proxy-Wasm SDK のライフサイクル（_start/_initialize → root コンテキスト → vm_start → configure）。
+/// トラップと、`on_vm_start`・`on_configure` が false（0）を返したことを失敗にする（B-301）。
+async fn run_lifecycle(
+    store: &mut Store<HostState>,
+    instance: wasmtime::Instance,
+    configuration: &Arc<[u8]>,
+) -> anyhow::Result<()> {
+    let root_context_id = ROOT_CONTEXT_ID;
+    // 失敗には段の名前を付ける（起動の検査のログが示す）
+    if let Ok(func) = instance.get_typed_func::<(), ()>(&mut *store, "_start") {
+        func.call_async(&mut *store, ())
+            .await
+            .map_err(|e| e.context("_start failed"))?;
+    } else if let Ok(func) = instance.get_typed_func::<(), ()>(&mut *store, "_initialize") {
+        func.call_async(&mut *store, ())
+            .await
+            .map_err(|e| e.context("_initialize failed"))?;
+    }
+    let config_size = configuration.len() as i32;
+    if let Some(r) = exports::call(
+        store,
+        instance,
+        |e| &mut e.on_context_create,
+        "proxy_on_context_create",
+        (root_context_id, 0),
+    )
+    .await
+    {
+        r.map_err(|e| e.context("proxy_on_context_create failed"))?;
+    }
+    if let Ok(func) = instance.get_typed_func::<(i32, i32), i32>(&mut *store, "proxy_on_vm_start") {
+        if func
+            .call_async(&mut *store, (root_context_id, config_size))
+            .await
+            .map_err(|e| e.context(ConfigStage("proxy_on_vm_start failed")))?
+            == 0
+        {
+            return Err(anyhow::Error::msg(ConfigStage(
+                "proxy_on_vm_start returned false",
+            )));
+        }
+    }
+    if let Ok(func) = instance.get_typed_func::<(i32, i32), i32>(&mut *store, "proxy_on_configure")
+    {
+        if func
+            .call_async(&mut *store, (root_context_id, config_size))
+            .await
+            .map_err(|e| e.context(ConfigStage("proxy_on_configure failed")))?
+            == 0
+        {
+            return Err(anyhow::Error::msg(ConfigStage(
+                "proxy_on_configure returned false (the plugin rejected its configuration)",
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// network data (downstream/upstream) の方向。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NetworkDataDirection {
@@ -3792,64 +3861,9 @@ pub struct RequestMeta<'a> {
     pub client_ip: &'a Arc<str>,
 }
 
-/// 1 回の HTTP のコールバックに使うインスタンス（F-271。[`FilterEngine::open_session`]）
-struct Session {
-    store: Store<HostState>,
-    instance: wasmtime::Instance,
-    /// このコールバックの http context の ID
-    context_id: i32,
-    /// `instance_reuse` のインスタンス（終わったらプールへ戻す）
-    slot: SlotGuard,
-    /// context が要求の終わり（`on_log`）まで続く（B-177）
-    request_scoped: bool,
-    /// プールのインスタンスの次の http context の ID
-    next_context_id: i32,
-    /// まだ呼んでいない `proxy_on_context_create` の (context, 親)（F-319。[`FilterEngine::open_session_deferred`]）
-    create_pending: Option<(i32, i32)>,
-}
-
-/// 取り出しているプールのインスタンスの枠。`close_session` を通らずに捨てられたら（エラーで途中で返った等）
-/// インスタンスは戻らないので枠を捨てる（待っている要求を起こしてエラーにする。永久に待たせない）
-struct SlotGuard(Option<std::rc::Rc<InstanceSlot>>);
-
-impl SlotGuard {
-    fn as_ref(&self) -> Option<&std::rc::Rc<InstanceSlot>> {
-        self.0.as_ref()
-    }
-
-    fn take(&mut self) -> Option<std::rc::Rc<InstanceSlot>> {
-        self.0.take()
-    }
-}
-
-impl Drop for SlotGuard {
-    fn drop(&mut self) {
-        if let Some(slot) = self.0.take() {
-            slot.discard();
-        }
-    }
-}
-
-impl Session {
-    fn pooled(
-        p: PooledInstance,
-        slot: std::rc::Rc<InstanceSlot>,
-        context_id: i32,
-        request_scoped: bool,
-    ) -> Self {
-        let mut store = p.store;
-        // B-959: 段の終わり（`release_session`）まで、`http_call` を context に溜める
-        store.data_mut().http_ctx.http_calls_held = true;
-        Session {
-            store,
-            instance: p.instance,
-            context_id,
-            slot: SlotGuard(Some(slot)),
-            request_scoped,
-            next_context_id: p.next_context_id,
-            create_pending: None,
-        }
-    }
+/// 要求の並び（[`RequestSessions`]）でモジュールを見分ける値（`LoadedModule` のアドレス）
+fn module_key(module: &LoadedModule) -> usize {
+    std::ptr::from_ref(module) as usize
 }
 
 /// 要求の行とクライアント（要求の段の入口の引数。F-329）
@@ -4170,12 +4184,12 @@ mod exec_smoke_tests {
             ]
         };
         let configuration = module.configuration.clone();
-        let mut sess =
+        let mut lease =
             match futures::executor::block_on(engine.open_session(&module, &configuration, None)) {
                 Ok(s) => s,
                 Err(e) => panic!("open_session must not error: {e}"),
             };
-        sess.store.data_mut().http_ctx.set_request(
+        lease.ctx_mut().set_request(
             Arc::from("GET"),
             Arc::from("/"),
             headers(),
@@ -4211,13 +4225,8 @@ mod exec_smoke_tests {
             Window::Callback.fuel_ticks(),
             crate::wasm::metering::FUEL_EPOCH_TICK
         );
-        let r = futures::executor::block_on(engine.run_headers_module(
-            &module,
-            &mut sess,
-            "proxy_on_request_headers",
-            3,
-            true,
-        ));
+        let (lease, r) =
+            futures::executor::block_on(engine.run_headers_module(&module, lease, true, 3, true));
         assert!(
             r.is_ok(),
             "a callback must not trap because other requests ran WASM in between (B-173): {:?}",
@@ -4228,13 +4237,8 @@ mod exec_smoke_tests {
         for _ in 0..Window::Callback.fuel_ticks() {
             engine.registry.engine().increment_epoch();
         }
-        let r = futures::executor::block_on(engine.run_headers_module(
-            &module,
-            &mut sess,
-            "proxy_on_request_headers",
-            3,
-            true,
-        ));
+        let (_, r) =
+            futures::executor::block_on(engine.run_headers_module(&module, lease, true, 3, true));
         let trap = r.expect_err("the armed deadline must trap once the epoch passes it");
         assert_eq!(
             trap.downcast_ref::<wasmtime::Trap>(),
@@ -4315,27 +4319,25 @@ mod exec_smoke_tests {
         // 本命リクエストの `proxy_on_request_headers` を実行する。
         // モジュールは `dispatch_http_call` してから Pause を返す（F-62）。
         let configuration = module.configuration.clone();
-        let mut sess =
+        let mut lease =
             match futures::executor::block_on(engine.open_session(&module, &configuration, None)) {
                 Ok(s) => s,
                 Err(e) => panic!("open_session must not error: {e}"),
             };
-        sess.store.data_mut().http_ctx.set_request(
+        lease.ctx_mut().set_request(
             Arc::from("GET"),
             Arc::from("/"),
             headers,
             Arc::from("127.0.0.1"),
         );
-        let action = futures::executor::block_on(engine.run_headers_module(
+        let (lease, action) = futures::executor::block_on(engine.run_headers_module(
             &module,
-            &mut sess,
-            "proxy_on_request_headers",
+            lease,
+            true,
             num_headers,
             true,
-        ))
-        .expect("run_headers_module must not error");
-        let instance = sess.instance;
-        let store = &mut sess.store;
+        ));
+        let action = action.expect("run_headers_module must not error");
 
         assert_eq!(
             FilterAction::from(action),
@@ -4343,7 +4345,7 @@ mod exec_smoke_tests {
             "module must dispatch_http_call and return Pause"
         );
         assert!(
-            !store.data().http_ctx.pending_http_calls.is_empty(),
+            !lease.ctx().pending_http_calls.is_empty(),
             "a pending http call must be registered before suspending"
         );
 
@@ -4358,16 +4360,15 @@ mod exec_smoke_tests {
         // 実運用の resume 経路をそのまま呼ぶ（`execute_http_call_inline` は
         // upstream 未解決で 502 応答を返すが、`proxy_on_http_call_response` は
         // 必ず呼ばれるため resume 機構自体の検証には十分）。
-        let resumed = futures::executor::block_on(
-            engine.resolve_pending_http_calls_inline(&module, store, instance),
-        );
+        let (after, resumed) =
+            futures::executor::block_on(engine.resolve_pending_http_calls_inline(&module, lease));
 
         match resumed {
             Ok(true) => {
                 // モジュールは `on_http_call_response` でローカルレスポンスを返す。
                 // fail-open していないこと（＝ローカルレスポンスが設定されていること）を確認する。
                 assert!(
-                    store.data().http_ctx.local_response.is_some(),
+                    after.ctx().local_response.is_some(),
                     "resume must produce the module's local response, not fail open (B-56)"
                 );
             }
@@ -4490,19 +4491,14 @@ mod exec_smoke_tests {
             );
             let module = engine.get_module(&name).unwrap();
             let configuration = module.configuration.clone();
-            let mut sess =
+            let lease =
                 futures::executor::block_on(engine.open_session(&module, &configuration, None))
                     .unwrap_or_else(|e| panic!("open_session: {e:#}"));
-            let action = futures::executor::block_on(engine.run_headers_module(
-                &module,
-                &mut sess,
-                "proxy_on_request_headers",
-                0,
-                true,
-            ))
-            .unwrap();
-            assert_eq!(action, 1);
-            assert_eq!(sess.store.data().http_ctx.pending_http_calls.len(), 1);
+            let (lease, action) = futures::executor::block_on(
+                engine.run_headers_module(&module, lease, true, 0, true),
+            );
+            assert_eq!(action.unwrap(), 1);
+            assert_eq!(lease.ctx().pending_http_calls.len(), 1);
             assert_eq!(
                 global_pending_tokens(&name),
                 Vec::<u32>::new(),
@@ -4627,24 +4623,20 @@ mod exec_smoke_tests {
             );
             let module = engine.get_module(&name).unwrap();
             let configuration = module.configuration.clone();
-            let mut sess =
+            let lease =
                 futures::executor::block_on(engine.open_session(&module, &configuration, None))
                     .unwrap_or_else(|e| panic!("open_session: {e:#}"));
-            futures::executor::block_on(engine.run_headers_module(
-                &module,
-                &mut sess,
-                "proxy_on_request_headers",
-                0,
-                true,
-            ))
-            .unwrap();
-            let instance = sess.instance;
-            let pending = engine
-                .resolve_pending_http_calls_inline(&module, &mut sess.store, instance)
-                .now_or_never();
-            assert!(pending.is_none(), "the response callback must still run");
+            let (lease, action) = futures::executor::block_on(
+                engine.run_headers_module(&module, lease, true, 0, true),
+            );
+            assert_eq!(action.unwrap(), 1);
+            let mut resolving = Box::pin(engine.resolve_pending_http_calls_inline(&module, lease));
+            assert!(
+                (&mut resolving).now_or_never().is_none(),
+                "the response callback must still run"
+            );
             assert_eq!(global_pending_tokens(&name), Vec::<u32>::new());
-            drop(sess);
+            drop(resolving);
             let left = global_pending_tokens(&name);
             assert_eq!(left.len(), 2, "reuse: {reuse}");
             assert!(left[0] < left[1], "in the order of issue: {left:?}");

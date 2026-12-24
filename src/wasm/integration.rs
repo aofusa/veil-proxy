@@ -196,6 +196,12 @@ pub fn worker_engine(engine: &Arc<FilterEngine>) -> std::rc::Rc<WorkerEngine> {
 /// ワーカーのエンジンの写しを手放す（ワーカーのスレッドの終わりで、ランタイムが生きているうちに呼ぶ。
 /// スレッドローカルの破棄の中でエンジンを落とさない。B-118 と同じ）
 pub fn release_worker_engine() {
+    drop_worker_engine();
+    // 使い回すインスタンスも、ランタイムが生きているうちに手放す（F-425）
+    super::resident::release_local();
+}
+
+fn drop_worker_engine() {
     let _ = WORKER_ENGINE.try_with(|c| {
         let old = c.borrow_mut().take();
         drop(old);
@@ -216,7 +222,9 @@ pub fn release_stale_worker_engine(current: Option<&Arc<FilterEngine>>) {
         })
         .unwrap_or(false);
     if stale {
-        release_worker_engine();
+        drop_worker_engine();
+        // 使い回すインスタンスは、もう誰も使わないエンジンのものだけを手放す（F-425）
+        super::resident::release_unloaded();
     }
 }
 

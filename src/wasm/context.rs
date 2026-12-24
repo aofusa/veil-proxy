@@ -487,6 +487,9 @@ pub struct HttpContext {
 
     // === Metrics ===
     /// Defined metrics (id -> metric)
+    ///
+    /// Kept for compatibility: the values of `proxy_define_metric` live as long as the instance, not the request, so the
+    /// host functions do not use this table.
     pub metrics: HashMap<i32, Metric>,
     /// Next metric ID
     pub next_metric_id: i32,
@@ -692,6 +695,28 @@ impl HttpContext {
     /// 同じ行へ書く）。
     pub(crate) fn recycle(&mut self) {
         self.reset_values(Keep::Nothing);
+    }
+
+    /// 同じモジュールの、空の context（モジュールのものだけを共有する。F-425）
+    pub(crate) fn empty_like(&self) -> Self {
+        let mut ctx = Self::with_shared_data(
+            // root
+            1,
+            Arc::clone(&self.capabilities),
+            Arc::clone(&self.shared_data),
+        );
+        ctx.plugin_name = Arc::clone(&self.plugin_name);
+        ctx.plugin_root_id = self.plugin_root_id.clone();
+        ctx.plugin_configuration = Arc::clone(&self.plugin_configuration);
+        ctx.vm_configuration = Arc::clone(&self.vm_configuration);
+        ctx.plugin_data = self.plugin_data.clone();
+        ctx
+    }
+
+    /// 要求の状態を、同じモジュールの別の context（[`Self::empty_like`]）と入れ替える（F-425。`http_call` を待つ間、
+    /// インスタンスを返す要求の状態を取り出す・戻す。モジュールのものは両方が同じものを共有している）
+    pub(crate) fn swap_request(&mut self, other: &mut Self) {
+        std::mem::swap(self, other);
     }
 
     /// モジュールのものと `keep` のものを残して空の状態へ戻す（[`Self::recycle`]・[`Self::enter_log`]・
@@ -1340,6 +1365,8 @@ pub struct HostState {
     pub(crate) exports: super::exports::GuestExports,
     /// CPU の上限・yield の計量（`[wasm] metering = "clock"`。F-319）
     pub(crate) meter: super::metering::Meter,
+    /// ゲストが定義したメトリクス（root のもの。インスタンスの寿命の間残る。F-425）
+    pub(crate) metrics: super::host::metrics::GuestMetrics,
 }
 
 impl HostState {
@@ -1349,6 +1376,7 @@ impl HostState {
             http_ctx,
             exports: Default::default(),
             meter: Default::default(),
+            metrics: Default::default(),
         }
     }
 }

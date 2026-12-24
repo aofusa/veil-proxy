@@ -129,7 +129,7 @@ pub(crate) struct Chain {
 }
 
 impl Chain {
-    fn failed(e: anyhow::Error) -> Self {
+    pub(crate) fn failed(e: anyhow::Error) -> Self {
         Chain {
             done: 0,
             skipped: 0,
@@ -205,6 +205,120 @@ where
     let r = func.call_async(&mut *store, params).await;
     put(store, pick, func);
     Some(r)
+}
+
+/// 1 つのエクスポートの呼び出し（[`call_one`]。引数は ABI の順）
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Callback {
+    ContextCreate(i32, i32),
+    RequestHeaders(i32, i32, i32),
+    RequestBody(i32, i32, i32),
+    RequestTrailers(i32, i32),
+    ResponseHeaders(i32, i32, i32),
+    ResponseBody(i32, i32, i32),
+    ResponseTrailers(i32, i32),
+    HttpCallResponse(i32, i32, i32, i32, i32),
+    Log(i32),
+    Delete(i32),
+}
+
+/// `callback` のエクスポートを呼ぶ。無ければ `None`、戻り値の無いものは 0
+pub(crate) async fn call_one(
+    store: &mut Store<HostState>,
+    instance: Instance,
+    callback: Callback,
+) -> Option<anyhow::Result<i32>> {
+    match callback {
+        Callback::ContextCreate(c, parent) => unit(
+            call(
+                store,
+                instance,
+                |e| &mut e.on_context_create,
+                "proxy_on_context_create",
+                (c, parent),
+            )
+            .await,
+        ),
+        Callback::RequestHeaders(c, n, eos) => {
+            call(
+                store,
+                instance,
+                |e| &mut e.on_request_headers,
+                "proxy_on_request_headers",
+                (c, n, eos),
+            )
+            .await
+        }
+        Callback::RequestBody(c, n, eos) => {
+            call(
+                store,
+                instance,
+                |e| &mut e.on_request_body,
+                "proxy_on_request_body",
+                (c, n, eos),
+            )
+            .await
+        }
+        Callback::RequestTrailers(c, n) => {
+            call(
+                store,
+                instance,
+                |e| &mut e.on_request_trailers,
+                "proxy_on_request_trailers",
+                (c, n),
+            )
+            .await
+        }
+        Callback::ResponseHeaders(c, n, eos) => {
+            call(
+                store,
+                instance,
+                |e| &mut e.on_response_headers,
+                "proxy_on_response_headers",
+                (c, n, eos),
+            )
+            .await
+        }
+        Callback::ResponseBody(c, n, eos) => {
+            call(
+                store,
+                instance,
+                |e| &mut e.on_response_body,
+                "proxy_on_response_body",
+                (c, n, eos),
+            )
+            .await
+        }
+        Callback::ResponseTrailers(c, n) => {
+            call(
+                store,
+                instance,
+                |e| &mut e.on_response_trailers,
+                "proxy_on_response_trailers",
+                (c, n),
+            )
+            .await
+        }
+        Callback::HttpCallResponse(root, token, headers, body, trailers) => unit(
+            call(
+                store,
+                instance,
+                |e| &mut e.on_http_call_response,
+                "proxy_on_http_call_response",
+                (root, token, headers, body, trailers),
+            )
+            .await,
+        ),
+        Callback::Log(c) => unit(call(store, instance, |e| &mut e.on_log, "proxy_on_log", c).await),
+        Callback::Delete(c) => {
+            unit(call(store, instance, |e| &mut e.on_delete, "proxy_on_delete", c).await)
+        }
+    }
+}
+
+/// 戻り値の無いコールバックの結果を 0 にする
+fn unit(r: Option<anyhow::Result<()>>) -> Option<anyhow::Result<i32>> {
+    r.map(|r| r.map(|()| 0))
 }
 
 /// 同じエクスポートを続けて呼ぶ（`ids` の順に 1 回ずつ。最初のエラーで止める）。無ければ何もしない
@@ -292,6 +406,7 @@ where
 /// - `body` は `RequestBody` の段で context に置く本文。
 /// - `Log`・`LogLocal` の段を呼ぶ間だけ、応答のステータスとヘッダを読み取り専用で context に貸す（F-336。`LogLocal` は
 ///   その要求のローカル応答、`Log` は [`call_chain_with`] の [`LogView`]）。
+#[cfg(test)]
 pub(crate) async fn call_chain(
     store: &mut Store<HostState>,
     instance: Instance,

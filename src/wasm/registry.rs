@@ -32,7 +32,7 @@ pub struct LoadedModule {
     /// HTTP のコールバックで VM の文脈を使い回す（F-271）
     pub instance_reuse: bool,
     /// 使い回すインスタンス（`instance_reuse` のときだけ使う）
-    pub(crate) pool: super::instance_pool::InstancePool,
+    pub(crate) pool: super::resident::ResidentPool,
     /// 起動時に読んだファイル（`data_files`。F-271）
     pub data_files: super::context::PluginData,
     /// shared data の表（同じ名前のモジュールで共有し、リロードでも引き継ぐ。B-179）
@@ -138,8 +138,6 @@ pub struct ModuleRegistry {
     /// AOT サイドカーキャッシュのファイル名をネイティブ JIT 版と分けるために使う
     /// （F-135。Pulley と Cranelift のキャッシュはバイナリ非互換）。
     pulley: bool,
-    /// `instance_reuse` のプールの 1 スレッドに持つインスタンスの上限（[`super::instance_pool::per_thread_capacity`]）
-    pool_per_thread: usize,
 }
 
 impl ModuleRegistry {
@@ -156,15 +154,10 @@ impl ModuleRegistry {
         // ネイティブコードを生成しない Pulley 実行のみを前提にしているため常に Pulley。
         let pulley = uses_pulley(config);
 
-        let reuse_modules = config.modules.iter().filter(|m| m.instance_reuse).count();
         let mut registry = Self {
             engine,
             modules: std::collections::HashMap::default(),
             pulley,
-            pool_per_thread: super::instance_pool::per_thread_capacity(
-                config.defaults.pooling.total_memories,
-                reuse_modules,
-            ),
         };
 
         // Load all modules
@@ -333,6 +326,7 @@ impl ModuleRegistry {
         }
 
         // Store module
+        let failure_policy = config.failure_policy.unwrap_or(default_policy);
         let loaded = LoadedModule {
             name: Arc::from(config.name.as_str()),
             instance_pre,
@@ -340,10 +334,12 @@ impl ModuleRegistry {
             configuration: config.configuration.to_bytes(),
             root_id: config.root_id.as_deref().and_then(root_id_value),
             instance_reuse: config.instance_reuse,
-            pool: super::instance_pool::InstancePool::new(self.pool_per_thread),
+            pool: super::resident::ResidentPool::new(
+                failure_policy == super::types::FailurePolicy::FailReload,
+            ),
             data_files: Arc::new(data_files),
             shared_data: super::shared_data::for_module(&config.name),
-            failure_policy: config.failure_policy.unwrap_or(default_policy),
+            failure_policy,
         };
 
         ftlog::info!(
