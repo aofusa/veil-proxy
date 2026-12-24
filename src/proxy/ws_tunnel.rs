@@ -1111,6 +1111,48 @@ async fn relay<B: RelayIo>(
 mod tests {
     use super::*;
 
+    /// 見直しの probe（B-1050）: 上流のデータの直後の RST は、平文でも kTLS でもストリームのリセットになるか
+    #[cfg(all(feature = "http2", feature = "ktls", target_os = "linux"))]
+    #[test]
+    fn b1050_review_tunnel_reset_after_data_is_a_reset() {
+        use crate::ktls_rustls::b1050_reset_tests::{plain_with_unread, reset_with_unread, Sent};
+        async fn run<B: RelayIo>(mut up: B) -> (Vec<u8>, bool) {
+            let (tx, rx) = crate::stream_channel::channel::<H2RespMsg>(8);
+            let out = TunnelOut::H2 {
+                tx,
+                notify: crate::stream_channel::Notify::new(),
+                client: std::rc::Rc::new(crate::proxy::h2::H2Client::new(
+                    "127.0.0.1",
+                    SocketAddr::from(([127, 0, 0, 1], 1)),
+                    -1,
+                )),
+            };
+            relay(None, &out, &mut up, Some(Duration::from_secs(5))).await;
+            drop(out);
+            let (mut data, mut reset) = (Vec::new(), false);
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    H2RespMsg::Body(b) => data.extend_from_slice(&b),
+                    H2RespMsg::Reset(_) => reset = true,
+                    _ => panic!("unexpected message"),
+                }
+            }
+            (data, reset)
+        }
+        let Some(ktls) = reset_with_unread(Sent {
+            tickets: 0,
+            records: &[b"frame"],
+            close_notify: false,
+        }) else {
+            return;
+        };
+        let plain = crate::runtime::block_on(run(plain_with_unread(b"frame")));
+        let ktls = crate::runtime::block_on(run(ktls));
+        eprintln!("b1050 review: (data, reset) plain={plain:?} ktls={ktls:?}");
+        assert_eq!(plain, (b"frame".to_vec(), true), "plain TCP");
+        assert_eq!(ktls, (b"frame".to_vec(), true), "kTLS");
+    }
+
     /// RFC 6455 §1.3 の例: 鍵 `dGhlIHNhbXBsZSBub25jZQ==` の Accept は `s3pPLMBiTxaQ9kYGzzhZRbK+xOo=`
     #[test]
     fn accept_key_matches_rfc6455_example() {

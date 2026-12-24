@@ -3033,7 +3033,7 @@ mod b858_fill_plaintext_tests {
 /// なった時（veil がソケットへ書いている間に届いた等）だけの競り合いなので、`SO_RCVLOWAT` を大きくして、届いたことを
 /// kTLS の解析へ知らせない形で、いつも起こす
 #[cfg(all(test, feature = "ktls", target_os = "linux"))]
-mod b1050_reset_tests {
+pub(crate) mod b1050_reset_tests {
     use super::*;
     use crate::pool::idle_tls_test_util as util;
     use crate::runtime::io::AsyncReadRent;
@@ -3044,12 +3044,12 @@ mod b1050_reset_tests {
 
     /// 上流が閉じる前に書くもの
     #[derive(Clone, Copy, Debug)]
-    struct Sent<'a> {
+    pub(crate) struct Sent<'a> {
         /// NewSessionTicket の枚数
-        tickets: usize,
+        pub(crate) tickets: usize,
         /// 応答（レコードごと）
-        records: &'a [&'a [u8]],
-        close_notify: bool,
+        pub(crate) records: &'a [&'a [u8]],
+        pub(crate) close_notify: bool,
     }
 
     fn set_int(fd: RawFd, name: libc::c_int, value: libc::c_int) {
@@ -3070,7 +3070,7 @@ mod b1050_reset_tests {
     /// カーネルに tls の ULP が無い（`VEIL_E2E_REQUIRE_KTLS=1` なら落とす）
     // 理由付き allow: テストの模擬上流（std の同期ソケット。データプレーンではない）
     #[allow(clippy::disallowed_methods)]
-    fn reset_with_unread(sent: Sent<'_>) -> Option<KtlsClientStream> {
+    pub(crate) fn reset_with_unread(sent: Sent<'_>) -> Option<KtlsClientStream> {
         let (client, mut server, tickets) = util::handshake(sent.tickets);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let ours = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -3137,6 +3137,51 @@ mod b1050_reset_tests {
             hup.revents
         );
         Some(KtlsClientStream::ktls_for_test(ours))
+    }
+
+    /// 見直しの probe: 平文の TCP で、データの後に RST（比べる相手）
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn plain_with_unread(data: &[u8]) -> TcpStream {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ours = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(data).unwrap();
+        let linger = libc::linger {
+            l_onoff: 1,
+            l_linger: 0,
+        };
+        // SAFETY: peer は開いたソケット。値は呼び出しの間生きる
+        let rc = unsafe {
+            libc::setsockopt(
+                peer.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_LINGER,
+                (&linger as *const libc::linger).cast(),
+                std::mem::size_of::<libc::linger>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(rc, 0);
+        drop(peer);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        // SAFETY: 所有権を移す
+        unsafe { TcpStream::from_raw_fd(ours.into_raw_fd()) }
+    }
+
+    /// 見直しの probe: 読み直しが平文を返した後の、次の読みの結果
+    #[test]
+    fn b1050_review_end_after_the_reread() {
+        let Some(s) = reset_with_unread(Sent {
+            tickets: 0,
+            records: &[REPLY],
+            close_notify: false,
+        }) else {
+            return;
+        };
+        let (got, end, clean) = read_all(s);
+        eprintln!("b1050 review: {} bytes, then {end:?}, clean={clean}", got.len());
+        assert_eq!(got, REPLY);
+        assert!(end.is_ok() && !clean, "{end:?} {clean}");
     }
 
     /// 閉じるまで読む。読めた平文と、終わり方（EOF か誤り）
