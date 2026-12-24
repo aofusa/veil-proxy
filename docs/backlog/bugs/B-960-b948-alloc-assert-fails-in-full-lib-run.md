@@ -42,7 +42,12 @@
   旗の立ったスレッドを作れる。
 - 上の 2 本は、旗の立ったスレッドで、兄弟の有無によらず待たない読みの口（本体のバッファを確保する口）を 0 回しか呼ばない
   ことも縛る（試験用の数え `test_hooks::worker_reads`）。
-- `b960_h2_without_nowait_an_empty_file_is_answered_on_the_worker`: 旗が立っていても、長さ 0 は往復 0（Linux）。
+- `b960_h2_without_nowait_an_empty_file_is_answered_on_the_worker`: 旗が立っていても、長さ 0 は往復 0（Linux）。Linux 以外は
+  ワーカーの上で開かないので、事前圧縮の無いルートは 1、`br` のルートは 2（開いて読む 1 回と、兄弟を探す 1 回）。長さ 0 に
+  限らず、帯（64 KiB 超〜256 KiB）より小さいファイルは `whole` を呼ばないので兄弟を同じ仕事の中で探さない（B-948 の範囲外。起票済みの
+  [B-952](B-952-precompressed-sibling-lookup-outside-band.md)。直したら `br` のルートの期待を 1 にする）。
+  最初の版は Linux 以外を一律 1 と期待していて、Windows の lib の全部（実行 51502663529。1,687 本が緑・1 本が赤）で落ちた。
+  期待を OS ごとに直した（製品は変えていない）。
 - B-948 の既存の断言と上限（13）は変えていない。
 
 ## 試験

@@ -403,7 +403,9 @@ fn b960_h2_without_nowait_the_sibling_is_opened_once() {
     let _ = (cost, base);
 }
 
-/// B-960: 長さ 0 のファイルは、旗の立ったスレッドでも offload へ回さない（読むものが無いので、ワーカーの上で返せる）
+/// B-960: 長さ 0 のファイルは、旗の立ったスレッドでも offload へ回さない（読むものが無いので、ワーカーの上で返せる）。
+/// Linux 以外はワーカーの上で開かないので、開いて読むのに 1 回。帯より小さいファイルの兄弟は同じ仕事の中で探さないので
+/// （B-948 の範囲は帯だけ）、事前圧縮のルートは候補の兄弟ごとにもう 1 回
 #[cfg(feature = "cache")]
 #[test]
 // 理由付き allow: テストのフィクスチャ作成（ホットパス外）
@@ -422,8 +424,11 @@ fn b960_h2_without_nowait_an_empty_file_is_answered_on_the_worker() {
             get_with(&slot, "GET", "empty.js", &br_ok, precompressed, setup);
         assert_eq!(status, 200);
         assert!(matches!(&sent, Sent::Nothing) || sent == Sent::Whole(Vec::new()));
-        // Linux 以外はワーカーの上で開かないので、いつも 1 回
-        let hops = u64::from(!cfg!(target_os = "linux"));
+        let hops = if cfg!(target_os = "linux") {
+            0
+        } else {
+            1 + precompressed.len() as u64
+        };
         assert_eq!(cost.hops, hops, "{precompressed:?}: {cost:?}");
     }
 }
