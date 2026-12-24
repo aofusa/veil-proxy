@@ -201,3 +201,161 @@ fn b975_a_go_sdk_filter_can_reject_its_configuration() {
     assert!(!status.success(), "{status}\n{log}");
     assert!(log.contains("proxy_on_configure returned false"), "{log}");
 }
+
+fn say(line: &str) {
+    let _ = writeln!(std::io::stderr(), "PROBE {line}");
+}
+
+/// import の節を読む（module.name の並び）
+fn imports(wasm: &[u8]) -> Vec<String> {
+    fn leb(b: &[u8], at: &mut usize) -> usize {
+        let (mut v, mut shift) = (0usize, 0);
+        loop {
+            let x = b[*at];
+            *at += 1;
+            v |= ((x & 0x7f) as usize) << shift;
+            if x & 0x80 == 0 {
+                return v;
+            }
+            shift += 7;
+        }
+    }
+    let mut at = 8;
+    while at < wasm.len() {
+        let id = wasm[at];
+        at += 1;
+        let len = leb(wasm, &mut at);
+        if id != 2 {
+            at += len;
+            continue;
+        }
+        let mut out = Vec::new();
+        for _ in 0..leb(wasm, &mut at) {
+            let mut text = || {
+                let n = leb(wasm, &mut at);
+                at += n;
+                String::from_utf8_lossy(&wasm[at - n..at]).into_owned()
+            };
+            let name = format!("{}.{}", text(), text());
+            assert_eq!(wasm[at], 0, "only functions");
+            at += 1;
+            leb(wasm, &mut at);
+            out.push(name);
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+#[test]
+fn b975_probe_imports() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/b975-go-sdk-filter");
+    for cmd in [&["go", "version"][..], &["tinygo", "version"]] {
+        match Command::new(cmd[0])
+            .args(&cmd[1..])
+            .env("GOTOOLCHAIN", "local")
+            .output()
+        {
+            Ok(o) => say(&format!(
+                "{cmd:?} {}",
+                String::from_utf8_lossy(&o.stdout).trim()
+            )),
+            Err(e) => say(&format!("{cmd:?} {e}")),
+        }
+    }
+    for go in ["go1.24.13", GO, "go1.27.5"] {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["go.mod", "go.sum", "main.go"] {
+            std::fs::copy(src.join(f), dir.path().join(f)).unwrap();
+        }
+        let out = Command::new("go")
+            .args(["build", "-buildmode=c-shared", "-o", "m.wasm", "."])
+            .current_dir(dir.path())
+            .env("GOOS", "wasip1")
+            .env("GOARCH", "wasm")
+            .env("GOTOOLCHAIN", go)
+            .output()
+            .unwrap();
+        if !out.status.success() {
+            say(&format!(
+                "{go}: {}",
+                String::from_utf8_lossy(&out.stderr).replace('\n', " | ")
+            ));
+            continue;
+        }
+        let bytes = std::fs::read(dir.path().join("m.wasm")).unwrap();
+        let mut names = imports(&bytes);
+        names.sort();
+        say(&format!(
+            "{go}: {} bytes, imports: {}",
+            bytes.len(),
+            names.join(" ")
+        ));
+        let (up, _calls) = upstream(None);
+        for reuse in [false, true] {
+            let started = Instant::now();
+            let run = std::panic::catch_unwind(|| {
+                let s = Server::start(&dir.path().join("m.wasm"), "the config", reuse, up);
+                say(&format!(
+                    "{go} reuse={reuse}: started in {:?}",
+                    started.elapsed()
+                ));
+                for mode in [
+                    "pass",
+                    "gc",
+                    "stdio",
+                    "sleep-short",
+                    "call-reply",
+                    "call-resume",
+                    "sleep-long",
+                    "pass",
+                ] {
+                    let t = Instant::now();
+                    let r = s.get(Proto::H1, mode);
+                    say(&format!(
+                        "{go} reuse={reuse} {mode}: {} {:?} {:?} {:?}",
+                        r.status,
+                        r.text(),
+                        r.header("x-go-config"),
+                        t.elapsed()
+                    ));
+                }
+                for line in s
+                    .veil
+                    .log()
+                    .lines()
+                    .filter(|l| {
+                        l.contains("[wasm:")
+                            || l.contains("wasm")
+                            || l.contains("panic")
+                            || l.contains("goroutine")
+                    })
+                    .take(60)
+                {
+                    say(&format!("log {line}"));
+                }
+            });
+            if let Err(e) = run {
+                let text = e.downcast_ref::<String>().cloned().unwrap_or_default();
+                let lines: Vec<&str> = text.lines().collect();
+                for line in &lines[lines.len().saturating_sub(25)..] {
+                    say(&format!("{go} failed: {line}"));
+                }
+            }
+        }
+        if go == GO {
+            let out = Command::new("go")
+                .args(["mod", "tidy"])
+                .current_dir(dir.path())
+                .env("GOTOOLCHAIN", go)
+                .output()
+                .unwrap();
+            say(&format!("tidy {}", out.status));
+            for f in ["go.mod", "go.sum"] {
+                for line in std::fs::read_to_string(dir.path().join(f)).unwrap().lines() {
+                    say(&format!("{f}: {line}"));
+                }
+            }
+        }
+    }
+}
