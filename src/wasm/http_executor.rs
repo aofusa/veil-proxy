@@ -187,7 +187,12 @@ async fn call_on_worker(
         if !target.use_tls {
             return round_trip(tcp, request, limits.body).await;
         }
-        let stream = crate::config::tls_connector(tls)
+        let connector = crate::config::tls_connector(tls);
+        // 小さい往復 1 回なので kTLS へは移さない。移すと、kTLS を張れない環境（`ktls_fallback_enabled = false` なら
+        // 接続を断る）で、ユーザー空間の TLS なら通る呼び出しが失敗になる（B-950）
+        #[cfg(veil_ktls)]
+        let connector = connector.with_ktls(false);
+        let stream = connector
             .connect(tcp, target.sni())
             .await
             .map_err(|e| format!("TLS handshake failed: {e}"))?;
@@ -241,11 +246,7 @@ where
             Err(e) => break Err(e),
         }
     };
-    match (read, write_error) {
-        (Ok(()), _) => Ok(reader.response),
-        (Err(_), Some(e)) => Err(format!("Write failed: {e}")),
-        (Err(e), None) => Err(e),
-    }
+    reader.finish(read, write_error)
 }
 
 /// `http_call` を、呼んだスレッドを止めて行う（tick のスレッドとランタイムの無いスレッド）。ワーカーでは
@@ -323,11 +324,7 @@ fn round_trip_blocking<S: Read + Write>(
             Err(e) => break Err(e),
         }
     };
-    match (read, write_error) {
-        (Ok(()), _) => Ok(reader.response),
-        (Err(_), Some(e)) => Err(format!("Write failed: {e}")),
-        (Err(e), None) => Err(e),
-    }
+    reader.finish(read, write_error)
 }
 
 /// 読み書きの 1 回ごとに、全体の期限の残りをソケットの期限にするブロッキングのソケット（少しずつ送る相手でも期限で終わる）
@@ -399,7 +396,8 @@ fn into_guest_response(
             response
         }
         Err(e) => {
-            ftlog::error!(
+            crate::logging::log_throttled!(
+                error,
                 "[wasm:http_call] HTTP call failed: module='{}' error={}",
                 pending.module_name,
                 e
@@ -482,13 +480,63 @@ fn build_http_request(host: &str, pending: &GlobalPendingCall) -> Result<Vec<u8>
 /// 応答の読み取りの段
 enum ReadState {
     /// 状態行と見出し（1xx を含む）。最終の応答の見出しが揃うまで溜める
-    Head(Vec<u8>),
+    Head(HeadBuf),
     /// `Content-Length` の残り
     Length(usize),
     /// chunked と、トレーラの行（終わりの空行まで）
     Chunked(Box<ChunkedDecoder>, Vec<u8>),
     /// 接続の終わりまで
     UntilClose,
+}
+
+/// 溜めている応答の見出し。細切れに届いても、届くたびに先頭から解析し直さない（状態行の行が揃った時と、空行が届いた時だけ
+/// 解析する。64 KiB の見出しを 1 バイトずつ送る相手に、CPU を使わせない）
+#[derive(Default)]
+struct HeadBuf {
+    data: Vec<u8>,
+    /// 空行を探し終えた位置
+    scanned: usize,
+    /// 最初の行が揃った時の解析を済ませた
+    checked: bool,
+}
+
+impl HeadBuf {
+    /// 次の空行（見出しの終わりかもしれない所）まで進む。届いた分に無ければ偽
+    fn next_blank_line(&mut self) -> bool {
+        while let Some(p) = memchr::memchr(b'\n', &self.data[self.scanned..]) {
+            let lf = self.scanned + p;
+            match &self.data[lf + 1..] {
+                [b'\n', ..] | [b'\r', b'\n', ..] => {
+                    self.scanned = lf + 1;
+                    return true;
+                }
+                // 続きが届くまで決まらない
+                [] | [b'\r'] => {
+                    self.scanned = lf;
+                    return false;
+                }
+                _ => self.scanned = lf + 1,
+            }
+        }
+        self.scanned = self.data.len();
+        false
+    }
+
+    /// 揃った見出しを解析する。まだ揃っていなければ `None`
+    fn parse(&mut self) -> Result<Option<ResponseHead>, String> {
+        loop {
+            let blank = self.next_blank_line();
+            if !blank && (self.checked || !self.data.contains(&b'\n')) {
+                return Ok(None);
+            }
+            self.checked = true;
+            let parsed = parse_response_head(&self.data)?;
+            // 先頭の余分な空行は見出しの終わりではない。次の空行を探す
+            if parsed.is_some() || !blank {
+                return Ok(parsed);
+            }
+        }
+    }
 }
 
 /// HTTP/1.1 の応答を、届いた分ずつ受けて組み立てる（I/O をしない。ワーカーの経路と tick のスレッドの経路で共有する）
@@ -505,7 +553,7 @@ impl ResponseReader {
         Self {
             is_head,
             max_body,
-            state: ReadState::Head(Vec::new()),
+            state: ReadState::Head(HeadBuf::default()),
             response: HttpCallResponse {
                 status_code: 0,
                 headers: Vec::new(),
@@ -533,10 +581,10 @@ impl ResponseReader {
         let ReadState::Head(head) = &mut self.state else {
             return self.feed_body(data);
         };
-        head.extend_from_slice(data);
+        head.data.extend_from_slice(data);
         loop {
-            let Some(parsed) = parse_response_head(head)? else {
-                if head.len() > crate::pool::MAX_RESPONSE_HEADER_SIZE {
+            let Some(parsed) = head.parse()? else {
+                if head.data.len() > crate::pool::MAX_RESPONSE_HEADER_SIZE {
                     return Err("response header section is too large".to_string());
                 }
                 return Ok(false);
@@ -548,11 +596,12 @@ impl ResponseReader {
                 // 切り替えを頼んでいないので、101 は最終の応答にできない（B-884 と同じ規則）
                 101 => return Err("unexpected 101 response".to_string()),
                 100..=199 => {
-                    head.drain(..parsed.len);
+                    head.data.drain(..parsed.len);
+                    (head.scanned, head.checked) = (0, false);
                 }
                 0..=99 => return Err("Invalid status code".to_string()),
                 _ => {
-                    let rest = head.split_off(parsed.len);
+                    let rest = head.data.split_off(parsed.len);
                     return self.start_body(parsed, &rest);
                 }
             }
@@ -640,12 +689,35 @@ impl ResponseReader {
     /// 相手が閉じた。`clean` は正しい終わりか（TLS は close_notify を受けたときだけ。F-282）
     fn end(&self, clean: bool) -> Result<(), String> {
         match &self.state {
-            ReadState::Head(head) if head.is_empty() => Err("Empty response".to_string()),
+            ReadState::Head(head) if head.data.is_empty() => Err("Empty response".to_string()),
             ReadState::Head(_) => {
                 Err("connection closed in the middle of the response headers".to_string())
             }
             ReadState::UntilClose if clean => Ok(()),
             _ => Err("connection closed in the middle of the response body".to_string()),
+        }
+    }
+
+    /// 読みと送りの結果から、呼び出しの結果を決める（ワーカーと tick のスレッドの経路で共有する）。
+    ///
+    /// - 揃った応答は、送りが失敗していても渡す（相手は、本文を読み切らずに応答を書いて閉じることがある）。
+    /// - ただし、接続の終わりで本文の終わりを決めた応答は、送りが `BrokenPipe` 以外で失敗していれば失敗にする: ソケットの誤り
+    ///   （リセット等）は 1 度しか返らないので、送りが受け取ると、読みは残りの後にただの終わりになる（途中までの本文かもしれない）。
+    fn finish(
+        self,
+        read: Result<(), String>,
+        write_error: Option<std::io::Error>,
+    ) -> Result<HttpCallResponse, String> {
+        match (read, write_error) {
+            (Ok(()), Some(e))
+                if matches!(self.state, ReadState::UntilClose)
+                    && e.kind() != std::io::ErrorKind::BrokenPipe =>
+            {
+                Err(format!("Write failed: {e}"))
+            }
+            (Ok(()), _) => Ok(self.response),
+            (Err(_), Some(e)) => Err(format!("Write failed: {e}")),
+            (Err(e), None) => Err(e),
         }
     }
 }
@@ -667,9 +739,9 @@ fn parse_response_head(data: &[u8]) -> Result<Option<ResponseHead>, String> {
     let mut storage = [httparse::EMPTY_HEADER; 64];
     match parse_response_head_in(data, &mut storage) {
         Err(httparse::Error::TooManyHeaders) => {
-            // 1 行は 4 バイト以上（`a:` と改行）なので、大きさの上限の中の見出しは全部入る
-            let mut storage =
-                vec![httparse::EMPTY_HEADER; crate::pool::MAX_RESPONSE_HEADER_SIZE / 3];
+            // 1 つの見出しは改行で終わる（途中までの最後の行の分を 1 つ足す）
+            let lines = memchr::memchr_iter(b'\n', data).count() + 1;
+            let mut storage = vec![httparse::EMPTY_HEADER; lines];
             parse_response_head_in(data, &mut storage)
         }
         r => r,
@@ -1012,6 +1084,32 @@ mod tests {
         );
     }
 
+    /// 見出しの解析の回数は、届く細かさに依らない（状態行・空行の時だけ）。先頭の余分な空行も読める
+    #[test]
+    fn b950_a_trickled_head_is_not_parsed_on_every_read() {
+        let many: String = (0..200).map(|i| format!("x-{i}: {i}\r\n")).collect();
+        for lead in ["", "\r\n\r\n", "\n"] {
+            let raw = format!("{lead}HTTP/1.1 200 OK\r\n{many}\r\n");
+            let mut head = HeadBuf::default();
+            let (mut stops, mut parsed) = (0, None);
+            for b in raw.as_bytes() {
+                head.data.push(*b);
+                let before = (head.scanned, head.checked);
+                let blank = HeadBuf {
+                    data: head.data.clone(),
+                    ..head
+                }
+                .next_blank_line();
+                stops += usize::from(blank || (!before.1 && *b == b'\n'));
+                assert!(parsed.is_none(), "the head ended early");
+                parsed = head.parse().unwrap();
+            }
+            let parsed = parsed.expect("the head is complete");
+            assert_eq!((parsed.len, parsed.headers.len()), (raw.len(), 201));
+            assert!(stops <= 4, "{lead:?}: {stops}");
+        }
+    }
+
     #[test]
     fn b950_zero_means_no_limit_up_to_the_abi() {
         assert_eq!(body_limit(0), i32::MAX as usize);
@@ -1104,6 +1202,118 @@ mod tests {
         crate::runtime::block_on(
             async move { call_on_worker(&pending(0), &target, tls, limits).await },
         )
+    }
+
+    /// 送りは `write` の誤り、受けは `reply` の後の正しい終わりになる接続
+    struct FailedWrite {
+        write: std::io::ErrorKind,
+        reply: &'static [u8],
+    }
+
+    impl Read for FailedWrite {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reply.read(buf)
+        }
+    }
+
+    impl Write for FailedWrite {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(self.write.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl AsyncReadRent for FailedWrite {
+        async fn read<T: crate::runtime::buf::IoBufMut>(
+            &mut self,
+            mut buf: T,
+        ) -> (std::io::Result<usize>, T) {
+            let n = self.reply.len().min(buf.bytes_total());
+            // SAFETY: `n` は `buf` の総容量以下で、`reply` は別の（静的な）領域。書いた `n` バイトまでを初期化済みにする
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.reply.as_ptr(), buf.write_ptr(), n);
+                buf.set_init(n);
+            }
+            self.reply = &self.reply[n..];
+            (Ok(n), buf)
+        }
+    }
+
+    impl crate::runtime::io::AsyncWriteRent for FailedWrite {
+        async fn write<T: crate::runtime::buf::IoBuf>(
+            &mut self,
+            buf: T,
+        ) -> (std::io::Result<usize>, T) {
+            (Err(self.write.into()), buf)
+        }
+
+        async fn shutdown(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 送りが失敗した後の、接続の終わりで終わる応答は、`BrokenPipe` のときだけ渡す（ほかの誤りは、受けの側では切り詰めと
+    /// 見分けられない）。長さで揃った応答は、送りの失敗に依らず渡す
+    #[test]
+    fn b950_a_failed_write_does_not_pass_a_body_ended_by_the_connection() {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionReset};
+        let close = b"HTTP/1.1 200 OK\r\n\r\npart";
+        let length = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\npart";
+        for (write, reply, passes) in [
+            (ConnectionReset, &close[..], false),
+            (BrokenPipe, close, true),
+            (ConnectionReset, length, true),
+        ] {
+            let request = b"POST / HTTP/1.1\r\n\r\n";
+            for worker in [false, true] {
+                let mut stream = FailedWrite { write, reply };
+                let r = if worker {
+                    futures::executor::block_on(round_trip(stream, request.to_vec(), MAX))
+                } else {
+                    round_trip_blocking(&mut stream, request, MAX)
+                };
+                match r {
+                    Ok(r) if passes => assert_eq!(r.body, b"part"),
+                    Err(e) if !passes => assert!(e.starts_with("Write failed: "), "{e}"),
+                    r => panic!("{write:?}, worker: {worker}: {:?}", r.map(|r| r.body)),
+                }
+            }
+        }
+    }
+
+    /// 握手で止まる相手・送りを読まない相手（大きい要求の本文）でも、全体の期限で終わる
+    #[test]
+    fn b950_the_overall_deadline_covers_the_handshake_and_the_request() {
+        let _ = crate::tls_provider::provider::default_provider().install_default();
+        for (url, body) in [("https", 0), ("http", 32 << 20)] {
+            let mut runs = vec![false];
+            if runtime_available() {
+                runs.push(true);
+            }
+            for worker in runs {
+                // 受けずに待ち受けるだけの相手（接続はカーネルが受ける）
+                let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let t = target(&format!("{url}://{}/", l.local_addr().unwrap()));
+                let mut p = pending(0);
+                p.call.body = vec![b'x'; body];
+                let l300 = limits(300, MAX);
+                let r = if worker {
+                    crate::runtime::block_on(async move {
+                        call_on_worker(&p, &t, TlsProfile::Verify, l300).await
+                    })
+                } else {
+                    call_blocking(&p, &t, TlsProfile::Verify, l300)
+                };
+                assert_eq!(
+                    r.map(|r| r.status_code),
+                    Err("timed out after 300 ms".to_string()),
+                    "{url}, worker: {worker}"
+                );
+            }
+        }
     }
 
     /// 期限は呼び出しの全体に掛かる: 1 回の読みは必ず期限の内に終わる相手でも、期限で失敗する（読み 1 回ごとの期限だと、
@@ -1328,54 +1538,84 @@ mod tests {
         );
     }
 
+    /// 自己署名の TLS の上流（`localhost`）へ 1 回呼ぶ。`own_ca` はその証明書を上流の `tls_ca` にする
+    fn tls_call(
+        worker: bool,
+        own_ca: bool,
+        reply: &'static [u8],
+        close_notify: bool,
+    ) -> Result<HttpCallResponse, String> {
+        // 試験のビルドは暗号プロバイダの feature が 2 つ有効なので、既定を選んでおく
+        let _ = crate::tls_provider::provider::default_provider().install_default();
+        let (addr, cert) = crate::test_tls_upstream::upstream(1, reply, close_notify);
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca.pem");
+        let der = {
+            use base64::Engine;
+            base64::engine::general_purpose::STANDARD.encode(&cert)
+        };
+        // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
+        #[allow(clippy::disallowed_methods)]
+        std::fs::write(
+            &ca,
+            format!("-----BEGIN CERTIFICATE-----\n{der}\n-----END CERTIFICATE-----\n"),
+        )
+        .unwrap();
+        let tls = if own_ca {
+            let settings: crate::upstream_tls::UpstreamTlsSettings =
+                toml::from_str(&format!("tls_ca = {:?}", ca.to_str().unwrap())).unwrap();
+            TlsProfile::Custom(crate::upstream_tls::intern(&settings, false).unwrap())
+        } else {
+            TlsProfile::Verify
+        };
+        let t = target(&format!("https://{addr}/")).with_sni_name(Some("localhost".to_string()));
+        if worker {
+            on_worker(t, tls, limits(30_000, MAX))
+        } else {
+            call_blocking(&pending(0), &t, tls, limits(30_000, MAX))
+        }
+    }
+
     /// TLS の上流は、その上流の設定（`tls_ca`・`sni_name`）で検証する。既定の信頼アンカーでは断る
     #[test]
     fn b950_tls_calls_use_the_tls_settings_of_the_upstream() {
         const REPLY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
-        // 試験のビルドは暗号プロバイダの feature が 2 つ有効なので、既定を選んでおく
-        let _ = crate::tls_provider::provider::default_provider().install_default();
-        let call = |worker: bool, own_ca: bool| {
-            let (addr, cert) = crate::test_tls_upstream::upstream(1, REPLY, true);
-            let dir = tempfile::tempdir().unwrap();
-            let ca = dir.path().join("ca.pem");
-            let der = {
-                use base64::Engine;
-                base64::engine::general_purpose::STANDARD.encode(&cert)
-            };
-            // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
-            #[allow(clippy::disallowed_methods)]
-            std::fs::write(
-                &ca,
-                format!("-----BEGIN CERTIFICATE-----\n{der}\n-----END CERTIFICATE-----\n"),
-            )
-            .unwrap();
-            let tls = if own_ca {
-                let settings: crate::upstream_tls::UpstreamTlsSettings =
-                    toml::from_str(&format!("tls_ca = {:?}", ca.to_str().unwrap())).unwrap();
-                TlsProfile::Custom(crate::upstream_tls::intern(&settings, false).unwrap())
-            } else {
-                TlsProfile::Verify
-            };
-            let t =
-                target(&format!("https://{addr}/")).with_sni_name(Some("localhost".to_string()));
-            if worker {
-                on_worker(t, tls, limits(30_000, MAX))
-            } else {
-                call_blocking(&pending(0), &t, tls, limits(30_000, MAX))
-            }
-        };
         let mut runs = vec![false];
         if runtime_available() {
             runs.push(true);
         }
         for worker in runs {
             assert_eq!(
-                call(worker, true).map(|r| r.body),
+                tls_call(worker, true, REPLY, true).map(|r| r.body),
                 Ok(b"ok".to_vec()),
                 "worker: {worker}"
             );
-            let e = call(worker, false).map(|r| r.status_code).unwrap_err();
+            let e = tls_call(worker, false, REPLY, true)
+                .map(|r| r.status_code)
+                .unwrap_err();
             assert!(e.contains("certificate"), "worker: {worker}: {e}");
+        }
+    }
+
+    /// 長さの無い応答は、TLS の close_notify を受けて終わったときだけ渡す（無ければ切り詰めかもしれない）
+    #[test]
+    fn b950_a_tls_response_without_a_length_needs_close_notify() {
+        const REPLY: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nuntil close";
+        let mut runs = vec![false];
+        if runtime_available() {
+            runs.push(true);
+        }
+        for worker in runs {
+            assert_eq!(
+                tls_call(worker, true, REPLY, true).map(|r| r.body),
+                Ok(b"until close".to_vec()),
+                "worker: {worker}"
+            );
+            assert_eq!(
+                tls_call(worker, true, REPLY, false).map(|r| r.body),
+                Err("connection closed in the middle of the response body".to_string()),
+                "worker: {worker}"
+            );
         }
     }
 }

@@ -358,6 +358,7 @@ fn b950_http_call_uses_the_upstream_settings_and_the_response_limit() {
     config.push_str("\n[wasm]\nenabled = true\nhttp_call_max_response_bytes = 1000\n");
     for (name, upstream, path) in [
         ("own-ca", "tls", "/ok"),
+        ("h2-upstream", "tls-h2", "/ok"),
         ("unknown-ca", "tls-unknown", "/ok"),
         ("host-name", "name", "/ok"),
         ("too-big", "name", "/big"),
@@ -369,6 +370,10 @@ fn b950_http_call_uses_the_upstream_settings_and_the_response_limit() {
         r#"
 [upstreams."tls"]
 servers = [{{ url = "https://127.0.0.1:{tls}", sni_name = "localhost" }}]
+tls_ca = "{ca}"
+
+[upstreams."tls-h2"]
+servers = [{{ url = "https://127.0.0.1:{tls}", sni_name = "localhost", http2 = "on" }}]
 tls_ca = "{ca}"
 
 [upstreams."tls-unknown"]
@@ -384,6 +389,8 @@ servers = ["http://localhost:{clear}"]
     let veil = spawn_config(dir.path(), ports, &config);
     for (path, expected) in [
         ("/own-ca", "ok"),
+        // プロキシは HTTP/2 で話す上流（相手も `h2` を選べる）でも、`http_call` は HTTP/1.1 だけを名乗る
+        ("/h2-upstream", "ok"),
         ("/unknown-ca", "HTTP call failed: TLS handshake failed: "),
         ("/host-name", "ok"),
         (
