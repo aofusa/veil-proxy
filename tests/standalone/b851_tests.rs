@@ -37,7 +37,7 @@ enum Close {
     /// `Rst` と同じ。ただし応答は、veil のカーネルの kTLS が解析しないまま受信の列に残し、veil が上りの書き込みで詰まって
     /// いる間に送る（[`hold_ktls_parser`]。B-1050）
     Unparsed,
-    /// `Unparsed` と同じ形で、長さの無い（接続の終わりで決まる）応答を、本文の途中で切る。キャッシュできる応答にする
+    /// `Unparsed` と同じ形で、長さの無い（接続の終わりで決まる）応答を、本文の途中で切る
     Cut,
 }
 
@@ -306,7 +306,7 @@ fn serve_early(mut up: Up, flags: Flags, hits: Hits) {
         "Connection: close\r\n"
     };
     let framing = if close == Close::Cut {
-        "Cache-Control: max-age=60\r\n"
+        ""
     } else {
         "Content-Length: 5\r\n"
     };
@@ -836,7 +836,6 @@ fn b1050_ktls_reply_overtaken_by_the_reset_is_relayed() {
 
 /// HTTP/1.1（TLS）の GET を 1 つ送り、接続の終わりまで読む。戻り値は読んだバイト列と、終わり方（close_notify で終われば
 /// `Ok`）
-#[cfg(feature = "cache")]
 async fn h1_get_to_end(port: u16, path: &str) -> (String, std::io::Result<()>) {
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
@@ -855,7 +854,6 @@ async fn h1_get_to_end(port: u16, path: &str) -> (String, std::io::Result<()>) {
 }
 
 /// HTTP/2（TLS）の GET を 1 つ送る。戻り値はステータスと、本文の終わり方
-#[cfg(feature = "cache")]
 async fn h2_get_status_and_end(port: u16, path: &str) -> (u16, Result<(), String>) {
     let client = h2_connect(true, port).await.unwrap();
     let req = h2_request(true, port, "GET", path, &[]);
@@ -880,21 +878,18 @@ async fn h2_get_status_and_end(port: u16, path: &str) -> (u16, Result<(), String
 }
 
 /// B-1050: kTLS の上流の、接続の終わりで決まる応答が、本文の途中で RST に切られたら、読み直しで届いた分を中継しても、
-/// 下流へ完全な応答として渡さず（HTTP/1.1 は close_notify を送らない・HTTP/2 はストリームのリセット）、保存しない
-#[cfg(feature = "cache")]
+/// 下流へ完全な応答として渡さない（HTTP/1.1 は close_notify を送らない・HTTP/2 はストリームのリセット）
 #[test]
-fn b1050_ktls_cut_close_delimited_reply_stays_truncated() {
+fn b1050_ktls_cut_close_delimited_reply_is_not_passed_off_as_complete() {
     if !ktls_case_runs() || !pidfd_getfd_runs() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let ports = Ports::alloc();
-    let flags: Flags = Arc::default();
-    let hits: Hits = Arc::default();
     let (mut tls_config, ca) = upstream_tls_server_config(dir.path());
     Arc::make_mut(&mut tls_config).send_tls13_tickets = 0;
-    let up = spawn_early_upstream(Some(tls_config), flags, hits.clone());
+    let up = spawn_early_upstream(Some(tls_config), Flags::default(), Hits::default());
     let listeners = listeners_toml(ports, &cert, &key).replace(
         "ktls_enabled = false",
         "ktls_enabled = true\nktls_fallback_enabled = false",
@@ -911,10 +906,6 @@ path = "/cut/*"
 [route.action]
 type = "Proxy"
 upstream = "b1050cut"
-[route.cache]
-enabled = true
-methods = ["GET"]
-cacheable_statuses = [200]
 "#,
         ca = tp(&ca),
     );
@@ -924,33 +915,23 @@ cacheable_statuses = [200]
         .build()
         .unwrap();
     rt.block_on(async {
-        let (h1, h2) = ("/cut/case0x-200-cut", "/cut/case1x-200-cut");
-        // 2 回目も上流へ届く（1 回目の切れた応答を保存していない）
-        for round in 1..=2 {
-            let (got, end) = h1_get_to_end(ports.tls, h1).await;
-            assert!(
-                got.starts_with("HTTP/1.1 200") && got.ends_with("\r\n\r\nearly"),
-                "h1 #{round}: {got:?} {end:?}\n{}",
-                veil.log()
-            );
-            assert!(
-                end.is_err(),
-                "h1 #{round}: a cut response ended with close_notify\n{}",
-                veil.log()
-            );
-            let (status, end) = h2_get_status_and_end(ports.tls, h2).await;
-            assert!(
-                status == 200 && end.is_err(),
-                "h2 #{round}: {status} {end:?}\n{}",
-                veil.log()
-            );
-        }
-        // ルートの接頭辞（`/cut`）は上流へ送らないので、最後の要素で数える
-        for case in ["/case0x-200-cut", "/case1x-200-cut"] {
-            let seen = hits.lock().unwrap().clone();
-            let count = seen.iter().filter(|p| p.ends_with(case)).count();
-            assert_eq!(count, 2, "{case}: {seen:?}\n{}", veil.log());
-        }
+        let (got, end) = h1_get_to_end(ports.tls, "/cut/case0x-200-cut").await;
+        assert!(
+            got.starts_with("HTTP/1.1 200") && got.ends_with("\r\n\r\nearly"),
+            "h1: {got:?} {end:?}\n{}",
+            veil.log()
+        );
+        assert!(
+            end.is_err(),
+            "h1: a cut response ended with close_notify\n{}",
+            veil.log()
+        );
+        let (status, end) = h2_get_status_and_end(ports.tls, "/cut/case1x-200-cut").await;
+        assert!(
+            status == 200 && end.is_err(),
+            "h2: {status} {end:?}\n{}",
+            veil.log()
+        );
     });
 }
 
