@@ -1404,7 +1404,7 @@ pub fn observe_wasm_filter_duration(_filter: &str, _phase: &str, _duration_secs:
 pub(crate) static WASM_FAILURES_TOTAL: Lazy<CounterVec> = Lazy::new(|| {
     let opts = Opts::new(
         "wasm_failures_total",
-        "Total Proxy-Wasm filter failures (trap, fuel, timeout, instantiate, lifecycle, http_call_resume, unsupported_pause) by the action taken",
+        "Total Proxy-Wasm filter failures (trap, fuel, timeout, instantiate, lifecycle, http_call_resume, unsupported_pause, instance_lost, queue_wait) by the action taken",
     )
     .namespace("veil");
     let counter = CounterVec::new(opts, &["filter", "phase", "reason", "action"]).unwrap();
