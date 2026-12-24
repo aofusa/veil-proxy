@@ -1064,6 +1064,7 @@ mod tests {
             // 検証を飛ばす CORS のプリフライト（`origin` の在る OPTIONS）
             ("OPTIONS", "/api", None, &nothing),
         ];
+        let mut wrong = Vec::new();
         for h2 in [false, true] {
             for &(method, path, token, want) in cases {
                 let name = format!("h2={h2} {method} {path} token={}", token.is_some());
@@ -1121,10 +1122,15 @@ mod tests {
                 let seen = rx
                     .recv_timeout(std::time::Duration::from_secs(10))
                     .expect("an upstream request");
-                assert_eq!(&picked(&seen, RESERVED), want, "{name}");
                 assert_eq!(picked(&seen, &["x-keep"]), ["x-keep: 1"], "{name}");
+                let got = picked(&seen, RESERVED);
+                if got != *want {
+                    wrong.push(format!("{name}: {got:?}"));
+                }
             }
         }
+        // 全部の組を見てから落とす（どの道で届いたかを 1 回で読む）
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     /// B-1020: JWT のフィルタの後ろの認可（ヘッダの条件）も、クライアントの偽の値でなく検証した値を見る
