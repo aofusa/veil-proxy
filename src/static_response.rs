@@ -1304,6 +1304,44 @@ mod tests {
         assert_eq!(parse_http_date(b"garbage"), None);
     }
 
+    /// B-968: 2 つのファイルを交互に求めても、どちらの検証子も作り直さない。大きさが 64 の倍数だけ違う組（元のファイルと
+    /// 事前圧縮の兄弟）・大きさと更新時刻が同じで型だけ違う組でも、表の同じ所を追い出し合わない
+    #[test]
+    fn b968_two_files_asked_in_turn_keep_their_validators() {
+        let time = |s| Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s));
+        let js = "application/javascript";
+        let t = 1_700_000_000;
+        for (a, b) in [
+            ((100 * 1024, t, js), (90 * 1024, t, js)),
+            ((100 * 1024, t, js), (90 * 1024, t + 7, js)),
+            ((4096, t, "image/png"), (4096, t, "image/gif")),
+            ((4096, t, "text/css"), (4096, t, "text/html")),
+        ] {
+            let ask = |(size, secs, mime): (u64, u64, &str)| {
+                Validators::shared_for_file(size, time(secs), mime)
+            };
+            let first = (ask(a), ask(b));
+            #[cfg(feature = "alloc-stats")]
+            let allocs = crate::alloc_stats::allocs_here();
+            for _ in 0..4 {
+                assert!(
+                    std::sync::Arc::ptr_eq(&first.0, &ask(a)),
+                    "{a:?} with {b:?}"
+                );
+                assert!(
+                    std::sync::Arc::ptr_eq(&first.1, &ask(b)),
+                    "{b:?} with {a:?}"
+                );
+            }
+            #[cfg(feature = "alloc-stats")]
+            assert_eq!(
+                crate::alloc_stats::allocs_here() - allocs,
+                0,
+                "{a:?} with {b:?}"
+            );
+        }
+    }
+
     /// 同じ大きさ・更新時刻・型の検証子はスレッドの表から使い回し、どれかが違えば作り直す。型の文字列は共有する
     #[test]
     fn shared_validators_and_mime_are_reused_per_thread() {
