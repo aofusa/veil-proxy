@@ -103,7 +103,11 @@ struct Probe {
 
 /// フィルタ 1 つ（ルート `/p`）の veil を起こす
 fn start(conf: &str, reuse: bool) -> Probe {
-    let wasm = filter();
+    start_module(filter(), conf, reuse)
+}
+
+/// モジュール `wasm` 1 つ（ルート `/p`）の veil を起こす
+fn start_module(wasm: &Path, conf: &str, reuse: bool) -> Probe {
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let ports = Ports::alloc();
@@ -392,5 +396,105 @@ fn b966_probe_a_postponed_request_is_never_resumed() {
             p.log_line("request_headers failed"),
         ));
         assert_ne!(r.status, 200);
+    }
+}
+
+/// `http_call` の応答のコールバックが受け取る context_id。Envoy は出した側によらず root の ID を渡し（`http_call` は
+/// `root_context()` の上で行われる）、C++ SDK は `getRootContext(context_id)`、Go SDK は `pluginContexts[context_id]` を引く。
+/// 本文は受け取った ID の 1 文字（`1` = root、`2` 以上 = 要求のコンテキスト）
+#[test]
+fn b966_probe_context_id_of_the_http_call_response() {
+    let _serial = serial();
+    let headers = {
+        let rows = [(":method", "GET"), (":path", "/own"), (":authority", "x")];
+        let mut map = (rows.len() as u32).to_le_bytes().to_vec();
+        for (k, v) in rows {
+            map.extend_from_slice(&(k.len() as u32).to_le_bytes());
+            map.extend_from_slice(&(v.len() as u32).to_le_bytes());
+        }
+        for (k, v) in rows {
+            map.extend(k.bytes().chain([0]).chain(v.bytes()).chain([0]));
+        }
+        map
+    };
+    let hex: String = headers.iter().map(|b| format!("\\{b:02x}")).collect();
+    let wat = format!(
+        r#"(module
+  (import "env" "proxy_send_local_response"
+    (func $slr (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_http_call"
+    (func $http_call (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 32) "u")
+  (data (i32.const 256) "{hex}")
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32)
+    (drop (call $http_call (i32.const 32) (i32.const 1) (i32.const 256) (i32.const {len})
+      (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 5000) (i32.const 128)))
+    (i32.const 1))
+  (func (export "proxy_on_http_call_response") (param $ctx i32) (param i32 i32 i32 i32)
+    (i32.store8 (i32.const 64) (i32.add (i32.const 48) (local.get $ctx)))
+    (drop (call $slr (i32.const 200) (i32.const 0) (i32.const 0) (i32.const 64) (i32.const 1)
+      (i32.const 0) (i32.const 0) (i32.const -1))))
+)"#,
+        len = headers.len(),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("m.wat");
+    std::fs::write(&path, wat).unwrap();
+    for reuse in REUSE {
+        let p = start_module(&path, "", reuse);
+        let ids: Vec<_> = (0..3)
+            .map(|_| fetch(Proto::H1, p.ports, "GET", "/p", &[], b""))
+            .map(|r| (r.status, String::from_utf8_lossy(&r.body).into_owned()))
+            .collect();
+        say(&format!(
+            "context_id of the response: reuse={reuse} {ids:?}"
+        ));
+        assert!(ids.iter().all(|(s, id)| *s == 200 && id != "1"), "{ids:?}");
+    }
+}
+
+/// Go SDK の標準の形（要求の段の `DispatchHttpCall`）が、公式の Go のコンパイラで組み立てたまま動くか（結果を書くだけ）
+#[test]
+fn b966_probe_go_sdk_http_call() {
+    let _serial = serial();
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/b966-go-http-call");
+    let dir = tempfile::tempdir().unwrap();
+    for f in ["go.mod", "main.go"] {
+        std::fs::copy(src.join(f), dir.path().join(f)).unwrap();
+    }
+    for args in [
+        &["mod", "tidy"][..],
+        &["build", "-buildmode=c-shared", "-o", "m.wasm", "."][..],
+    ] {
+        let mut cmd = Command::new("go");
+        cmd.args(args).current_dir(dir.path());
+        if args[0] == "build" {
+            cmd.env("GOOS", "wasip1").env("GOARCH", "wasm");
+        }
+        let out = cmd.output().unwrap();
+        say(&format!(
+            "go {args:?}: {} {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr).replace('\n', " | ")
+        ));
+        assert!(out.status.success());
+    }
+    let run = std::panic::catch_unwind(|| {
+        let p = start_module(&dir.path().join("m.wasm"), "", true);
+        let r = fetch(Proto::H1, p.ports, "GET", "/p", &[], b"");
+        say(&format!(
+            "go filter: {} {:?} {}",
+            r.status,
+            String::from_utf8_lossy(&r.body),
+            p.log_line("failed (")
+        ));
+    });
+    if let Err(e) = run {
+        let text = e.downcast_ref::<String>().cloned().unwrap_or_default();
+        let line = text.lines().find(|l| l.contains("wasm")).unwrap_or("-");
+        say(&format!("go filter: veil did not start: {line}"));
     }
 }
