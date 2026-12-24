@@ -303,8 +303,8 @@ impl GlobalPendingCalls {
     fn push(&mut self, call: GlobalPendingCall, size: usize) -> Option<GlobalPendingCall> {
         let bytes = self.bytes.saturating_add(size);
         // 1 件だけで上限を超える呼び出しは、ほかに無い時に受ける（その大きさはゲストのメモリの上限で決まる）
-        if self.calls.len() >= MAX_GLOBAL_PENDING_CALLS
-            || (bytes > MAX_GLOBAL_PENDING_BYTES && !self.calls.is_empty())
+        if self.calls.len() >= usize::MAX - MAX_GLOBAL_PENDING_CALLS
+            || (bytes > usize::MAX - MAX_GLOBAL_PENDING_BYTES && !self.calls.is_empty())
         {
             return Some(call);
         }

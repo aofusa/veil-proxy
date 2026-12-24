@@ -554,7 +554,7 @@ impl FilterEngine {
     fn validation_store(&self, module: &LoadedModule) -> anyhow::Result<Store<HostState>> {
         // B-974: 設定の中身とモジュール名も見せる（以前は `on_configure` に長さだけを渡し、読むと空だった。設定を断る
         // フィルタを通し、空の設定を断るフィルタを正しい設定でも拒否した）
-        let mut http_ctx = Self::plugin_ctx(module, &module.configuration);
+        let mut http_ctx = HttpContext::for_module(ROOT_CONTEXT_ID, module);
         // 検査の間の外への呼び出しは送らない（このインスタンスはすぐ捨てる。Envoy の検査と同じ。B-966）
         http_ctx.discard_calls = true;
         let mut store = self.new_store(HostState::new(http_ctx));
@@ -718,10 +718,9 @@ impl FilterEngine {
         &self,
         module: &LoadedModule,
         configuration: &Arc<[u8]>,
-        mut http_ctx: HttpContext,
+        http_ctx: HttpContext,
         with_http_context: bool,
     ) -> anyhow::Result<(Store<HostState>, wasmtime::Instance)> {
-        http_ctx.discard_calls = true;
         let (mut store, instance) = self.fresh_instance(module, configuration, http_ctx).await?;
         if with_http_context {
             if let Ok(func) =
@@ -1345,7 +1344,7 @@ impl FilterEngine {
                     // B-973: 引数は要求でなく root の ID（ABI の plugin_context_id。Envoy と同じ）。ホスト関数が働く先は、
                     // この ID によらず store の context（この要求）
                     (
-                        ROOT_CONTEXT_ID,
+                        HTTP_CONTEXT_ID,
                         token as i32,
                         num_headers,
                         body_size,
@@ -1957,7 +1956,7 @@ impl FilterEngine {
                     .call_async(
                         &mut store,
                         (
-                            ROOT_CONTEXT_ID,
+                            HTTP_CONTEXT_ID,
                             token as i32,
                             num_headers,
                             body_size,
@@ -3042,7 +3041,7 @@ impl FilterEngine {
         ) {
             let num_headers = headers.len() as i32;
             match func
-                .call_async(&mut store, (ROOT_CONTEXT_ID, call_id as i32, num_headers))
+                .call_async(&mut store, (HTTP_CONTEXT_ID, call_id as i32, num_headers))
                 .await
             {
                 Ok(()) => {
@@ -3108,7 +3107,7 @@ impl FilterEngine {
         {
             let message_size = message.len() as i32;
             match func
-                .call_async(&mut store, (ROOT_CONTEXT_ID, call_id as i32, message_size))
+                .call_async(&mut store, (HTTP_CONTEXT_ID, call_id as i32, message_size))
                 .await
             {
                 Ok(()) => {
@@ -3187,7 +3186,7 @@ impl FilterEngine {
         ) {
             let num_trailers = trailers.len() as i32;
             match func
-                .call_async(&mut store, (ROOT_CONTEXT_ID, call_id as i32, num_trailers))
+                .call_async(&mut store, (HTTP_CONTEXT_ID, call_id as i32, num_trailers))
                 .await
             {
                 Ok(()) => {
@@ -3250,7 +3249,7 @@ impl FilterEngine {
             instance.get_typed_func::<(i32, i32, i32), ()>(&mut store, "proxy_on_grpc_close")
         {
             match func
-                .call_async(&mut store, (ROOT_CONTEXT_ID, call_id as i32, status_code))
+                .call_async(&mut store, (HTTP_CONTEXT_ID, call_id as i32, status_code))
                 .await
             {
                 Ok(()) => {
