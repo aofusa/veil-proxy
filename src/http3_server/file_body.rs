@@ -421,7 +421,9 @@ impl LongStreams {
 
     /// 列の `at` 番目を抜く
     fn remove_at(&mut self, at: usize) {
-        self.waiting.remove(at);
+        if let Some(entry) = self.waiting.remove(at) {
+            self.others -= u32::from(!entry.is_file());
+        }
         if at < self.short {
             self.short -= 1;
         }
