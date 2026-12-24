@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # ライブラリ成果物（C ライブラリ・Python wheel・Rust ソース）をビルドして 1 個の zip にする（F-195）。
 #
 #   docker build -f docker/Dockerfile.lib --target export --output type=local,dest=packaging/output/lib .

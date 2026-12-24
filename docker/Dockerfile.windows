@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Windows（*-pc-windows-msvc）クロスビルド + 成果物エクスポート専用イメージ
 #
 # messense/cargo-xwin で MSVC ABI 向けにクロスビルドする。Dockerfile.glibc と同じ

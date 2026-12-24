@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Veil 向けファジング・カオス・セキュリティ検証ハーネス
 #
 # 旧構成では python3 に依存していたが、ファジング／モックバックエンドは Rust バイナリ

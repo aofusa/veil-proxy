@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # VDS の参照制御プレーン（tools/vds/server、F-199。gRPC + REST）のイメージ。
 #
 #   docker build -f docker/Dockerfile.vds-server -t veil-vds-server:latest .
