@@ -895,3 +895,57 @@ fn f425_a_discarded_slot_wakes_every_waiter() {
         assert!(slot.acquire().await.is_none());
     });
 }
+
+/// probe（見直し A）: ほかの要求の片付けのトラップが続いて作り直しの上限に達した要求（`fail_open`）の以後の段は、
+/// 要求の段を見ていない context で呼ばれないか
+#[test]
+fn review_a_a_request_out_of_cleanup_retries_is_marked_lost() {
+    let mut unmarked = Vec::new();
+    for spin in [500, 700, 900, 1100, 1300, 1500, 1700, 1900, 2100, 2300] {
+        crate::runtime::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("m.wat");
+            let slow_start =
+                format!("(call $spin (i32.const {spin}))\n    (global.set $conf (i32.add");
+            // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
+            #[allow(clippy::disallowed_methods)]
+            std::fs::write(
+                &path,
+                MODULE.replacen("(global.set $conf (i32.add", &slow_start, 1),
+            )
+            .unwrap();
+            let engine = engine(
+                path.to_str().unwrap(),
+                &["m"],
+                true,
+                FailurePolicy::FailOpen,
+                1,
+            );
+            // 削除の段でトラップする要求を続ける
+            let trapping = || async {
+                for _ in 0..12 {
+                    let r = Request::new(&engine, "m");
+                    let _ = r.request(9).await;
+                    drop(r);
+                    yield_now().await;
+                }
+            };
+            let x = Request::new(&engine, "m");
+            let (_, r) = futures::join!(trapping(), async {
+                yield_now().await;
+                x.request(2).await
+            });
+            assert_eq!(outcome(r), Ok(2));
+            if x.sessions.len() == 0 {
+                let before = engine.pooled_instances("m");
+                let _ = x.response().await;
+                unmarked.push((spin, before, engine.pooled_instances("m"), x.sessions.len()));
+            }
+        });
+    }
+    eprintln!("REVIEW_A unmarked={unmarked:?}");
+    assert!(
+        unmarked.is_empty(),
+        "later phases ran in an unseen context: {unmarked:?}"
+    );
+}
