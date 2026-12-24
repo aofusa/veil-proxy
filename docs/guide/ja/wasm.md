@@ -4,11 +4,11 @@
 
 ## WASM拡張機能
 
-VeilはProxy-Wasm ABI v0.2.1に完全準拠したWASM拡張システムを提供します。Nginx/Envoy向けに作成されたProxy-WasmモジュールをそのままVeilで使用できます。
+VeilはProxy-Wasm ABI v0.2.1に完全準拠したWASM拡張システムを提供します。Nginx/Envoy向けに作成されたProxy-WasmモジュールをVeilで使用できます。ただし、WebAssemblyの例外を使うモジュールは読み込めません（[C++ SDK](#c-sdk) 参照）。
 
 ### 特徴
 
-- **Proxy-Wasm v0.2.1準拠**: Nginx/Envoyと100%互換
+- **Proxy-Wasm v0.2.1**: Nginx・Envoy のモジュールが使う ABI
 - **AOTコンパイル・自動キャッシュ**: モジュールを AOT コンパイルし、初回ロード時に `.wasm` の隣へ中身の印を名前に入れたサイドカー（`<モジュール>.wasm.<ハッシュ>.cwasm`。Pulley では `<モジュール>.wasm.<ハッシュ>.pulley.cwasm`。ハッシュは `.wasm` の xxh3-128）を自動生成。次回起動時はそれを `deserialize` して高速起動します。`.wasm` の中身が変われば mtime に関係なく別のキャッシュになるので、古い版のモジュールを戻しても（`cp -p`・tar・パッケージの版下げ）新しい版のネイティブのコードを読みません。新しいキャッシュを書いたら前の中身のキャッシュは消します。wasmtime の版が違うキャッシュはコンパイルし直し、エラー時も再コンパイルへフォールバックします。明示的な `.cwasm` パス指定も可。
 - **Pooling Allocator**: 高速なインスタンス化
 - **非同期実行（Head-of-Line ブロッキングなし）**: wasmtime async support + 協調的 yield（走り続けるコールバックは走った時間で約 1ms ごとで、`yield_interval_us` で変えられます。`metering = "clock"` では最初の yield は始めてから約 10ms 以内）で実行。CPU バウンドなフィルタが io_uring ワーカーの他 I/O をストールさせません。ネイティブ JIT では走った時間を wasmtime のエポックとスレッドの CPU 時間で測ります（`[wasm] metering = "clock"`）。ゲストのコードに命令ごとの計量は入れません。
@@ -135,6 +135,25 @@ path = "./www"
 
 合成と TOML → JSON 変換は**設定ロード時（起動・SIGHUP リロード）に 1 回だけ**実行され、
 リクエスト経路では `Arc` の clone しか行いません。
+
+### プラグインの名前（`root_id`）
+
+フィルタは context を名前を付けて登録できます（C++ SDK の `RegisterContextFactory` の `root_id`）。使うときは同じ名前を
+書きます。
+
+```toml
+[[wasm.modules]]
+name = "auth"
+path = "/etc/veil/wasm/auth.wasm"
+root_id = "my_root_id"
+```
+
+`root_id` を書かないと名前は空です（Envoy と同じ）。名前を付けずに登録したフィルタは、これで動きます。モジュールに登録の
+無い名前を書くと、フィルタは何もせず、要求はそのまま通ります。
+
+名前が合わないことを veil は検出できません。起動も `veil -t` も成功し、`failure_policy` も働かず、要求は全部通ります。
+名前を付けた登録しか持たないモジュールで `root_id` を書き忘れたときも同じです。鍵の綴りの間違い（`root-id` など）も
+無視されます。要求を断るフィルタを入れたら、断るはずの要求が断られることを確かめてください。
 
 ### プロトコルごとのフィルタのフェーズ
 
@@ -288,10 +307,13 @@ Envoy と同じく、要求ヘッダの表には他のヘッダの前に `:autho
 
 ### プロパティの値
 
-`proxy_get_property` は、モジュールの `allowed_properties` が許すパスについて下の表の値を返します。それ以外のパスは無いものとして
+`proxy_get_property` は、モジュールの `allowed_properties` が許すパスについて下の表の値を返します。それ以外のパス（許可の要らない `plugin_root_id` を除く）は無いものとして
 返します（Rust の SDK の `get_property` は `None`）。値の形は Envoy と同じです: 文字列はそのバイト列、int は 8 バイトの
 リトルエンディアン（64 ビット）、timestamp は Unix 時刻のナノ秒を 8 バイトのリトルエンディアンの符号付き整数にしたもの、duration は
 ナノ秒を同じ形にしたものです。
+
+空の値は、Envoy と同じく、番地 0・長さ 0 でモジュールに渡ります。Rust の SDK の `get_property`・`get_shared_data` は、
+空の値に `None` を返します。
 
 | プロパティ | 型 | veil の値 | Envoy との比較 |
 |---|---|---|---|
@@ -314,7 +336,7 @@ Envoy と同じく、要求ヘッダの表には他のヘッダの前に `:autho
 | `destination.port` | int | クライアントの接続のローカルのポート | 同じ（下の例外を除く） |
 | `plugin_name` | string | モジュールの `name` | 同じ |
 | `plugin_vm_id` | string | 空の文字列 | `vm_config` に `vm_id` が無ければ同じ |
-| `plugin_root_id` | string | モジュールの `root_id`。無ければ root context の ID の 10 進 | `root_id` があれば同じ |
+| `plugin_root_id` | string | モジュールの [`root_id`](#プラグインの名前root_id)。無ければ空。`allowed_properties` に書かなくても読めます | 同じ |
 | `plugin_data.<名前>` | bytes | `data_files` のファイル `<名前>` の中身 | Envoy には無い |
 | ほかのパス | bytes | `proxy_set_property` で置いた値（`allow_property_write`）。無ければ無いものとして返す | |
 
@@ -641,7 +663,7 @@ Linux で `[security] seccomp_mode = "filter"`・`"strict"` のときは、起�
 | `allow_send_local_response` | ローカルレスポンス送信 | false |
 | `allow_http_calls` | HTTP外部呼び出し | false |
 | `allowed_upstreams` | `proxy_http_call`・`proxy_grpc_call` が呼べる上流。空なら全上流グループを許す | [] |
-| `allowed_properties` | `proxy_get_property` で読めるプロパティ。パスそのもの（`"source.address"`）・接頭辞（`"request.*"`）・`"*"`。空なら何も読めず、許していないプロパティは無いものとして返ります。veil が用意するプロパティと型・形は「[プロパティの値](#プロパティの値)」 | [] |
+| `allowed_properties` | `proxy_get_property` で読めるプロパティ。パスそのもの（`"source.address"`）・接頭辞（`"request.*"`）・`"*"`。空なら何も読めず、許していないプロパティは無いものとして返ります。`plugin_root_id` は、いつも読めます。veil が用意するプロパティと型・形は「[プロパティの値](#プロパティの値)」 | [] |
 | `allow_property_write` | `proxy_set_property` でカスタムのプロパティを書く | false |
 
 capability の無いホスト関数は `NotAllowed` を返します。その状態を unwrap する SDK（Rust の `proxy-wasm` は多くの呼び出しでそうする）は
@@ -786,9 +808,24 @@ cp target/wasm32-wasip1/release/my_filter.wasm /etc/veil/wasm/
 - **1 回だけの仕事は別の関数へ分けます。** 最初の要求で設定やデータのファイルを解析するコードは、それを持つコールバックを大きくします。
   別の関数（Rust は `#[cold] #[inline(never)]`）に分けて、要求の経路を小さく保ちます。
 
+### C++ SDK
+
+C++ SDK のフィルタは、WebAssembly の例外を使わずに組んだ物を読み込めます。例外を使うモジュールでは、veil は起動を
+拒否します（エラーに `exceptions proposal not enabled` が出ます）。SDK の Bazel の規則（`proxy_wasm_cc_binary`）は、
+`try` の無いフィルタにも例外を有効にするので、SDK の `Makefile` と同じ旗で `em++` を使って組んでください:
+
+```bash
+em++ --std=c++17 -O3 -flto --no-entry --js-library "$SDK/proxy_wasm_intrinsics.js" \
+  -sSTANDALONE_WASM -sEXPORTED_FUNCTIONS=_malloc -sALLOW_MEMORY_GROWTH=1 -sINITIAL_HEAP=64KB \
+  -I"$SDK" "$SDK/proxy_wasm_intrinsics.cc" my_filter.cc -o my_filter.wasm
+```
+
+名前を付けて登録したフィルタは、モジュールの [`root_id`](#プラグインの名前root_id) が要ります。段をまたいで context に
+状態を持つフィルタは、`instance_reuse = true` が要ります。emsdk 4.0.13 で確かめています。
+
 ### ほかの SDK と WASI の関数
 
-Rust の SDK のほかに、Go の SDK のフィルタも使えます。公式の Go（1.24 以降）で組みます:
+Rust と C++ の SDK のほかに、Go の SDK のフィルタも使えます。公式の Go（1.24 以降）で組みます:
 
 ```bash
 GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o my_filter.wasm .

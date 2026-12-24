@@ -27,7 +27,7 @@ Envoy 1.36 と veil 0.9 で確かめました。下の完全な設定例はす�
 | `clusters[]` | `[upstreams."<name>"]` | `lb_policy`、ヘルスチェック、外れ値の検出、サーキットブレーカー。 |
 | `load_assignment.endpoints` | `servers = [...]` | 重み付きの URL。 |
 | HTTP のフィルタ（`envoy.filters.http.*`） | ルートの設定と Proxy-Wasm のモジュール | 下の表。 |
-| `envoy.filters.http.wasm` | `[wasm]` + ルートの `modules` | Proxy-Wasm ABI 0.2.1。Envoy 向けの Rust・C++・TinyGo のフィルタがそのまま動きます（`:path` 等の疑似ヘッダも、Envoy と同じ形のプロパティも読めます）。動きが違うのは次の点です: 疑似ヘッダの書き換えはできません（[wasm.md](wasm.md#疑似ヘッダと要求のプロパティ)）。無いプロパティや値の違うプロパティがあります（[wasm.md](wasm.md#プロパティの値)）。`on_log` から要求ヘッダとプロキシした応答のヘッダは見えません（[wasm.md](wasm.md#on_log-から見えるもの)）。ローカル応答・`Respond` のルート・veil 自身のエラー応答は応答のフェーズを通りません（[wasm.md](wasm.md#プロトコルごとのフィルタのフェーズ)）。 |
+| `envoy.filters.http.wasm` | `[wasm]` + ルートの `modules` | Proxy-Wasm ABI 0.2.1。Rust の SDK・Go の SDK（公式の Go 1.24 以降で `GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared`）・C++ の SDK（Emscripten。[WebAssembly の例外を使わずに組んだ物](wasm.md#c-sdk)）で組んだフィルタで確かめています。TinyGo で組んだ物は未確認です。`:path` 等の疑似ヘッダも、Envoy と同じ形のプロパティも読めます。動きが違うのは次の点です: 段をまたいで context に状態を持つフィルタは [`instance_reuse = true`](wasm.md#vm-の文脈の使い回しinstance_reuse) が要ります。疑似ヘッダの書き換えはできません（[wasm.md](wasm.md#疑似ヘッダと要求のプロパティ)）。無いプロパティや値の違うプロパティがあります（[wasm.md](wasm.md#プロパティの値)）。`on_log` から要求ヘッダとプロキシした応答のヘッダは見えません（[wasm.md](wasm.md#on_log-から見えるもの)）。ローカル応答・`Respond` のルート・veil 自身のエラー応答は応答のフェーズを通りません（[wasm.md](wasm.md#プロトコルごとのフィルタのフェーズ)）。 |
 | xDS（LDS・RDS・CDS・EDS） | [VDS](vds.md) | ルート・上流と、ノードが許した[実行時の値](vds.md#実行時の値)だけ、State-of-the-World。リスナーと TLS の変更は再起動が要ります。 |
 | `admin` | `[admin]`、`[prometheus]` | 読み直しの状態、`/__metrics` のメトリクス。 |
 | hot restart | `SIGHUP` | 同じプロセスのまま止めずに読み直します。リスナーはそのままです。 |

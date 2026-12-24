@@ -230,15 +230,18 @@ veil honours the HTTP/3 request priority of RFC 9218 (Extensible Prioritization 
   as the default, and a value that is not a valid Structured Fields dictionary is ignored as a whole.
 - **Effect**: when the connection cannot send everything at once (the client's flow-control window or the congestion
   window is full), the responses with a smaller urgency use the next credit first, and quiche packs their bytes first.
-  veil does not order responses with the same urgency any further: when credit is short, it hands their bytes to
-  quiche in the order of its internal stream table (not the stream ID), the first response in that order can take all
-  of the free credit before the next one gets any, and the `i` flag does not change this. Among the bytes it already
-  holds, quiche sends non-incremental responses in stream-ID order and lets incremental ones share the bandwidth. A
+  Among responses with the same urgency, non-incremental
+  ones generally go first and incremental ones share the bandwidth. veil does not order non-incremental responses
+  among themselves: when credit is short, the first one it serves can take all of the free credit. A
   small error response that veil sends itself (for example a 502 or a 413) and a response header that waits for
   credit go ahead of the response bodies of the same connection.
 - **No switch**: a priority only orders the requesting client's own streams within its connection, so there is no
-  configuration key to turn it off. Requests without a priority signal are sent as before (urgency 3, not
-  incremental). veil does not merge a `priority` header of the upstream response (RFC 9218 §8) and does not apply
+  configuration key to turn it off. Requests without a priority signal have urgency 3 and are
+  told apart by the length of the body: a response of up to 64 KiB is sent first, as a non-incremental one, and longer
+  responses that take a while to send (static files and proxied ones alike) share the bandwidth like incremental ones
+  (a response that can be handed over in one go is not part of the sharing). A response of unknown length counts as
+  long once more than 64 KiB of it has been sent. A request that says `u=3` does carry a signal: its response is
+  non-incremental at any length. veil does not merge a `priority` header of the upstream response (RFC 9218 §8) and does not apply
   priorities to HTTP/2.
 
 ### Enabling

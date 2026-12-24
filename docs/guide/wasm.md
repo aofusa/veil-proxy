@@ -4,11 +4,11 @@
 
 ## WASM Extension System
 
-Veil provides a WASM extension system fully compliant with Proxy-Wasm ABI v0.2.1. Proxy-Wasm modules created for Nginx/Envoy can be used with Veil without modification.
+Veil provides a WASM extension system fully compliant with Proxy-Wasm ABI v0.2.1. Proxy-Wasm modules created for Nginx/Envoy can be used with Veil; a module that uses WebAssembly exceptions does not load (see [C++ SDK](#c-sdk)).
 
 ### Features
 
-- **Proxy-Wasm v0.2.1 Compliant**: 100% compatible with Nginx/Envoy
+- **Proxy-Wasm v0.2.1**: the ABI that Nginx and Envoy modules use
 - **AOT Compilation & Auto-Cache**: Modules are AOT-compiled; a sidecar named after the module's content (`<module>.wasm.<hash>.cwasm`, or `<module>.wasm.<hash>.pulley.cwasm` with Pulley; the hash is the xxh3-128 of the `.wasm`) is generated next to each `.wasm` on first load and reused via `deserialize` on subsequent startups. A changed `.wasm` gets a new cache whatever its mtime, so restoring an older module (`cp -p`, tar, a package downgrade) never loads the newer module's native code; the cache of the previous content is removed once the new one is written. A cache from another wasmtime version is recompiled, and any error falls back to recompilation. Explicit `.cwasm` paths are also supported.
 - **Pooling Allocator**: High-speed instance creation
 - **Async Execution (no Head-of-Line blocking)**: Modules run on wasmtime async support with cooperative yielding (a callback that keeps running yields about every millisecond of run time, `yield_interval_us`; with `metering = "clock"` the first yield comes within about 10 ms of its start), so a CPU-heavy filter cannot stall the io_uring worker's other I/O. With the native JIT the run time is measured with wasmtime epochs and the thread's CPU time (`[wasm] metering = "clock"`), which adds no per-instruction accounting to the guest code
@@ -134,6 +134,25 @@ Naming a module in `module_configuration` that is not listed in that route's `mo
 
 Merging and TOML → JSON conversion run **once at config load time** (startup and SIGHUP
 reload); the request path only clones an `Arc`.
+
+### Plugin Name (`root_id`)
+
+A filter can register its contexts under a name (`RegisterContextFactory` with a `root_id` in the C++ SDK). Set the same
+name to use them:
+
+```toml
+[[wasm.modules]]
+name = "auth"
+path = "/etc/veil/wasm/auth.wasm"
+root_id = "my_root_id"
+```
+
+Without `root_id` the name is empty, as in Envoy, which is what a filter registered without a name expects. With a name
+that the module does not register, the filter does nothing and requests pass through.
+
+veil cannot detect a name that does not match: startup, `veil -t` and `failure_policy` all succeed, and every request
+passes. This also happens when the module registers only under a name and `root_id` is missing. A misspelled key (such
+as `root-id`) is ignored too. After you deploy a filter that denies requests, check that a request it must deny is denied.
 
 ### Filter Phases by Protocol
 
@@ -310,9 +329,12 @@ The properties `request.host` (the same value as `:authority`), `request.scheme`
 ### Property Values
 
 `proxy_get_property` returns the properties below when the module's `allowed_properties` allows the path; any other path
-reads as not found (the Rust SDK's `get_property` returns `None`). Values are encoded as in Envoy: a string is its bytes,
+(except `plugin_root_id`, which needs no permission) reads as not found (the Rust SDK's `get_property` returns `None`). Values are encoded as in Envoy: a string is its bytes,
 an int is 8 bytes little-endian (64-bit), a timestamp is the Unix time in nanoseconds as an 8-byte little-endian signed
 integer, and a duration is nanoseconds in the same form.
+
+Empty values are passed to the module as a null pointer with length 0, as in Envoy. The Rust SDK returns `None` from
+`get_property` and `get_shared_data` for an empty value.
 
 | Property | Type | Value in veil | Compared with Envoy |
 |---|---|---|---|
@@ -335,7 +357,7 @@ integer, and a duration is nanoseconds in the same form.
 | `destination.port` | int | Local port of the client connection | Same, except as below |
 | `plugin_name` | string | Module `name` | Same |
 | `plugin_vm_id` | string | Empty | Same when `vm_config` has no `vm_id` |
-| `plugin_root_id` | string | Module `root_id`; without one, the root context ID in decimal | Same when `root_id` is set |
+| `plugin_root_id` | string | Module [`root_id`](#plugin-name-root_id), or empty without one. Readable without `allowed_properties` | Same |
 | `plugin_data.<name>` | bytes | Contents of the file `<name>` from `data_files` | Not in Envoy |
 | Any other path | bytes | The value set with `proxy_set_property` (`allow_property_write`), else not found | |
 
@@ -696,7 +718,7 @@ The `[wasm.defaults.pooling]` section configures the pooling allocator for high-
 | `allow_send_local_response` | Send local response | false |
 | `allow_http_calls` | HTTP external calls | false |
 | `allowed_upstreams` | Upstreams `proxy_http_call`/`proxy_grpc_call` may call. Empty allows every upstream group | [] |
-| `allowed_properties` | Properties `proxy_get_property` may read: exact paths (`"source.address"`), prefixes (`"request.*"`) or `"*"`. Empty allows none, and a property that is not allowed reads as not found. The properties veil provides, their types and formats are in [Property Values](#property-values) | [] |
+| `allowed_properties` | Properties `proxy_get_property` may read: exact paths (`"source.address"`), prefixes (`"request.*"`) or `"*"`. Empty allows none, and a property that is not allowed reads as not found. `plugin_root_id` can always be read. The properties veil provides, their types and formats are in [Property Values](#property-values) | [] |
 | `allow_property_write` | Set custom properties with `proxy_set_property` | false |
 
 A host function called without its capability returns `NotAllowed`. SDKs that unwrap the status (the Rust SDK
@@ -847,9 +869,24 @@ filter's own code. What helps:
   that does it larger. Put it in a function of its own (`#[cold] #[inline(never)]` in Rust) so the request path stays
   small.
 
+### C++ SDK
+
+A filter built with the C++ SDK loads when it is compiled without WebAssembly exceptions. veil refuses to start with a
+module that uses them; the error names `exceptions proposal not enabled`. The SDK's Bazel rule (`proxy_wasm_cc_binary`)
+turns them on, also for filters that have no `try`, so build with `em++` and the flags of the SDK's `Makefile`:
+
+```bash
+em++ --std=c++17 -O3 -flto --no-entry --js-library "$SDK/proxy_wasm_intrinsics.js" \
+  -sSTANDALONE_WASM -sEXPORTED_FUNCTIONS=_malloc -sALLOW_MEMORY_GROWTH=1 -sINITIAL_HEAP=64KB \
+  -I"$SDK" "$SDK/proxy_wasm_intrinsics.cc" my_filter.cc -o my_filter.wasm
+```
+
+A filter registered under a name needs the module's [`root_id`](#plugin-name-root_id). A filter that keeps state in its
+context from one phase to the next needs `instance_reuse = true`. This was tested with emsdk 4.0.13.
+
 ### Other SDKs and WASI Functions
 
-Besides the Rust SDK, filters written with the Go SDK work. Build them with the official Go toolchain (1.24 or later):
+Besides the Rust and C++ SDKs, filters written with the Go SDK work. Build them with the official Go toolchain (1.24 or later):
 
 ```bash
 GOOS=wasip1 GOARCH=wasm go build -buildmode=c-shared -o my_filter.wasm .
