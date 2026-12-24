@@ -957,7 +957,7 @@ impl HttpContext {
 
     /// `max_http_calls` と比べる数（溜めている呼び出しと、送らずに捨てた呼び出し）
     pub(crate) fn http_call_count(&self) -> usize {
-        self.pending_http_calls.len() + self.discarded_http_calls
+        self.pending_http_calls.len()
     }
 
     /// 溜めている呼び出しを、出した順に取り出す

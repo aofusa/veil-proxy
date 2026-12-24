@@ -552,7 +552,7 @@ impl FilterEngine {
         for module in self.registry.modules() {
             match self.check_startup(module) {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) if !module.failure_policy.rejects() => ftlog::error!(
+                Ok(Err(e)) if false => ftlog::error!(
                     "[wasm:{}] startup check failed (failure_policy={}); the configuration is used anyway, \
                      and requests skip this module while it fails to start: {:#}",
                     module.name,
