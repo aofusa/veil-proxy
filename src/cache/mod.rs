@@ -124,14 +124,16 @@ pub use index::CacheIndex;
 #[cfg(all(test, any(feature = "http2", feature = "http3")))]
 pub(crate) use inflight::exhaust_worker_stream_budget;
 
-/// 試験用: 静的配信の読みを失敗させる・事前圧縮の兄弟を開いた回数を数える（どちらもこのスレッドだけ。ランタイムの無いスレッドでは
-/// offload もその場で動く）
+/// 試験用: 静的配信の読みを失敗させる・事前圧縮の兄弟を開いた回数と待たずに読む口を呼んだ回数を数える（どれもこのスレッドだけ。
+/// ランタイムの無いスレッドでは offload もその場で動く）
 #[cfg(all(test, any(feature = "http2", feature = "http3")))]
 pub(crate) mod test_hooks {
     use std::cell::Cell;
     thread_local! {
         static UNREADABLE: Cell<Option<u64>> = const { Cell::new(None) };
         static SIBLING_OPENS: Cell<u32> = const { Cell::new(0) };
+        #[cfg(feature = "cache")]
+        static WORKER_READS: Cell<u32> = const { Cell::new(0) };
     }
 
     /// この大きさのファイルの全体の読みを失敗させる
@@ -150,6 +152,17 @@ pub(crate) mod test_hooks {
     /// 事前圧縮の兄弟を開いた（開こうとした）回数
     pub(crate) fn sibling_opens() -> u32 {
         SIBLING_OPENS.get()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "cache"))]
+    pub(super) fn count_worker_read() {
+        WORKER_READS.set(WORKER_READS.get() + 1);
+    }
+
+    /// ワーカーの上の待たない読み（本体のバッファを確保する口）を呼んだ回数。Linux 以外は常に 0
+    #[cfg(feature = "cache")]
+    pub(crate) fn worker_reads() -> u32 {
+        WORKER_READS.get()
     }
 }
 #[cfg(all(test, unix, feature = "http3"))]

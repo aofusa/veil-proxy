@@ -3114,6 +3114,9 @@ mod static_tests {
     struct Cost {
         /// 事前圧縮の兄弟を開いた（開こうとした）回数
         sibling_opens: u32,
+        /// ワーカーの上の待たない読みを呼んだ回数
+        #[cfg(feature = "cache")]
+        worker_reads: u32,
         /// offload の回数
         #[cfg(feature = "cache")]
         hops: u64,
@@ -3172,6 +3175,8 @@ mod static_tests {
             #[cfg(feature = "cache")]
             crate::runtime::offload::reset_offload_call_count();
             let sibling_opens = cache::test_hooks::sibling_opens();
+            #[cfg(feature = "cache")]
+            let worker_reads = cache::test_hooks::worker_reads();
             #[cfg(feature = "alloc-stats")]
             let allocs = crate::alloc_stats::allocs_here();
             let sent = futures::executor::block_on(task.handle_sendfile(SendFileRequest {
@@ -3191,6 +3196,8 @@ mod static_tests {
             }));
             let cost = Cost {
                 sibling_opens: cache::test_hooks::sibling_opens() - sibling_opens,
+                #[cfg(feature = "cache")]
+                worker_reads: cache::test_hooks::worker_reads() - worker_reads,
                 #[cfg(feature = "cache")]
                 hops: crate::runtime::offload::offload_call_count(),
                 #[cfg(feature = "alloc-stats")]
@@ -3384,11 +3391,20 @@ mod static_tests {
             ..Default::default()
         };
         let br_ok = [("accept-encoding", "br")];
+        // 旗が無ければ Linux はワーカーの上で読む（下の 0 回の断言が空振りでないことの確かめ）
+        let (.., warm) = get_with(&slot, "GET", "alone.js", &br_ok, &[], Setup::default());
+        assert_eq!(
+            warm.worker_reads,
+            u32::from(cfg!(target_os = "linux")),
+            "{warm:?}"
+        );
         let (status, _, sent, base) = get_with(&slot, "GET", "alone.js", &br_ok, &[], setup);
         assert!((status, sent) == (200, Sent::Whole(data.clone())));
         let (status, _, sent, cost) = get_with(&slot, "GET", "app.js", &br_ok, &["br"], setup);
         assert!((status, sent) == (200, Sent::Whole(br.clone())));
         assert_eq!(cost.sibling_opens, 1, "{cost:?}");
+        // 兄弟の有無によらず、本体のバッファを確保する口は呼ばない
+        assert_eq!((cost.worker_reads, base.worker_reads), (0, 0), "{cost:?}");
         assert_eq!((cost.hops, base.hops), (1, 1), "{cost:?}");
         #[cfg(feature = "alloc-stats")]
         {

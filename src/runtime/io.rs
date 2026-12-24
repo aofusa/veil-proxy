@@ -603,8 +603,9 @@ fn read_exact_at_blocking(file: &std::fs::File, out: &mut [u8], offset: u64) -> 
     Ok(())
 }
 
-/// このプロセスが `RWF_NOWAIT` を使わないと決めた後か（[`read_cached_exact`] が必ず `None` を返す。B-960: 呼び出し側は、
-/// 読めないと分かっている読みの支度〈兄弟を開く・バッファの確保〉をせずに offload の経路へ回る）
+/// このプロセスが `RWF_NOWAIT` を使わないと決めた後か（[`read_cached_exact`] は、長さが 0 でなければ `None` を返す。長さ 0 は
+/// 読まずに空を返す。B-960: 呼び出し側は、読めないと分かっている読みの支度〈兄弟を開く・バッファの確保〉をせずに offload の
+/// 経路へ回る）
 #[cfg(all(target_os = "linux", feature = "cache"))]
 pub(crate) fn read_cached_unsupported() -> bool {
     nowait::unsupported()
