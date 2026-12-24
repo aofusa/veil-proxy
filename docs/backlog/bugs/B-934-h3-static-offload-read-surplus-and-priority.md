@@ -77,18 +77,22 @@ Linux 以外だけではない。Linux でも `RWF_NOWAIT` を受け付けない
 
 ## 確かめ
 
+2 巡目（空きの数え方の作り直し。コミット 18fd2ab7）:
+
 | 何を | 結果（GitHub の dev-check） |
 |---|---|
-| lib の全部（`full`・`full,epoll`・`handler,http3`） | 緑（51479012306 = 2173・51479440476 = 2098・51479759775 = 1483） |
-| `b934_ f408_ b932_` × 20（`full`・`full,epoll`） | 緑（51477412634・51479407324。27 件ずつ） |
-| E2E の全部（`full`・`full,epoll`） | 緑（51480005237 = 380・51482107103） |
-| macOS の lib（`full-macos`） | 緑（51481983675。1 回目 51478320866 はランナーが取れず未実行） |
-| Windows の lib（`full-windows`） | 緑（51478326499 = 1685）。ファイルの本文の単体（`f408_h3_*`・`b934_*`）は unix だけなので、Windows では走らない |
-| 全部 offload の形（`probe/b934-all-offload-new`）で lib・E2E の全部 | 緑（51479791153 = 2173・51480220179 = 380） |
-| clippy（`full`・`full,epoll`・`http3`・`handler,http3`・`http2,http3`・`full` の 1.96.0）・doc（`full,api`） | 緑（51476738947・51477417083・51478737535・51478768072・51478979563・51482417795・51482829298） |
-| 変異 S1（余りを捨てる。`probe/b934-mut-s1`） | 赤（51477963565: `some bytes were read twice` 64012 ≠ 60000） |
-| 変異 S2（塊を捨てさせない。`probe/b934-mut-s2`） | 赤（51477968306: `the urgent file waits for the stalled ones`） |
-| 変異 空きを取っておかない（`probe/b934-mut-reserve`） | 赤（51478315620: 急がない方の読みが 2 ≠ 1・`16263 bytes read again`） |
+| lib の全部（`full`・`full,epoll`・`handler,http3`） | 緑（51490261082 = 2176・51490389621 = 2101・51490648564 = 1486） |
+| `b934_ f408_ b932_` × 20（`full`・`full,epoll`） | 緑（51487045126・51487853695。30 件ずつ） |
+| E2E の全部（`full`） | 緑（51488313228 = 380） |
+| macOS の lib（`full-macos`） | 緑（51490784773 = 1906。`b934_*` の 6 件も通る） |
+| clippy（`full`・`full,epoll`・`handler,http3`・`http2,http3`・`full` の 1.96.0）・doc（`full,api`） | 緑（51487049496・51488317790・51489404430・51488533915・51489832434・51490917683） |
+| 変異 出来事を数えない（`probe/b934-r2-mut-noahead`） | 赤（51487422139。`the lower file took a read the urgent ones need next` ほか 3 件） |
+| 変異 同じ urgency にも効かせる（`probe/b934-r2-mut-samelevel`） | 赤（51487427470。`a file lost a free read to one of the same urgency`） |
+| 変異 1 巡目の形へ戻す（`probe/b934-r2-mut-idlescan`） | 赤（51487847914。`a window-stalled file held back a read`） |
+
+1 巡目（余りを持つ・急ぐ側が捨てさせる）の変異: 余りを捨てる（`probe/b934-mut-s1`。51477963565: `some bytes were read twice`
+64012 ≠ 60000）・塊を捨てさせない（`probe/b934-mut-s2`。51477968306: `the urgent file waits for the stalled ones`）はどちらも赤。
+Windows の lib（51478326499）は緑だが、ファイルの本文の単体（`f408_h3_*`・`b934_*`）は unix だけなので Windows では走らない。
 
 ## 残り
 
@@ -97,5 +101,5 @@ Linux 以外だけではない。Linux でも `RWF_NOWAIT` を受け付けない
 
 ## 確かめていないこと
 
-- 所要・スループットは測っていない（計測は親。`probe/b934-all-offload-base`・`probe/b934-all-offload-new` を比べる）。
+- 所要・スループット・命令数は測っていない（計測は親。`probe/b934-all-offload-base`・`probe/b934-all-offload-new2` を比べる）。
 - BSD の実機。Windows の、ファイルの本文を送る単体（上の表）。
