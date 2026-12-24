@@ -1477,9 +1477,21 @@ fn f425_a_trap_after_a_local_response_is_counted_as_a_trap() {
 #[test]
 fn probe_clock_failures() {
     use std::time::Instant;
-    fn rounds(spin: &str, rounds: usize) -> Vec<(u128, u128, Option<wasmtime::Trap>)> {
-        let module = MODULE.replace("(call $spin (i32.const 100000000))", spin);
-        assert!(module.contains(spin));
+    #[derive(Debug, Clone)]
+    #[allow(dead_code)]
+    struct Round {
+        round: usize,
+        first_poll_ms: u128,
+        first_poll_cpu_ms: u128,
+        outcome: Option<Result<usize, u16>>,
+        total_ms: u128,
+        max_turn_ms: u128,
+        replaced: bool,
+        trap: Option<wasmtime::Trap>,
+    }
+    fn rounds(spin: u32, rounds: usize) -> Vec<Round> {
+        let module = MODULE.replace("(i32.const 100000000)", &format!("(i32.const {spin})"));
+        assert!(module.contains(&spin.to_string()));
         crate::runtime::block_on(async move {
             let defaults = WasmDefaults {
                 max_execution_time_ms: 1000,
@@ -1490,56 +1502,83 @@ fn probe_clock_failures() {
                 engine_metered(path, &["m"], true, policy, defaults, Metering::Clock)
             });
             let mut out = Vec::new();
-            for _ in 0..rounds {
-                let before = counts(&engine, "m").await.created;
-                if before > 200 {
+            let cpu = || super::metering::thread_cpu_time().unwrap_or_default();
+            for round in 0..rounds {
+                let before = counts(&engine, "m").await;
+                if before.created > 200 {
                     break;
                 }
                 LAST_TRAP.with(Cell::take);
-                let t = Instant::now();
-                let c0 = super::metering::thread_cpu_time();
+                let (t, c) = (Instant::now(), cpu());
                 let r = Request::new(&engine, "m");
-                abandon(async move { r.request(17).await }, 1).await;
-                let c = counts(&engine, "m").await;
-                let cpu = super::metering::thread_cpu_time()
-                    .zip(c0)
-                    .map_or(0, |(a, b)| (a - b).as_millis());
-                let failed = c.created != before + 2;
-                let trap = LAST_TRAP.with(Cell::take);
-                out.push((
-                    t.elapsed().as_millis(),
-                    cpu,
-                    if failed { trap } else { None },
-                ));
-                assert_eq!(failed, trap.is_some(), "replaced without a trap: {trap:?}");
+                let mut request = Box::pin(async move { outcome(r.request(17).await) });
+                let first = std::future::poll_fn(|cx| {
+                    std::task::Poll::Ready(match request.as_mut().poll(cx) {
+                        std::task::Poll::Ready(v) => Some(v),
+                        std::task::Poll::Pending => None,
+                    })
+                })
+                .await;
+                let (first_poll_ms, first_poll_cpu_ms) =
+                    (t.elapsed().as_millis(), (cpu() - c).as_millis());
+                drop(request);
+                let mut max_turn_ms = 0;
+                let mut last = Instant::now();
+                let after = {
+                    let mut next = Box::pin(counts(&engine, "m"));
+                    std::future::poll_fn(|cx| {
+                        max_turn_ms = max_turn_ms.max(last.elapsed().as_millis());
+                        last = Instant::now();
+                        next.as_mut().poll(cx)
+                    })
+                    .await
+                };
+                out.push(Round {
+                    round,
+                    first_poll_ms,
+                    first_poll_cpu_ms,
+                    outcome: first,
+                    total_ms: t.elapsed().as_millis(),
+                    max_turn_ms,
+                    replaced: after.created != before.created + 2,
+                    trap: LAST_TRAP.with(Cell::take),
+                });
             }
             out
         })
     }
-    for (n, spin) in [
-        ("100M", "(call $spin (i32.const 100000000))"),
-        ("60M", "(call $spin (i32.const 60000000) )"),
-        ("30M", "(call $spin (i32.const 30000000) )"),
-    ] {
+    for spin in [100_000_000u32, 60_000_000, 1_000_000_000] {
         for threads in [1usize, 4, 12] {
-            let all: Vec<_> = (0..threads)
-                .map(|_| std::thread::spawn(move || rounds(spin, 60)))
+            let n = if spin == 1_000_000_000 { 4 } else { 50 };
+            let all: Vec<Round> = (0..threads)
+                .map(|_| std::thread::spawn(move || rounds(spin, n)))
                 .collect::<Vec<_>>()
                 .into_iter()
                 .flat_map(|t| t.join().expect("rounds"))
                 .collect();
-            let mut wall: Vec<_> = all.iter().filter(|r| r.2.is_none()).map(|r| r.0).collect();
-            wall.sort_unstable();
-            let failed: Vec<_> = all.iter().filter(|r| r.2.is_some()).collect();
+            let odd: Vec<_> = all
+                .iter()
+                .filter(|r| r.replaced || r.outcome.is_some())
+                .collect();
+            let mut first: Vec<_> = all.iter().map(|r| r.first_poll_ms).collect();
+            let mut total: Vec<_> = all.iter().map(|r| r.total_ms).collect();
+            first.sort_unstable();
+            total.sort_unstable();
+            let at = |v: &[u128], p: usize| v[(v.len() - 1) * p / 100];
             println!(
-                "CLOCK {n} x{threads}: rounds {} ok wall ms min {:?} median {:?} max {:?}; failed {} {:?}",
+                "CLOCK {spin} x{threads}: rounds {} first poll ms {}/{}/{} total ms {}/{}/{} odd {}",
                 all.len(),
-                wall.first(),
-                wall.get(wall.len() / 2),
-                wall.last(),
-                failed.len(),
-                failed.iter().take(12).collect::<Vec<_>>()
+                at(&first, 0),
+                at(&first, 50),
+                at(&first, 100),
+                at(&total, 0),
+                at(&total, 50),
+                at(&total, 100),
+                odd.len()
             );
+            for r in odd.iter().take(8) {
+                println!("CLOCK   {r:?}");
+            }
         }
     }
     panic!("probe");
