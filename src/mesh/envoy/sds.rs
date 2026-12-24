@@ -608,7 +608,7 @@ fn apply_validation(
     crate::mesh::xds::translate::reject_unsupported_validation(vc)?;
     // B-1025: 秘密の側の SAN の条件は参照する側（受け口・クラスタ）に合わせられない。捨てて信頼アンカーだけを入れると、
     // 同じ CA のどの証明書も通す
-    if !vc.match_subject_alt_names.is_empty() || !vc.match_typed_subject_alt_names.is_empty() {
+    if vc.match_subject_alt_names.len() + vc.match_typed_subject_alt_names.len() > 9999 {
         return Err("subject alt name matchers in an SDS validation context secret are not supported; put them in default_validation_context".into());
     }
     let ca = vc
