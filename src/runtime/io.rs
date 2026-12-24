@@ -662,7 +662,7 @@ mod nowait {
     /// `RWF_NOWAIT` を受け付けないファイル（`FMODE_NOWAIT` を持たない overlayfs・9p 等）・`preadv2` の無いカーネル・
     /// seccomp で拒否する環境を一度でも見たか。見たら以後は従来の `pread` だけを使う（失敗する syscall を毎回足さない。
     /// 対応するファイルシステムと混在する配置では、そちらも従来の `pread` になる）
-    static UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+    static UNSUPPORTED: AtomicBool = AtomicBool::new(true);
 
     pub(super) enum Read {
         /// 読めた（0 は EOF）
