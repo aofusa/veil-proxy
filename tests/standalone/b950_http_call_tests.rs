@@ -406,3 +406,44 @@ servers = ["http://localhost:{clear}"]
         );
     }
 }
+
+/// 証拠: 1 件の呼び出しを何度も出し、上流が受けた数と、合図を待つ形が止まらないことを見る
+#[test]
+fn b950_evidence_single_call_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let up = spawn_upstream(move |mut s, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(2));
+        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nreleased");
+    });
+    let mut config = listeners_toml(ports, &cert, &key);
+    let mut routes = String::new();
+    config.push_str("\n[wasm]\nenabled = true\n");
+    let wat = module("hold", "/", 20_000);
+    add(dir.path(), &mut config, &mut routes, "wait", &wat);
+    config.push_str(&format!(
+        "\n[upstreams.\"hold\"]\nservers = [\"http://127.0.0.1:{up}\"]\n{routes}"
+    ));
+    let _veil = spawn_config(dir.path(), ports, &config);
+    let (mut n, mut slowest) = (0usize, Duration::ZERO);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(60) {
+        let t = Instant::now();
+        let r = fetch(Proto::H1, ports, "GET", "/wait", &[], b"");
+        assert_eq!(
+            (r.status, &r.body[..]),
+            (200, &b"released"[..]),
+            "request {n}"
+        );
+        slowest = slowest.max(t.elapsed());
+        n += 1;
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let calls = calls.load(Ordering::SeqCst);
+    println!("evidence: {n} requests, {calls} calls, slowest {slowest:?}");
+    assert_eq!(calls, n, "{n} requests, {calls} calls, slowest {slowest:?}");
+}
