@@ -9448,4 +9448,416 @@ mod tests {
             }
         });
     }
+
+    // --------------------
+    // B-938: 優先度の信号の無い応答を、本文の長さで分ける
+    // --------------------
+
+    /// 応答の本文の作り方
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug)]
+    enum B938Kind {
+        /// 開いたファイル
+        File,
+        /// 丸ごとの本文
+        Whole,
+        /// 16 KiB ずつ届く、長さの分からない中継
+        Relay,
+    }
+
+    #[cfg(unix)]
+    struct B938Response {
+        sid: u64,
+        /// 中継の続き
+        relay: Option<(crate::http3_stream::RespSender, usize)>,
+    }
+
+    /// クライアントが受けた本文の量と終わり
+    #[cfg(unix)]
+    type B938Got = HashMap<u64, (usize, bool)>;
+
+    /// `priority` の行 `prio` を付けた要求を送り（`classify` を通す）、そのストリームの ID と応答の送信端
+    #[cfg(unix)]
+    fn b938_request(hp: &mut HandlerPair, prio: &[&str]) -> (u64, crate::http3_stream::RespSender) {
+        let sid = f360_send_request(hp, prio);
+        hp.deliver_client();
+        hp.turn();
+        let (mut task, _, _) = hp.h.new_buffered.pop().expect("no task for the request");
+        (sid, task.resp_tx.take().unwrap())
+    }
+
+    #[cfg(unix)]
+    impl B938Response {
+        /// 要求を送り、長さ `len` の応答を流し始める（`file` は `len` 以上の大きさ）
+        fn start(
+            hp: &mut HandlerPair,
+            prio: &[&str],
+            kind: B938Kind,
+            file: &Arc<std::fs::File>,
+            len: usize,
+        ) -> Self {
+            use crate::http3_stream::RespMsg;
+            let (sid, tx) = b938_request(hp, prio);
+            let head = RespMsg::Head {
+                status: 200,
+                headers: Vec::new(),
+                own_server: false,
+            };
+            assert!(tx.try_send(head).is_ok());
+            let body = match kind {
+                B938Kind::File => RespMsg::File {
+                    file: Arc::clone(file),
+                    start: 0,
+                    len: len as u64,
+                },
+                B938Kind::Whole => RespMsg::Body(Bytes::from(vec![b'w'; len])),
+                B938Kind::Relay => {
+                    let relay = Some((tx, len));
+                    return Self { sid, relay };
+                }
+            };
+            assert!(tx.try_send(body).is_ok());
+            Self { sid, relay: None }
+        }
+
+        /// 中継の続きを、チャネルの空きの分だけ積む
+        fn feed(&mut self) {
+            use crate::http3_stream::RespMsg;
+            let Some((tx, left)) = &mut self.relay else {
+                return;
+            };
+            while *left > 0 {
+                let n = (*left).min(16 * 1024);
+                if tx
+                    .try_send(RespMsg::Body(Bytes::from(vec![b'r'; n])))
+                    .is_err()
+                {
+                    return;
+                }
+                *left -= n;
+            }
+            self.relay = None;
+        }
+    }
+
+    /// サーバが今送れるパケットを、先頭の `lose` 個を除いて渡し、クライアントの ACK を返す
+    #[cfg(unix)]
+    fn b938_flight(hp: &mut HandlerPair, lose: usize) {
+        let mut buf = [0u8; 1500];
+        let (c, s) = (hp.c, hp.s);
+        let mut n = 0;
+        while let Ok((len, _)) = hp.h.conn.send(&mut buf) {
+            n += 1;
+            if n > lose {
+                let info = quiche::RecvInfo { from: s, to: c };
+                let _ = hp.client.recv(&mut buf[..len], info);
+            }
+        }
+        hp.deliver_client();
+    }
+
+    #[cfg(unix)]
+    fn b938_receive(hp: &mut HandlerPair, got: &mut B938Got) {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match hp.ch3.poll(&mut hp.client) {
+                Ok((id, h3::Event::Data)) => {
+                    while let Ok(n) = hp.ch3.recv_body(&mut hp.client, id, &mut buf) {
+                        got.entry(id).or_default().0 += n;
+                    }
+                }
+                Ok((id, h3::Event::Finished)) => got.entry(id).or_default().1 = true,
+                Ok(_) => {}
+                Err(h3::Error::Done) => return,
+                Err(e) => panic!("client poll: {e:?}"),
+            }
+        }
+    }
+
+    /// 1 往復: 応答を進め、送れるパケットを渡して ACK を返し、クライアントが読む
+    #[cfg(unix)]
+    async fn b938_round(
+        hp: &mut HandlerPair,
+        responses: &mut [B938Response],
+        lose: usize,
+        got: &mut B938Got,
+    ) {
+        for r in responses.iter_mut() {
+            r.feed();
+        }
+        hp.turn();
+        for r in responses.iter() {
+            f408_settle(hp, r.sid).await;
+        }
+        hp.turn();
+        b938_flight(hp, lose);
+        b938_receive(hp, got);
+    }
+
+    /// 5 往復目でパケットを落とし、落ちたと分かるまで回す（この後は quiche に送り残しが在り続け、輻輳の窓が律速になる）
+    #[cfg(unix)]
+    async fn b938_lose(hp: &mut HandlerPair, responses: &mut [B938Response], got: &mut B938Got) {
+        for lose in [0, 0, 0, 0, 3, 0, 0] {
+            b938_round(hp, responses, lose, got).await;
+        }
+        assert!(hp.h.conn.stats().lost > 0, "precondition: nothing was lost");
+    }
+
+    #[cfg(unix)]
+    fn b938_file(len: usize) -> Arc<std::fs::File> {
+        use std::io::Write;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&vec![b'f'; len]).unwrap();
+        Arc::new(file)
+    }
+
+    #[cfg(unix)]
+    const B938_LONG: usize = 4 << 20;
+
+    /// 優先度の信号の無い長い本文どうしは、本文の作り方と求めた順に依らず、帯域を分け合う（片方が終わるまで、もう片方が
+    /// 止まらない）
+    #[cfg(unix)]
+    #[test]
+    fn b938_h3_long_bodies_share_the_connection() {
+        use B938Kind::*;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let file = b938_file(B938_LONG);
+            let mut unfair = Vec::new();
+            for first in [File, Whole, Relay] {
+                for second in [File, Whole, Relay] {
+                    let mut hp = HandlerPair::new(BlockedPair::new(20 << 20));
+                    let mut got = B938Got::new();
+                    let mut rs = vec![B938Response::start(&mut hp, &[], first, &file, B938_LONG)];
+                    b938_lose(&mut hp, &mut rs, &mut got).await;
+                    rs.push(B938Response::start(&mut hp, &[], second, &file, B938_LONG));
+                    let ids = [rs[0].sid, rs[1].sid];
+                    let had = got[&ids[0]].0;
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    let moved = loop {
+                        assert!(Instant::now() < deadline, "timed out: {got:?}");
+                        b938_round(&mut hp, &mut rs, 0, &mut got).await;
+                        let get = |id| got.get(id).map_or(0, |g: &(usize, bool)| g.0);
+                        let moved = [get(&ids[0]) - had, get(&ids[1])];
+                        if moved.iter().sum::<usize>() >= B938_LONG / 2 {
+                            break moved;
+                        }
+                    };
+                    if moved[0].min(moved[1]) < moved[0].max(moved[1]) / 4 {
+                        unfair.push((first, second, moved));
+                    }
+                }
+            }
+            assert!(
+                unfair.is_empty(),
+                "a long body stopped next to another one (first, second, bytes of each): {unfair:?}"
+            );
+        });
+    }
+
+    /// パケットが落ちた後（quiche に長い本文の送り残しが在り続ける）でも、後から始まった短い応答は、長い本文の終わりを待たない
+    #[cfg(unix)]
+    #[test]
+    fn b938_h3_short_responses_pass_long_bodies() {
+        use B938Kind::*;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let file = b938_file(B938_LONG);
+            let mut late = Vec::new();
+            for longs in [&[File][..], &[Whole], &[Relay], &[Relay, File, Whole]] {
+                for (kind, len) in [(Whole, 5), (Relay, 20_000), (File, 40_000)] {
+                    let mut hp = HandlerPair::new(BlockedPair::new(20 << 20));
+                    let mut got = B938Got::new();
+                    let mut rs = Vec::new();
+                    for &long in longs {
+                        rs.push(B938Response::start(&mut hp, &[], long, &file, B938_LONG));
+                    }
+                    b938_lose(&mut hp, &mut rs, &mut got).await;
+                    let total = |got: &B938Got| got.values().map(|g| g.0).sum::<usize>();
+                    let had = total(&got);
+                    rs.push(B938Response::start(&mut hp, &[], kind, &file, len));
+                    let small = rs.last().unwrap().sid;
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    while !got.get(&small).is_some_and(|g| g.1) {
+                        assert!(Instant::now() < deadline, "timed out: {got:?}");
+                        b938_round(&mut hp, &mut rs, 0, &mut got).await;
+                    }
+                    assert_eq!(got[&small].0, len);
+                    let waited = total(&got) - had - len;
+                    if waited > B938_LONG / 4 {
+                        late.push((longs, kind, waited));
+                    }
+                }
+            }
+            assert!(
+                late.is_empty(),
+                "a short response waited for long bodies (long, short, bytes): {late:?}"
+            );
+        });
+    }
+
+    /// クライアントが信号を出したストリームは、本文の長さに依らず値のとおり（既定と同じ `u=3` でも、途中の PRIORITY_UPDATE
+    /// でも）: incremental でない長い本文は、同じ urgency の後の応答より先に終わり、incremental なら後の応答が追い越す
+    #[cfg(unix)]
+    #[test]
+    fn b938_h3_signalled_bodies_follow_the_signal() {
+        use B938Kind::*;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let file = b938_file(B938_LONG);
+            let mut wrong = Vec::new();
+            for kind in [File, Whole, Relay] {
+                // (見出しの `priority`, 途中の PRIORITY_UPDATE, 後の応答が長い本文の終わりを待つ)
+                for (prio, update, waits) in [
+                    (&[][..], None, false),
+                    (&["u=3"][..], None, true),
+                    (&["u=3, i"][..], None, false),
+                    (&[][..], Some((3, false)), true),
+                    (&[][..], Some((3, true)), false),
+                    (&["u=1"][..], Some((3, false)), true),
+                    (&["u=3"][..], Some((3, true)), false),
+                ] {
+                    let mut hp = HandlerPair::new(BlockedPair::new(20 << 20));
+                    let mut got = B938Got::new();
+                    let mut rs = vec![B938Response::start(&mut hp, prio, kind, &file, B938_LONG)];
+                    let long = rs[0].sid;
+                    b938_lose(&mut hp, &mut rs, &mut got).await;
+                    if let Some((u, i)) = update {
+                        hp.ch3
+                            .send_priority_update_for_request(
+                                &mut hp.client,
+                                long,
+                                &h3::Priority::new(u, i),
+                            )
+                            .unwrap();
+                        hp.deliver_client();
+                        b938_round(&mut hp, &mut rs, 0, &mut got).await;
+                    }
+                    let had = got[&long].0;
+                    rs.push(B938Response::start(&mut hp, &[], Whole, &file, 5));
+                    let small = rs[1].sid;
+                    let deadline = Instant::now() + Duration::from_secs(60);
+                    while !got.get(&small).is_some_and(|g| g.1) {
+                        assert!(Instant::now() < deadline, "timed out: {got:?}");
+                        b938_round(&mut hp, &mut rs, 0, &mut got).await;
+                    }
+                    let waited = got[&long].0 - had;
+                    if (waited > (B938_LONG - had) / 2) != waits {
+                        wrong.push((kind, prio, update, waited));
+                    }
+                }
+            }
+            assert!(
+                wrong.is_empty(),
+                "not sent as signalled (long, priority, PRIORITY_UPDATE, bytes before the later response): {wrong:?}"
+            );
+        });
+    }
+
+    /// 長い本文の送り残しが quiche に在っても、後から始まった長い応答の見出しは、次の送り出しの最初のパケットに載る
+    #[cfg(unix)]
+    #[test]
+    fn b938_h3_head_of_a_long_response_goes_first() {
+        use B938Kind::*;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let file = b938_file(B938_LONG);
+            for kind in [File, Whole] {
+                let mut hp = HandlerPair::new(BlockedPair::new(20 << 20));
+                let mut got = B938Got::new();
+                let mut rs = Vec::new();
+                for _ in 0..3 {
+                    rs.push(B938Response::start(&mut hp, &[], Whole, &file, B938_LONG));
+                }
+                b938_lose(&mut hp, &mut rs, &mut got).await;
+                let last = B938Response::start(&mut hp, &[], kind, &file, B938_LONG).sid;
+                let mut rounds = 0;
+                loop {
+                    // 送り出しの間に駆動は 1 回（メインループと同じ）
+                    hp.turn();
+                    if hp.h.proxy_streams[&last].resp_started {
+                        break;
+                    }
+                    rounds += 1;
+                    assert!(rounds < 20, "the head was not accepted");
+                    b938_flight(&mut hp, 0);
+                    b938_receive(&mut hp, &mut got);
+                }
+                let mut before = 0;
+                let mut buf = [0u8; 1500];
+                let (c, s) = (hp.c, hp.s);
+                while !hp.client.readable().any(|id| id == last) {
+                    let (len, _) = hp.h.conn.send(&mut buf).expect("the head was not sent");
+                    let info = quiche::RecvInfo { from: s, to: c };
+                    let _ = hp.client.recv(&mut buf[..len], info);
+                    before += 1;
+                }
+                assert_eq!(
+                    before, 1,
+                    "{kind:?}: the head was sent behind the bodies of other responses"
+                );
+                let sent = hp.h.conn.stats().sent;
+                b938_flight(&mut hp, 0);
+                assert!(
+                    hp.h.conn.stats().sent > sent + 3,
+                    "precondition: nothing else was waiting"
+                );
+            }
+        });
+    }
+
+    /// 表に載らない直接の応答（431）も、1 本だけの長い本文の終わりを待たない
+    #[cfg(unix)]
+    #[test]
+    fn b938_h3_direct_response_passes_a_long_body() {
+        use B938Kind::*;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let file = b938_file(B938_LONG);
+            let mut late = Vec::new();
+            for kind in [File, Whole, Relay] {
+                let mut hp = HandlerPair::new(BlockedPair::new(20 << 20));
+                let mut got = B938Got::new();
+                let mut rs = vec![B938Response::start(&mut hp, &[], kind, &file, B938_LONG)];
+                b938_lose(&mut hp, &mut rs, &mut got).await;
+                let had = got[&rs[0].sid].0;
+                let mut req = vec![
+                    h3::Header::new(b":method", b"GET"),
+                    h3::Header::new(b":scheme", b"https"),
+                    h3::Header::new(b":authority", b"localhost"),
+                    h3::Header::new(b":path", b"/"),
+                ];
+                req.resize(200, h3::Header::new(b"x-many", b"1"));
+                let direct = hp.ch3.send_request(&mut hp.client, &req, true).unwrap();
+                hp.deliver_client();
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while !got.get(&direct).is_some_and(|g| g.1) {
+                    assert!(Instant::now() < deadline, "timed out: {got:?}");
+                    b938_round(&mut hp, &mut rs, 0, &mut got).await;
+                    assert!(
+                        hp.h.new_buffered.is_empty(),
+                        "precondition: a direct response"
+                    );
+                }
+                let waited = got[&rs[0].sid].0 - had;
+                if waited > B938_LONG / 4 {
+                    late.push((kind, waited));
+                }
+            }
+            assert!(
+                late.is_empty(),
+                "a direct response waited for a long body (long, bytes): {late:?}"
+            );
+        });
+    }
 }
