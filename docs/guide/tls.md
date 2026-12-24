@@ -143,7 +143,9 @@ HTTP/2 client sees the stream reset. The HTTP client of `veil::api` returns a pr
 
 On an HTTP/2 connection and an HTTP/1.1 WebSocket tunnel, a close_notify from the other side ends the connection in
 both directions, as a TCP FIN does, so data still being sent to that side is cut off. A WebSocket tunnel for an HTTP/2 or HTTP/3 client also ends in
-both directions when its TLS upstream sends close_notify.
+both directions when its TLS upstream sends close_notify. If the TLS upstream of such a tunnel closes without
+close_notify, veil resets the stream instead of ending it, so that data that may have been cut off does not look
+complete. An HTTP/3 reset can discard data that has not been sent yet.
 
 veil itself sends close_notify before it closes a TLS connection (RFC 8446 §6.1), to clients and to upstreams, with
 or without kTLS: after a `Connection: close` response, when a keep-alive connection times out or the server shuts

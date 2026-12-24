@@ -141,7 +141,9 @@ TLS 1.3 の KeyUpdate は警告を出して接続を閉じます（kTLS は新�
 
 HTTP/2 の接続と HTTP/1.1 の WebSocket のトンネルでは、相手の close_notify は TCP の FIN と同じく両方向の終わりです。
 その相手へ送っている途中のデータは打ち切ります。HTTP/2・HTTP/3 のクライアントの WebSocket のトンネルも、TLS の上流が
-close_notify を送ると両方向が終わります。
+close_notify を送ると両方向が終わります。このトンネルの TLS の上流が close_notify を送らずに閉じた時は、切れたかもしれない
+データを完全に見せないため、ストリームを終了ではなくリセットします。HTTP/3 のリセットは、まだ送っていないデータを捨てることが
+あります。
 
 veil 自身は TLS の接続を閉じる前に close_notify を送ります（RFC 8446 §6.1）。クライアントへも上流へも、kTLS の有無を
 問わず、`Connection: close` の応答の後・キープアライブの待ちの満了やサーバの停止・誤りの応答の後・TLS の上流への

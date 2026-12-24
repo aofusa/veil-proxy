@@ -113,6 +113,17 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
       fixed. A new pod has no previous configuration, so it refuses inbound traffic.
   - `remoteIpBlocks` uses Envoy's original client address: the peer with `use_remote_address`, otherwise the
     X-Forwarded-For entry `xff_num_trusted_hops` from the right. The client-controlled leftmost entry is never used.
+    If that entry is not an IP address (`1.2.3.4`, `1.2.3.4:5678`, `::1`, `[::1]` and `[::1]:5678` are accepted), a
+    request whose decision depends on `remoteIpBlocks` gets 403.
+  - A gateway that uses the peer address (`use_remote_address`) sends one `X-Forwarded-For` line upstream (unless a
+    configured header operation adds another): several received lines are joined in the order received, and the peer
+    address is appended.
+  - veil does not guess when it cannot evaluate a value (a regular expression on a header that is not valid UTF-8, or
+    an unreadable `X-Forwarded-For` entry). For authorization, if the other conditions already decide the result, the
+    request is handled accordingly; only a request whose result would depend on that value is refused with 403, and
+    the order of the rules and the names of the policies do not matter. Routes are checked from the top, and a request
+    gets 400 as soon as it reaches a route whose match cannot be decided (later routes are not checked). Both responses
+    carry the response flag `IH`.
   - RBAC rules veil cannot evaluate (CEL conditions, `metadata` and `matcher` permissions) fail closed: in an ALLOW
     policy they never match, in a DENY policy they always match (inverted under `not_rule`/`not_id`). veil logs a
     warning with the policy name when it receives such a policy.

@@ -359,7 +359,8 @@ enable_connect_protocol = true   # SETTINGS_ENABLE_CONNECT_PROTOCOL を広告す
   `Sec-WebSocket-Extensions` は残し、ルートの応答ヘッダの方針を通します。上流がアップグレードしなければ、その状態・ヘッダ・本文を
   ストリームで返します。
 - その後はストリームの DATA フレームが両方向の WebSocket のバイト列を運びます。フロー制御は消費に連動します（遅い上流はバッファを
-  溜めずにクライアントを遅くします）。クライアントがストリームを終えると上流の接続を半分閉じ、上流が閉じるとストリームを終えます。
+  溜めずにクライアントを遅くします）。クライアントがストリームを終えると上流の接続を半分閉じ、上流が正しく閉じる（TCP の FIN、TLS では close_notify）とストリームを終えます。TLS の
+  上流が close_notify を送らずに閉じるとリセットします。
   エラー・`websocket_idle_timeout_secs`・graceful shutdown はストリームをリセットします（HTTP/2 は `RST_STREAM(CANCEL)`、
   HTTP/3 は `H3_REQUEST_CANCELLED`）。切れたトンネルを正常な終わりに見せません。
 - トンネルのストリームには `stream_idle_timeout_secs`・要求本文のタイムアウトを適用しません（そもそもアイドルになるため）。

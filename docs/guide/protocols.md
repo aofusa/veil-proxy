@@ -379,7 +379,8 @@ enable_connect_protocol = true   # advertise SETTINGS_ENABLE_CONNECT_PROTOCOL (R
   upstream that does not upgrade has its status, headers and body returned on the stream.
 - The stream's DATA frames then carry the WebSocket bytes in both directions. Flow control follows consumption (a
   slow upstream slows the client down instead of buffering). The client ending its stream half-closes the upstream
-  connection; the upstream closing ends the stream. Errors, `websocket_idle_timeout_secs` and graceful shutdown
+  connection; the upstream closing cleanly (a TCP FIN, or close_notify on TLS) ends the stream. A TLS upstream that
+  closes without close_notify resets it. Errors, `websocket_idle_timeout_secs` and graceful shutdown
   reset the stream (`RST_STREAM(CANCEL)` on HTTP/2, `H3_REQUEST_CANCELLED` on HTTP/3), so a cut tunnel never looks
   like a clean close.
 - Tunnel streams are not subject to `stream_idle_timeout_secs` or the request body timeout (they are idle by design);
