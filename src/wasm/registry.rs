@@ -175,18 +175,6 @@ impl ModuleRegistry {
         Ok(registry)
     }
 
-    /// 読み込んだモジュールの root_id を設定する（F-222。共有前のみ）。
-    #[cfg(feature = "mesh")]
-    pub fn set_root_id(&mut self, module: &str, root_id: &str) -> bool {
-        match self.modules.get_mut(module).and_then(Arc::get_mut) {
-            Some(m) => {
-                m.root_id = root_id_value(root_id);
-                true
-            }
-            None => false,
-        }
-    }
-
     /// Create Wasmtime engine with pooling allocator
     fn create_engine(wasm_config: &WasmConfig) -> anyhow::Result<Engine> {
         let pooling = &wasm_config.defaults.pooling;
@@ -346,8 +334,9 @@ impl ModuleRegistry {
         };
 
         ftlog::info!(
-            "Loaded WASM module '{}' with capabilities: http_calls={}, upstreams={:?}",
+            "Loaded WASM module '{}' (root_id={:?}) with capabilities: http_calls={}, upstreams={:?}",
             config.name,
+            config.root_id.as_deref().unwrap_or_default(),
             config.capabilities.allow_http_calls,
             config.capabilities.allowed_upstreams
         );

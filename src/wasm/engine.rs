@@ -1903,14 +1903,6 @@ impl FilterEngine {
         (headers, result)
     }
 
-    /// モジュールの Proxy-Wasm の root_id（プロパティ `plugin_root_id`）を設定する。Envoy 互換の
-    /// サイドカー（F-222）が ECDS の `PluginConfig.root_id` を渡すのに使う（C++ SDK はこの名前で
-    /// ルートコンテキストのファクトリを選ぶ）。読み込み直後（エンジンを共有する前）だけ効く。
-    #[cfg(feature = "mesh")]
-    pub fn set_root_id(&mut self, module: &str, root_id: &str) -> bool {
-        self.registry.set_root_id(module, root_id)
-    }
-
     /// 試験用: wasmtime のエンジン（枠を外から握る試験。F-293。その試験は OpenBSD では動かない）
     #[cfg(all(test, not(target_os = "openbsd")))]
     pub(crate) fn registry_engine(&self) -> &wasmtime::Engine {

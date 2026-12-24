@@ -107,8 +107,9 @@ upstream = "u"
 }
 
 /// `root_id` も `allowed_properties` も書かない設定で、名前を付けずに登録したフィルタが動く（B-1008・B-1009）。読み込めて、
-/// 設定の段（`proxy_get_buffer_status`）と要求の段（メモリの伸長・`proxy_get_header_map_size`・`proxy_get_log_level`・
-/// `pthread_equal`）・応答の段が動く（全プロトコル。インスタンスの使い回しの有無の両方）
+/// 設定の段（`proxy_get_buffer_status`）と要求の段（メモリの伸長・`proxy_get_header_map_size`・`proxy_get_log_level`）・
+/// 応答の段が動く（全プロトコル。インスタンスの使い回しの有無の両方）。`std::this_thread::get_id` の比べも書いてあるが、
+/// このモジュールは `pthread_equal` を import しない（`pthread_equal` を通すのは `src/wasm/host/emscripten.rs` の単体だけ）
 #[test]
 fn b997_a_cpp_sdk_filter_runs() {
     run(None, Some("default"));

@@ -87,6 +87,18 @@ mod tests {
             let memory = self.instance.get_memory(&mut self.store, "memory").unwrap();
             u32::from_le_bytes(memory.data(&self.store)[at..at + 4].try_into().unwrap())
         }
+
+        fn fill(&mut self, at: usize, len: usize) {
+            let memory = self.instance.get_memory(&mut self.store, "memory").unwrap();
+            memory.data_mut(&mut self.store)[at..at + len].fill(0xAA);
+        }
+
+        fn untouched(&mut self, at: usize, len: usize) -> bool {
+            let memory = self.instance.get_memory(&mut self.store, "memory").unwrap();
+            memory.data(&self.store)[at..at + len]
+                .iter()
+                .all(|&b| b == 0xAA)
+        }
     }
 
     fn context(capabilities: ModuleCapabilities) -> HttpContext {
@@ -120,10 +132,17 @@ mod tests {
         assert_eq!(guest.call("proxy_get_log_level", &[16]), PROXY_RESULT_OK);
         let level = guest.u32_at(16) as i32;
         assert!((LOG_TRACE..=LOG_OFF).contains(&level), "{level}");
-        assert_eq!(
-            guest.call("proxy_get_log_level", &[PAGE - 3]),
-            PROXY_RESULT_INVALID_MEMORY_ACCESS
-        );
+        let tail = PAGE as usize - 3;
+        guest.fill(tail, 3);
+        // 末尾をまたぐ番地と、番地の最大（-1 = u32::MAX）
+        for at in [PAGE - 3, -1] {
+            assert_eq!(
+                guest.call("proxy_get_log_level", &[at]),
+                PROXY_RESULT_INVALID_MEMORY_ACCESS,
+                "{at}"
+            );
+        }
+        assert!(guest.untouched(tail, 3));
     }
 
     /// B-997: ヘッダの表の大きさは、ゲストに見せる組（疑似ヘッダを含む）の名前と値のバイト数の合計
@@ -167,10 +186,16 @@ mod tests {
             guest.call(size, &[HTTP_CALL_RESPONSE_HEADERS, 16]),
             PROXY_RESULT_NOT_FOUND
         );
-        assert_eq!(
-            guest.call(size, &[HTTP_REQUEST_HEADERS, PAGE - 3]),
-            PROXY_RESULT_INVALID_MEMORY_ACCESS
-        );
+        let tail = PAGE as usize - 3;
+        guest.fill(tail, 3);
+        for at in [PAGE - 3, -1] {
+            assert_eq!(
+                guest.call(size, &[HTTP_REQUEST_HEADERS, at]),
+                PROXY_RESULT_INVALID_MEMORY_ACCESS,
+                "{at}"
+            );
+        }
+        assert!(guest.untouched(tail, 3));
     }
 
     /// B-997: バッファの状態は、長さと 0 のフラグ
@@ -206,9 +231,24 @@ mod tests {
             guest.call(status, &[HTTP_CALL_RESPONSE_BODY, 16, 24]),
             PROXY_RESULT_NOT_FOUND
         );
-        assert_eq!(
-            guest.call(status, &[HTTP_REQUEST_BODY, 16, PAGE - 3]),
-            PROXY_RESULT_INVALID_MEMORY_ACCESS
-        );
+        let tail = PAGE as usize - 3;
+        guest.fill(tail, 3);
+        for at in [PAGE - 3, -1] {
+            // フラグの側が範囲の外
+            assert_eq!(
+                guest.call(status, &[HTTP_REQUEST_BODY, 16, at]),
+                PROXY_RESULT_INVALID_MEMORY_ACCESS,
+                "{at}"
+            );
+            // 長さの側が範囲の外なら、フラグも書かない
+            guest.fill(24, 4);
+            assert_eq!(
+                guest.call(status, &[HTTP_REQUEST_BODY, at, 24]),
+                PROXY_RESULT_INVALID_MEMORY_ACCESS,
+                "{at}"
+            );
+            assert!(guest.untouched(24, 4));
+        }
+        assert!(guest.untouched(tail, 3));
     }
 }

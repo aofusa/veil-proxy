@@ -1,7 +1,8 @@
 // B-997: 公式の C++ SDK（proxy-wasm-cpp-sdk。Emscripten）で組む試験用の HTTP フィルタ。組み方は build.sh。
 //
-// Emscripten の組み立てが import する env の関数（emscripten_notify_memory_growth・pthread_equal）と、SDK の API が
-// import するホスト関数（proxy_get_log_level・proxy_get_header_map_size・proxy_get_buffer_status）を通る。
+// Emscripten の組み立てが import する env の関数（emscripten_notify_memory_growth）と、SDK の API が import する
+// ホスト関数（proxy_get_log_level・proxy_get_header_map_size・proxy_get_buffer_status）を通る。pthread_equal は、下の
+// スレッドの ID の比べを書いても import に現れない（できたモジュールの import は 8 個で、pthread_equal は無い）。
 #include <string>
 #include <string_view>
 #include <thread>
