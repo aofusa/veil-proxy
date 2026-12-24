@@ -169,7 +169,8 @@ pub(crate) const H3_PRIORITY_DEFAULT: u8 = 3;
 pub(crate) const H3_PRIORITY_INCREMENTAL: u8 = 8;
 
 /// 優先度のバイトの、既定と同じ値（`u=3`）の信号が届いた印（[`h3_priority_sent`]。ほかの値は、既定と違うことで信号が
-/// 届いたと分かるので付けない）
+/// 届いたと分かるので付けない）。この印の付いた要求は「信号あり」なので、短い応答でも urgency ごとに回す駆動と
+/// `send_response_with_priority` を通る
 pub(crate) const H3_PRIORITY_SENT: u8 = 16;
 
 /// 信号で届いた優先度 `prio` を、信号の無い要求の値（[`H3_PRIORITY_DEFAULT`]）と見分けられる値にする

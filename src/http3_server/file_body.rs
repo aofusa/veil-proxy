@@ -29,7 +29,8 @@ use crate::stream_channel::{Receiver, Sender, TryRecv};
 use bytes::Buf;
 
 /// 優先度の信号の無い応答の本文を「長い」とみなす大きさ（これを超えたら長い）。静的ファイルを塊で送り得る大きさの下限と
-/// 同じ（それ以下のファイルはいつも丸ごと読む）
+/// 同じ（それ以下のファイルはいつも丸ごと読む）。合わせてこれを超える WebSocket のトンネル・SSE・gRPC の長いストリームも
+/// 「長い」に入る
 pub(crate) const LONG_BODY: u64 = crate::cache::WHOLE_READ_MAX;
 
 /// 見出しを送ったストリームの `send_watch.sent`（見出しも 1 と数える）で見た [`LONG_BODY`]
@@ -252,7 +253,10 @@ impl PrioLevels {
     }
 
     /// 長い本文のストリームを待った順に 1 回ずつ進める（`level` があれば、その urgency の回のものだけ）。`round` は 1 回の
-    /// 駆動の数え（回の順に引き継ぐ）。最初に送れたものだけを列の後ろへ回し、ほかは順番を保つ
+    /// 駆動の数え（回の順に引き継ぐ）。最初に送れたものだけを列の後ろへ回し、ほかは順番を保つ。
+    ///
+    /// [`LongRound::budget`] はファイルだけが減らし、尽きて止まるのもファイルだけ。ほかの長い本文は、ここで駆動しないと
+    /// 表を回す輪も駆動しない（応答の送り・要求の本文・fin・トレーラが止まる）ので、予算に依らず駆動する
     #[cold]
     #[inline(never)]
     pub(super) fn drive_long(
@@ -268,9 +272,6 @@ impl PrioLevels {
         let mut call = DriveCall::default();
         let mut i = 0;
         for _ in 0..self.long.waiting.len() {
-            if round.budget == 0 {
-                break;
-            }
             let id = self.long.waiting[i];
             let Some(ps) = streams.get_mut(&id) else {
                 self.long.remove_at(i);
@@ -302,6 +303,11 @@ impl PrioLevels {
                 self.long.remove_at(i);
                 continue;
             };
+            // 予算の尽きた後のファイルは、順番を保って飛ばす
+            if round.budget == 0 {
+                i += 1;
+                continue;
+            }
             let Ok(sent) = file.send_unit(h3, conn, id, round.budget, &mut call) else {
                 // 切り詰めた本文を完結した応答に見せない
                 let _ = end_stream_on_send_error(conn, id, ps);

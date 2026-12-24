@@ -595,8 +595,9 @@ pub(super) fn drive_response_flush(
                             ps.resp_fin_sent = true;
                             return true;
                         }
-                        // 断片が毎回全部受け取られる中継も、隣の長い本文が枠を待っていれば列で待つ（列の前で送り続けると、枠の
-                        // ほとんどを取る。B-938）
+                        // 断片が毎回全部受け取られる中継も、接続が urgency ごとに回す駆動に入っていれば（隣の長い本文が枠を待って
+                        // いる・信号の在る要求が在る・内部の urgency 0 の仕事が在る）列で待つ（列の前で送り続けると、枠のほとんどを
+                        // 取る。B-938）
                         if ps.send_watch.sent > LONG_SENT && levels.bits != 0 {
                             levels.take_turns(stream_id, ps);
                         }
