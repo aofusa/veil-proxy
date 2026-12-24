@@ -81,7 +81,7 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
     フレーミングの不正な応答は途中で切って両方の接続を閉じます。
   - JWT の `exp`・`nbf` があって負でない数でなければトークンを拒否します（小数の NumericDate は受けます）。
   - `outputPayloadToHeader`・`outputClaimToHeaders` のヘッダの名前は、検証した値だけに使います。`RequestAuthentication` の
-    あるワークロードへの要求では、クライアントが送った同じ名前のヘッダを、認可・WasmPlugin・ルートの照合の前に必ず消します
+    あるワークロードへの要求では、クライアントが送った同じ名前のヘッダを、認可・ルートの照合・JWT の検証の後ろのフィルタより前に必ず消します
     （トークンの有無、パスが規則に当たるか、CORS のプリフライトかによりません）。付けるのは、検証できたトークンの値だけです。
     payload のヘッダは、トークンの payload の部分をそのまま渡します（base64url。`=` で詰めるのは Envoy の
     `pad_forward_payload_header` を設定したときだけ）。claim のヘッダは、文字列・数・真偽値の claim に付け、入れ子の claim は

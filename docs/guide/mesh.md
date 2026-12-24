@@ -89,7 +89,7 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   - `outputPayloadToHeader` and `outputClaimToHeaders`: the header names are reserved for verified values. On every
     request that reaches a workload with a `RequestAuthentication`, veil removes the headers with these names that the
     client sent — with or without a token, whether or not a rule matches the path, and for CORS preflights — before
-    authorization, WasmPlugins and routing. It then sets them only from a token it verified. The payload header holds
+    authorization, routing and the filters that run after the JWT check. It then sets them only from a token it verified. The payload header holds
     the token's payload as is (base64url, padded only with Envoy's `pad_forward_payload_header`). A claim header is set
     for string, number and boolean claims; a nested claim is written `a.b.c`. If the claim is missing, is an array, an
     object or null, or contains characters a header value cannot hold, the header is absent. A configuration that uses
