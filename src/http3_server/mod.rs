@@ -9665,10 +9665,12 @@ mod tests {
     const B938_LONG: usize = 4 << 20;
 
     /// 優先度の信号の無い長い本文どうしは、本文の作り方と求めた順に依らず、帯域を分け合う（片方が終わるまで、もう片方が
-    /// 止まらない）
+    /// 止まらない）。ファイルをその場で読めない所（Linux 以外と overlayfs など）では、読む間に隣の応答が枠を使うので、ファイルと
+    /// ほかの本文の組は、どちらも進むことだけを見る（offload の読みは枠を取り分けない。F-408）
     #[cfg(unix)]
     #[test]
     fn b938_h3_long_bodies_share_the_connection() {
+        use crate::runtime::io::chunk_reads::offloaded_bytes;
         use B938Kind::*;
         if !runtime_available() {
             return;
@@ -9678,6 +9680,7 @@ mod tests {
             let mut unfair = Vec::new();
             for first in [File, Whole, Relay] {
                 for second in [File, Whole, Relay] {
+                    let offloaded = offloaded_bytes();
                     let mut hp = HandlerPair::new(BlockedPair::new(20 << 20));
                     let mut got = B938Got::new();
                     let mut rs = vec![B938Response::start(&mut hp, &[], first, &file, B938_LONG)];
@@ -9695,7 +9698,13 @@ mod tests {
                             break moved;
                         }
                     };
-                    if moved[0].min(moved[1]) < moved[0].max(moved[1]) / 4 {
+                    let one_file = matches!(first, File) != matches!(second, File);
+                    let least = if one_file && offloaded_bytes() > offloaded {
+                        1
+                    } else {
+                        moved[0].max(moved[1]) / 4
+                    };
+                    if moved[0].min(moved[1]) < least {
                         unfair.push((first, second, moved));
                     }
                 }
