@@ -19,6 +19,11 @@ use crate::http2::stream::{Stream, StreamManager, StreamState};
 /// HTTP/2 コネクションプリフェース
 pub const CONNECTION_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
+/// 接続の受信ウィンドウに使う値: 設定の値を 65,535〜2^31-1 に丸める（B-926）
+pub(crate) fn effective_connection_window(configured: u32) -> u32 {
+    configured.clamp(defaults::CONNECTION_WINDOW_SIZE, i32::MAX as u32)
+}
+
 /// HTTP/2 コネクション (サーバー側)
 /// CONNECT の要求（RFC 9113 §8.5）を受け付けるか（メッシュのデータプレーンだけが立てる。F-224）。
 #[cfg(feature = "mesh")]
@@ -73,6 +78,9 @@ pub struct Http2Connection<S> {
     /// 受け取った要求の本文のうち、まだ受け手へ渡していないバイト数（全ストリームの合計。B-1038）。
     /// 返せるクレジットは「目標 − 残り − この値」で決まる（渡した分を別に数えない）
     recv_held: i32,
+    /// 尽きていた接続の受信ウィンドウを、最後に開けた時刻（B-1038）。ウィンドウを待っていたストリームの受信の止まりは、
+    /// ここから数える（[`StreamManager::collect_stalled_receiving`]）
+    conn_window_reopened: std::time::Instant,
     /// GOAWAY 送信済みフラグ
     goaway_sent: bool,
     /// GOAWAY 受信済みフラグ
@@ -367,9 +375,8 @@ where
         // B-926: 接続のウィンドウは SETTINGS で縮められない（RFC 9113 §6.9.2。相手は 65,535 まで送ってよい）ので下限は
         // 65,535、上限は 2^31-1（§6.9.1）。補充（DATA の受信ごと）はこの丸めた値を目標にする
         let mut settings = settings;
-        settings.connection_window_size = settings
-            .connection_window_size
-            .clamp(defaults::CONNECTION_WINDOW_SIZE, i32::MAX as u32);
+        settings.connection_window_size =
+            effective_connection_window(settings.connection_window_size);
         let conn_window = settings.connection_window_size as i32;
 
         // DoS 対策用のタイムスタンプを初期化
@@ -397,6 +404,7 @@ where
             conn_send_window: 65535, // RFC 7540 initial window size
             conn_recv_window: conn_window,
             recv_held: 0,
+            conn_window_reopened: now,
             goaway_sent: false,
             goaway_received: false,
             goaway_last_stream_id: None,
@@ -1834,10 +1842,9 @@ where
     pub fn replenish_recv_window(&mut self, stream_id: u32, released: usize, held: usize) {
         self.recv_held -= released as i32;
         debug_assert!(self.recv_held >= held as i32);
-        if let Some(credit) = self.conn_recv_credit() {
+        if let Some(credit) = self.take_conn_recv_credit() {
             let frame = self.frame_encoder.encode_window_update(0, credit as u32);
             self.write_buf.extend_from_slice(&frame);
-            self.conn_recv_window += credit;
         }
         if let Some(credit) = self.take_stream_recv_credit(stream_id, held as i32) {
             let frame = self
@@ -1847,24 +1854,43 @@ where
         }
     }
 
-    /// 接続のレベルで今返すクレジット（返さないなら `None`）。
+    /// 接続のレベルで今返すクレジットを、ウィンドウに足して返す（返さないなら `None`）。
     ///
     /// 相手に残っているウィンドウより多く返せるようになったら返す。溜まりが無ければ「目標の半分を超えたら」と同じで、溜まりが
     /// ある間は、残りの使える分の半分になる（目標の半分に固定すると、遅いストリームの溜まりが目標の半分に届いたとき、ほかの
     /// ストリームが渡し終えた分をいつまでも返せずに止まる）。下限は、ストリームのレベルの 1 回分（ストリームのウィンドウの
     /// 半分）: 接続の WINDOW_UPDATE が、ストリームのものより細かくならない。
+    ///
+    /// 尽きていたウィンドウを開けた時だけ、時刻を記す（待っていたストリームの DATA は、まだ往復の途中）。尽きていない接続の
+    /// 補充では記さない: 記すと、ほかの要求が進んでいるだけで、止まったストリームがいつまでも打ち切られない。
     #[inline]
-    fn conn_recv_credit(&self) -> Option<i32> {
+    fn take_conn_recv_credit(&mut self) -> Option<i32> {
         let target = self.local_settings.connection_window_size;
         let credit = target as i32 - self.conn_recv_window - self.recv_held;
         let floor = (self.local_settings.initial_window_size.min(target) / 2) as i32;
-        (credit > self.conn_recv_window && credit > floor).then_some(credit)
+        if credit <= self.conn_recv_window || credit <= floor {
+            return None;
+        }
+        if self.conn_recv_window_exhausted() {
+            self.conn_window_reopened = std::time::Instant::now();
+        }
+        self.conn_recv_window += credit;
+        Some(credit)
+    }
+
+    /// 接続の受信ウィンドウが尽きているか（標準の大きさの DATA 1 つを受けられない）
+    #[inline]
+    fn conn_recv_window_exhausted(&self) -> bool {
+        self.conn_recv_window < defaults::MAX_FRAME_SIZE as i32
     }
 
     /// ストリームのレベルで今返すクレジットを、ウィンドウに足して返す（返さないなら `None`）。`held` は溜まっているバイト数。
     ///
     /// ウィンドウの半分を超えたら返す。溜まりが半分より多い間は返さないが、受け手には渡す物があるので待たせない。
     /// 本文を受け終えた・閉じたストリームには返さない（相手はもう送らない）。
+    ///
+    /// 返したら、ストリームの最終アクティビティも今にする。溜まりでウィンドウが尽きて止まっていた相手の DATA は、これから
+    /// 往復して届くので、その前に見回りが受信の止まりとして打ち切らないようにする（B-1038）。
     #[inline]
     fn take_stream_recv_credit(&mut self, stream_id: u32, held: i32) -> Option<i32> {
         let target = self.local_settings.initial_window_size as i32;
@@ -1877,6 +1903,7 @@ where
             )
         {
             stream.update_recv_window(credit);
+            stream.update_activity();
             return Some(credit);
         }
         None
@@ -1885,10 +1912,9 @@ where
     /// 溜める経路（受けた時点で `request_body` へ写すか捨てる）の DATA の分の WINDOW_UPDATE を送信（必要に応じて）。
     /// 接続のレベルでは、流す経路のストリームに溜まっている分を返さない（B-1038）。
     async fn maybe_send_window_update(&mut self, stream_id: u32) -> Http2Result<()> {
-        if let Some(credit) = self.conn_recv_credit() {
+        if let Some(credit) = self.take_conn_recv_credit() {
             let frame = self.frame_encoder.encode_window_update(0, credit as u32);
             self.write_all(frame).await?;
-            self.conn_recv_window += credit;
         }
         if let Some(credit) = self.take_stream_recv_credit(stream_id, 0) {
             let frame = self
@@ -1903,7 +1929,7 @@ where
     /// クライアントの止まりではないので、受信の打ち切りの対象にしない。ヘッダの続きはウィンドウに数えないので対象のまま。
     pub fn body_waits_for_connection_window(&self, stream_id: u32) -> bool {
         self.recv_held > 0
-            && self.conn_recv_window < defaults::MAX_FRAME_SIZE as i32
+            && self.conn_recv_window_exhausted()
             && self
                 .streams
                 .get_ref(stream_id)
@@ -2822,8 +2848,11 @@ where
     /// 要求の受信が止まったストリーム（[`StreamManager::collect_stalled_receiving`]）を `out` へ集める。
     /// 既定の秒数は `[http2] stream_idle_timeout_secs`（B-276）。
     pub fn collect_stalled_receiving_streams(&self, out: &mut Vec<u32>) {
-        self.streams
-            .collect_stalled_receiving(self.local_settings.stream_idle_timeout_secs, out);
+        self.streams.collect_stalled_receiving(
+            self.local_settings.stream_idle_timeout_secs,
+            self.conn_window_reopened,
+            out,
+        );
     }
 
     /// ストリームの要求の受信を打ち切るまでの秒数を設定する（ルートの `client_body_timeout_secs`。B-274）
@@ -4631,6 +4660,76 @@ mod tests {
         assert!(!conn.body_waits_for_connection_window(3));
         conn.replenish_recv_window(1, B1038_STREAM as usize, 0);
         assert!(!conn.body_waits_for_connection_window(1));
+    }
+
+    /// `ids` のストリームに 5 秒前から何も届いていない事にして、3 秒の期限の見回りが選ぶストリームを返す。`credit` は、その
+    /// 5 秒の後・見回りの前にする事
+    fn b1038_stalled_after(
+        conn: &mut Http2Connection<RecordingStream>,
+        ids: &[u32],
+        credit: impl FnOnce(&mut Http2Connection<RecordingStream>),
+    ) -> Vec<u32> {
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        conn.local_settings.stream_idle_timeout_secs = 3;
+        conn.conn_window_reopened = past;
+        for &id in ids {
+            conn.streams.get(id).unwrap().last_activity = past;
+        }
+        credit(conn);
+        let mut out = Vec::new();
+        conn.collect_stalled_receiving_streams(&mut out);
+        out.sort_unstable();
+        out
+    }
+
+    /// 溜まりで止まっていたストリームは、クレジットを返した後の最初の DATA が往復して届くまで、受信の止まりとして選ばれない
+    #[test]
+    fn b1038_a_stream_is_not_stalled_right_after_its_credit_returns() {
+        const WINDOW: usize = B1038_STREAM as usize;
+        // 接続のウィンドウは余っている（ストリームの側の時刻だけが効く）
+        let mut conn = b1038_conn(4 * B1038_STREAM, &[1, 3]);
+        conn.recv_data_for_streaming(1, false, WINDOW)
+            .expect("a full window");
+        // 返さなければ、どちらも止まっている
+        assert_eq!(b1038_stalled_after(&mut conn, &[1, 3], |_| {}), [1, 3]);
+        // 上流が一気に読んだ: 1 は待つ。関わりの無い 3 は止まったまま
+        let stalled = b1038_stalled_after(&mut conn, &[1, 3], |conn| {
+            conn.replenish_recv_window(1, WINDOW, 0);
+        });
+        assert_eq!(stalled, [3]);
+        assert_eq!(b1038_take_updates(&mut conn), [(1, B1038_STREAM)]);
+        // その後も届かなければ、止まりになる
+        assert_eq!(b1038_stalled_after(&mut conn, &[1, 3], |_| {}), [1, 3]);
+    }
+
+    /// 接続のウィンドウが尽きて送れなかったストリームも、開けた後の最初の DATA が届くまで選ばれない。尽きていない接続の補充は、
+    /// 止まったストリームを延ばさない
+    #[test]
+    fn b1038_a_stream_is_not_stalled_right_after_the_connection_window_reopens() {
+        const WINDOW: usize = B1038_STREAM as usize;
+        let mut conn = b1038_conn(B1038_STREAM, &[1, 3, 5]);
+        // 5 はヘッダの続きを待っている（ウィンドウに数えない）
+        conn.streams
+            .get(5)
+            .unwrap()
+            .append_header_fragment(b"x", false);
+        conn.recv_data_for_streaming(1, false, WINDOW)
+            .expect("the whole connection window");
+        assert!(conn.body_waits_for_connection_window(3));
+        let stalled = b1038_stalled_after(&mut conn, &[3, 5], |conn| {
+            conn.replenish_recv_window(1, WINDOW, 0);
+        });
+        assert!(!conn.body_waits_for_connection_window(3));
+        assert_eq!(stalled, [5], "the window was exhausted");
+
+        conn.recv_data_for_streaming(1, false, 600_000)
+            .expect("a part of the window");
+        b1038_take_updates(&mut conn);
+        let stalled = b1038_stalled_after(&mut conn, &[3, 5], |conn| {
+            conn.replenish_recv_window(1, 600_000, 0);
+        });
+        assert_eq!(b1038_take_updates(&mut conn), [(0, 600_000), (1, 600_000)]);
+        assert_eq!(stalled, [3, 5], "the window was open");
     }
 
     #[test]
