@@ -440,7 +440,10 @@ impl JwtOutcome {
     fn owned(&self, cfg: &JwtCfg, name: &[u8]) -> bool {
         self.payloads
             .iter()
-            .any(|v| cfg.providers[v.provider].outputs(name))
+            .any(|v| {
+                cfg.providers[v.provider].outputs(name)
+                    && self.add_headers.iter().any(|(n, _)| same_variable(n, name))
+            })
     }
 
     /// 1 つのプロバイダの中で同じ名前が重なれば、先の値を残す（アプリへ届く値を 1 つにする）
