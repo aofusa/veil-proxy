@@ -1631,4 +1631,61 @@ mod tests {
         assert_eq!(read(Some(1), Some(60), -1.0).2, 0.0);
         assert_eq!(read(Some(1), Some(60), f32::NAN).2, 0.0);
     }
+
+    /// B-1024: Linkerd の正規表現（パス・ヘッダ・クエリ・gRPC のヘッダ）も値の全体への一致。括弧が釣り合わない物は、包んで別の
+    /// 意味で受けずに断る
+    #[test]
+    fn b1024_regex_matches_are_full_matches() {
+        let read = |re: &str| {
+            route_match(Some(&p::HttpRouteMatch {
+                path: Some(p::PathMatch {
+                    kind: Some(p::path_match::Kind::Regex(re.into())),
+                }),
+                headers: vec![p::HeaderMatch {
+                    name: "x".into(),
+                    value: Some(p::header_match::Value::Regex(re.into())),
+                }],
+                query_params: vec![p::QueryParamMatch {
+                    name: "q".into(),
+                    value: Some(p::query_param_match::Value::Regex(re.into())),
+                }],
+                ..Default::default()
+            }))
+        };
+        let slot = Arc::new(ClusterSlot::new("c"));
+        let action = forward_action(vec![(slot, 1)], None, &None, None).unwrap();
+        let mut r = base_route("r", RouteAction::Forward(Arc::new(action)));
+        (r.path, r.headers, r.query) = read("/a|/a/x|(?m)^/m$").unwrap();
+        for (v, want) in [
+            ("/a", true),
+            ("/a/x", true),
+            ("/a/xy", false),
+            ("/z/a", false),
+            ("/m", true),
+            ("/m\n/n", false),
+        ] {
+            let h = |n: &str| (n == "x").then(|| Bytes::copy_from_slice(v.as_bytes()));
+            let q = format!("q={v}");
+            assert_eq!(
+                r.matches(v.as_bytes(), q.as_bytes(), &h, false),
+                want,
+                "{v}"
+            );
+        }
+        let mut grpc = base_route("g", RouteAction::NonForwarding);
+        let rpc = p::GrpcRouteMatch {
+            rpc: Some(p::GrpcRpcMatch {
+                service: String::new(),
+                method: "Get".into(),
+            }),
+            headers: Vec::new(),
+        };
+        grpc_match(&mut grpc, &rpc).unwrap();
+        let none = |_: &str| None;
+        assert!(grpc.matches(b"/svc/Get", b"", &none, true));
+        assert!(!grpc.matches(b"/svc/GetAll", b"", &none, true));
+        for re in ["(", "/a)|(?:/b", "(?x)/a # note"] {
+            assert!(read(re).is_err(), "accepted: {re}");
+        }
+    }
 }

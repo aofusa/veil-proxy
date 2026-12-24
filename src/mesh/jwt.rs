@@ -1680,4 +1680,51 @@ mod tests {
             }
         }
     }
+
+    /// B-1024: 規則の正規表現はパス（クエリを除く）の全体に一致する。以前は部分一致で、緩い規則（`/public`）が `/admin/public` に
+    /// 当たり、後の厳しい規則が使われなかった。作れない正規表現は拒否する（NACK）
+    #[test]
+    fn b1024_rule_regex_is_a_full_match() {
+        use jwt_requirement::Type as T;
+        let by_regex = |re: &str, requires| RequirementRule {
+            r#match: Some(p::RouteMatch {
+                path_specifier: Some(p::route_match::PathSpecifier::SafeRegex(p::RegexMatcher {
+                    regex: re.into(),
+                })),
+                ..Default::default()
+            }),
+            requires: Some(requires),
+            requirement_name: String::new(),
+        };
+        let filter = |re: &str| {
+            let (_, jwks) = es256_token("{}");
+            translate(&any(&JwtAuthentication {
+                providers: [("a".to_string(), provider("a", &jwks, "", &[]))].into(),
+                rules: vec![
+                    by_regex(re, need(T::AllowMissing(p::Empty {}))),
+                    rule("/", need(T::ProviderName("a".into()))),
+                ],
+                ..Default::default()
+            }))
+        };
+        let c = filter("/public|/public/x").unwrap();
+        let none = |_: &str| None;
+        let wrong: Vec<_> = [
+            ("/public", true),
+            ("/public/x", true),
+            ("/public/x?a=/z", true),
+            ("/admin/public", false),
+            ("/public/xy", false),
+            ("/admin?a=/public", false),
+        ]
+        .into_iter()
+        .filter(|(p, ok)| authenticate(&c, b"GET", p.as_bytes(), &none).is_ok() != *ok)
+        .collect();
+        assert!(wrong.is_empty(), "wrong decisions: {wrong:?}");
+        let accepted: Vec<&str> = ["(", "/a)|(?:/b", "(?x)/a # note"]
+            .into_iter()
+            .filter(|re| filter(re).is_ok())
+            .collect();
+        assert!(accepted.is_empty(), "accepted: {accepted:?}");
+    }
 }
