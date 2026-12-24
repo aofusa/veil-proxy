@@ -6379,7 +6379,7 @@ where
     }
     watch.end_upload();
     if stopped {
-        // B-1047: 残りの本文は読まない。長い応答（SSE など）の間、溜まりが接続のウィンドウを占めないように捨てさせる
+        // B-1047: 残りの本文は読まない。応答が続いている間、溜まりが接続のウィンドウを占めないように捨てさせる
         req_rx.stop_reading();
         notify.notify();
     }
@@ -7337,7 +7337,7 @@ mod b1038_tests {
         backlog_returns_after(Cut::EarlyResponse, 2 * STREAM_WINDOW, 8);
     }
 
-    /// B-1047: 上流が本文の途中で応え始めて、応答が続いている間、読まれない本文は接続のウィンドウを占めない（ほかの要求の
+    /// B-1047: 上流が本文の途中で断り、応答が続いている間、読まれない本文は接続のウィンドウを占めない（ほかの要求の
     /// 本文は最後まで進む）。読まない本文の続きは送らせない
     #[test]
     // 理由付き allow: テスト用の上流の側の同期の書き込み（データプレーン非経由）。
@@ -7368,10 +7368,10 @@ mod b1038_tests {
                 let Some(early) = next_upload(&uploads).await else {
                     return;
                 };
-                // 本文を読まずに応え、応答を終えない上流
+                // 本文を読まずに断り、応答を終えない上流（2xx なら、中継は本文を送り続ける）
                 let (mut backend, mut upstream) = util::plain_pair();
                 upstream
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\nearly")
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 1000\r\n\r\nearly")
                     .unwrap();
                 crate::runtime::spawn(async move {
                     h2_run_streaming_upload(
