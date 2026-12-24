@@ -261,13 +261,13 @@ fn b959_each_http_call_reaches_its_upstream_once() {
             [REQUESTS, REQUESTS],
             "ok",
         ),
-        // 1 つ目の応答で答えを決める: 2 つ目は送らない
+        // 1 つ目の応答で答えを決める: 2 つ目は tick のスレッドが送る
         (
             "first",
             format!("{both} (i32.const 1)"),
             1,
             "",
-            [REQUESTS, 0],
+            [REQUESTS, REQUESTS],
             "ok",
         ),
         // 待たずに続ける: 2 つとも送る

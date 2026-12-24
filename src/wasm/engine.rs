@@ -705,14 +705,6 @@ impl FilterEngine {
         http_ctx
     }
 
-    /// `Session` になる前のインスタンスの失敗（B-959: 起動時のコールバックが出した呼び出しは tick のスレッドが行う）
-    fn failed_before_session(
-        (e, mut http_ctx): (anyhow::Error, Box<HttpContext>),
-    ) -> anyhow::Error {
-        http_ctx.release_http_calls();
-        e
-    }
-
     /// B-408: 要求の属性（`:authority`・`:scheme`・プロトコル・クライアントのアドレス）は要求のどの段でもゲストに見せる。
     /// 応答の段・`on_log` の context には要求が無いので、要求ヘッダの段と同じメソッドとパスも見せる（`:path`・`request.path` 等）。
     /// 応答のステータスも見せる（F-336。`response.code`）
@@ -857,7 +849,7 @@ impl FilterEngine {
                             Self::module_ctx(module, configuration),
                         )
                         .await
-                        .map_err(Self::failed_before_session)?;
+                        .map_err(|(e, _)| e)?;
                     let slot = InstanceSlot::new_in_use(configuration.clone());
                     module.pool.register(&slot);
                     let p = PooledInstance {
@@ -906,7 +898,7 @@ impl FilterEngine {
                 Self::module_ctx(module, configuration),
             )
             .await
-            .map_err(Self::failed_before_session)?;
+            .map_err(|(e, _)| e)?;
         Self::set_request_attrs(&mut store.data_mut().http_ctx, sessions, true);
         // Step 4: Create HTTP context with root as parent
         let http_context_id = 2i32; // HTTP context ID
@@ -919,7 +911,6 @@ impl FilterEngine {
         )
         .await
         {
-            store.data_mut().http_ctx.release_http_calls();
             return Err(e.context(FailKind("lifecycle")));
         }
 
@@ -957,12 +948,11 @@ impl FilterEngine {
     /// プールのインスタンスの準備に失敗した: インスタンスを捨てる
     fn fail_pooled(
         &self,
-        mut sess: Session,
+        sess: Session,
         sessions: Option<&RequestSessions>,
         module_key: usize,
         e: anyhow::Error,
     ) -> anyhow::Error {
-        sess.store.data_mut().http_ctx.release_http_calls();
         if let Some(slot) = sess.slot.as_ref() {
             slot.discard();
             if let Some(r) = sessions {
@@ -987,7 +977,6 @@ impl FilterEngine {
         end_context: bool,
     ) {
         if sess.slot.as_ref().is_none() {
-            sess.store.data_mut().http_ctx.release_http_calls();
             return;
         }
         let end = end_context || !sess.request_scoped;
@@ -1257,9 +1246,9 @@ impl FilterEngine {
     /// - 呼び出しはワーカーのランタイムの上の非同期のクライアント（http_executor）で行い、
     ///   **イベントループはブロックしない**（ホットパス絶対規則。B-950）
     /// - 取り出した呼び出しはこのワーカーだけが行う。tick のスレッドの登録には入っていない（B-959。
-    ///   `HttpContext::add_http_call`）。応答のコールバックがローカル応答を決めた・失敗した・フューチャが落ちたら、
-    ///   まだ始めていない残りは送らない（呼んだ段がローカル応答を先に決めていたときだけは、待たせない送りっぱなしの
-    ///   呼び出しなので、残りを context へ戻す = 段の終わりに tick のスレッドへ移る）
+    ///   `HttpContext::add_http_call`）。1 件ずつ取り出し、残りは context に置いたままにする: 応答のコールバックが
+    ///   ローカル応答を決めた・失敗した・フューチャが落ちたら、始めていない残りは段の終わり（か context を捨てる時）に
+    ///   tick のスレッドへ移る = どの呼び出しもちょうど 1 回送る。途中で落ちた 1 件は捨てる
     /// - resume 後にモジュールが新たなコールを登録した場合は続けて解決する
     ///   （無限ループ防止のため `max_http_calls` 回で打ち切り）
     ///
@@ -1273,17 +1262,17 @@ impl FilterEngine {
     ) -> anyhow::Result<bool> {
         let mut resumed = false;
         let max_rounds = module.capabilities.max_http_calls.max(1);
-        let already_decided = store.data().http_ctx.local_response.is_some();
 
         for _ in 0..max_rounds {
-            // pending コールをドレイン（同期スコープ内で完結）
-            let pending = store.data_mut().http_ctx.take_http_calls_in_order();
-            if pending.is_empty() {
+            let round = store.data_mut().http_ctx.next_http_call_round();
+            if round == 0 {
                 break;
             }
 
-            let mut pending = pending.into_iter();
-            while let Some(call) = pending.next() {
+            for _ in 0..round {
+                let Some(call) = store.data_mut().http_ctx.take_queued_http_call() else {
+                    break;
+                };
                 let token = call.token;
                 let response = Self::execute_http_call_inline(&module.name, call).await;
 
@@ -1325,12 +1314,8 @@ impl FilterEngine {
                 store.data_mut().http_ctx.current_http_call_token = None;
                 resumed = true;
 
-                // ローカルレスポンスが設定されたら以降のコールは不要
+                // ローカルレスポンスが決まったら、残りは待たない（段の終わりに tick のスレッドが送る）
                 if store.data().http_ctx.local_response.is_some() {
-                    if already_decided {
-                        let ctx = &mut store.data_mut().http_ctx;
-                        ctx.pending_http_calls.extend(pending.map(|c| (c.token, c)));
-                    }
                     return Ok(resumed);
                 }
             }
@@ -4471,10 +4456,17 @@ mod exec_smoke_tests {
                 Some(202),
                 0,
             ),
-            // 1 つ目の応答でローカル応答を決めた: 2 つ目は誰も送らない
-            ("early", headers(two, 1, reply_count), Some(201), 0),
-            // 応答のコールバックの失敗: 2 つ目は誰も送らない
-            ("trap", headers(two, 1, "unreachable"), Some(503), 0),
+            // 1 つ目の応答でローカル応答を決めた: 2 つ目は tick のスレッドが送る
+            ("early", headers(two, 1, reply_count), Some(201), 1),
+            // 応答のコールバックの失敗: 2 つ目は tick のスレッドが送る
+            ("trap", headers(two, 1, "unreachable"), Some(503), 1),
+            // ローカル応答を決めてから失敗した: 同じ
+            (
+                "replytrap",
+                headers(two, 1, "(call $reply (i32.const 401)) unreachable"),
+                Some(401),
+                1,
+            ),
             // 待たずに続けた（送りっぱなし）: tick のスレッドが送る
             ("forget", headers(two, 0, ""), None, 2),
             // 応答を決めてから送りっぱなしにした: ワーカーが 1 つ、tick のスレッドが残り
@@ -4527,6 +4519,50 @@ mod exec_smoke_tests {
                     );
                 }
             }
+        }
+    }
+
+    /// B-959: 待っているフューチャが落ちたら、始めていない呼び出しは tick のスレッドが 1 回送る（取り出して行っていた 1 件は
+    /// 捨てる）。応答のコールバックが終わらないので、最初の譲りでフューチャを落とす
+    #[test]
+    fn b959_a_dropped_future_hands_the_unstarted_calls_to_the_tick_thread() {
+        use crate::wasm::persistent_context::global_pending_tokens;
+        use futures::FutureExt;
+        for reuse in [false, true] {
+            let name = format!("b959_dropped_{reuse}");
+            let engine = b959_engine(
+                &name,
+                reuse,
+                Calls {
+                    headers: "(call $send) (call $send) (call $send)",
+                    action: 1,
+                    response: "(loop $spin (br $spin))",
+                    ..Default::default()
+                },
+            );
+            let module = engine.get_module(&name).unwrap();
+            let configuration = module.configuration.clone();
+            let mut sess =
+                futures::executor::block_on(engine.open_session(&module, &configuration, None))
+                    .unwrap_or_else(|e| panic!("open_session: {e:#}"));
+            futures::executor::block_on(engine.run_headers_module(
+                &module,
+                &mut sess,
+                "proxy_on_request_headers",
+                0,
+                true,
+            ))
+            .unwrap();
+            let (instance, ctx_id) = (sess.instance, sess.context_id);
+            let pending = engine
+                .resolve_pending_http_calls_inline(&module, &mut sess.store, instance, ctx_id)
+                .now_or_never();
+            assert!(pending.is_none(), "the response callback must still run");
+            assert_eq!(global_pending_tokens(&name), Vec::<u32>::new());
+            drop(sess);
+            let left = global_pending_tokens(&name);
+            assert_eq!(left.len(), 2, "reuse: {reuse}");
+            assert!(left[0] < left[1], "in the order of issue: {left:?}");
         }
     }
 
