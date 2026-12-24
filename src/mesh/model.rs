@@ -168,6 +168,30 @@ impl StringMatcher {
     }
 }
 
+/// 照合できる証明書の SAN の種類。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SanKind {
+    Dns,
+    Uri,
+}
+
+/// 証明書の SAN の条件。`kind` が在れば、その種類の SAN だけと照合する（`match_typed_subject_alt_names`。B-1025）。
+#[derive(Debug, Clone)]
+pub struct SanMatcher {
+    pub kind: Option<SanKind>,
+    pub matcher: StringMatcher,
+}
+
+impl SanMatcher {
+    /// 種類を問わず、値の全体が一致する SAN。
+    pub fn exact(s: &str) -> Self {
+        SanMatcher {
+            kind: None,
+            matcher: StringMatcher::exact(s),
+        }
+    }
+}
+
 /// ヘッダの条件（`RouteMatch.headers`）。
 #[derive(Debug, Clone)]
 pub struct HeaderMatch {
@@ -482,7 +506,7 @@ pub struct DownstreamTls {
     pub require_client_cert: bool,
     pub alpn: Vec<Vec<u8>>,
     /// クライアント証明書の SAN の条件（空 = 検証済みなら何でも）
-    pub san_matchers: Vec<StringMatcher>,
+    pub san_matchers: Vec<SanMatcher>,
     /// 自分の証明書の SDS 名（Istio は `default`）
     pub cert_name: String,
     /// 信頼アンカーの SDS 名（Istio は `ROOTCA`）
@@ -1230,7 +1254,7 @@ pub enum Readmit {
 #[derive(Debug)]
 pub struct UpstreamTls {
     pub sni: String,
-    pub san_matchers: Vec<StringMatcher>,
+    pub san_matchers: Vec<SanMatcher>,
     /// xDS の ALPN（TCP の転送で使う）
     pub tcp: Arc<rustls::ClientConfig>,
     /// HTTP/1.1 の要求（Istio は `istio-http/1.1, istio, http/1.1`）

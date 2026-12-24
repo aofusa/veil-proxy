@@ -606,6 +606,11 @@ fn apply_validation(
     vc: &p::CertificateValidationContext,
 ) -> Result<Option<crate::mesh::xds::translate::CrlFileId>, String> {
     crate::mesh::xds::translate::reject_unsupported_validation(vc)?;
+    // B-1025: 秘密の側の SAN の条件は参照する側（受け口・クラスタ）に合わせられない。捨てて信頼アンカーだけを入れると、
+    // 同じ CA のどの証明書も通す
+    if !vc.match_subject_alt_names.is_empty() || !vc.match_typed_subject_alt_names.is_empty() {
+        return Err("subject alt name matchers in an SDS validation context secret are not supported; put them in default_validation_context".into());
+    }
     let ca = vc
         .trusted_ca
         .as_ref()
@@ -1292,11 +1297,12 @@ mod tests {
                     p::CombinedCertificateValidationContext {
                         default_validation_context: None,
                         validation_context_sds_secret_config: Some(sc("b706-ROOTCA", None)),
+                        ..Default::default()
                     },
                 )),
                 ..Default::default()
             }),
-            sni: String::new(),
+            ..Default::default()
         };
         let c = p::Cluster {
             name: "b706".into(),

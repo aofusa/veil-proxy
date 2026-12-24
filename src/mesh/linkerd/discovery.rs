@@ -423,7 +423,7 @@ fn tls_for(identity: &str, sni: &str) -> Option<Arc<UpstreamTls>> {
     if let Some(t) = cache.get(&key) {
         return Some(t.clone());
     }
-    let san = vec![StringMatcher::exact(identity)];
+    let san = vec![SanMatcher::exact(identity)];
     let mk = |alpn: &[&[u8]]| {
         crate::mesh::identity::client_config(
             Some(super::CERT),

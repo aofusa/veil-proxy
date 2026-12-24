@@ -10,7 +10,7 @@
 use super::env::Config;
 use crate::grpc::framing::GrpcFrameDecoder;
 use crate::http2::upstream_mux::{H2Mux, UpResp, UpStream};
-use crate::mesh::model::StringMatcher;
+use crate::mesh::model::SanMatcher;
 use crate::mesh::upstream::UpIo;
 use bytes::{BufMut, Bytes, BytesMut};
 use prost::Message;
@@ -127,7 +127,7 @@ async fn mux(t: &CtlTarget) -> Result<Rc<H2Mux>, String> {
     let cfg = crate::mesh::identity::client_config(
         t.client_cert.then_some(super::CERT),
         Some(super::ROOTS),
-        vec![StringMatcher::exact(&t.name)],
+        vec![SanMatcher::exact(&t.name)],
         &[],
         false,
     )?;
