@@ -2026,28 +2026,23 @@ impl KtlsClientStream {
                             Err(e) => return (Err(e), buf),
                         }
                     }
-                    // B-1050: 先に届いた応答が列に残っていれば、もう 1 回の読みで返る。残っていなければ元の誤りを返す。
-                    // 読み直しは 1 回だけ（輪の先頭へ戻るのは、制御のレコードを 1 つ取り出したときだけ）
-                    Err(e) if crate::ktls::may_hide_unread(&e) => {
-                        let (again, b) = self.inner.read(buf).await;
-                        buf = b;
-                        match again {
-                            Ok(n) if n > 0 => return (Ok(n), buf),
-                            Err(control) if control.raw_os_error() == Some(libc::EIO) => {
-                                match crate::ktls::consume_control_record(
-                                    self.inner.as_raw_fd(),
-                                    control,
-                                ) {
-                                    Ok(crate::ktls::ControlRecord::Skipped) => continue,
-                                    Ok(crate::ktls::ControlRecord::CloseNotify) => {
-                                        self.close_notify = true;
-                                        return (Ok(0), buf);
-                                    }
-                                    Err(e) => return (Err(e), buf),
-                                }
-                            }
-                            _ => return (Err(e), buf),
-                        }
+                    Err(e) => {
+                        let mut b = [0u8; 64];
+                        // SAFETY: probe
+                        let n = unsafe {
+                            libc::recv(
+                                self.inner.as_raw_fd(),
+                                b.as_mut_ptr().cast(),
+                                64,
+                                libc::MSG_PEEK | libc::MSG_DONTWAIT,
+                            )
+                        };
+                        ftlog::warn!(
+                            "B1050PROBE read failed: {e}; the next read: {n} {:?} {}",
+                            io::Error::last_os_error().raw_os_error().filter(|_| n < 0),
+                            String::from_utf8_lossy(&b[..n.clamp(0, 18) as usize])
+                        );
+                        return (Err(e), buf);
                     }
                     res => return (res, buf),
                 }
