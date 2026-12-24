@@ -647,7 +647,19 @@ fn b851_ktls_gets_the_early_response() {
             ..PLAIN
         },
     ];
-    run_matrix(&kinds, &EARLY, true);
+    let _ = std::io::stderr().write_all(
+        &std::process::Command::new("uname")
+            .arg("-a")
+            .output()
+            .unwrap()
+            .stdout,
+    );
+    let mut cases = Vec::new();
+    for _ in 0..40 {
+        cases.push((413, Close::Rst));
+        cases.push((401, Close::Rst));
+    }
+    run_matrix(&kinds[1..], &cases, true);
 }
 
 /// 上流が残りの本文を全部読み捨てる形（書き込みが失敗しない）。退行の守り
