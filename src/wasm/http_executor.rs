@@ -489,53 +489,99 @@ enum ReadState {
     UntilClose,
 }
 
-/// 溜めている応答の見出し。細切れに届いても、届くたびに先頭から解析し直さない（状態行の行が揃った時と、空行が届いた時だけ
-/// 解析する。64 KiB の見出しを 1 バイトずつ送る相手に、CPU を使わせない）
+/// 溜めている応答の見出し。1 回の [`ResponseReader::feed`] の仕事は、届いたバイト数に比例する（細切れに届いても、空行が
+/// 並んでいても、同じバイトを読み直さない）: 見出しの前の空行は 1 度だけ飛ばし、見出しの終わりの空行は、まだ見ていない
+/// 所からだけ探し、解析は空行を見つけた時だけ行う（状態行の誤りを早く知るために、状態行が揃った時に、その行だけを
+/// 1 度解析する）。位置はどれも `data` の先頭からで、`base <= start <= scanned`
 #[derive(Default)]
 struct HeadBuf {
     data: Vec<u8>,
+    /// 読んでいる見出しの始まり（前は、読み終えた 1xx の見出し）。大きさの上限はここから数える
+    base: usize,
+    /// 見出しの前の空行を飛ばし終えた位置（ここから解析する）
+    start: usize,
     /// 空行を探し終えた位置
     scanned: usize,
-    /// 最初の行が揃った時の解析を済ませた
+    /// 状態行の次の位置。状態行が揃うまで `None`
+    status_end: Option<usize>,
+    /// 状態行だけの解析を済ませた
     checked: bool,
 }
 
 impl HeadBuf {
-    /// 次の空行（見出しの終わりかもしれない所）まで進む。届いた分に無ければ偽
-    fn next_blank_line(&mut self) -> bool {
+    /// 見出しの前の空行を飛ばす（httparse と同じく、CRLF か LF。単独の CR は飛ばさず、解析の誤りになる）
+    fn skip_blank_lines(&mut self) {
+        loop {
+            match &self.data[self.start..] {
+                [b'\n', ..] => self.start += 1,
+                [b'\r', b'\n', ..] => self.start += 2,
+                _ => break,
+            }
+        }
+        self.scanned = self.scanned.max(self.start);
+    }
+
+    /// 見出しの終わりの空行を、まだ見ていない所から探し、空行の次の位置を返す。届いた分に無ければ `None`
+    fn find_end(&mut self) -> Option<usize> {
         while let Some(p) = memchr::memchr(b'\n', &self.data[self.scanned..]) {
             let lf = self.scanned + p;
+            self.status_end.get_or_insert(lf + 1);
             match &self.data[lf + 1..] {
-                [b'\n', ..] | [b'\r', b'\n', ..] => {
-                    self.scanned = lf + 1;
-                    return true;
-                }
+                [b'\n', ..] => return Some(lf + 2),
+                [b'\r', b'\n', ..] => return Some(lf + 3),
                 // 続きが届くまで決まらない
                 [] | [b'\r'] => {
                     self.scanned = lf;
-                    return false;
+                    return None;
                 }
                 _ => self.scanned = lf + 1,
             }
         }
         self.scanned = self.data.len();
-        false
+        None
     }
 
-    /// 揃った見出しを解析する。まだ揃っていなければ `None`
-    fn parse(&mut self) -> Result<Option<ResponseHead>, String> {
-        loop {
-            let blank = self.next_blank_line();
-            if !blank && (self.checked || !self.data.contains(&b'\n')) {
-                return Ok(None);
+    /// 揃った見出しを解析する（`len` は `data` の中の見出しの終わり）。まだ揃っていなければ `None`。大きさの上限 `max` は
+    /// 解析の前に確かめる（解析へ渡すのは上限の中だけなので、確保する見出しの表の大きさも上限で決まる）
+    fn parse(&mut self, max: usize) -> Result<Option<ResponseHead>, String> {
+        const TOO_LARGE: &str = "response header section is too large";
+        self.skip_blank_lines();
+        let Some(end) = self.find_end() else {
+            if self.data.len() - self.base > max {
+                return Err(TOO_LARGE.to_string());
             }
-            self.checked = true;
-            let parsed = parse_response_head(&self.data)?;
-            // 先頭の余分な空行は見出しの終わりではない。次の空行を探す
-            if parsed.is_some() || !blank {
-                return Ok(parsed);
+            if let (false, Some(line_end)) = (self.checked, self.status_end) {
+                self.checked = true;
+                parse_response_head(&self.data[self.start..line_end])?;
             }
+            return Ok(None);
+        };
+        if end - self.base > max {
+            return Err(TOO_LARGE.to_string());
         }
+        // 空行で終わる範囲は、解析が終わるか誤りになる（httparse はどの行も `\n` で終え、行の頭の空行で見出しを終える）
+        let mut head = parse_response_head(&self.data[self.start..end])?
+            .ok_or_else(|| "Invalid response: incomplete header section".to_string())?;
+        head.len = end;
+        Ok(Some(head))
+    }
+
+    /// 読み終えた 1xx の見出し（`end` まで）の次へ進む
+    fn advance(&mut self, end: usize) {
+        (self.base, self.start, self.scanned) = (end, end, end);
+        (self.status_end, self.checked) = (None, false);
+    }
+
+    /// 読み終えた分を捨てる（1 回の受けの終わりに 1 度。1xx のたびに詰め直すと、並んだ 1xx で仕事が二乗になる）
+    fn compact(&mut self) {
+        if self.base == 0 {
+            return;
+        }
+        self.data.drain(..self.base);
+        self.start -= self.base;
+        self.scanned -= self.base;
+        self.status_end = self.status_end.map(|p| p - self.base);
+        self.base = 0;
     }
 }
 
@@ -583,22 +629,14 @@ impl ResponseReader {
         };
         head.data.extend_from_slice(data);
         loop {
-            let Some(parsed) = head.parse()? else {
-                if head.data.len() > crate::pool::MAX_RESPONSE_HEADER_SIZE {
-                    return Err("response header section is too large".to_string());
-                }
+            let Some(parsed) = head.parse(crate::pool::MAX_RESPONSE_HEADER_SIZE)? else {
+                head.compact();
                 return Ok(false);
             };
-            if parsed.len > crate::pool::MAX_RESPONSE_HEADER_SIZE {
-                return Err("response header section is too large".to_string());
-            }
             match parsed.status {
                 // 切り替えを頼んでいないので、101 は最終の応答にできない（B-884 と同じ規則）
                 101 => return Err("unexpected 101 response".to_string()),
-                100..=199 => {
-                    head.data.drain(..parsed.len);
-                    (head.scanned, head.checked) = (0, false);
-                }
+                100..=199 => head.advance(parsed.len),
                 0..=99 => return Err("Invalid status code".to_string()),
                 _ => {
                     let rest = head.data.split_off(parsed.len);
@@ -731,11 +769,17 @@ struct ResponseHead {
     framing: Framing,
 }
 
+/// このスレッドで見出しを解析した回数（試験用）
+#[cfg(test)]
+thread_local!(static HEAD_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 /// 応答の見出しを 1 つ解析する。まだ揃っていなければ `None`。
 ///
 /// 今までつながっていた相手の応答を断らないため、文法の細かい誤りは緩く読む（名前の後ろの空白・状態行の余分な空白を許し、
 /// 読めない行〈折り返しの続きを含む〉は飛ばす）。見出しの数は、大きさの上限の中なら断らない
 fn parse_response_head(data: &[u8]) -> Result<Option<ResponseHead>, String> {
+    #[cfg(test)]
+    HEAD_PARSES.with(|n| n.set(n.get() + 1));
     let mut storage = [httparse::EMPTY_HEADER; 64];
     match parse_response_head_in(data, &mut storage) {
         Err(httparse::Error::TooManyHeaders) => {
@@ -1084,30 +1128,63 @@ mod tests {
         );
     }
 
-    /// 見出しの解析の回数は、届く細かさに依らない（状態行・空行の時だけ）。先頭の余分な空行も読める
+    /// `raw` を `step` バイトずつ渡し、結果（状態と本文か、誤り）と見出しの解析の回数を返す
+    fn count_parses(raw: &[u8], step: usize) -> (Result<(u16, Vec<u8>), String>, usize) {
+        let before = HEAD_PARSES.with(std::cell::Cell::get);
+        let r = read_in_steps(raw, step, false, MAX, true).map(|r| (r.status_code, r.body));
+        (r, HEAD_PARSES.with(std::cell::Cell::get) - before)
+    }
+
+    /// 見出しの解析は、空行を見つけた時（と状態行が揃った時）だけで、回数は届く細かさにも、空行の数にも依らない。見出しの
+    /// 前の空行と 1xx が並んでも同じで、大きさの上限（空行を含む）は解析の前に効く
     #[test]
-    fn b950_a_trickled_head_is_not_parsed_on_every_read() {
+    fn b950_a_head_is_parsed_a_fixed_number_of_times() {
+        const MAX_HEAD: usize = crate::pool::MAX_RESPONSE_HEADER_SIZE;
         let many: String = (0..200).map(|i| format!("x-{i}: {i}\r\n")).collect();
-        for lead in ["", "\r\n\r\n", "\n"] {
-            let raw = format!("{lead}HTTP/1.1 200 OK\r\n{many}\r\n");
-            let mut head = HeadBuf::default();
-            let (mut stops, mut parsed) = (0, None);
-            for b in raw.as_bytes() {
-                head.data.push(*b);
-                let before = (head.scanned, head.checked);
-                let blank = HeadBuf {
-                    data: head.data.clone(),
-                    ..head
-                }
-                .next_blank_line();
-                stops += usize::from(blank || (!before.1 && *b == b'\n'));
-                assert!(parsed.is_none(), "the head ended early");
-                parsed = head.parse().unwrap();
+        let ok = format!("HTTP/1.1 200 OK\r\n{many}Content-Length: 2\r\n\r\nok");
+        let interim = "HTTP/1.1 100 Continue\r\n\r\n";
+        // (応答, 見出しの数)
+        let mut good = vec![(ok.clone(), 1)];
+        // 二乗の仕事なら回数の違いがすぐ見えるように、少ない空行も見る
+        for blank in ["\n", "\r\n"] {
+            for n in [1, 100, (MAX_HEAD - ok.len()) / blank.len()] {
+                good.push((format!("{}{ok}", blank.repeat(n)), 1));
             }
-            let parsed = parsed.expect("the head is complete");
-            assert_eq!((parsed.len, parsed.headers.len()), (raw.len(), 201));
-            assert!(stops <= 4, "{lead:?}: {stops}");
+            let lead = blank.repeat(100);
+            good.push((format!("{lead}{interim}{lead}{interim}{lead}{ok}"), 3));
         }
+        good.push((format!("{}{ok}", interim.repeat(2000)), 2001));
+        for (raw, heads) in &good {
+            for step in [raw.len(), 1] {
+                let (r, parses) = count_parses(raw.as_bytes(), step);
+                assert_eq!(r, Ok((200, b"ok".to_vec())), "{} in {step}", raw.len());
+                // まとめて届けば見出しごとに 1 回。細切れなら、状態行の分を足して 2 回まで
+                let limit = if step == 1 { 2 * heads } else { *heads };
+                assert!(
+                    (*heads..=limit).contains(&parses),
+                    "{} in {step}: {parses} parses for {heads} heads",
+                    raw.len()
+                );
+            }
+        }
+        // 上限を超える空行・見出しは、解析せずに断る（空行の後の正しい応答も、空行の分を数える）
+        for raw in [
+            "\n".repeat(MAX_HEAD + 1),
+            "\r\n".repeat(MAX_HEAD),
+            format!("{}{ok}", "\n".repeat(MAX_HEAD)),
+        ] {
+            for step in [raw.len(), 1] {
+                let (r, parses) = count_parses(raw.as_bytes(), step);
+                assert_eq!(r, Err("response header section is too large".to_string()));
+                assert!(parses <= 1, "{} in {step}: {parses}", raw.len());
+            }
+        }
+        // 状態行の誤りは、空行を待たずに分かる
+        let mut r = ResponseReader::new(false, MAX);
+        let e = r.feed(b"\r\n\r\nSSH-2.0-x\r\n").unwrap_err();
+        assert!(e.contains("Invalid response"), "{e}");
+        // 単独の CR は空行ではない（今までどおり誤り）
+        assert!(read_all(b"\rX HTTP/1.1 200 OK\r\n\r\n", false, MAX).is_err());
     }
 
     #[test]
