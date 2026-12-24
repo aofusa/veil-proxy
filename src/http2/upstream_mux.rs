@@ -5072,14 +5072,14 @@ mod tests {
         }
     }
 
-    /// `stopped` 本の応答を読まずに（ストリームのウィンドウの分だけ溜めて）置き、もう 1 本を読む。読む 1 本は、接続のウィンドウの
+    /// `stopped` 本の応答を読まずに（ストリームのウィンドウの分だけ、`frame` バイトの DATA で溜めて）置き、もう 1 本を読む。読む 1 本は、接続のウィンドウの
     /// 半分より長い応答を最後まで受け取る。その後に溜まりを読んでも、接続のクレジットを二重に返さない。
     ///
     /// 止まったかどうかは時間で決めない: 受け手が送った分を全部受け取った後に PING を往復させても、ウィンドウが返らなければ、
     /// もう返るきっかけが無い
     // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
     #[allow(clippy::disallowed_methods)]
-    fn b1043_read_beside_stopped_streams(stopped: usize) {
+    fn b1043_read_beside_stopped_streams(stopped: usize, frame: usize) {
         use std::sync::atomic::AtomicUsize;
         const TOTAL: usize = 3 * 1024 * 1024;
         if !runtime_available() {
@@ -5099,8 +5099,8 @@ mod tests {
             };
             let (mut up, ids) = B1043Sender::accept(server, stopped + 1);
             for &id in &ids[..stopped] {
-                for _ in 0..B790_FULL {
-                    assert_eq!(up.data(id, 16_384), 16_384);
+                for _ in 0..STREAM_RECV_WINDOW as usize / frame {
+                    assert_eq!(up.data(id, frame), frame);
                 }
             }
             up.sync();
@@ -5167,16 +5167,24 @@ mod tests {
         });
     }
 
-    /// B-1043: 読まないストリームの溜まりが接続のウィンドウの半分を超えても（9 本 = 2.25 MiB）、ほかのストリームは止まらない
+    /// B-1043: 読まないストリームの溜まりが接続のウィンドウの半分を超えても、ほかのストリームは止まらない（9 本 = 2.25 MiB。受け手の
+    /// チャネルに入る 8 個も溜まりに見えるように、小さい DATA で送る）
     #[test]
     fn b1043_nine_unread_streams_do_not_stop_another_stream() {
-        b1043_read_beside_stopped_streams(9);
+        b1043_read_beside_stopped_streams(9, 1024);
+    }
+
+    /// B-1043: 同じく、最大の大きさの DATA で送ったとき（チャネルに入った分〈1 本 112 KiB〉は渡したと数えるので、以前の数え方では
+    /// 15 本から止まった）
+    #[test]
+    fn b1043_fifteen_unread_streams_of_full_frames_do_not_stop_another_stream() {
+        b1043_read_beside_stopped_streams(15, 16_384);
     }
 
     /// B-1043: 読まないストリームの溜まりが接続のウィンドウの全部と同じ量になっても（16 本 = 4 MiB）、ほかのストリームは止まらない
     #[test]
     fn b1043_unread_streams_worth_the_connection_window_do_not_stop_another_stream() {
-        b1043_read_beside_stopped_streams((CONN_RECV_WINDOW / STREAM_RECV_WINDOW) as usize);
+        b1043_read_beside_stopped_streams((CONN_RECV_WINDOW / STREAM_RECV_WINDOW) as usize, 16_384);
     }
 
     /// B-793 の試験の接続の、書き込みの振る舞い
