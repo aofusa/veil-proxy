@@ -77,10 +77,10 @@ fn filter() -> Option<&'static Path> {
 }
 
 /// 上流が受けた要求のパス（受けた順）
-type Calls = Arc<Mutex<Vec<String>>>;
+pub(super) type Calls = Arc<Mutex<Vec<String>>>;
 
 /// すぐ答える上流（本文は `v<通し番号>`）。`hold` のパスは、`hold` のロックが外れるまで答えない
-fn upstream(hold: Option<(&'static str, Arc<Mutex<()>>)>) -> (u16, Calls) {
+pub(super) fn upstream(hold: Option<(&'static str, Arc<Mutex<()>>)>) -> (u16, Calls) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let calls: Calls = Arc::default();
@@ -125,7 +125,14 @@ fn count(calls: &Calls, path: &str) -> usize {
 }
 
 /// モジュール `m`（`wasm`）1 つをルート `/p` で使う設定。`up` は上流 `u` のポート
-fn module_toml(dir: &Path, ports: Ports, wasm: &Path, conf: &str, reuse: bool, up: u16) -> String {
+pub(super) fn module_toml(
+    dir: &Path,
+    ports: Ports,
+    wasm: &Path,
+    conf: &str,
+    reuse: bool,
+    up: u16,
+) -> String {
     let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
     let (cert, key) = if cert.exists() && key.exists() {
         (cert, key)
