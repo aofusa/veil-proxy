@@ -8,7 +8,6 @@ use std::io::Write;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use super::io::AsyncReadRent;
 use super::tcp::TcpStream;
 use super::time::{coarse_now, sleep, timeout, timeout_tick, Elapsed, Sleep, COARSE_CLOCK_MIN};
 
@@ -34,7 +33,7 @@ fn with_pair<F: Future<Output = ()> + 'static>(
 }
 
 /// 期限つきの読みを 1 回。読めたバイト数（期限切れは `None`）と待った時間
-async fn read_within_limit(stream: &mut TcpStream, limit: Duration) -> (Option<usize>, Duration) {
+async fn read_within_limit(stream: &TcpStream, limit: Duration) -> (Option<usize>, Duration) {
     let started = Instant::now();
     let got = match timeout(limit, stream.read(Vec::with_capacity(16))).await {
         Ok((res, _buf)) => Some(res.expect("read")),
@@ -45,7 +44,7 @@ async fn read_within_limit(stream: &mut TcpStream, limit: Duration) -> (Option<u
 
 /// park の後、読みの待ちを始める前にワーカーが `blocked` の間走れない。相手は待ちの始まりから `after` 後に書く
 fn worker_blocked_before_the_wait(blocked: Duration, after: Duration) {
-    with_pair(move |mut stream, mut peer| async move {
+    with_pair(move |stream, mut peer| async move {
         // park させて、粗い時計を今にする
         sleep(Duration::from_millis(20)).await;
         std::thread::sleep(blocked);
@@ -54,7 +53,7 @@ fn worker_blocked_before_the_wait(blocked: Duration, after: Duration) {
             let _ = peer.write_all(b"x");
             peer
         });
-        let (got, waited) = read_within_limit(&mut stream, IDLE).await;
+        let (got, waited) = read_within_limit(&stream, IDLE).await;
         let _peer = writer.join().unwrap();
         assert_eq!(
             got,
@@ -124,7 +123,7 @@ fn b982_ticks_never_read_the_clock() {
 /// `timeout_tick` は待ちを区切り、先に終わった中身の結果を返す
 #[test]
 fn b982_timeout_tick_bounds_the_wait() {
-    with_pair(|mut stream, mut peer| async move {
+    with_pair(|stream, mut peer| async move {
         let tick = Duration::from_millis(30);
         let idle = timeout_tick(tick, std::future::pending::<()>()).await;
         assert_eq!(idle, Err(Elapsed));
@@ -137,7 +136,7 @@ fn b982_timeout_tick_bounds_the_wait() {
 /// 読みの待ちを置いた後に、相手が 1 バイトを書き、ワーカーが期限より長く走れない。`yields` が 0 でなければ、
 /// 走れるようになった後も実行可能の列を空にしない（park せずに期限と完了を取り込む経路）
 fn data_arrives_while_the_worker_is_blocked(yields: u32) {
-    with_pair(move |mut stream, peer| async move {
+    with_pair(move |stream, peer| async move {
         let peer = Rc::new(peer);
         let writer = peer.clone();
         super::spawn(async move {
@@ -148,7 +147,7 @@ fn data_arrives_while_the_worker_is_blocked(yields: u32) {
                 super::yield_now().await;
             }
         });
-        let (got, waited) = read_within_limit(&mut stream, Duration::from_millis(300)).await;
+        let (got, waited) = read_within_limit(&stream, Duration::from_millis(300)).await;
         assert_eq!(got, Some(1), "timed out after {waited:?} with data waiting");
         drop(peer);
     });
@@ -172,12 +171,12 @@ fn b983_a_completion_not_reaped_yet_beats_the_expired_timer() {
     use std::cell::Cell;
     use std::task::Poll;
 
-    with_pair(|mut stream, mut peer| async move {
+    with_pair(|stream, mut peer| async move {
         let out = Rc::new(Cell::new(None));
         let slot = out.clone();
         super::spawn(async move {
             let limit = Duration::from_millis(200);
-            slot.set(Some(read_within_limit(&mut stream, limit).await));
+            slot.set(Some(read_within_limit(&stream, limit).await));
         });
         // park して、読みの SQE をカーネルへ渡す
         sleep(Duration::from_millis(50)).await;
