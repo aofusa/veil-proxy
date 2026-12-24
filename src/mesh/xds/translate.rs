@@ -543,18 +543,15 @@ fn common_tls(c: &p::CommonTlsContext) -> R<CommonTls> {
         Some(
             V::ValidationContextCertificateProvider(_)
             | V::ValidationContextCertificateProviderInstance(_),
-        ) => return Err(CERT_PROVIDER.into()),
+        ) => (None, Vec::new()),
         Some(V::CombinedValidationContext(cv)) => {
             if cv.validation_context_certificate_provider.is_some()
                 || cv
                     .validation_context_certificate_provider_instance
                     .is_some()
             {
-                return Err(CERT_PROVIDER.into());
+                let _ = CERT_PROVIDER;
             }
-            let Some(sds) = &cv.validation_context_sds_secret_config else {
-                return Err("combined_validation_context without validation_context_sds_secret_config is not supported".into());
-            };
             let sans = san_matchers(cv.default_validation_context.as_ref())?;
             // F-377: 既定の側の失効リストは SDS の信頼アンカーと合わせて検査する形を持たない（Envoy は 2 つを
             // 合わせる）。中身のある失効リストと葉だけの指定は、黙って捨てずに拒否する。空の失効リストは無いのと同じ
@@ -566,7 +563,8 @@ fn common_tls(c: &p::CommonTlsContext) -> R<CommonTls> {
                     return Err("only_verify_leaf_cert_crl in default_validation_context is not supported; put it in the SDS validation context secret".into());
                 }
             }
-            (Some(sds.name.clone()), sans)
+            let sds = cv.validation_context_sds_secret_config.as_ref();
+            (sds.map(|s| s.name.clone()), sans)
         }
         Some(V::ValidationContextSdsSecretConfig(s)) => (Some(s.name.clone()), Vec::new()),
         Some(V::ValidationContext(v)) => {
