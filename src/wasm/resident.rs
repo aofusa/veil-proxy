@@ -399,6 +399,11 @@ impl Resident {
             _ => None,
         };
         let attempt = building.unwrap_or_else(|| {
+            // これから作るものは今の世代のもの（進めておかないと、トラップで捨てられた枠を待っていた要求が作り直した
+            // インスタンスを、次の要求が世代の遅れと見てもう 1 度作り直す）
+            if let Some(generation) = &self.reload {
+                self.generation.set(generation.load(Ordering::Relaxed));
+            }
             let attempt = Rc::new(Attempt {
                 start: RefCell::new(Some(start())),
                 result: RefCell::new(None),
@@ -906,9 +911,10 @@ impl Lease {
             home,
         } = self;
         let (guest, out, home) = match home {
-            // 使い回さないモジュールのインスタンスは要求が持ち、落ちたら捨てる
+            // 使い回さないモジュールのインスタンスは要求が持ち、落ちたら捨てる。箱に入れない（コールバックごとの確保を
+            // 足さない。段の入口のフューチャは、もう箱の中に在る。B-240）
             None => {
-                let done = Box::pin(super::runner::run_job(guest, job)).await;
+                let done = super::runner::run_job(guest, job).await;
                 (done.guest, done.out, None)
             }
             Some(mut home) => {
