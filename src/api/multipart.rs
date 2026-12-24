@@ -1139,6 +1139,13 @@ async fn write_chunk(
     data: Bytes,
 ) -> Result<std::fs::File, MultipartError> {
     let (f, r) = crate::runtime::offload::offload(move || {
+        if let Some(us) = std::env::var("VEIL_PROBE_SLOW_US")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            #[allow(clippy::disallowed_methods)]
+            std::thread::sleep(std::time::Duration::from_micros(us));
+        }
         let r = std::io::Write::write_all(&mut file, &data);
         (file, r)
     })

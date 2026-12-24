@@ -340,6 +340,10 @@ where
                         } else if data_len > 0 {
                             // ゼロコピー: 受信フレームの所有バッファをそのまま Bytes 化して転送。
                             st.req_pending.push_back(Bytes::from(data));
+                            if st.req_pending.len() % 256 == 0 {
+                                let b: usize = st.req_pending.iter().map(|c| c.len()).sum();
+                                eprintln!("PROBEQ pending_bytes={}", b);
+                            }
                         }
                         if end_stream {
                             st.req_eof = true;
@@ -1201,7 +1205,9 @@ where
             // できた分だけクライアントへ新規クレジットを渡す。受信時に即補充すると
             // バックエンドが遅い場合に req_pending が際限なく成長する（旧 F-32 経路の
             // 「バックエンド書き込み後に補充」と同じ消費連動タイミング）。
-            if transferred {
+            if transferred
+                && (st.req_pending.is_empty() || std::env::var_os("VEIL_PROBE_FIX").is_none())
+            {
                 conn.replenish_recv_window(sid);
             }
         }

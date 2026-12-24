@@ -167,22 +167,21 @@ malloc_line() { # malloc_line <pid> <log> <名札> <gdb の式>
   local stats; stats=$(tail -n +$((n0 + 1)) "$2" | awk '/^Arena /{a=$2; na++} /^Total/{a="total"} /^system bytes/{s=$NF} /^in use bytes/{u=$NF; if(a=="total") printf "TOTAL sys=%.1fM inuse=%.1fM ", s/1048576, u/1048576; else if(s>4194304) printf "a%s sys=%.1fM inuse=%.1fM; ", a, s/1048576, u/1048576} /^max mmap/{print ""} /^max mmap bytes/{printf "maxmmap=%.1fM arenas=%d ", $NF/1048576, na}' | tr '\n' ' ')
   echo "PROBE $3 gdb[$out] $stats"
 }
-upload_probe() { # upload_probe <pid> <log> <関数>
-  local pid="$1" log="$2" fn="$3" i r0 r a prev
-  r0=$(ps -o rss= -p "$pid" | tr -d ' '); prev=$r0
-  mem_line "$pid" "t=$TRIAL r=0"
-  malloc_line "$pid" "$log" "t=$TRIAL r=0" 'call (void)malloc_stats()'
-  for i in 1 2 3 4 5 6 7 8; do
-    "$fn" >/dev/null
-    read -r r a <<<"$(rss_after "$pid")"
-    echo "PROBE t=$TRIAL r=$i min=$((r / 1024))MiB after=$((a / 1024))MiB d_total=$(((r - r0) / 1024)) d_round=$(((r - prev) / 1024))"
-    prev=$r
-    mem_line "$pid" "t=$TRIAL r=$i"
-    if [ "$i" = 2 ] || [ "$i" = 6 ]; then malloc_line "$pid" "$log" "t=$TRIAL r=$i" 'call (void)malloc_stats()'; fi
-    if [ "$i" = 6 ]; then
-      malloc_line "$pid" "$log" "t=$TRIAL r=6 trim" 'print (int)malloc_trim(0)'
-      mem_line "$pid" "t=$TRIAL r=6-trimmed"
-    fi
+upload_probe() { # upload_probe <pid> <log> <関数（使わない）>
+  local pid="$1" log="$2" proto i b0 hwm a flag q n0
+  for proto in h1 h2c; do
+    flag=""; [ "$proto" = h2c ] && flag=--http2-prior-knowledge
+    for i in 1 2 3; do
+      n0=$(wc -l < "$log")
+      echo 5 > "/proc/$pid/clear_refs"
+      b0=$(awk '/^VmRSS:/{print $2}' /proc/$pid/status)
+      local got; got=$(curl -s $flag -w ' %{time_total}s' -F "big=@$W/big.bin" "$B/upload")
+      hwm=$(awk '/^VmHWM:/{print $2}' /proc/$pid/status)
+      sleep 2
+      a=$(awk '/^VmRSS:/{print $2}' /proc/$pid/status)
+      q=$(tail -n +$((n0 + 1)) "$log" | sed -n 's/.*PROBEQ pending_bytes=//p' | sort -n | tail -1)
+      echo "PROBE $VARIANT $proto i=$i before=$((b0 / 1024))MiB peak=+$(( (hwm - b0) / 1024 ))MiB after=+$(( (a - b0) / 1024 ))MiB h2_pending_max=$(( ${q:-0} / 1048576 ))MiB :: ${got: -60}"
+    done
   done
 }
 # upload_rss <名前> <PID> <関数>: 関数（100 MB のアップロード）の前後の常駐メモリ。増えた量が 50 MiB 未満なら ok。
@@ -1906,7 +1905,13 @@ case "$WHAT" in
   upgrade) run_upgrade ;;
   websocket) run_websocket ;;
   autobahn) run_autobahn ;;
-  c) run_c; for TRIAL in 1 2 3 4 5 6 7 8; do run_c_features; done ;;
+  c) run_c
+     for VARIANT in fast slow slow-fix; do
+       unset VEIL_PROBE_SLOW_US VEIL_PROBE_FIX
+       [ "$VARIANT" = fast ] || export VEIL_PROBE_SLOW_US=1000
+       [ "$VARIANT" = slow-fix ] && export VEIL_PROBE_FIX=1
+       TRIAL=$VARIANT; run_c_features
+     done ;;
   python) run_python ;;
   production) run_production ;;
   nonregression) run_nonregression ;;

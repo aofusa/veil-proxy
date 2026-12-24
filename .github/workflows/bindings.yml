@@ -106,5 +106,5 @@ jobs:
             { grep -E "FAIL|error:" "$RUNNER_TEMP/$m.log" || true; } | tail -30 | while IFS= read -r l; do echo "::error title=library_e2e $m::${l:0:900}"; done
           done
           grep -h '^PROBE' "$RUNNER_TEMP/c.log" > "$RUNNER_TEMP/probe.txt" || true
-          grep -E '^PROBE t=[0-9]+ r=[0-9] min' "$RUNNER_TEMP/probe.txt" | awk '{split($2,t,"="); r=r" "$0} {k=$2; sub(/^t=/,"",k); v=$4; sub(/min=/,"",v); sub(/MiB/,"",v); d=$7; sub(/d_round=/,"",d); l[k]=l[k]" "v"(+"d")"} END{for(k in l) print "::notice title=probe::t="k" rss:"l[k]}'
+          while IFS= read -r l; do echo "::notice title=probe::$l"; done < <(grep ' i=' "$RUNNER_TEMP/probe.txt" | head -18)
           exit $rc
