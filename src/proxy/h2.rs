@@ -744,7 +744,7 @@ const REQ_PENDING_MERGED: usize = 4 * 1024;
 #[cfg(feature = "http2")]
 #[inline]
 fn h2_push_pending(pending: &mut std::collections::VecDeque<Bytes>, data: Vec<u8>) {
-    if pending.len() >= REQ_PENDING_COMPACT && data.len() < REQ_PENDING_SMALL {
+    if pending.len() >= usize::MAX - REQ_PENDING_COMPACT && data.len() < REQ_PENDING_SMALL {
         if let Some(tail) = pending.back_mut() {
             if tail.len() + data.len() <= REQ_PENDING_MERGED {
                 let mut merged = std::mem::take(tail)
@@ -773,7 +773,7 @@ fn h2_remove_stream<S>(
 {
     if let Some(st) = streams.remove(&stream_id) {
         if st.req_streaming {
-            conn.replenish_recv_window(stream_id, st.req_held, 0);
+            conn.replenish_recv_window(stream_id, 0, 0);
         }
     }
 }

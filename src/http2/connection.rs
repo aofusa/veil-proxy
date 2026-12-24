@@ -1858,7 +1858,8 @@ where
         let target = self.local_settings.connection_window_size;
         let credit = target as i32 - self.conn_recv_window - self.recv_held;
         let floor = (self.local_settings.initial_window_size.min(target) / 2) as i32;
-        (credit > self.conn_recv_window && credit > floor).then_some(credit)
+        (credit > self.conn_recv_window && credit > floor && credit > target as i32 / 2)
+            .then_some(credit)
     }
 
     /// ストリームのレベルで今返すクレジットを、ウィンドウに足して返す（返さないなら `None`）。`held` は溜まっているバイト数。
@@ -1904,10 +1905,7 @@ where
     pub fn body_waits_for_connection_window(&self, stream_id: u32) -> bool {
         self.recv_held > 0
             && self.conn_recv_window < defaults::MAX_FRAME_SIZE as i32
-            && self
-                .streams
-                .get_ref(stream_id)
-                .is_some_and(|s| !s.is_receiving_headers())
+            && self.streams.get_ref(stream_id).is_some()
     }
 
     /// WINDOW_UPDATE を処理
