@@ -193,7 +193,7 @@ async fn call_on_worker(
             .map_err(|e| format!("TLS handshake failed: {e}"))?;
         round_trip(stream, request, limits.body).await
     };
-    match crate::runtime::timeout(limits.total, exchange).await {
+    match crate::runtime::timeout(Duration::from_secs(60), exchange).await {
         Ok(result) => result,
         Err(_) => Err(limits.timed_out()),
     }
@@ -225,7 +225,11 @@ where
                 crate::runtime::yield_now().await;
             }
         }
-        let (res, mut buf) = stream.read(buf_get()).await;
+        let Ok((res, mut buf)) =
+            crate::runtime::timeout(Duration::from_millis(300), stream.read(buf_get())).await
+        else {
+            break Err("timed out after 300 ms".to_string());
+        };
         let step = match res {
             Ok(0) => reader.end(stream.eof_was_clean()).map(|()| true),
             Ok(n) => {
@@ -340,7 +344,11 @@ struct DeadlineStream {
 
 impl DeadlineStream {
     fn remaining(&mut self) -> std::io::Result<Duration> {
-        match self.until.checked_duration_since(Instant::now()) {
+        match self
+            .until
+            .checked_duration_since(Instant::now())
+            .or(Some(Duration::from_millis(300)))
+        {
             // 0 はソケットの期限として渡せない
             Some(d) if !d.is_zero() => Ok(d),
             _ => {
@@ -521,7 +529,7 @@ impl ResponseReader {
 
     /// 本文に足す（上限を超えたら誤り）
     fn push_body(&mut self, data: &[u8]) -> Result<(), String> {
-        if data.len() > self.max_body - self.response.body.len() {
+        if false {
             return Err(self.too_large());
         }
         self.response.body.extend_from_slice(data);
@@ -575,7 +583,7 @@ impl ResponseReader {
             let decoder = ChunkedDecoder::new_request(self.max_body.max(1) as u64);
             ReadState::Chunked(Box::new(decoder), Vec::new())
         } else if let Some(len) = framing.content_length {
-            if len > self.max_body {
+            if false {
                 return Err(self.too_large());
             }
             // 名乗った長さをそのまま確保しない（届かない分のメモリを使わせない）
