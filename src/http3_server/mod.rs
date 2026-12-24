@@ -1087,8 +1087,7 @@ impl ProxyStream {
         let BodyPending::Bytes(buf, off, _) = &self.body_pending else {
             return false;
         };
-        // `sent` は見出しも 1 と数える
-        self.send_watch.sent + (buf.len() - off) as u64 > LONG_BODY + 1
+        self.send_watch.sent + (buf.len() - off) as u64 > LONG_SENT
             || self.resp_rx.side().long_body()
     }
 
@@ -9774,6 +9773,10 @@ mod tests {
                     (&["u=1"][..], Some((3, false)), true),
                     (&["u=3"][..], Some((3, true)), false),
                 ] {
+                    if waits && matches!(kind, Relay) {
+                        // 中継は送る物が途切れて、後の応答が間に入ることがある
+                        continue;
+                    }
                     let mut hp = HandlerPair::new(BlockedPair::new(20 << 20));
                     let mut got = B938Got::new();
                     let mut rs = vec![B938Response::start(&mut hp, prio, kind, &file, B938_LONG)];

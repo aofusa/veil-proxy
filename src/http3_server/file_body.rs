@@ -32,6 +32,9 @@ use bytes::Buf;
 /// 同じ（それ以下のファイルはいつも丸ごと読む）
 pub(crate) const LONG_BODY: u64 = crate::cache::WHOLE_READ_MAX;
 
+/// 見出しを送ったストリームの `send_watch.sent`（見出しも 1 と数える）で見た [`LONG_BODY`]
+pub(super) const LONG_SENT: u64 = LONG_BODY + 1;
+
 /// 1 接続が offload へ出しておく読みの数（読み終えて、まだ quiche へ渡していない塊も数える）。1 接続が持つ読んだ本文は、
 /// ストリームの数に依らず `CONN_READS * PULL_UNIT`（512 KiB）まで
 const CONN_READS: u32 = 2;

@@ -595,6 +595,11 @@ pub(super) fn drive_response_flush(
                             ps.resp_fin_sent = true;
                             return true;
                         }
+                        // 断片が毎回全部受け取られる中継も、隣の長い本文が枠を待っていれば列で待つ（列の前で送り続けると、枠の
+                        // ほとんどを取る。B-938）
+                        if ps.send_watch.sent > LONG_SENT && levels.bits != 0 {
+                            levels.take_turns(stream_id, ps);
+                        }
                     }
                     BodySend::Partial(off) => {
                         // 送れる量を使い切った（上の body_pending の Partial と同じ理由で再投入しない）
