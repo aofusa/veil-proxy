@@ -140,17 +140,38 @@ struct Counts {
     metric: u8,
 }
 
-/// 同じモジュールを `names` の数だけ持つエンジン
+/// 同じモジュールを `names` の数だけ持つエンジン。燃料 1,000 ごとに譲る（時計に頼らない）
 fn build(names: &[&str], reuse: bool, policy: FailurePolicy) -> Arc<FilterEngine> {
+    build_yielding(names, reuse, policy, 1)
+}
+
+fn build_yielding(
+    names: &[&str],
+    reuse: bool,
+    policy: FailurePolicy,
+    yield_interval_us: u64,
+) -> Arc<FilterEngine> {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("m.wat");
     // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
     #[allow(clippy::disallowed_methods)]
     std::fs::write(&path, MODULE).unwrap();
-    engine(path.to_str().unwrap(), names, reuse, policy)
+    engine(
+        path.to_str().unwrap(),
+        names,
+        reuse,
+        policy,
+        yield_interval_us,
+    )
 }
 
-fn engine(path: &str, names: &[&str], reuse: bool, policy: FailurePolicy) -> Arc<FilterEngine> {
+fn engine(
+    path: &str,
+    names: &[&str],
+    reuse: bool,
+    policy: FailurePolicy,
+    yield_interval_us: u64,
+) -> Arc<FilterEngine> {
     let modules = names
         .iter()
         .map(|n| ModuleConfig {
@@ -172,8 +193,7 @@ fn engine(path: &str, names: &[&str], reuse: bool, policy: FailurePolicy) -> Arc
     let config = WasmConfig {
         enabled: true,
         defaults: WasmDefaults {
-            // 燃料 1,000 ごとに譲る（時計に頼らない）
-            yield_interval_us: 1,
+            yield_interval_us,
             ..Default::default()
         },
         modules,
@@ -442,6 +462,7 @@ async fn finished_within(future: impl Future, turns: usize) -> bool {
 fn f425_a_chain_can_be_abandoned_at_every_yield() {
     crate::runtime::block_on(async {
         let engine = build(&["m"], true, FailurePolicy::FailClosed);
+        let mut created = counts(&engine, "m").await.created;
         let mut abandoned = 0u8;
         loop {
             let r = Request::new(&engine, "m");
@@ -450,6 +471,9 @@ fn f425_a_chain_can_be_abandoned_at_every_yield() {
             let finished = finished.await;
             let c = counts(&engine, "m").await;
             assert_eq!(c.configured, 1, "after {} turns", abandoned + 1);
+            // 落とした 1 つと、数を読む 1 つ（インスタンスが替わっていれば 1 から数え直す）
+            created += 2;
+            assert_eq!(c.created, created, "after {} turns", abandoned + 1);
             assert_eq!(c.created, c.requests, "after {} turns", abandoned + 1);
             assert_eq!(c.deleted + 1, c.created, "after {} turns", abandoned + 1);
             assert_eq!(c.logged, c.deleted, "after {} turns", abandoned + 1);
@@ -473,7 +497,7 @@ fn f425_the_rust_sdk_survives_abandoned_callbacks() {
         return;
     }
     crate::runtime::block_on(async {
-        let engine = engine(FIXTURE, &["m"], true, FailurePolicy::FailClosed);
+        let engine = engine(FIXTURE, &["m"], true, FailurePolicy::FailClosed, 1);
         let get = |sessions: Rc<RequestSessions>| {
             let engine = Arc::clone(&engine);
             async move {
@@ -789,7 +813,8 @@ fn f425_a_lost_instance_is_counted_once_per_request() {
 fn f425_the_cpu_budget_survives_an_http_call() {
     crate::runtime::block_on(async {
         for reuse in [true, false] {
-            let engine = build(&["m"], reuse, FailurePolicy::FailClosed);
+            // 譲る間隔は既定: 何万回も譲ると、実時間の上限（約 1 秒）に先に当たる
+            let engine = build_yielding(&["m"], reuse, FailurePolicy::FailClosed, 1000);
             // 6 割 + 6 割
             let a = Request::new(&engine, "m");
             assert_eq!(outcome(a.request(6).await), Err(503), "reuse: {reuse}");
