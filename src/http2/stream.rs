@@ -419,10 +419,30 @@ impl Stream {
         self.pending_headers.len()
     }
 
+    /// 要求の受信を打ち切るまでの秒数を決める（ルートの `client_body_timeout_secs`。B-274）
+    pub fn set_recv_timeout(&mut self, secs: u64) {
+        self.recv_timeout_secs = secs;
+        if self.exact_activity() {
+            // 作ったときの時刻は粗い時計のもの
+            self.last_activity = std::time::Instant::now();
+        }
+    }
+
+    /// 短い期限のストリームか。粗い時計は、ワーカーが走れなかった分だけ古い。1 秒の期限では、止まった直後に届いた DATA が
+    /// すぐ期限切れに見えた（B-982）。既定の期限のストリームは時計を読まない
+    #[inline]
+    fn exact_activity(&self) -> bool {
+        (1..crate::runtime::time::COARSE_CLOCK_MIN.as_secs()).contains(&self.recv_timeout_secs)
+    }
+
     /// 最終アクティビティ時刻を更新
     #[inline]
     pub fn update_activity(&mut self) {
-        self.last_activity = crate::runtime::time::coarse_now();
+        self.last_activity = if self.exact_activity() {
+            std::time::Instant::now()
+        } else {
+            crate::runtime::time::coarse_now()
+        };
     }
 
     /// アイドルタイムアウトを超過しているか確認
@@ -842,6 +862,39 @@ impl StreamManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-982: 短い期限のストリームだけ、受け取った時刻を正確に読む。粗い時計（直近の park の終わり）は、ワーカーが走れなかった
+    /// 分だけ古く、1 秒の期限では、受け取ったばかりのストリームが止まって見えた
+    #[test]
+    // 理由付き allow: ワーカーが走れない間を、テストのスレッドを止めて作る（データプレーンの外）。
+    #[allow(clippy::disallowed_methods)]
+    fn b982_only_short_receive_limits_read_the_clock() {
+        // 粗い時計はスレッドローカルなので、専用のスレッドで古くする
+        std::thread::spawn(|| {
+            use crate::runtime::time::{coarse_now, COARSE_CLOCK_MIN};
+            let min = COARSE_CLOCK_MIN.as_secs();
+            let stale = std::time::Duration::from_millis(50);
+            crate::runtime::timer::refresh_now();
+            std::thread::sleep(stale);
+            for secs in [1, min - 1] {
+                let mut s = Stream::new(1, 65535, 65535);
+                s.set_recv_timeout(secs);
+                assert!(s.last_activity >= coarse_now() + stale, "{secs}");
+                s.last_activity = coarse_now();
+                s.update_activity();
+                assert!(s.last_activity >= coarse_now() + stale, "{secs}");
+            }
+            // 0 = 接続の既定（`stream_idle_timeout_secs`）
+            for secs in [0, min, 30, u64::MAX] {
+                let mut s = Stream::new(1, 65535, 65535);
+                s.set_recv_timeout(secs);
+                s.update_activity();
+                assert_eq!(s.last_activity, coarse_now(), "{secs}");
+            }
+        })
+        .join()
+        .unwrap();
+    }
 
     /// B-274・B-276: 本文を受信中のストリームだけを、ストリームの秒数（無ければ接続の既定）で選ぶ
     #[test]

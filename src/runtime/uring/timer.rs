@@ -38,6 +38,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use crate::runtime::time::COARSE_CLOCK_MIN;
+
 /// タイマースロットの状態。
 enum SlotState {
     /// 空きスロット（free-list に登録済み）。
@@ -233,6 +235,20 @@ impl TimerState {
         }
     }
 
+    /// `now` 以前に満了した待機中のタイマーが在るか（stale なヒープの先頭は捨てる。[`Self::next_deadline`] と同じ）。
+    fn has_expired(&mut self, now: Instant) -> bool {
+        while let Some(&Reverse((deadline, token))) = self.heap.peek() {
+            if deadline > now {
+                return false;
+            }
+            match self.resolve(token) {
+                Some(i) if matches!(self.slots[i].state, SlotState::Armed(_)) => return true,
+                _ => self.heap.pop(),
+            };
+        }
+        false
+    }
+
     /// `now` 以前に満了したタイマーを起こす。
     fn fire_expired(&mut self, now: Instant) {
         while let Some(&Reverse((deadline, token))) = self.heap.peek() {
@@ -286,7 +302,23 @@ pub fn expire_idle_timeouts() {
 
 /// `now` 以前に満了したタイマーを起こす（park からの起床処理、および busy ループ中の
 /// `block_on` から毎周呼ばれる）。
+///
+/// 満了したものが在るときだけ、起こす前に CQ を刈り直す（B-983。[`expire`]）。無い回は、ヒープの先頭と比べるだけ。
 pub(crate) fn fire_expired(now: Instant) {
+    if TIMERS.with(|t| t.borrow_mut().has_expired(now)) {
+        expire(now);
+    }
+}
+
+/// 満了したタイマーを、その時点までに届いた完了より後に起こす（B-983）。
+///
+/// 完了を刈り取ってからここへ来るまでにワーカーが止まる（プロセスの停止・長い横取り）と、その間に届いたデータの完了が
+/// CQ（か、カーネルの後処理の列）に残ったまま期限も切れる。そのまま起こすと、起きたタスクの読みはまだ `Pending` で、期限が
+/// 勝って 408 になった。`now` は刈り直しの前に読んだ時刻なので、`now` までに届いて完了した読みが期限に勝つ
+#[cold]
+#[inline(never)]
+fn expire(now: Instant) {
+    super::executor::reap_before_expiry();
     TIMERS.with(|t| t.borrow_mut().fire_expired(now));
 }
 
@@ -322,12 +354,31 @@ impl Sleep {
         } else {
             Instant::now()
         };
+        Self::at(now + duration)
+    }
+
+    /// 周期の見回りの待ち: 長さにかかわらず粗い時計（[`coarse_now`]）から数え、時計を読まない（B-982）。
+    ///
+    /// ワーカーが走れなかった分だけ早く満了し得るので、早く切れると要求や接続を落とす期限には使わない（使うのは、停止の旗を
+    /// 見る区切り・見回り・`coarse_now` 同士の差を満了の後で確かめ直す監視）
+    pub(crate) fn tick(duration: Duration) -> Self {
+        Self::at(coarse_now() + duration)
+    }
+
+    #[inline(always)]
+    fn at(deadline: Instant) -> Self {
         Self {
-            deadline: now + duration,
+            deadline,
             token: 0,
             registered: false,
             idle: false,
         }
+    }
+
+    /// 試験用: 満了の時刻
+    #[cfg(test)]
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
     }
 }
 
@@ -396,11 +447,6 @@ pub fn coarse_now() -> Instant {
     LOOP_NOW.with(|c| c.get()).unwrap_or_else(Instant::now)
 }
 
-/// これ以上のタイムアウトは粗い時計で期限を計算する（早まっても誤差は起床後の処理時間分で、
-/// 秒単位のタイムアウトには影響しない）。短いスリープは「少なくとも指定時間眠る」を
-/// 保証するため正確な時刻を使う（reactor 版と同じ）。
-const COARSE_CLOCK_MIN: Duration = Duration::from_secs(1);
-
 /// 指定した Duration スリープする
 pub fn sleep(duration: Duration) -> Sleep {
     Sleep::new(duration)
@@ -412,7 +458,7 @@ pub fn sleep(duration: Duration) -> Sleep {
 /// タイムアウトした場合は `Err(Elapsed)` を返す。
 ///
 /// タイマー（[`Sleep`]）は内側の Future が最初の poll で終わらなかったときに作る。その場で終わる Future
-/// （パイプラインで溜める応答の書き込み等）にタイマーの登録（1 秒未満の期限は正確な時計の読み取りも）の費用を
+/// （パイプラインで溜める応答の書き込み等）にタイマーの登録（`COARSE_CLOCK_MIN` 未満の期限は正確な時計の読み取りも）の費用を
 /// 払わせない（F-322。期限は最初の poll からで、作った直後に poll する使い方では同じ）。
 pub fn timeout<F: Future>(duration: Duration, future: F) -> Timeout<F> {
     Timeout {
@@ -436,9 +482,19 @@ pub fn timeout_idle<F: Future>(duration: Duration, idle: bool, future: F) -> Tim
     }
 }
 
-/// [`timeout`]・[`timeout_idle`] の Future。内側の Future を先に poll する（両方が終わっていれば内側の結果を返す）
+/// 周期の見回りの [`timeout`]: 待ちを `duration` ごとに区切るだけで、期限ではない（[`Sleep::tick`]。B-982）
+pub(crate) fn timeout_tick<F: Future>(duration: Duration, future: F) -> Timeout<F, true> {
+    Timeout {
+        future,
+        sleep: None,
+        duration,
+        idle: false,
+    }
+}
+
+/// [`timeout`]・[`timeout_idle`]・`timeout_tick`（`TICK`）の Future。内側の Future を先に poll する（両方が終わっていれば内側の結果を返す）
 #[must_use = "futures do nothing unless you `.await` or poll them"]
-pub struct Timeout<F> {
+pub struct Timeout<F, const TICK: bool = false> {
     future: F,
     /// 内側の Future が最初に `Pending` を返したときに作る
     sleep: Option<Sleep>,
@@ -446,7 +502,7 @@ pub struct Timeout<F> {
     idle: bool,
 }
 
-impl<F: Future> Future for Timeout<F> {
+impl<F: Future, const TICK: bool> Future for Timeout<F, TICK> {
     type Output = Result<F::Output, Elapsed>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -460,7 +516,11 @@ impl<F: Future> Future for Timeout<F> {
         }
         let (duration, idle) = (this.duration, this.idle);
         let sleep = this.sleep.get_or_insert_with(|| {
-            let mut s = Sleep::new(duration);
+            let mut s = if TICK {
+                Sleep::tick(duration)
+            } else {
+                Sleep::new(duration)
+            };
             s.idle = idle;
             s
         });

@@ -198,7 +198,7 @@ async fn accept_loop<F, Fut>(
         if stop.get() || crate::config::SHUTDOWN_FLAG.load(Ordering::Relaxed) {
             return;
         }
-        let r = crate::runtime::timeout(Duration::from_secs(1), accept.as_mut()).await;
+        let r = crate::runtime::time::timeout_tick(Duration::from_secs(1), accept.as_mut()).await;
         if r.is_ok() {
             accept.set(l.accept());
         }

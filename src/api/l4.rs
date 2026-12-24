@@ -8,7 +8,7 @@
 use super::app::App;
 use crate::runtime::io::AsyncWriteRentExt as _;
 use crate::runtime::tcp::TcpStream;
-use crate::runtime::time::timeout;
+use crate::runtime::time::{timeout, timeout_tick};
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::future::Future;
@@ -526,7 +526,8 @@ pub(crate) async fn serve_udp(
         if SHUTDOWN_FLAG.load(Ordering::Relaxed) {
             break;
         }
-        let (n, peer) = match timeout(Duration::from_secs(1), socket.recv_from(&mut buf)).await {
+        let (n, peer) = match timeout_tick(Duration::from_secs(1), socket.recv_from(&mut buf)).await
+        {
             Ok(Ok(p)) => p,
             Ok(Err(e)) => {
                 ftlog::warn!("[L4:{}] UDP recvfrom error: {}", listener, e);

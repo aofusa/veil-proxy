@@ -23,7 +23,7 @@ use crate::runtime::buf::SlicedIoBuf;
 use crate::runtime::handle::{AsRawFd, RawFd};
 use crate::runtime::io::{BufResult, BufferedReadState};
 use crate::runtime::tcp::{wait_readable_fd, wait_writable_fd, ReadableFd, TcpStream, WritableFd};
-use crate::runtime::time::{coarse_now, sleep};
+use crate::runtime::time::{coarse_now, Sleep};
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
 use std::io;
@@ -470,7 +470,7 @@ pub async fn relay<A: RelayIo, B: RelayIo>(
     // 満了の起床が転送と重なっても、同じ時刻を見るので取りこぼさない
     let mut last_active = coarse_now();
     let mut tick_at = last_active + TICK;
-    let mut tick = sleep(TICK);
+    let mut tick = Sleep::tick(TICK);
     let mut registered = false;
 
     let end = poll_fn(|cx| {
@@ -508,7 +508,7 @@ pub async fn relay<A: RelayIo, B: RelayIo>(
                 } else if now.saturating_duration_since(last_active) >= idle_timeout {
                     return Poll::Ready("idle timeout");
                 }
-                tick = sleep(TICK);
+                tick = Sleep::tick(TICK);
                 tick_at = now + TICK;
             }
         }

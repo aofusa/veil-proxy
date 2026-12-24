@@ -292,11 +292,27 @@ where
 /// 時間関連ユーティリティ（`sleep`・`timeout`・`Instant`）
 pub mod time {
     // timer モジュールの sleep/timeout/Elapsed を re-export
+    pub(crate) use super::timer::timeout_tick;
     pub use super::timer::{
         coarse_now, expire_idle_timeouts, sleep, timeout, timeout_idle, Elapsed, Sleep,
     };
     pub use std::time::Duration;
+
+    /// これ以上の期限（`sleep`・`timeout`）は、直近の park の終わりの時刻（[`coarse_now`]）から数える。短い期限は、作るときに
+    /// 正確な時刻を読む。両方のバックエンドの `Sleep::new` が使う。
+    ///
+    /// 粗い時計から数えると、park の後、待ちを始めるまでにワーカーが走れなかった分だけ早く切れる。1 秒の期限では、1 秒止まった
+    /// 直後の待ちがすぐ切れて、偽の 408・504 になった（B-982。以前の下限は 1 秒）。
+    ///
+    /// 上げるときは、要求の経路の既定の期限が 1 つも下回らないことを確かめる（待ちごとに時計の読みが足される。最も短い既定は
+    /// API のクライアントとメッシュの上流への接続の 5 秒。`pool.rs` の `const` の `assert!` と `b982_` の単体が見る）。
+    /// 期限でなく周期の見回りなら、短くても `Sleep::tick`・`timeout_tick` を使う
+    pub(crate) const COARSE_CLOCK_MIN: Duration = Duration::from_secs(5);
 }
+
+// B-982・B-983: ワーカーが走れなかった後の期限（全部のバックエンド）
+#[cfg(test)]
+mod late_worker_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1423,6 +1423,38 @@ pub(crate) fn reap_ready() {
     raw_io_reaped();
 }
 
+/// 満了したタイマーを起こす直前に、そこまでに届いた完了を配る（B-983。呼ぶのは `timer::expire` だけ = 期限が切れる回だけ）。
+///
+/// 完了は CQ に在るか、カーネルの後処理の列に在る（`IORING_SQ_TASKRUN`。`COOP_TASKRUN` のリングでは、カーネルへ入るまで
+/// CQ に出ない）。後者のときだけ [`IoUring::run_task_work`] で入る。旗の無いリング（古いカーネル・SQPOLL）の完了は CQ に出る。
+/// SQ は流さない（まだ渡していない読みは試されていないので、park か [`reap_ready`] の提出がその場で結果を出す）。
+///
+/// 呼ばれる所（park の後・`block_on` の周の頭・`reap_ready` の終わり）はどれも `RING`・`OP_TABLE`・`EXEC_STATE`・タイマーの
+/// ヒープを借りていない。ここで呼ぶのは [`reap_ready`] と同じ刈り取りの関数だけで、future を poll せず、タイマーも起こさない。
+pub(super) fn reap_before_expiry() {
+    // リングが無い（実行器だけの単体テスト）ときは完了も無い
+    let Some(head) = RING.with(|r| {
+        let r = r.borrow();
+        let ring = r.as_ref()?;
+        if ring.taskrun_pending() {
+            if let Err(e) = ring.run_task_work() {
+                let _ = submit_enter_error(e);
+            }
+        }
+        Some(ring.cq_head())
+    }) else {
+        return;
+    };
+    poll_completions();
+    if with_ring(|ring| ring.cq_head()) == head {
+        return;
+    }
+    // 完了を受け取った刈り取りは、周回を進め、張っていた TIMEOUT の完了なら記録を外す（どちらも `reap_ready` と同じ）。
+    // 前の刈り取りからここまでにタスクの poll は無いので、同じ束を 2 周と数えても `offload` の読み捨ての順番は崩れない
+    COMPLETION_ROUND.with(|c| c.set(c.get().wrapping_add(1)));
+    take_armed_timer_result_if_fired();
+}
+
 /// `io_uring_enter` の一時的なエラーか（B-242）。
 ///
 /// - `EBUSY`: CQ が溢れて overflow の一覧を CQ へ流し込めない（CQE を消費すれば通る）

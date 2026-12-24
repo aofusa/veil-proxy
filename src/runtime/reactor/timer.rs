@@ -25,6 +25,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use crate::runtime::time::COARSE_CLOCK_MIN;
+
 /// タイマースロットの状態。
 enum SlotState {
     /// 空きスロット（free-list に登録済み）。
@@ -278,11 +280,6 @@ pub fn coarse_now() -> Instant {
     LOOP_NOW.with(|c| c.get()).unwrap_or_else(Instant::now)
 }
 
-/// これ以上のタイムアウトは粗い時計で期限を計算する（早まっても誤差は起床後の処理時間分で、
-/// 秒単位のタイムアウトには影響しない）。短いスリープは「少なくとも指定時間眠る」を
-/// 保証するため正確な時刻を使う。
-const COARSE_CLOCK_MIN: Duration = Duration::from_secs(1);
-
 /// 現在のスレッドの最近接タイマーデッドラインを返す（reactor block_on のパーキング用）。
 pub(crate) fn next_deadline() -> Option<Instant> {
     TIMERS.with(|t| t.borrow_mut().next_deadline())
@@ -321,12 +318,31 @@ impl Sleep {
         } else {
             Instant::now()
         };
+        Self::at(now + duration)
+    }
+
+    /// 周期の見回りの待ち: 長さにかかわらず粗い時計（[`coarse_now`]）から数え、時計を読まない（B-982）。
+    ///
+    /// ワーカーが走れなかった分だけ早く満了し得るので、早く切れると要求や接続を落とす期限には使わない（使うのは、停止の旗を
+    /// 見る区切り・見回り・`coarse_now` 同士の差を満了の後で確かめ直す監視）
+    pub(crate) fn tick(duration: Duration) -> Self {
+        Self::at(coarse_now() + duration)
+    }
+
+    #[inline(always)]
+    fn at(deadline: Instant) -> Self {
         Self {
-            deadline: now + duration,
+            deadline,
             token: 0,
             registered: false,
             idle: false,
         }
+    }
+
+    /// 試験用: 満了の時刻
+    #[cfg(test)]
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
     }
 }
 
@@ -396,6 +412,17 @@ where
     futures::select_biased! {
         result = futures::FutureExt::fuse(future) => Ok(result),
         _ = futures::FutureExt::fuse(sleep(duration)) => Err(Elapsed),
+    }
+}
+
+/// 周期の見回りの [`timeout`]: 待ちを `duration` ごとに区切るだけで、期限ではない（[`Sleep::tick`]。B-982）。
+pub(crate) async fn timeout_tick<F, R>(duration: Duration, future: F) -> Result<R, Elapsed>
+where
+    F: Future<Output = R>,
+{
+    futures::select_biased! {
+        result = futures::FutureExt::fuse(future) => Ok(result),
+        _ = futures::FutureExt::fuse(Sleep::tick(duration)) => Err(Elapsed),
     }
 }
 

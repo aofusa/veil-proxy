@@ -260,6 +260,14 @@ pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 // 速やかに 504 を返すため READ_TIMEOUT より短くする。
 pub(crate) const BACKEND_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 
+// B-982: 要求の経路の期限は粗い時計から数える長さに保つ（下回ると、待ちごとに時計の読みが足される）
+const _: () = {
+    let min = crate::runtime::time::COARSE_CLOCK_MIN.as_secs();
+    assert!(READ_TIMEOUT.as_secs() >= min && WRITE_TIMEOUT.as_secs() >= min);
+    assert!(CONNECT_TIMEOUT.as_secs() >= min && IDLE_TIMEOUT.as_secs() >= min);
+    assert!(BACKEND_HEADER_TIMEOUT.as_secs() >= min);
+};
+
 // B-851: 要求の本文を上流へ送れなかった後に、上流が先に書いた応答の**最初のバイト**（TLS の上流では最初の暗号文のバイト）を
 // 待つ上限。届いた後は通常の応答の中継の期限（見出しは `BACKEND_HEADER_TIMEOUT` など）に従う。可読にしたのが TLS の
 // チケットや 1xx・途中までの見出しだけの時は、502 が最大で見出しの期限ぶん遅れる。書き込みの誤りの後はソケットが閉じて

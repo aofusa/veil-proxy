@@ -2082,6 +2082,36 @@ mod section_default_tests {
     //! 節を書かない設定の既定値（B-495）。derive の `Default` へ戻すと、節の無い設定だけ値が 0・空になる。
     use super::*;
 
+    /// B-982: 要求の経路の既定の期限は、粗い時計から数える長さに保つ（下回ると、待ちごとに時計の読みが足される）
+    #[test]
+    fn b982_default_limits_are_counted_from_the_coarse_clock() {
+        let min = crate::runtime::time::COARSE_CLOCK_MIN.as_secs();
+        for (name, secs) in [
+            (
+                "client_body_timeout_secs",
+                net_policy::default_client_body_timeout(),
+            ),
+            (
+                "backend_connect_timeout_secs",
+                net_policy::default_backend_connect_timeout(),
+            ),
+            (
+                "idle_connection_timeout_secs",
+                net_policy::default_idle_connection_timeout(),
+            ),
+            (
+                "[[l4_listener]] connect_timeout_secs",
+                default_l4_connect_timeout(),
+            ),
+            (
+                "[[l4_listener]] idle_timeout_secs",
+                default_l4_idle_timeout(),
+            ),
+        ] {
+            assert!(secs >= min, "{name} defaults to {secs}s, below {min}s");
+        }
+    }
+
     #[test]
     fn performance_section_absent_uses_documented_defaults() {
         let cfg: Config = toml::from_str("").unwrap();
