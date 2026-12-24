@@ -154,6 +154,37 @@ rss_after() {
   done
   echo "$m $a"
 }
+# B-1019 の probe（main へ入れない）: 同じサーバで 100 MB のアップロードを 6 回続けて、回ごとの常駐と glibc の内訳を出す
+mem_line() { # mem_line <pid> <名札>
+  local st; st=$(awk '/^(VmRSS|RssAnon|RssFile|RssShmem|Threads):/{printf "%s%s ", $1, $2}' /proc/$1/status)
+  local top; top=$(awk '/^[0-9a-f]+-[0-9a-f]+ /{split($1,a,"-"); n=($6==""?"anon":$6); key=a[1]} /^Rss:/{if($2>=8192) printf "%s@%s=%dM ", n, key, $2/1024}' /proc/$1/smaps)
+  echo "PROBE $2 $st| big: $top"
+}
+malloc_line() { # malloc_line <pid> <log> <名札> <gdb の式>
+  local n0 out; n0=$(wc -l < "$2")
+  out=$(sudo timeout 60 gdb -p "$1" -batch -nx -ex "$4" 2>&1 | grep -E '^\$1|rror|No symbol|unknown' | tr '\n' ' ')
+  sleep 1
+  local stats; stats=$(tail -n +$((n0 + 1)) "$2" | awk '/^Arena /{a=$2; na++} /^Total/{a="total"} /^system bytes/{s=$NF} /^in use bytes/{u=$NF; if(a=="total") printf "TOTAL sys=%.1fM inuse=%.1fM ", s/1048576, u/1048576; else if(s>4194304) printf "a%s sys=%.1fM inuse=%.1fM; ", a, s/1048576, u/1048576} /^max mmap/{print ""} /^max mmap bytes/{printf "maxmmap=%.1fM arenas=%d ", $NF/1048576, na}' | tr '\n' ' ')
+  echo "PROBE $3 gdb[$out] $stats"
+}
+upload_probe() { # upload_probe <pid> <log> <関数>
+  local pid="$1" log="$2" fn="$3" i r0 r a prev
+  r0=$(ps -o rss= -p "$pid" | tr -d ' '); prev=$r0
+  mem_line "$pid" "t=$TRIAL r=0"
+  malloc_line "$pid" "$log" "t=$TRIAL r=0" 'call (void)malloc_stats()'
+  for i in 1 2 3 4 5 6 7 8; do
+    "$fn" >/dev/null
+    read -r r a <<<"$(rss_after "$pid")"
+    echo "PROBE t=$TRIAL r=$i min=$((r / 1024))MiB after=$((a / 1024))MiB d_total=$(((r - r0) / 1024)) d_round=$(((r - prev) / 1024))"
+    prev=$r
+    mem_line "$pid" "t=$TRIAL r=$i"
+    if [ "$i" = 2 ] || [ "$i" = 6 ]; then malloc_line "$pid" "$log" "t=$TRIAL r=$i" 'call (void)malloc_stats()'; fi
+    if [ "$i" = 6 ]; then
+      malloc_line "$pid" "$log" "t=$TRIAL r=6 trim" 'print (int)malloc_trim(0)'
+      mem_line "$pid" "t=$TRIAL r=6-trimmed"
+    fi
+  done
+}
 # upload_rss <名前> <PID> <関数>: 関数（100 MB のアップロード）の前後の常駐メモリ。増えた量が 50 MiB 未満なら ok。
 # 越えたら、もう一度アップロードして 2 回目で更に増えないことを見る（macOS の libmalloc は解放した大きな領域を
 # キャッシュとして持ち続け、1 回目だけ数十 MiB 残ることがある。本文を溜めているなら回ごとに増える）
@@ -725,7 +756,7 @@ run_c_multipart() { # F-266: C の veil_multipart_next（VEIL_ROUTE_FORM の /up
     expect "C 100 MB upload (HTTP/1.1, temp file)" "big:big.bin=104857600/$h(disk);" curl -s -F "big=@$W/big.bin" "$B/upload"
     expect "C 100 MB upload (h2c)" "big:big.bin=104857600/$h(disk);" curl -s --http2-prior-knowledge -F "big=@$W/big.bin" "$B/upload"
   }
-  upload_rss "C 100 MB uploads" "$PID" big_c
+  upload_probe "$PID" "$W/log" big_c
   rm -f "$W/big.bin"
   # HTTP/3（curl に HTTP/3 が無いので quinn + h3 の試験クライアントで送る）: 30 MB は [api] max_body_size（10 MiB）を超える
   local sum3; sum3=$("$PY3" -I -c '
@@ -1875,7 +1906,7 @@ case "$WHAT" in
   upgrade) run_upgrade ;;
   websocket) run_websocket ;;
   autobahn) run_autobahn ;;
-  c) run_c; run_c_features ;;
+  c) run_c; for TRIAL in 1 2 3 4 5 6 7 8; do run_c_features; done ;;
   python) run_python ;;
   production) run_production ;;
   nonregression) run_nonregression ;;
