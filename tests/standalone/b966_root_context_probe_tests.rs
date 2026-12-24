@@ -37,16 +37,16 @@ fn filter() -> &'static Path {
                     String::from_utf8_lossy(&out.stderr)
                 );
             };
-            run(Command::new("rustup").args(["target", "add", "wasm32-wasip1"]));
+            run(Command::new("rustup").args(["target", "add", "wasm32-unknown-unknown"]));
             run(Command::new("cargo")
                 .args(["build", "--release", "--locked"])
-                .args(["--target", "wasm32-wasip1", "--target-dir"])
+                .args(["--target", "wasm32-unknown-unknown", "--target-dir"])
                 .arg(dir.path())
                 .env_remove("RUSTFLAGS")
                 .env_remove("CARGO_ENCODED_RUSTFLAGS"));
             let wasm = dir
                 .path()
-                .join("wasm32-wasip1/release/b966_root_context_filter.wasm");
+                .join("wasm32-unknown-unknown/release/b966_root_context_filter.wasm");
             assert!(wasm.exists());
             (dir, wasm)
         })
