@@ -1136,7 +1136,7 @@ mod tests {
 
     /// `up` を `pump` の形で中継し、送り先が受け取った本文と、リセットの有無を返す
     #[cfg(all(feature = "http2", unix))]
-    fn pumped<B: RelayIo>(pump: Pump, mut up: B) -> (Vec<u8>, bool) {
+    fn pumped<B: RelayIo + 'static>(pump: Pump, mut up: B) -> (Vec<u8>, bool) {
         crate::runtime::block_on(async move {
             let (tx, rx) = crate::stream_channel::channel::<H2RespMsg>(8);
             let out = TunnelOut::H2 {
