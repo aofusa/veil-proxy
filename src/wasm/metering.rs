@@ -1086,6 +1086,26 @@ pub(crate) mod tests {
         assert_eq!(fuel_ticks_left(Some(5_000 * MS)), 0);
     }
 
+    // `fuel`: 1 つの仕事で続けて呼ぶ次のコールバックに、前のコールバックが走った時間を持ち越さない
+    #[test]
+    fn b1065_the_fuel_run_time_starts_over_with_each_callback() {
+        let config = config(Some(Metering::Fuel), 100, 1_000);
+        let engine = crate::wasm::registry::ModuleRegistry::test_engine(&config);
+        let limits = Limits::new(&config);
+        let mut store = Store::new(
+            &engine,
+            HostState::new(HttpContext::new(1, ModuleCapabilities::default())),
+        );
+        let mut clock = YieldClock::default();
+        assert!(clock.poll(|| Poll::<()>::Pending).is_pending());
+        let _ = clock.poll(|| {
+            assert!(SEGMENT.with(Cell::get).is_some());
+            arm(&mut store, &limits, Window::Callback).unwrap();
+            assert!(SEGMENT.with(Cell::get).is_none());
+            Poll::Ready(())
+        });
+    }
+
     // 実時間の上限の起点は実行器の粗い時計: 2 秒古くても、始めたばかりのコールバックは時間切れにならない（始めたときも、
     // 外部 I/O の後に測り直したときも）。実際に 1 秒走り続ければ時間切れになる（上限は残る）
     #[test]
