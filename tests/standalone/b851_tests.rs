@@ -945,9 +945,11 @@ cacheable_statuses = [200]
                 veil.log()
             );
         }
-        for path in [h1, h2] {
-            let seen = hits.lock().unwrap().iter().filter(|p| *p == path).count();
-            assert_eq!(seen, 2, "{path}\n{}", veil.log());
+        // ルートの接頭辞（`/cut`）は上流へ送らないので、最後の要素で数える
+        for case in ["/case0x-200-cut", "/case1x-200-cut"] {
+            let seen = hits.lock().unwrap().clone();
+            let count = seen.iter().filter(|p| p.ends_with(case)).count();
+            assert_eq!(count, 2, "{case}: {seen:?}\n{}", veil.log());
         }
     });
 }
