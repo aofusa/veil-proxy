@@ -389,6 +389,35 @@ mod tests {
         assert!(err.to_string().contains("WASM"), "{err}");
     }
 
+    /// B-1010: モジュールの読み込みの失敗は、根の原因まで出す（起動・`-t`・リロードは同じ文を使う）。例外の tag を持つ
+    /// モジュール（B-1000）で確かめる
+    #[cfg(all(feature = "wasm", feature = "http2"))]
+    #[test]
+    // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
+    #[allow(clippy::disallowed_methods)]
+    fn b1010_a_module_load_error_shows_its_root_cause() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let wasm = dir.path().join("m.wasm");
+        std::fs::write(&wasm, "(module (tag (param i32)))").unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "[server]\nlisten_cleartext = \"127.0.0.1:8080\"\nenable_secure_redirect = false\n\
+                 [wasm]\nenabled = true\n\
+                 [[wasm.modules]]\nname = \"m\"\npath = \"{}\"\n",
+                wasm.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let err = test_config_for_startup(&path).unwrap_err().to_string();
+        assert!(
+            err.contains("failed to parse WebAssembly module")
+                && err.contains("exceptions proposal not enabled"),
+            "{err}"
+        );
+    }
+
     /// B-516: `veil -t` は起動と同じ関数で upstream の表・ルート・`[tls_client] ca` を組み立て、組み立てられない設定を
     /// 起動の前に見つける（以前は「successful」と報告し、その設定で起動するとルートが黙って外れた）
     // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）

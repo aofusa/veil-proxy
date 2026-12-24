@@ -846,7 +846,8 @@ pub(super) fn build_wasm_engine(
     let engine = crate::wasm::init(wasm_config).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("Failed to initialize WASM Filter Engine: {}", e),
+            // B-1010: 原因の連なりを出す（`{}` は一番外の文だけで、根の原因が落ちる）
+            format!("Failed to initialize WASM Filter Engine: {:#}", e),
         )
     })?;
     info!("WASM Filter Engine initialized successfully");
