@@ -2152,7 +2152,8 @@ mod failure_policy_tests {
             metering: Default::default(),
         };
         let engine = FilterEngine::new(&config)?;
-        engine.validate()?;
+        // 設定ファイルの起動・リロードと同じ検査
+        engine.validate_by_failure_policy()?;
         Ok(Fixture { engine, _dir: dir })
     }
 
@@ -2295,12 +2296,52 @@ mod failure_policy_tests {
 
     #[test]
     fn configure_returning_false_rejects_the_configuration() {
-        // B-301: Envoy と同じく、on_configure が false なら設定を拒否する
+        // B-301: Envoy と同じく、on_configure が false なら設定を拒否する（拒否する方針のモジュール）
         let m = wat("(i32.const 0)", "(i32.const 0)", "");
-        let err = build(&m, None, false, |_| {})
-            .err()
-            .expect("must be rejected");
-        assert!(format!("{err:#}").contains("proxy_on_configure"), "{err:#}");
+        for policy in [
+            None,
+            Some(FailurePolicy::FailClosed),
+            Some(FailurePolicy::FailReload),
+        ] {
+            let err = build(&m, policy, false, |_| {})
+                .err()
+                .expect("must be rejected");
+            assert!(format!("{err:#}").contains("proxy_on_configure"), "{err:#}");
+        }
+    }
+
+    /// B-974: `fail_open` のモジュール（モジュールの指定でも既定の方針でも）は、起動時のコールバックが false を返す・
+    /// トラップしても設定を拒否しない。要求はそのモジュールを飛ばして通る。ECDS の検査（`validate`）は方針に関係なく失敗する
+    #[test]
+    fn b974_a_fail_open_module_does_not_reject_the_configuration() {
+        // 起動に失敗するので、要求の段の 403 は返らない
+        let request_cb = format!("{LOCAL_403} (i32.const 1)");
+        for m in [
+            wat("(i32.const 0)", &request_cb, ""),
+            wat("unreachable", &request_cb, ""),
+            wat(
+                "(i32.const 1)",
+                &request_cb,
+                r#"(func (export "_start") unreachable)"#,
+            ),
+        ] {
+            for reuse in [false, true] {
+                let by_module = build(&m, Some(FailurePolicy::FailOpen), reuse, |_| {}).unwrap();
+                let by_default = build(&m, None, reuse, |d| {
+                    d.failure_policy = FailurePolicy::FailOpen
+                })
+                .unwrap();
+                for f in [by_module, by_default] {
+                    assert_eq!(status(&request(&f.engine, true)), None);
+                    assert!(f.engine.validate().is_err());
+                }
+            }
+            // モジュールの指定が既定の方針より優先
+            assert!(build(&m, Some(FailurePolicy::FailClosed), false, |d| {
+                d.failure_policy = FailurePolicy::FailOpen
+            })
+            .is_err());
+        }
     }
 
     #[test]

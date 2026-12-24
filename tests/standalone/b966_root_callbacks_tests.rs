@@ -5,7 +5,7 @@
 //!   数 × 件数で止まる（以前は、応答を届けるためのインスタンスの起動がまた呼び出しを出し、倍々に増え続けた）
 //! - B-973: `http_call` の応答のコールバックの context_id は root の ID（Go・C++ の SDK は、その ID で root を引く）
 //! - B-974: 起動時（とリロード）の検査は、プラグインの設定の中身を見せる。断られた設定では、起動せず、リロードもしない。検査の
-//!   間の呼び出しは上流へ出ない
+//!   間の呼び出しは上流へ出ない。`fail_open` のモジュールは、断っても起動し（`error!` が 1 回）、要求はそのモジュールを飛ばす
 //! - B-971: tick のスレッドを待つ呼び出しは 4096 件まで。出した時に登録する道では、ゲストに失敗を返す
 
 use super::b950_http_call_tests::get_headers;
@@ -365,6 +365,98 @@ fn b974_a_rejected_configuration_keeps_the_previous_one_on_reload() {
         s.veil.log()
     );
     assert_eq!(rejected(), 1, "{}", s.veil.log());
+}
+
+/// `fail_open` のモジュールは、設定を断っても起動・リロードを拒否しない。`error!` は起動・リロードごとに 1 回で、要求は
+/// モジュールを飛ばして通る（フィルタの印が付かない）
+#[test]
+fn b974_a_rejected_configuration_of_a_fail_open_module_is_used() {
+    let Some(wasm) = filter() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let ports = Ports::alloc();
+    let (up, calls) = upstream(None);
+    let config = |conf: &str| {
+        module_toml(dir.path(), ports, wasm, conf, true, up).replace(
+            "instance_reuse = true",
+            "instance_reuse = true\nfailure_policy = \"fail_open\"",
+        )
+    };
+    let veil = spawn_config(
+        dir.path(),
+        ports,
+        &config("up=u calls=2 cont=1 mark=first reject=1"),
+    );
+    let skipped = || veil.log().matches("startup check failed").count();
+    let check = || {
+        for _ in 0..2 {
+            let r = fetch(Proto::H1, ports, "GET", "/p", &[], b"");
+            assert_eq!(
+                (r.status, r.text().as_str(), r.header("x-mark")),
+                (200, "the module did not answer", None),
+                "{}",
+                veil.log()
+            );
+        }
+    };
+    check();
+    assert!(
+        wait_until(Duration::from_secs(10), || skipped() == 1),
+        "{}",
+        veil.log()
+    );
+    let log = veil.log();
+    let line = log
+        .lines()
+        .find(|l| l.contains("startup check failed"))
+        .unwrap();
+    assert!(
+        line.contains("[wasm:m]") && line.contains("proxy_on_configure returned false"),
+        "{line}"
+    );
+    // リロードでも拒否せず、1 回だけ出す（正しい設定を挟んで、断る設定へ戻す）
+    let reload = |conf: &str| {
+        std::fs::write(dir.path().join("config.toml"), config(conf)).unwrap();
+        veil.sighup();
+    };
+    reload("up=u cont=1 mark=second");
+    assert!(
+        wait_until(WASM_STARTUP, || h(
+            &fetch(Proto::H1, ports, "GET", "/p", &[], b""),
+            "x-mark"
+        ) == "second"),
+        "{}",
+        veil.log()
+    );
+    assert_eq!(skipped(), 1, "{}", veil.log());
+    reload("up=u cont=1 mark=third reject=1");
+    assert!(
+        wait_until(WASM_STARTUP, || skipped() == 2),
+        "{}",
+        veil.log()
+    );
+    assert!(
+        wait_until(WASM_STARTUP, || fetch(
+            Proto::H1,
+            ports,
+            "GET",
+            "/p",
+            &[],
+            b""
+        )
+        .header("x-mark")
+        .is_none()),
+        "{}",
+        veil.log()
+    );
+    check();
+    assert_eq!(skipped(), 2, "{}", veil.log());
+    assert!(
+        !veil.log().contains("Keeping previous configuration"),
+        "{}",
+        veil.log()
+    );
+    // 断られた `on_configure` は呼び出しを出していない
+    assert_eq!(count(&calls, "/cfg"), 0, "{}", veil.log());
 }
 
 /// 上流 `none`（設定に無い）と `u` へ `/hold` を出せる 2 つのモジュール（`m` = `/p`、`flood` = `/flood`）の設定。

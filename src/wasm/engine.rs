@@ -37,6 +37,11 @@ fn resolve_effective_modules<'a>(
     })
 }
 
+/// 起動の検査の失敗のエラー
+fn startup_error(module: &LoadedModule, e: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!("wasm module '{}' failed to start: {:#}", module.name, e)
+}
+
 /// 失敗の種類（F-293）。トラップ以外の失敗に付けてメトリクス・ログの `reason` にする
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FailKind(pub &'static str);
@@ -528,22 +533,48 @@ impl FilterEngine {
     }
 
     /// 読み込んだ各モジュールの起動時のコールバック（`_start` → `on_vm_start` → `on_configure`）を 1 回走らせ、
-    /// トラップ・false なら設定を拒否する（Envoy と同じ。B-301）。起動・リロード・ECDS の適用で呼ぶ
-    /// （データプレーンの外。リロードで失敗したら前の設定のまま）。
+    /// トラップ・false なら、失敗の方針に関係なくエラーにする（Envoy と同じ。B-301）。ECDS の適用で呼ぶ（方針が
+    /// fail open のフィルタは、呼び出し元が外す）。設定ファイルの起動・リロードは [`Self::validate_by_failure_policy`]。
     pub fn validate(&self) -> anyhow::Result<()> {
         for module in self.registry.modules() {
-            let mut store = self.validation_store(module)?;
-            // 起動・リロードのスレッドで 1 回だけ（ワーカーのランタイムの外）
-            futures::executor::block_on(async {
-                let instance = module.instance_pre.instantiate_async(&mut store).await?;
-                self.run_lifecycle(&mut store, instance, &module.configuration)
-                    .await
-            })
-            .map_err(|e| {
-                anyhow::anyhow!("wasm module '{}' failed to start: {:#}", module.name, e)
-            })?;
+            self.check_startup(module)
+                .and_then(|lifecycle| lifecycle)
+                .map_err(|e| startup_error(module, &e))?;
         }
         Ok(())
+    }
+
+    /// 設定ファイルの起動・リロードの検査（データプレーンの外。リロードで失敗したら前の設定のまま）。[`Self::validate`]
+    /// と同じものを走らせるが、起動時のコールバックの失敗は、方針が `fail_open` のモジュールでは設定を拒否せず、1 回だけ
+    /// `error!` を出して続ける（要求の段は、起動に失敗したモジュールを方針どおりに飛ばす。検査で拒否すると、前は起動して
+    /// いた構成が起動しなくなる）。インスタンスを作れない失敗は、方針に関係なく拒否する
+    pub fn validate_by_failure_policy(&self) -> anyhow::Result<()> {
+        for module in self.registry.modules() {
+            match self.check_startup(module) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) if !module.failure_policy.rejects() => ftlog::error!(
+                    "[wasm:{}] startup check failed (failure_policy={}); the configuration is used anyway, \
+                     and requests skip this module while it fails to start: {:#}",
+                    module.name,
+                    module.failure_policy.as_str(),
+                    e
+                ),
+                Ok(Err(e)) | Err(e) => return Err(startup_error(module, &e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// 1 つのモジュールの起動の検査。外側の失敗はインスタンスを作れないこと、内側の失敗は起動時のコールバックの失敗
+    fn check_startup(&self, module: &LoadedModule) -> anyhow::Result<anyhow::Result<()>> {
+        let mut store = self.validation_store(module)?;
+        // 起動・リロードのスレッドで 1 回だけ（ワーカーのランタイムの外）
+        futures::executor::block_on(async {
+            let instance = module.instance_pre.instantiate_async(&mut store).await?;
+            Ok(self
+                .run_lifecycle(&mut store, instance, &module.configuration)
+                .await)
+        })
     }
 
     /// 起動時の検査に使う Store。CPU の上限は要求のときと同じ燃料で、実時間の締切だけを長くする（B-336）。
@@ -648,10 +679,15 @@ impl FilterEngine {
         configuration: &Arc<[u8]>,
     ) -> anyhow::Result<()> {
         let root_context_id = ROOT_CONTEXT_ID;
+        // 失敗には段の名前を付ける（起動の検査のログが示す）
         if let Ok(func) = instance.get_typed_func::<(), ()>(&mut *store, "_start") {
-            func.call_async(&mut *store, ()).await?;
+            func.call_async(&mut *store, ())
+                .await
+                .map_err(|e| e.context("_start failed"))?;
         } else if let Ok(func) = instance.get_typed_func::<(), ()>(&mut *store, "_initialize") {
-            func.call_async(&mut *store, ()).await?;
+            func.call_async(&mut *store, ())
+                .await
+                .map_err(|e| e.context("_initialize failed"))?;
         }
         let config_size = configuration.len() as i32;
         if let Some(r) = exports::call(
@@ -663,14 +699,15 @@ impl FilterEngine {
         )
         .await
         {
-            r?;
+            r.map_err(|e| e.context("proxy_on_context_create failed"))?;
         }
         if let Ok(func) =
             instance.get_typed_func::<(i32, i32), i32>(&mut *store, "proxy_on_vm_start")
         {
             if func
                 .call_async(&mut *store, (root_context_id, config_size))
-                .await?
+                .await
+                .map_err(|e| e.context("proxy_on_vm_start failed"))?
                 == 0
             {
                 anyhow::bail!("proxy_on_vm_start returned false");
@@ -681,7 +718,8 @@ impl FilterEngine {
         {
             if func
                 .call_async(&mut *store, (root_context_id, config_size))
-                .await?
+                .await
+                .map_err(|e| e.context("proxy_on_configure failed"))?
                 == 0
             {
                 anyhow::bail!(
