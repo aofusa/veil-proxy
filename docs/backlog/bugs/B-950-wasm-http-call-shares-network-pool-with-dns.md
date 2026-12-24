@@ -58,6 +58,7 @@ Proxy-Wasm の `http_call` と名前解決が、同じブロッキングのス�
 | lib の全部（`full`） | dev-check 51474438926 | 緑（2169 本） |
 | lib の全部（`full,epoll`） | dev-check 51473901640 | 緑（2094 本） |
 | 単体 `b950_` 14 本 ×20（`full`・`full,epoll`） | dev-check 51473039857・51478037279 | 20/20・20/20 |
+| lib の全部（`wasm` だけ・Windows の `full-windows`） | dev-check 51480180140・51479120708 | 緑（1191 本・1684 本） |
 | `standalone_e2e` の全部（`full`・`full,epoll`） | dev-check 51475300847・51473906305 | 緑（381 本ずつ） |
 | E2E `b950_` 3 本 ×20（`full,epoll`） | dev-check 51477328866 | 20/20（`full` は 1 回ずつ 2 回だけ） |
 | clippy（`full`・`full,epoll`・`full,mesh-istio,mesh-linkerd`・`wasm` だけ・`http2,http3` だけ・`full` を Rust 1.96.0 で） | dev-check 51471799484・51474859150・51476769778・51476167479・51476428659・51478389643 | 緑（1 つ目だけは、試験とコメントの手直しの前の木） |

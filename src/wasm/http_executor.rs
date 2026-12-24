@@ -249,7 +249,7 @@ where
 }
 
 /// `http_call` を、呼んだスレッドを止めて行う（tick のスレッドとランタイムの無いスレッド）。ワーカーでは
-/// [`execute_http_call_on_worker`] を使う。限り（全体の期限・応答の量）・TLS の設定・応答の読み方は同じ。
+/// `execute_http_call_on_worker` を使う。限り（全体の期限・応答の量）・TLS の設定・応答の読み方は同じ。
 ///
 /// 失敗は `504`（`x-wasm-error: http_call_failed`、理由は本文）にして返す。
 pub fn execute_http_call_safe(
