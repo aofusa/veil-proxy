@@ -117,7 +117,7 @@ fn get_with(
         #[cfg(feature = "alloc-stats")]
         let allocs = crate::alloc_stats::allocs_here();
         {
-            let mut task = Box::pin(h2_sendfile(
+            let mut task = std::pin::pin!(h2_sendfile(
                 &ctx,
                 &root,
                 true,

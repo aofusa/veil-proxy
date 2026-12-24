@@ -1038,7 +1038,7 @@ mod tests {
         let (mut store, instance) = chain_instance(100);
         {
             let steps = [Step::ContextCreate(5, 1), Step::RequestHeaders(5, 3, 1)];
-            let mut f = Box::pin(call_chain(&mut store, instance, &steps, arm(), None));
+            let mut f = std::pin::pin!(call_chain(&mut store, instance, &steps, arm(), None));
             let waker = futures::task::noop_waker();
             let mut cx = std::task::Context::from_waker(&waker);
             assert!(std::future::Future::poll(f.as_mut(), &mut cx).is_pending());
@@ -1058,7 +1058,7 @@ mod tests {
         let (mut store, instance) = alloc_instance(BUSY_ALLOCATOR, 100);
         let run = run_func(&mut store, instance);
         {
-            let mut f = Box::pin(run.call_async(&mut store, 8));
+            let mut f = std::pin::pin!(run.call_async(&mut store, 8));
             let waker = futures::task::noop_waker();
             let mut cx = std::task::Context::from_waker(&waker);
             assert!(std::future::Future::poll(f.as_mut(), &mut cx).is_pending());
