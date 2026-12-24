@@ -32,6 +32,9 @@ use super::local::{LocalAccess, ThisThread};
 use super::precompressed::{self, Encodings, FoundSibling};
 use super::root::{At, StaticRoot};
 
+/// 丸ごと読む条件（`WholeRead`）と、それを兄弟の表の知識で決めたか。真なら、引いた同一性の版にだけ有効（B-948）
+type WholeWhen = (WholeRead, bool);
+
 /// 静的配信の解決結果（B-65 続き: ディレクトリルート対応）。
 pub enum StaticFileOutcome {
     /// 通常ファイル: メタデータ + 本体。
@@ -96,28 +99,32 @@ pub async fn open_static_file(
 ) -> Option<StaticFileOutcome> {
     use crate::static_response::BodyNeed;
     let whole = |original: Option<FileIdent>| {
-        let siblings = match need(at.rel) {
+        let (siblings, by_table) = match need(at.rel) {
             BodyNeed::Unlikely => return None,
-            BodyNeed::Likely => Encodings::default(),
+            BodyNeed::Likely => (Encodings::default(), false),
             // 兄弟の有無を覚える表の無いルート（既定）: 同じ仕事の中で探す
-            BodyNeed::UnlessSibling(s) if file_cache::effective_params(ofc).is_none() => s,
-            // 表のあるルート: 全部「無い」と分かっていれば読む。まだ調べていない・有るなら開くだけにして、`select` に任せる
-            // （開いたファイルが `original` と違っても、`select` が表を引き直して確かめる）
+            BodyNeed::UnlessSibling(s) if file_cache::effective_params(ofc).is_none() => (s, false),
+            // 表のあるルート: 全部「無い」と分かっていれば読む。まだ調べていない・有るなら開くだけにして、`select` に任せる。
+            // 分かっているのは `original` の版についてだけ（offload の道は開く前に前の版の同一性を渡すので、開いたファイルが
+            // 違えば `open_and_read` が開くだけにする）
             BodyNeed::UnlessSibling(s) => {
                 if !precompressed::known_absent(ThisThread, at, original?, s, ofc) {
                     return None;
                 }
-                Encodings::default()
+                (Encodings::default(), true)
             }
         };
-        Some((super::inflight::worker_stream_budget(), siblings))
+        Some((
+            (super::inflight::worker_stream_budget(), siblings),
+            by_table,
+        ))
     };
     get_static_file_in::<_, _, true>(ThisThread, at, ofc, content_cfg, whole).await
 }
 
 /// [`get_static_file_with_content`]・`open_static_file`（`STREAM`）の、使う索引を選べる版（F-361。試験は自分で作った
 /// 索引を渡す）。`whole` は、塊で送る配信が、枠の要る大きさのファイルを丸ごと読む条件（要る時だけ、このスレッドで呼ぶ。渡すのは
-/// 分かっている元のファイルの同一性）
+/// 分かっている元のファイルの同一性: ワーカーの上の道は開いたファイル、offload の道は前のエントリ）
 async fn get_static_file_in<L, W, const STREAM: bool>(
     l: L,
     at: At<'_>,
@@ -127,7 +134,7 @@ async fn get_static_file_in<L, W, const STREAM: bool>(
 ) -> Option<StaticFileOutcome>
 where
     L: LocalAccess,
-    W: Fn(Option<FileIdent>) -> Option<WholeRead>,
+    W: Fn(Option<FileIdent>) -> Option<WholeWhen>,
 {
     // 本体だけ読み直すときに前のエントリの MIME・検証子を引き継ぐ（作り直さない）
     let mut reuse: Option<file_cache::ReusableFileInfo> = None;
@@ -257,7 +264,7 @@ fn open_and_read<const STREAM: bool>(
     prev: Option<&file_cache::ReusableFileInfo>,
     cache_limit: u64,
     keep_fd: bool,
-    whole: Option<WholeRead>,
+    whole: Option<WholeWhen>,
 ) -> Option<Loaded> {
     let (mut file, meta) = root.open_file(rel).ok()?;
     let mut info = FileEntry::from_open_metadata(rel, &meta, prev);
@@ -277,7 +284,12 @@ fn open_and_read<const STREAM: bool>(
     // B-321: キャッシュに入らない大きさなら、読む前に読む量を予約する
     let mut look = None;
     let mode = read_mode::<STREAM>(meta.len(), cache_limit, || {
-        let (budget, siblings) = whole?;
+        let ((budget, siblings), by_table) = whole?;
+        // B-948: 表の知識で決めた丸ごと読みは、引いた版（`prev`）にだけ有効。開いたファイルが違えば、分からない時と同じに
+        // 開くだけにする（`select` が新しい版の兄弟を探す）。予約の前に決めるので、返す予約は無い
+        if by_table && prev.map(file_cache::ReusableFileInfo::ident) != Some(info.ident()) {
+            return None;
+        }
         look = siblings[0].map(|_| (budget, siblings));
         Some(budget)
     });
@@ -352,7 +364,7 @@ fn open_and_read_cached<const STREAM: bool>(
     prev: Option<&file_cache::ReusableFileInfo>,
     cache_limit: u64,
     keep_fd: bool,
-    whole: impl FnOnce(Option<FileIdent>) -> Option<WholeRead>,
+    whole: impl FnOnce(Option<FileIdent>) -> Option<WholeWhen>,
 ) -> Option<Option<Loaded>> {
     let (file, st) = match at.root.open_cached(at.rel)? {
         Ok(v) => v,
@@ -372,7 +384,8 @@ fn open_and_read_cached<const STREAM: bool>(
     // B-321: キャッシュに入らない大きさなら、読む前に読む量を予約する（読めずに offload へ回すときは予約を戻す）
     let mut look = None;
     let mode = read_mode::<STREAM>(st.len, cache_limit, || {
-        let (budget, siblings) = whole(Some(info.ident()))?;
+        // 開いたファイルの同一性で引くので、表の知識で決めたものも確かめ直さない
+        let ((budget, siblings), _) = whole(Some(info.ident()))?;
         look = siblings[0].map(|_| (budget, siblings));
         Some(budget)
     });
@@ -583,7 +596,7 @@ mod tests {
         write_file_in(dir.path(), "band.bin", &vec![7u8; LEN]);
         let mut off = test_content_cfg();
         off.enabled = false;
-        let whole = |_| Some(((&C, LEN as u64 + 1), Encodings::default()));
+        let whole = |_| Some((((&C, LEN as u64 + 1), Encodings::default()), false));
         // 本体か、開いた fd だけか
         let get = || {
             block_on_fresh_thread(|| {
@@ -728,6 +741,42 @@ mod tests {
         write_file_in(dir.path(), "b948.js", &vec![2u8; LEN + 1]);
         assert_eq!(read(need, b"br, gzip"), None);
         assert_eq!(read(need, b"br, gzip"), Some(LEN + 1));
+    }
+
+    /// B-948: 兄弟の表の知識で決めた丸ごと読みは、引いた版にだけ有効（offload の道は開く前に前の版の同一性で引くので、開いた
+    /// ファイルが違えば開くだけにする）。ほかの理由で決めた丸ごと読みは版によらない。Linux 以外は常に通る道を、どの OS でも通す
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    #[test]
+    fn b948_a_whole_read_decided_by_the_table_holds_only_for_that_version() {
+        use crate::config::AcceptedEncoding;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static C: AtomicU64 = AtomicU64::new(0);
+        const LEN: usize = 100 * 1024;
+        let (dir, root) = test_root();
+        write_file_in(dir.path(), "b948v.js", &vec![1u8; LEN]);
+        let Some(Loaded::Open(entry)) =
+            open_and_read::<true>(&root, "b948v.js", None, 0, false, None)
+        else {
+            panic!("without a budget the file is only opened");
+        };
+        let prev = entry.reusable();
+        let open = |siblings: Encodings, by_table: bool| {
+            let whole = (((&C, u64::MAX), siblings), by_table);
+            open_and_read::<true>(&root, "b948v.js", Some(&prev), 0, false, Some(whole))
+                .expect("the file opens")
+        };
+        let none = Encodings::default();
+        let gzip: Encodings = [Some(AcceptedEncoding::Gzip), None, None];
+        // 同じ版: どれも丸ごと
+        assert!(matches!(open(none, true), Loaded::File(_, d, false) if d.len() == LEN));
+        write_file_in(dir.path(), "b948v.js", &vec![2u8; LEN + 1]);
+        let Loaded::Open(info) = open(none, true) else {
+            panic!("the table was asked about the previous version");
+        };
+        assert!(info.shared_file().is_some());
+        assert_eq!(C.load(Ordering::Relaxed), 0, "nothing stays reserved");
+        assert!(matches!(open(none, false), Loaded::File(_, d, false) if d.len() == LEN + 1));
+        assert!(matches!(open(gzip, false), Loaded::File(_, d, true) if d.len() == LEN + 1));
     }
 
     /// B-948: 兄弟が本体のキャッシュに入る大きさなら入れる（元のファイルは入らない大きさ）。監視の世代が進んでいたら、見つけた兄弟を
