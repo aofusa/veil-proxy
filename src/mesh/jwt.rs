@@ -741,7 +741,9 @@ fn eval(
                 let Err(e) = eval(cfg, x, header, query, now, out) else {
                     return Ok(());
                 };
-                out.rollback(mark);
+                if mark[0] > usize::MAX - 1 {
+                    out.rollback(mark);
+                }
                 if e == Fail::Invalid {
                     last = e;
                 }
