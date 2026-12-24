@@ -786,14 +786,40 @@ class Sampler:
         return [f"{sum(v) / len(v):.1f}" if v else "-" for v in self.values]
 
 
-def run_load(cmd, parse, no_result=None, during=None):
+# 暖機の上限の秒数。要求の数で終える暖機は、遅い行・止まったサーバでは終わらないことがある（B-925）
+WARMUP_LIMIT_S = 30
+
+
+def warmup_cmd(args, name, tool, url):
+    """暖機の命令。h2load は時間で止まると途中の要求を捨てて切るので、要求の数（`-n`）で終える（B-925）。
+    時間でしか止められない wrk・`tools/perf/h3load` は 1 秒のまま。"""
+    cmd, parse = load_cmd(args, name, tool, url, 1)
+    if "-D" in cmd:
+        i = cmd.index("-D")
+        per_stream = 2 if tool.endswith("-post") else 20  # POST は本文が大きい
+        cmd[i:i + 2] = ["-n", str(args.conns * args.streams * per_stream)]
+    return cmd, parse
+
+
+def run_warmup(args, case, no_result=None):
+    """暖機を回して結果を捨てる。上限の秒数に達したら負荷を打ち切り、警告を 1 行出して戻る（測る窓へ進む）。"""
+    cmd, parse = warmup_cmd(args, *case)
+    try:
+        run_load(cmd, parse, no_result, timeout=WARMUP_LIMIT_S)
+    except subprocess.TimeoutExpired:
+        print(f"warning: the warmup for {case[0]} did not finish in {WARMUP_LIMIT_S} s and was cut off; measuring anyway",
+              file=sys.stderr, flush=True)
+
+
+def run_load(cmd, parse, no_result=None, during=None, timeout=None):
     """負荷を回し、(解析した値, 負荷ツールの出力, 実行の秒数) を返す。秒数は単調時計で測る（壁時計は WSL2 で戻る。B-357）。
 
     `no_result` を渡すと、出力を解析できない回（接続できないなど）は実行を止めずにその値を返す（F-397）。
-    `during(stop)` を渡すと、負荷の間の別スレッドで呼ぶ（`stop` は負荷が終わると立つ。秒数には入らない。F-414）。"""
+    `during(stop)` を渡すと、負荷の間の別スレッドで呼ぶ（`stop` は負荷が終わると立つ。秒数には入らない。F-414）。
+    `timeout` は `during` の無いときだけ効く（超えると負荷ツールを止めて `subprocess.TimeoutExpired`。B-925）。"""
     t0 = time.monotonic()
     if during is None:
-        out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+        out = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout).stdout
         elapsed = time.monotonic() - t0
     else:
         stopped = threading.Event()
@@ -1015,8 +1041,7 @@ def measure(args, binary, config, target, rnd, case, writer):
         port = h2_upstream_port(url)
         if port:
             probe_upstream(tool, url, config.parent / PROBE_LOG, port)
-        cmd, parse = load_cmd(args, name, tool, url, 1)
-        run_load(cmd, parse, no_result)  # 暖機（キャッシュと上流のプールを埋める）
+        run_warmup(args, case, no_result)  # 暖機（キャッシュと上流のプールを埋める）
         cmd, parse = load_cmd(args, name, tool, url, args.duration)
         # 暖機の後（ワーカーのスレッドが出そろってから）に命令数のカウンタを開く
         counters = istat.open_counters(srv.pid)
@@ -1144,8 +1169,7 @@ def measure_count(args, binary, library, config, target, rnd, case, writer):
         port = h2_upstream_port(url)
         if port:
             probe_upstream(tool, url, config.parent / PROBE_LOG, port)
-        cmd, parse = load_cmd(args, name, tool, url, 1)
-        run_load(cmd, parse, no_result)
+        run_warmup(args, case, no_result)
         if not library_loaded(srv.pid, library):
             note_no_count(f"the preload library was not loaded into the {target} server (a statically linked binary?)")
             return

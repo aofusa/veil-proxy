@@ -11,6 +11,7 @@ import struct
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
 
@@ -613,6 +614,46 @@ class ActiveTest(unittest.TestCase):
         self.assertIn("upstream sockets holding unread data", out)
         self.assertIn("1.4222", out)
         self.assertNotIn("advanced", run(tsv([row(1, "base"), row(1, "new")])))
+
+
+class WarmupTest(unittest.TestCase):
+    def args(self, h3load="/opt/h2load"):
+        return types.SimpleNamespace(load_cpus="8-13", proxy_load_cpus="12-13", load_threads=6, proxy_load_threads=2,
+                                     conns=128, streams=10, h3load=h3load, post_body=Path("/tmp/post.bin"))
+
+    def cmds(self, tool, name="c1", h3load="/opt/h2load"):
+        args = self.args(h3load)
+        url = "https://127.0.0.1:18443/3b.html"
+        return (proxy_ab.warmup_cmd(args, name, tool, url)[0], proxy_ab.load_cmd(args, name, tool, url, 1)[0],
+                proxy_ab.load_cmd(args, name, tool, url, 5)[0])
+
+    def test_h2load_warmup_ends_by_request_count(self):
+        for tool, n in (("h2load", "25600"), ("h2load-post", "2560"), ("h3load", "25600"), ("h3load-post", "2560")):
+            warm, timed, measured = self.cmds(tool)
+            self.assertNotIn("-D", warm, tool)
+            self.assertEqual(warm[warm.index("-n") + 1], n, tool)
+            i = timed.index("-D")
+            self.assertEqual(warm, timed[:i] + ["-n", n] + timed[i + 2:], tool)
+            # 測る窓の命令は時間で止まるまま
+            self.assertEqual(measured[measured.index("-D") + 1], "5", tool)
+            self.assertNotIn("-n", measured, tool)
+
+    def test_time_bounded_tools_are_unchanged(self):
+        for tool in ("wrk", "h3load"):
+            warm, timed, _ = self.cmds(tool, h3load="tools/perf/h3load")
+            self.assertEqual(warm, timed, tool)
+
+    def test_warmup_over_the_limit_warns_and_returns(self):
+        real_cmd, real_limit = proxy_ab.warmup_cmd, proxy_ab.WARMUP_LIMIT_S
+        proxy_ab.warmup_cmd = lambda *a: ([sys.executable, "-c", "import time; time.sleep(30)"], str)
+        proxy_ab.WARMUP_LIMIT_S = 0.2
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                proxy_ab.run_warmup(None, ("c1", "h2load", "u"))
+        finally:
+            proxy_ab.warmup_cmd, proxy_ab.WARMUP_LIMIT_S = real_cmd, real_limit
+        self.assertIn("warmup for c1 did not finish", err.getvalue())
 
 
 if __name__ == "__main__":
