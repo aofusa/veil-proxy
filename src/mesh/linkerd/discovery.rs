@@ -1795,7 +1795,7 @@ mod tests {
             };
             grpc_match(r, &m).unwrap();
         });
-        crate::runtime::block_on(async {
+        crate::runtime::block_on(async move {
             let mut got = Vec::new();
             for c in [&http, &grpc] {
                 for h in [

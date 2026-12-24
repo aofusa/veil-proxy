@@ -86,7 +86,7 @@ fn b1071_junk_left_entry_does_not_hide_the_client() {
     if no_runtime() {
         return;
     }
-    crate::runtime::block_on(async {
+    crate::runtime::block_on(async move {
         let mut got = Vec::new();
         for (use_remote, hops, req) in [
             (false, 0, XFF_BAD_THEN_CLIENT),
@@ -141,7 +141,7 @@ fn b1071_unreadable_selected_entry_is_denied_in_every_direction() {
         b"GET / HTTP/1.1\r\nhost: svc\r\nx-forwarded-for: 1.2.3.4, unknown\r\n\r\n",
         b"GET / HTTP/1.1\r\nhost: svc\r\nx-forwarded-for: 1.2.3.4, 10.0.0.5:99999\r\n\r\n",
     ];
-    crate::runtime::block_on(async {
+    crate::runtime::block_on(async move {
         let not = |id| RbacPrincipal::Not(Box::new(id));
         let mut wrong = Vec::new();
         for (what, action, id, want) in [
@@ -242,7 +242,7 @@ fn b1072_header_regex_rule_denies_unevaluable_values_in_every_direction() {
     if no_runtime() {
         return;
     }
-    crate::runtime::block_on(async {
+    crate::runtime::block_on(async move {
         use RbacAction::{Allow, Deny};
         let perm = |i| RbacPermission::Header(role(i));
         let not = |p| RbacPermission::Not(Box::new(p));
@@ -336,7 +336,7 @@ fn b1072_unevaluable_route_header_is_a_400_not_the_next_route() {
     if no_runtime() {
         return;
     }
-    crate::runtime::block_on(async {
+    crate::runtime::block_on(async move {
         let m = strict_route(|r| r.headers = vec![role(false)]);
         assert_eq!(statuses(&m, &ROLES).await, [403, 200, 200, 400]);
         let m = strict_route(|r| r.headers = vec![role(true)]);
@@ -350,7 +350,7 @@ fn b1072_http2_requests_are_refused_too() {
     if no_runtime() {
         return;
     }
-    crate::runtime::block_on(async {
+    crate::runtime::block_on(async move {
         let h: [(&[u8], &[u8]); 3] = [
             (b"content-type", b"application/grpc"),
             (b"x-role", b"admin"),
@@ -381,5 +381,201 @@ fn b1072_http2_requests_are_refused_too() {
                 (400, None)
             ]
         );
+    });
+}
+
+const OK_PATH_JUNK: &[u8] =
+    b"GET /ok HTTP/1.1\r\nhost: svc\r\nx-role: \xff\r\nx-forwarded-for: \xff\r\n\r\n";
+const ADMIN_PATH_JUNK: &[u8] =
+    b"GET /admin HTTP/1.1\r\nhost: svc\r\nx-role: \xff\r\nx-forwarded-for: \xff\r\n\r\n";
+
+fn path(p: &str) -> StringMatcher {
+    StringMatcher {
+        pattern: StrMatch::Prefix(p.into()),
+        ignore_case: false,
+    }
+}
+
+/// 評価できない値が、評価**されなかった**条件（先に結果が決まった AND・OR・前のポリシー）に在る要求は、今までどおり通る
+#[test]
+fn b1072_unevaluated_branches_do_not_matter() {
+    if no_runtime() {
+        return;
+    }
+    crate::runtime::block_on(async move {
+        let reqs = [OK_PATH_JUNK, ADMIN_PATH_JUNK];
+        let any = || RbacPrincipal::Any;
+        let role = || RbacPermission::Header(role(false));
+        let ip = || remote_ip("1.2.3.4", 32);
+        let two = |action, first: &str, second: RbacPolicy| {
+            let first = RbacPolicy {
+                permissions: vec![RbacPermission::Path(path(first))],
+                principals: vec![RbacPrincipal::Any],
+            };
+            vec![HttpFilterCfg::Rbac(Arc::new(RbacCfg {
+                action,
+                policies: vec![("a".into(), first), ("b".into(), second)],
+                shadow: false,
+            }))]
+        };
+        let cases = [
+            (
+                "DENY and(path, role)",
+                rbac(
+                    RbacAction::Deny,
+                    RbacPermission::And(vec![RbacPermission::Path(path("/admin")), role()]),
+                    any(),
+                ),
+                [200, 403],
+            ),
+            (
+                "ALLOW or(path, role)",
+                rbac(
+                    RbacAction::Allow,
+                    RbacPermission::Or(vec![RbacPermission::Path(path("/ok")), role()]),
+                    any(),
+                ),
+                [200, 403],
+            ),
+            (
+                "DENY path + remote_ip",
+                rbac(RbacAction::Deny, RbacPermission::Path(path("/admin")), ip()),
+                [200, 403],
+            ),
+            (
+                "ALLOW principals or(path, remote_ip)",
+                rbac(
+                    RbacAction::Allow,
+                    RbacPermission::Any,
+                    RbacPrincipal::Or(vec![RbacPrincipal::Path(path("/ok")), ip()]),
+                ),
+                [200, 403],
+            ),
+            (
+                "ALLOW earlier policy",
+                two(
+                    RbacAction::Allow,
+                    "/ok",
+                    RbacPolicy {
+                        permissions: vec![role()],
+                        principals: vec![any()],
+                    },
+                ),
+                [200, 403],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (what, filters, want) in cases {
+            let got = statuses(&mesh(filters), &reqs).await;
+            if got != want {
+                wrong.push((what, got, want));
+            }
+        }
+        assert!(wrong.is_empty(), "(rule, got, want): {wrong:?}");
+        // ルート: 先の条件（パス）で外れたルートのヘッダは見ない
+        let m = strict_route(|r| {
+            r.path = PathMatch::Prefix("/admin".into());
+            r.headers = vec![self::role(false)];
+        });
+        assert_eq!(statuses(&m, &reqs).await, [200, 400], "route");
+        // 前のルートに当たった要求は、後ろのルートの条件を見ない
+        let mut m = strict_route(|r| r.headers = vec![self::role(false)]);
+        let RouteRef::Inline(t) = &mut hcm(&mut m).routes else {
+            unreachable!()
+        };
+        Arc::get_mut(t).unwrap().vhosts[0].routes.reverse();
+        assert_eq!(statuses(&m, &reqs).await, [200, 200], "earlier route");
+    });
+}
+
+/// 判定だけの認可（shadow・LOG）は、評価できない値でも断らない
+#[test]
+fn b1072_dry_run_and_log_policies_never_deny() {
+    if no_runtime() {
+        return;
+    }
+    crate::runtime::block_on(async move {
+        for (action, shadow) in [
+            (RbacAction::Deny, true),
+            (RbacAction::Allow, true),
+            (RbacAction::Log, false),
+        ] {
+            let mut f = rbac(
+                action,
+                RbacPermission::Header(role(false)),
+                RbacPrincipal::Any,
+            );
+            let HttpFilterCfg::Rbac(r) = &mut f[0] else {
+                unreachable!()
+            };
+            Arc::get_mut(r).unwrap().shadow = shadow;
+            let got = statuses(&mesh(f), &[ROLE_ADMIN_AND_JUNK]).await;
+            assert_eq!(got, [200], "{action:?} shadow={shadow}");
+        }
+    });
+}
+
+/// 応答の印: 評価できない値に依る拒否は `IH` で、普通の拒否の `RBAC` と見分けられる
+#[test]
+// 理由付き allow: 試験のアクセスログのファイルを消す（データプレーンの外）
+#[allow(clippy::disallowed_methods)]
+fn b1072_refusals_carry_their_own_response_flag() {
+    if no_runtime() {
+        return;
+    }
+    let log = testing::access_log_path("b1072");
+    let mut m = testing::mesh(Opts {
+        filters: rbac(
+            RbacAction::Deny,
+            RbacPermission::Header(role(false)),
+            RbacPrincipal::Any,
+        ),
+        direct: Some((200, b"ok")),
+        ..Opts::default()
+    });
+    hcm(&mut m).access_logs = vec![Arc::new(super::accesslog::AccessLogCfg {
+        path: log.to_string_lossy().into_owned(),
+        format: super::accesslog::Format::Text(super::accesslog::parse_format(
+            "%RESPONSE_CODE% %RESPONSE_FLAGS% %RESPONSE_CODE_DETAILS%\n",
+        )),
+    })];
+    crate::runtime::block_on(async move {
+        let got = statuses(&m, &[ROLE_ADMIN, ROLE_ADMIN_AND_JUNK]).await;
+        assert_eq!(got, [403, 403]);
+    });
+    let lines = testing::access_log_lines(&log, 2);
+    let _ = std::fs::remove_file(&log);
+    assert_eq!(
+        lines,
+        [
+            "403 RBAC rbac_access_denied_matched_policy[none]",
+            "403 IH unevaluable_header_value"
+        ]
+    );
+}
+
+/// フォルトの注入の条件を評価できない要求も 400（注入を外れさせない）
+#[test]
+fn b1072_unevaluable_fault_header_is_a_400() {
+    if no_runtime() {
+        return;
+    }
+    let mut m = testing::mesh(Opts {
+        direct: Some((200, b"ok")),
+        abort: Some(418),
+        ..Opts::default()
+    });
+    let RouteRef::Inline(t) = &mut hcm(&mut m).routes else {
+        unreachable!()
+    };
+    let fault = &mut Arc::get_mut(t).unwrap().vhosts[0].routes[0].fault;
+    *fault = Some(Arc::new(FaultCfg {
+        delay: None,
+        abort_http: Some((418, 1_000_000)),
+        abort_grpc: None,
+        headers: vec![role(false)],
+    }));
+    crate::runtime::block_on(async move {
+        assert_eq!(statuses(&m, &ROLES).await, [418, 200, 200, 400]);
     });
 }
