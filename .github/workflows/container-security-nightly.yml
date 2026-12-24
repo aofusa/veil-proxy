@@ -19,6 +19,7 @@
 #   unit (windows)  毎日。Windows の単体試験（--lib）と clippy（F-346）
 #   unit (macos)    毎日。macOS の単体試験（--lib）と clippy（F-346）
 #   quiche-lib      毎日。vendoring の quiche の lib の試験（ci.yml の同名のジョブと同じ台本。B-742）
+#   unit (alloc-stats)  毎日。確保の回数を縛る単体（lib の全部を full,alloc-stats で。F-422）
 name: container-security-nightly
 
 on:
@@ -564,3 +565,37 @@ jobs:
         run: tools/release/quiche-lib-test.sh prepare
       - name: Unit tests (vendored quiche, lib)
         run: tools/release/quiche-lib-test.sh test
+
+  # F-422: 確保の回数の断言は `alloc-stats` の feature を足した時だけコンパイルされ、ci.yml のどの組でも走らない。名前で
+  # 絞らず lib の全部を回す（後から足した断言も拾う）。`--test-threads=1` = 確保の数え（alloc_stats::snapshot）はプロセス全体で、
+  # 試験を並べて走らせるとほかの試験の確保・解放が混ざって揺れる
+  alloc-stats:
+    name: unit (alloc-stats)
+    if: github.event_name != 'schedule' || github.event.schedule == '0 18 * * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    # rust-cache の鍵は CARGO* などの環境変数を含むので、main の ci.yml の値と同じにする（dev-check.yml と同じ理由）
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_NET_RETRY: "3"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install build deps
+        run: tools/release/apt-install.sh cmake nasm
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      # ci.yml の test のジョブが main で保存したキャッシュを読むだけ（リポジトリの Actions のキャッシュは上限を超えていて、
+      # 保存の鍵を増やすとほかのジョブのものが追い出される。alloc-stats は veil 本体だけの feature で、依存は同じ物が使える）
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test
+          save-if: "false"
+      - name: Build the unit tests (lib, full,alloc-stats)
+        run: cargo test --lib --features full,alloc-stats --no-run
+      - name: Unit tests (lib, full,alloc-stats, one thread)
+        env:
+          VEIL_E2E_REQUIRE_LANDLOCK: "1"
+        run: |
+          set -o pipefail
+          cargo test --lib --features full,alloc-stats -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/alloc-stats.log"
+          # 走った試験が 0 件なら失敗にする
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/alloc-stats.log"

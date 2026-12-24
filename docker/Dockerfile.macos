@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # macOS（*-apple-darwin / universal2）クロスビルド + 成果物エクスポート専用イメージ
 #
 # messense/cargo-zigbuild で Darwin 向けにクロスビルドする。Dockerfile.glibc と同じ

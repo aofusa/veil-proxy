@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # musl 向け aarch64 クロスビルド + scratch ランタイム
 #
 # F-120 Phase 3: Dockerfile.musl をベースに aarch64-unknown-linux-musl 向けの
