@@ -165,7 +165,11 @@ fn b950_the_worker_serves_other_requests_while_an_http_call_waits() {
         .unwrap_or_else(|e| panic!("the call did not reach its upstream: {e}\n{}", veil.log()));
     for proto in all_protos() {
         let r = fetch(proto, ports, "GET", "/ok", &[], b"");
-        assert_eq!((r.status, r.body.as_slice()), (200, &b"ok"[..]), "{proto:?}");
+        assert_eq!(
+            (r.status, r.body.as_slice()),
+            (200, &b"ok"[..]),
+            "{proto:?}"
+        );
     }
     go.send(()).unwrap();
     let r = waiting.join().unwrap();
