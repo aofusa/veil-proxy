@@ -297,7 +297,7 @@ impl FileStreams {
                 .filter_map(|&id| {
                     let ps = streams.get(&id)?;
                     let l = ps.drive_level();
-                    (l > level && ps.body_pending.holds_unit()).then_some((l, id))
+                    (l > level && l > 7 && ps.body_pending.holds_unit()).then_some((l, id))
                 })
                 .max_by_key(|&(l, _)| l);
             let Some(ps) = from.and_then(|(_, id)| streams.get_mut(&id)) else {
