@@ -237,7 +237,6 @@ impl FileStreams {
                 self.waiting.push_back(id);
             }
         }
-        round.ahead += call.drained;
         driven.work |= round.budget == 0;
         driven
     }
