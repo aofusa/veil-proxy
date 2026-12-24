@@ -726,7 +726,7 @@ pub fn decide(
                 req.header("access-control-request-method"),
             ) {
                 // 評価できない origin は許さない（CORS のヘッダを付けない）
-                if any_of(&c.allow_origins, |m| m.matches(&origin)) == Ok(true) {
+                if match_any(&c.allow_origins, |m| m.matches(&origin)) == Ok(true) {
                     let mut lr = LocalReply::new(200, ResponseFlag::None);
                     lr.body = Bytes::new();
                     lr.headers
@@ -785,7 +785,7 @@ pub fn decide(
                 })
             });
         if let Some(f) = fault {
-            let hit = match all_of(&f.headers, |h| h.matches(req.header(&h.name).as_deref())) {
+            let hit = match match_all(&f.headers, |h| h.matches(req.header(&h.name).as_deref())) {
                 Ok(hit) => hit,
                 Err(Unevaluable) => return Decision::Local(unevaluable_route(ctx, is_grpc)),
             };
@@ -1389,7 +1389,7 @@ pub fn downstream_response_headers(
         f.vhost().response_ops.apply(resp);
         f.table.response_ops.apply(resp);
         if let (Some(c), Some(origin)) = (&f.cors, origin) {
-            if any_of(&c.allow_origins, |m| m.matches(origin)) == Ok(true) {
+            if match_any(&c.allow_origins, |m| m.matches(origin)) == Ok(true) {
                 resp.push((
                     Bytes::from_static(b"access-control-allow-origin"),
                     origin.clone(),

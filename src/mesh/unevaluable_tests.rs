@@ -344,6 +344,55 @@ fn b1072_unevaluable_route_header_is_a_400_not_the_next_route() {
     });
 }
 
+/// ルート単位の認可（Linkerd の HTTPRoute の AuthorizationPolicy の形）も、評価できない値で 403。ルートとその認可だけを見る
+/// 判定（管理ポート）も断る
+#[test]
+fn b1072_route_level_authorization_refuses_unevaluable_values() {
+    if no_runtime() {
+        return;
+    }
+    crate::runtime::block_on(async move {
+        let HttpFilterCfg::Rbac(not_admin) = rbac(
+            RbacAction::Allow,
+            RbacPermission::Header(role(true)),
+            RbacPrincipal::Any,
+        )
+        .remove(0) else {
+            unreachable!()
+        };
+        let by_authorization = strict_route(|r| {
+            r.action = RouteAction::Direct {
+                status: 200,
+                body: Bytes::new(),
+            };
+            r.rbac = Some(not_admin);
+        });
+        assert_eq!(
+            statuses(&by_authorization, &ROLES).await,
+            [403, 200, 200, 403]
+        );
+        let by_route = strict_route(|r| r.headers = vec![role(false)]);
+        let junk = [
+            (Bytes::from_static(b"x-role"), Bytes::from_static(b"admin")),
+            (Bytes::from_static(b"x-role"), Bytes::from_static(b"\xff")),
+        ];
+        for m in [&by_authorization, &by_route] {
+            let authorized = |headers| {
+                let req = super::l7::ReqView {
+                    method: b"GET",
+                    path: b"/",
+                    authority: b"svc",
+                    headers,
+                    scheme: b"http",
+                };
+                super::l7::route_authorized(&m.ctx, &req)
+            };
+            assert!(authorized(&[]));
+            assert!(!authorized(&junk[..]));
+        }
+    });
+}
+
 /// HTTP/2 の要求も同じ（認可は 403・ルートは 400。gRPC の要求には `grpc-status` で返す）
 #[test]
 fn b1072_http2_requests_are_refused_too() {

@@ -521,8 +521,8 @@ fn header_matches(h: &HeaderMatch, i: &RbacInput<'_>) -> Matched {
 fn eval_perm(x: &RbacPermission, i: &RbacInput<'_>) -> Matched {
     match x {
         RbacPermission::Any => Ok(true),
-        RbacPermission::And(v) => all_of(v, |p| eval_perm(p, i)),
-        RbacPermission::Or(v) => any_of(v, |p| eval_perm(p, i)),
+        RbacPermission::And(v) => match_all(v, |p| eval_perm(p, i)),
+        RbacPermission::Or(v) => match_any(v, |p| eval_perm(p, i)),
         RbacPermission::Not(p) => eval_perm(p, i).map(|m| !m),
         RbacPermission::Header(h) => header_matches(h, i),
         RbacPermission::Path(m) => path_matches(m, i),
@@ -535,8 +535,8 @@ fn eval_perm(x: &RbacPermission, i: &RbacInput<'_>) -> Matched {
 fn eval_princ(x: &RbacPrincipal, i: &RbacInput<'_>) -> Matched {
     match x {
         RbacPrincipal::Any => Ok(true),
-        RbacPrincipal::And(v) => all_of(v, |p| eval_princ(p, i)),
-        RbacPrincipal::Or(v) => any_of(v, |p| eval_princ(p, i)),
+        RbacPrincipal::And(v) => match_all(v, |p| eval_princ(p, i)),
+        RbacPrincipal::Or(v) => match_any(v, |p| eval_princ(p, i)),
         RbacPrincipal::Not(p) => eval_princ(p, i).map(|m| !m),
         RbacPrincipal::Authenticated(m) => match (i.principal, m) {
             (Some(_), None) => Ok(true),
@@ -567,8 +567,8 @@ pub fn matched_policy<'c>(
     i: &RbacInput<'_>,
 ) -> Result<Option<&'c str>, Unevaluable> {
     for (n, pol) in &cfg.policies {
-        if any_of(&pol.permissions, |p| eval_perm(p, i))?
-            && any_of(&pol.principals, |p| eval_princ(p, i))?
+        if match_any(&pol.permissions, |p| eval_perm(p, i))?
+            && match_any(&pol.principals, |p| eval_princ(p, i))?
         {
             return Ok(Some(n));
         }

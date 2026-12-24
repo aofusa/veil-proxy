@@ -28,7 +28,7 @@ pub type Matched = Result<bool, Unevaluable>;
 /// 全部に一致するか（AND）。一致でない最初の結果で止める（その後の条件の値は、結果に関わらない）
 // B-1072: `?` と真偽で 2 度分けず、続ける値との 1 回の比べだけにする（要求の経路。前の `Iterator::all` と同じ数）
 #[inline]
-pub fn all_of<T>(list: &[T], f: impl Fn(&T) -> Matched) -> Matched {
+pub fn match_all<T>(list: &[T], f: impl Fn(&T) -> Matched) -> Matched {
     for x in list {
         match f(x) {
             Ok(true) => {}
@@ -40,7 +40,7 @@ pub fn all_of<T>(list: &[T], f: impl Fn(&T) -> Matched) -> Matched {
 
 /// いずれかに一致するか（OR）。不一致でない最初の結果で止める
 #[inline]
-pub fn any_of<T>(list: &[T], f: impl Fn(&T) -> Matched) -> Matched {
+pub fn match_any<T>(list: &[T], f: impl Fn(&T) -> Matched) -> Matched {
     for x in list {
         match f(x) {
             Ok(false) => {}
@@ -1051,14 +1051,14 @@ impl MetaMatch {
         match self {
             MetaMatch::Present(p) => Ok(v.is_some() == *p),
             MetaMatch::Never => Ok(false),
-            MetaMatch::Or(list) => any_of(list, |m| m.matches(v)),
+            MetaMatch::Or(list) => match_any(list, |m| m.matches(v)),
             MetaMatch::Str(m) => match v {
                 Some(serde_json::Value::String(s)) => m.matches(s.as_bytes()),
                 _ => Ok(false),
             },
             MetaMatch::Bool(b) => Ok(matches!(v, Some(serde_json::Value::Bool(x)) if x == b)),
             MetaMatch::List(inner) => match v {
-                Some(serde_json::Value::Array(a)) => any_of(a, |e| inner.matches(Some(e))),
+                Some(serde_json::Value::Array(a)) => match_any(a, |e| inner.matches(Some(e))),
                 _ => Ok(false),
             },
         }
