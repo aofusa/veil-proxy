@@ -53,7 +53,8 @@ impl Validators {
     /// ファイル情報のキャッシュに載せる形（`Arc`）で作る。
     ///
     /// open_file_cache の無いルートは要求ごとに（offload のスレッドで）ここを通るので、スレッドごとの小さな表で
-    /// 同じ大きさ・更新時刻・型の検証子を使い回す（参照カウントだけ。表に無ければ作って置き換える）。
+    /// 同じ大きさ・更新時刻・型の検証子を使い回す（参照カウントだけ。表に無ければ作る）。表は 1 組に 2 つ置くので、
+    /// 2 つのファイルを交互に求めても（元のファイルと事前圧縮の兄弟）、同じ組に当たっていても追い出し合わない（B-968）。
     pub fn shared_for_file(
         size: u64,
         modified: Option<SystemTime>,
@@ -63,16 +64,18 @@ impl Validators {
             .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
             .map(|d| d.as_secs());
         let key = (size, mtime_secs);
-        let slot = (size ^ mtime_secs.unwrap_or(0).rotate_left(17)) as usize % VALIDATOR_SLOTS;
+        let index = validator_set(size, mtime_secs, mime);
         VALIDATOR_CACHE.with(|c| {
             let mut c = c.borrow_mut();
-            if let Some((k, v)) = &c[slot] {
+            let set = &mut c[index];
+            for (k, v) in set.iter().flatten() {
                 if *k == key && &v.content_type[..] == mime.as_bytes() {
                     return v.clone();
                 }
             }
             let v = std::sync::Arc::new(Self::for_file(size, modified, mime));
-            c[slot] = Some((key, v.clone()));
+            // 新しく作ったものを 1 つ目に置き、1 つ目だったものを 2 つ目へ下げる（2 つ目だったものを捨てる）
+            set[1] = set[0].replace((key, v.clone()));
             v
         })
     }
@@ -253,14 +256,28 @@ fn fnv1a(body: &[u8]) -> u64 {
     h
 }
 
-/// [`Validators::shared_for_file`] のスレッドごとの表の大きさ（直接写像。衝突したら置き換えるだけ）
-const VALIDATOR_SLOTS: usize = 64;
+/// [`Validators::shared_for_file`] のスレッドごとの表の組の数（2 のべき）の指数。1 組に 2 つ置くので、表は 512 個
+/// （16 KiB）。検証子そのもの（1 つ 600 バイトほど）は、使ったファイルの分だけスレッドごとに持つ
+const VALIDATOR_SET_BITS: u32 = 8;
 
 type ValidatorSlot = Option<((u64, Option<u64>), std::sync::Arc<Validators>)>;
 
+/// 表の 1 組
+type ValidatorSet = [ValidatorSlot; 2];
+
+/// 鍵（大きさ・更新時刻・型）の置き場の組の番号。鍵のどの部分も番号に効くようにする（B-968: 大きさと更新時刻を排他的論理和
+/// して下位ビットを取っていた形は、更新時刻が効かず、大きさが 64 の倍数だけ違うファイルが追い出し合った）。掛け算の積の
+/// 上位ビットは、掛ける前の値のそれより下の全部のビットで決まる。型は長さだけを混ぜる（文字列は読まない。長さの違う型は
+/// 必ず違う組になり、同じ長さの型は 1 組の 2 つに置ける）
+#[inline]
+fn validator_set(size: u64, mtime_secs: Option<u64>, mime: &str) -> usize {
+    let key = size ^ mtime_secs.unwrap_or(0).rotate_left(32) ^ ((mime.len() as u64) << 56);
+    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - VALIDATOR_SET_BITS)) as usize
+}
+
 thread_local! {
-    static VALIDATOR_CACHE: std::cell::RefCell<[ValidatorSlot; VALIDATOR_SLOTS]> =
-        const { std::cell::RefCell::new([const { None }; VALIDATOR_SLOTS]) };
+    static VALIDATOR_CACHE: std::cell::RefCell<[ValidatorSet; 1 << VALIDATOR_SET_BITS]> =
+        const { std::cell::RefCell::new([const { [None, None] }; 1 << VALIDATOR_SET_BITS]) };
     static MIME_INTERN: std::cell::RefCell<Vec<std::sync::Arc<str>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -1311,7 +1328,13 @@ mod tests {
         let time = |s| Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s));
         let js = "application/javascript";
         let t = 1_700_000_000;
+        // 同じ組に当たる 2 つ（どんな決め方でも、当たる組は作れる。2 つ置けるので追い出し合わない）
+        let set = |size| validator_set(size, Some(t), js);
+        let same_set = (100 * 1024 + 1..)
+            .find(|&size| set(size) == set(100 * 1024))
+            .unwrap();
         for (a, b) in [
+            ((100 * 1024, t, js), (same_set, t, js)),
             ((100 * 1024, t, js), (90 * 1024, t, js)),
             ((100 * 1024, t, js), (90 * 1024, t + 7, js)),
             ((4096, t, "image/png"), (4096, t, "image/gif")),
@@ -1340,6 +1363,36 @@ mod tests {
                 "{a:?} with {b:?}"
             );
         }
+    }
+
+    /// B-968: 表の組は、鍵の大きさ・更新時刻・型（の長さ）の全部で決まる。大きさだけ・更新時刻だけが違う 256 個は、256 組の
+    /// 半分より多くに散る
+    #[test]
+    fn b968_the_validator_set_depends_on_every_part_of_the_key() {
+        let t = 1_700_000_000u64;
+        let spread = |key: &dyn Fn(u64) -> (u64, u64)| {
+            (0..256)
+                .map(|i| {
+                    let (size, secs) = key(i);
+                    validator_set(size, Some(secs), "text/css")
+                })
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        };
+        for step in [1, 64, 4096, 1 << 16, 1 << 20] {
+            assert!(spread(&|i| (i * step, t)) > 128, "size step {step}");
+            assert!(
+                spread(&|i| (i * step, 0)) > 128,
+                "size step {step}, mtime 0"
+            );
+        }
+        for step in [1, 3600, 86_400] {
+            assert!(spread(&|i| (4096, t + i * step)) > 128, "mtime step {step}");
+        }
+        assert_ne!(
+            validator_set(4096, Some(t), "text/css"),
+            validator_set(4096, Some(t), "text/html")
+        );
     }
 
     /// 同じ大きさ・更新時刻・型の検証子はスレッドの表から使い回し、どれかが違えば作り直す。型の文字列は共有する
