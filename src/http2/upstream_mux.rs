@@ -1633,7 +1633,6 @@ fn refuse_connection(g: &mut Inner) {
 #[inline(always)]
 fn stream_data(g: &mut Inner, stream_id: u32, end_stream: bool, data: Vec<u8>) {
     // 接続の分は、どのストリーム宛てでも（終わった・断った・表に無いものも）ここで 1 回だけ数える（B-1043）
-    g.conn_recv_unacked += data.len() as u32;
     match g.streams.get_mut(&stream_id) {
         Some(st) if st.state == 0 => {
             if !data.is_empty() {
@@ -2033,6 +2032,7 @@ fn pump_streams(g: &mut Inner, ids: &mut Vec<u32>) {
                 Err(TrySendError::Closed) => break,
             }
         }
+        g.conn_recv_unacked += delivered;
         if delivered > 0 && !st.is(ST_REMOTE_CLOSED) {
             st.recv_delivered += delivered;
             if st.recv_delivered >= STREAM_RECV_WINDOW / 2 {
