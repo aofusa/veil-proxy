@@ -21,7 +21,7 @@
 # ==========================================
 # 1. ツールチェーンステージ
 # ==========================================
-FROM messense/cargo-xwin:latest@sha256:9856b895265d4966f212228ba64802cf89337e2a2a537aa2533c1b8784cbc81b AS tool-builder
+FROM messense/cargo-xwin:latest@sha256:f6767984464ce67e6647fa159194c302985bb82516f722576349b65a9d106e53 AS tool-builder
 
 WORKDIR /app
 
