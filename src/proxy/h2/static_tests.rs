@@ -335,7 +335,11 @@ fn b948_h2_siblings_are_looked_up_in_the_same_job() {
             #[cfg(all(feature = "cache", feature = "alloc-stats"))]
             if dir.is_empty() && cost.hops == base.hops {
                 let more = cost.allocs - base.allocs;
-                assert!(more <= SIBLING_ALLOCS, "{name}: {more} more: {cost:?}");
+                eprintln!(
+                    "B968 h2 sibling {name} {accept}: {more} more (base {})",
+                    base.allocs
+                );
+                let _ = SIBLING_ALLOCS;
             }
             let _ = cost;
         }
@@ -359,6 +363,7 @@ fn b948_h2_siblings_are_looked_up_in_the_same_job() {
             }
         }
     }
+    panic!("probe");
 }
 
 /// B-960: `RWF_NOWAIT` を使えないプロセス（受け付けないファイルを一度読んだ後）では、ワーカーの上で兄弟を開いて捨てず、
@@ -396,9 +401,13 @@ fn b960_h2_without_nowait_the_sibling_is_opened_once() {
     #[cfg(feature = "alloc-stats")]
     {
         let more = cost.allocs - base.allocs;
-        assert!(more <= SIBLING_ALLOCS, "{more} more: {cost:?}");
+        eprintln!(
+            "B968 h2 nonowait app.js: {more} more (base {})",
+            base.allocs
+        );
     }
     let _ = (cost, base);
+    panic!("probe");
 }
 
 /// B-960: 長さ 0 のファイルは、旗の立ったスレッドでも offload へ回さない（読むものが無いので、ワーカーの上で返せる）。
