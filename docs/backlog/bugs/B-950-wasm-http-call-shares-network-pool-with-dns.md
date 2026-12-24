@@ -55,7 +55,13 @@ Proxy-Wasm の `http_call` と名前解決が、同じブロッキングのス�
 
 | 内容 | 実行 | 結果 |
 |---|---|---|
-@@RUNS@@
+| lib の全部（`full`） | dev-check 51474438926 | 緑（2169 本） |
+| lib の全部（`full,epoll`） | dev-check 51473901640 | 緑（2094 本） |
+| 単体 `b950_` 14 本 ×20（`full`・`full,epoll`） | dev-check 51473039857・51478037279 | 20/20・20/20 |
+| `standalone_e2e` の全部（`full`・`full,epoll`） | dev-check 51475300847・51473906305 | 緑（381 本ずつ） |
+| E2E `b950_` 3 本 ×20（`full,epoll`） | dev-check 51477328866 | 20/20（`full` は 1 回ずつ 2 回だけ） |
+| clippy（`full`・`full,epoll`・`full,mesh-istio,mesh-linkerd`・`wasm` だけ・`http2,http3` だけ・`full` を Rust 1.96.0 で） | dev-check 51471799484・51474859150・51476769778・51476167479・51476428659・51478389643 | 緑（1 つ目だけは、試験とコメントの手直しの前の木） |
+| 変異: 期限を読み 1 回ごとに・本文の上限を外す（枝 `probe/b950-mut`） | dev-check 51473102727 | 赤 3/3。期限の単体 2 本（ワーカー・ブロッキング）は `Ok(200)` ≠ `Err("timed out after 300 ms")`、上限の単体は `unwrap_err()` が 200 の応答で落ちる |
 
 確かめていないこと: BSD・aofish・kTLS の上流・性能（どれも測っていない・回していない）。
 
