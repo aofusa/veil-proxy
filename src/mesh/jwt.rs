@@ -752,4 +752,297 @@ mod tests {
             b"a\r\nx-evil: 1"
         ));
     }
+
+    // ----- B-1020: 出力ヘッダの名前のクライアントの値は、アプリにも後ろのフィルタにも届かない -----
+
+    use crate::jwt_verify::tests::{b64url_encode, es256_token};
+    use crate::mesh::testing::{self, Opts};
+
+    /// 検証できる側のトークンの payload（文字列・数・真偽値・入れ子・配列・null・改行を含む文字列・空白区切り）
+    const CLAIMS: &str = r#"{"iss":"a","sub":"alice","n":7,"ok":true,"nested":{"group":"ops"},"https://example.com/role":"admin","roles":["r1"],"null":null,"bad":"x\r\ny: 1","scope":"read write"}"#;
+
+    /// 試験のプロバイダの出力ヘッダ（全部。クライアントが偽の値を書く）
+    const RESERVED: &[&str] = &[
+        "x-jwt-payload",
+        "x-sub",
+        "x-n",
+        "x-ok",
+        "x-group",
+        "x-role",
+        "x-roles",
+        "x-null",
+        "x-bad",
+        "x-scope",
+        "x-missing",
+        "x-b-payload",
+        "x-b-sub",
+    ];
+
+    fn any(ja: &JwtAuthentication) -> p::Any {
+        p::Any {
+            type_url: T_JWT.into(),
+            value: prost::Message::encode_to_vec(ja),
+        }
+    }
+
+    fn provider(iss: &str, jwks: &str, payload: &str, claims: &[(&str, &str)]) -> JwtProviderProto {
+        JwtProviderProto {
+            issuer: iss.into(),
+            forward_payload_header: payload.into(),
+            payload_in_metadata: "payload".into(),
+            normalize_payload_in_metadata: Some(NormalizePayload {
+                space_delimited_claims: vec!["scope".into()],
+            }),
+            claim_to_headers: claims
+                .iter()
+                .map(|(h, c)| JwtClaimToHeader {
+                    header_name: h.to_string(),
+                    claim_name: c.to_string(),
+                })
+                .collect(),
+            local_jwks: Some(p::DataSource {
+                specifier: Some(p::data_source::Specifier::InlineString(jwks.into())),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn need(t: jwt_requirement::Type) -> JwtRequirement {
+        JwtRequirement { r#type: Some(t) }
+    }
+
+    fn rule(prefix: &str, requires: JwtRequirement) -> RequirementRule {
+        RequirementRule {
+            r#match: Some(p::RouteMatch {
+                path_specifier: Some(p::route_match::PathSpecifier::Prefix(prefix.into())),
+                ..Default::default()
+            }),
+            requires: Some(requires),
+            requirement_name: String::new(),
+        }
+    }
+
+    /// `/api` は A（無くてもよい）、`/lenient` は誤りも許す、`/b` は B（無くてもよい）、ほかのパスは規則が無い
+    fn output_filter(jwks: &str) -> JwtCfg {
+        use jwt_requirement::{List, Type as T};
+        let optional = |name: &str| {
+            need(T::RequiresAny(List {
+                requirements: vec![
+                    need(T::ProviderName(name.into())),
+                    need(T::AllowMissing(p::Empty {})),
+                ],
+            }))
+        };
+        let (_, other_jwks) = es256_token("{}");
+        let a = provider(
+            "a",
+            jwks,
+            "X-Jwt-Payload",
+            &[
+                ("X-Sub", "sub"),
+                ("x-n", "n"),
+                ("x-ok", "ok"),
+                ("x-group", "nested.group"),
+                ("x-role", "https://example.com/role"),
+                ("x-roles", "roles"),
+                ("x-null", "null"),
+                ("x-bad", "bad"),
+                ("x-scope", "scope"),
+                ("x-missing", "nested.missing"),
+            ],
+        );
+        let b = provider("b", &other_jwks, "x-b-payload", &[("x-b-sub", "sub")]);
+        translate(&any(&JwtAuthentication {
+            providers: [("a".to_string(), a), ("b".to_string(), b)].into(),
+            rules: vec![
+                rule("/api", optional("a")),
+                rule("/lenient", need(T::AllowMissingOrFailed(p::Empty {}))),
+                rule("/b", optional("b")),
+            ],
+            bypass_cors_preflight: true,
+            ..Default::default()
+        }))
+        .unwrap()
+    }
+
+    /// 要求のヘッダ（`名前: 値`）を記録して 200 を返す HTTP/1.1 の上流（1 本）
+    fn h1_recorder() -> (std::net::SocketAddr, std::sync::mpsc::Receiver<Vec<String>>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = l.accept() else { return };
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+            let (mut buf, mut b) = (Vec::new(), [0u8; 4096]);
+            while memchr::memmem::find(&buf, b"\r\n\r\n").is_none() {
+                match s.read(&mut b) {
+                    Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                    _ => break,
+                }
+            }
+            let head = String::from_utf8_lossy(&buf).into_owned();
+            let _ = tx.send(head.lines().skip(1).map(str::to_string).collect());
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        });
+        (addr, rx)
+    }
+
+    /// 上流が受けたヘッダのうち `names` の物（名前は小文字。並べ替える）
+    fn picked(seen: &[String], names: &[&str]) -> Vec<String> {
+        let mut v: Vec<String> = seen
+            .iter()
+            .filter_map(|l| l.split_once(": "))
+            .map(|(k, v)| (k.to_ascii_lowercase(), v))
+            .filter(|(k, _)| names.contains(&k.as_str()))
+            .map(|(k, v)| format!("{k}: {v}"))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// B-1020: 出力ヘッダの名前にクライアントが書いた値は、トークンの有無・検証の成否・claim の有無・規則に当たるかに
+    /// よらず上流へ届かず、検証した値だけが届く（HTTP/1.1・HTTP/2 の下流と上流）
+    #[test]
+    fn b1020_forged_output_headers_never_reach_the_upstream() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let (good, jwks) = es256_token(CLAIMS);
+        let (unknown_key, _) = es256_token(CLAIMS);
+        let mut verified = vec![
+            format!("x-jwt-payload: {}", b64url_encode(CLAIMS.as_bytes())),
+            "x-sub: alice".to_string(),
+            "x-n: 7".into(),
+            "x-ok: true".into(),
+            "x-group: ops".into(),
+            "x-role: admin".into(),
+            "x-scope: read write".into(),
+        ];
+        verified.sort();
+        let nothing = Vec::new();
+        let cases: &[(&'static str, &'static str, Option<&str>, &Vec<String>)] = &[
+            ("GET", "/api", None, &nothing),
+            ("GET", "/api", Some(&good), &verified),
+            ("GET", "/lenient", None, &nothing),
+            ("GET", "/lenient", Some(&unknown_key), &nothing),
+            ("GET", "/lenient", Some(&good), &verified),
+            // B の規則: トークンが無い（A の出力ヘッダも検証した値だけの名前）
+            ("GET", "/b", None, &nothing),
+            // 規則に当たらないパス
+            ("GET", "/other", None, &nothing),
+            ("GET", "/other", Some(&good), &nothing),
+            // 検証を飛ばす CORS のプリフライト（`origin` の在る OPTIONS）
+            ("OPTIONS", "/api", None, &nothing),
+        ];
+        for h2 in [false, true] {
+            for (method, path, token, want) in cases {
+                let name = format!("h2={h2} {method} {path} token={}", token.is_some());
+                let (addr, rx) = if h2 {
+                    testing::recording_h2_upstream(1)
+                } else {
+                    h1_recorder()
+                };
+                let m = testing::mesh(Opts {
+                    filters: vec![crate::mesh::model::HttpFilterCfg::Jwt(Arc::new(
+                        output_filter(&jwks),
+                    ))],
+                    upstream: Some(addr),
+                    proto: if h2 {
+                        crate::mesh::model::UpstreamProto::Http2
+                    } else {
+                        crate::mesh::model::UpstreamProto::Http1
+                    },
+                    ..Opts::default()
+                });
+                let auth = token.map(|t| format!("Bearer {t}"));
+                let mut headers: Vec<(&str, &str)> = vec![("x-keep", "1")];
+                headers.extend(RESERVED.iter().map(|n| (*n, "forged")));
+                // 同じ名前の 2 つ目も残らない
+                headers.push(("x-sub", "forged2"));
+                if *method == "OPTIONS" {
+                    headers.push(("origin", "https://example.com"));
+                }
+                if let Some(a) = &auth {
+                    headers.push(("authorization", a));
+                }
+                let status = if h2 {
+                    let fields: Vec<(&[u8], &[u8])> = headers
+                        .iter()
+                        .map(|(k, v)| (k.as_bytes(), v.as_bytes()))
+                        .collect();
+                    crate::runtime::block_on(async {
+                        testing::h2_request_to(&m.ctx, method.as_bytes(), path.as_bytes(), &fields)
+                            .await
+                            .status
+                    })
+                } else {
+                    let mut req = format!("{method} {path} HTTP/1.1\r\nhost: svc\r\n");
+                    for (k, v) in &headers {
+                        // HTTP/1.1 の名前は大文字でも同じ名前
+                        req.push_str(&format!("{}: {v}\r\n", k.to_ascii_uppercase()));
+                    }
+                    req.push_str("\r\n");
+                    let req: &'static str = req.leak();
+                    crate::runtime::block_on(async {
+                        testing::h1_exchange(&m.ctx, &[req.as_bytes()]).await[0].status
+                    })
+                };
+                assert_eq!(status, 200, "{name}");
+                let seen = rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("an upstream request");
+                assert_eq!(&picked(&seen, RESERVED), *want, "{name}");
+                assert_eq!(picked(&seen, &["x-keep"]), ["x-keep: 1"], "{name}");
+            }
+        }
+    }
+
+    /// B-1020: JWT のフィルタの後ろの認可（ヘッダの条件）も、クライアントの偽の値でなく検証した値を見る
+    #[test]
+    fn b1020_authorization_sees_only_verified_output_headers() {
+        use crate::mesh::model::*;
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let (good, jwks) = es256_token(CLAIMS);
+        let send = |extra: &str| {
+            let allow = RbacCfg {
+                action: RbacAction::Allow,
+                policies: vec![(
+                    "ops".into(),
+                    RbacPolicy {
+                        permissions: vec![RbacPermission::Header(HeaderMatch {
+                            name: "x-group".into(),
+                            kind: HeaderMatchKind::Str(StringMatcher::exact("ops")),
+                            invert: false,
+                            treat_missing_as_empty: false,
+                        })],
+                        principals: vec![RbacPrincipal::Any],
+                    },
+                )],
+                shadow: false,
+            };
+            let m = testing::mesh(Opts {
+                filters: vec![
+                    HttpFilterCfg::Jwt(Arc::new(output_filter(&jwks))),
+                    HttpFilterCfg::Rbac(Arc::new(allow)),
+                ],
+                direct: Some((200, b"")),
+                ..Opts::default()
+            });
+            let req: &'static str = format!("GET /api HTTP/1.1\r\nhost: svc\r\n{extra}\r\n").leak();
+            crate::runtime::block_on(async {
+                testing::h1_exchange(&m.ctx, &[req.as_bytes()]).await[0].status
+            })
+        };
+        assert_eq!(send("x-group: ops\r\n"), 403, "forged");
+        assert_eq!(
+            send(&format!("authorization: Bearer {good}\r\n")),
+            200,
+            "verified"
+        );
+    }
 }
