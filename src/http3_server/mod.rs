@@ -9031,8 +9031,11 @@ mod tests {
                         assert_eq!(offloaded_bytes(), read, "read while a unit is held");
                     }
                     f408_settle(&hp, sid).await;
-                    // 読む間に中継が枠の一部を使う
-                    let _ = relay_tx.try_send(RespMsg::Body(Bytes::from(vec![b'r'; 1000])));
+                    // 読む間に中継が枠の一部を使う（中継が先に送る駆動でだけ）
+                    if !hp.h.prio_levels.files.first {
+                        let body = Bytes::from(vec![b'r'; 1000]);
+                        assert!(relay_tx.try_send(RespMsg::Body(body)).is_ok());
+                    }
                     hp.turn();
                     if b934_holds(&hp, sid) {
                         kept += 1;
@@ -9095,8 +9098,11 @@ mod tests {
                 }
                 hp.turn();
                 hp.turn();
+                assert!(
+                    stalled.iter().all(|&sid| b934_reads(&hp, sid)),
+                    "precondition: no read is out"
+                );
                 for sid in stalled {
-                    assert!(b934_reads(&hp, sid), "precondition: no read is out");
                     f408_settle(&hp, sid).await;
                 }
                 b934_use_up_credit(&mut hp, relay, relay_tx);
