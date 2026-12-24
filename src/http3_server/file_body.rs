@@ -192,7 +192,7 @@ impl PrioLevels {
     #[cold]
     #[inline(never)]
     pub(super) fn take_turns(&mut self, stream_id: u64, ps: &mut ProxyStream) {
-        if ps.in_turn || !ps.shares() {
+        if !ps.in_turn || !ps.shares() {
             return;
         }
         debug_assert!(ps.resp_started);
