@@ -392,12 +392,10 @@ impl FileBody {
         };
         data.advance(bytes);
         // 送り切れば接続の読みの数えが空く（ほかのファイルが進める）
-        let more = data.is_empty();
-        if !more {
-            rx.put_back(Ok((data, permit)));
-            self.reading = Some(rx);
-        }
-        Ok(UnitSent { bytes, more })
+        let _ = data.is_empty();
+        // 変異: 余りを捨てる
+        drop((rx, data, permit));
+        Ok(UnitSent { bytes, more: true })
     }
 
     /// `offset` から読んだ `data` を送り、送った量だけ進める

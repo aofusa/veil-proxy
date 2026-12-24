@@ -314,6 +314,7 @@ impl<T, S: Side> Receiver<T, S> {
 
     /// `try_recv` で取り出した項目（の残り）を先頭へ戻す。送信端がもう閉じたチャネルで使う（生きていれば、取り出した時に
     /// 空きを知らせた送信端が先に積み、容量を超える）
+    #[allow(dead_code)]
     pub(crate) fn put_back(&self, item: T) {
         let mut s = self.sh.queue.borrow_mut();
         debug_assert!(s.sender_closed);
