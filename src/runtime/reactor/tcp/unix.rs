@@ -1255,6 +1255,7 @@ impl<T: IoBufMut> Future for ReadFuture<T> {
     type Output = (io::Result<usize>, T);
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        crate::runtime::b972_probe::note_read_fd(i64::from(self.fd));
         // B-332: try-first の I/O が成功し続けるタスクにワーカーを占有させない
         if !coop_proceed(cx) {
             return Poll::Pending;

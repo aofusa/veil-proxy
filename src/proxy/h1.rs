@@ -2501,6 +2501,7 @@ pub(super) async fn drain_request_body(
         }
         drain_loop!(stream, true, {
             let buf = buf_get();
+            let probe = crate::runtime::b972_probe::wait_start();
             match timeout(idle, stream.read(buf)).await {
                 Ok((Ok(0), b)) => {
                     buf_put(b);
@@ -2522,13 +2523,17 @@ pub(super) async fn drain_request_body(
                     }
                 }
                 Ok((Err(_), _)) => return BodyDrain::Failed, // 読み取りエラー
-                Err(_) => return BodyDrain::Stalled,         // 本文が止まった（期限切れ）
+                Err(_) => {
+                    probe.report("drain-chunked", idle);
+                    return BodyDrain::Stalled;
+                }
             }
         })
     } else {
         let mut remaining = content_length.saturating_sub(initial_body.len());
         drain_loop!(stream, remaining > 0, {
             let buf = buf_get();
+            let probe = crate::runtime::b972_probe::wait_start();
             match timeout(idle, stream.read(buf)).await {
                 Ok((Ok(0), b)) => {
                     buf_put(b);
@@ -2543,7 +2548,10 @@ pub(super) async fn drain_request_body(
                     remaining = remaining.saturating_sub(n);
                 }
                 Ok((Err(_), _)) => return BodyDrain::Failed, // 読み取りエラー
-                Err(_) => return BodyDrain::Stalled,         // 本文が止まった（期限切れ）
+                Err(_) => {
+                    probe.report("drain-content-length", idle);
+                    return BodyDrain::Stalled;
+                }
             }
         });
         BodyDrain::Done
@@ -3667,6 +3675,7 @@ pub(super) async fn read_full_request_body(
         let mut state = decode_chunked_into(&mut decoder, initial_body, &mut body, overflow);
         while matches!(state, ChunkedFeedResult::Continue) {
             let buf = buf_get();
+            let probe = crate::runtime::b972_probe::wait_start();
             match timeout(idle, stream.read(buf)).await {
                 Ok((Ok(n), mut b)) if n > 0 => {
                     b.set_valid_len(n);
@@ -3679,7 +3688,10 @@ pub(super) async fn read_full_request_body(
                     return Err(400);
                 }
                 // 本文が止まった（B-627 の 408）
-                Err(_) => return Err(408),
+                Err(_) => {
+                    probe.report("full-chunked", idle);
+                    return Err(408);
+                }
             }
         }
         match state {
@@ -3695,6 +3707,7 @@ pub(super) async fn read_full_request_body(
         body.extend_from_slice(&initial_body[..initial_body.len().min(content_length)]);
         while body.len() < content_length {
             let buf = buf_get();
+            let probe = crate::runtime::b972_probe::wait_start();
             match timeout(idle, stream.read(buf)).await {
                 Ok((Ok(n), mut b)) if n > 0 => {
                     b.set_valid_len(n);
@@ -3711,7 +3724,10 @@ pub(super) async fn read_full_request_body(
                     return Err(400);
                 }
                 // 本文が止まった（B-627 の 408）
-                Err(_) => return Err(408),
+                Err(_) => {
+                    probe.report("full-content-length", idle);
+                    return Err(408);
+                }
             }
         }
         Ok(Bytes::from(body))

@@ -1100,6 +1100,7 @@ impl<T: IoBufMut> Future for ReadFuture<T> {
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // SAFETY: ReadFuture はアンピン可能（自己参照ポインタを保持しない）
         let this = unsafe { self.get_unchecked_mut() };
+        crate::runtime::b972_probe::note_read_fd(i64::from(this.fd));
 
         if !this.submitted {
             let user_data = alloc_op();

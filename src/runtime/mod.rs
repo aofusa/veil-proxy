@@ -29,6 +29,8 @@
 //! `--features epoll`）は readiness ベースの `reactor` バックエンドへ切り替える
 //! （Phase 2。poller は現状 epoll のみ、kqueue は Phase 4 で追加予定）。
 
+/// B-972 の調査の probe（この枝だけ。製品へは入れない）
+pub mod b972_probe;
 pub mod buf;
 /// 上流ホスト名の非同期解決（B-107: 同期 getaddrinfo をイベントループから外す）。
 pub mod dns;

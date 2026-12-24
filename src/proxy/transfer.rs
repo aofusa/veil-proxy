@@ -82,6 +82,7 @@ pub(super) async fn transfer_exact_bytes<R: AsyncReader, W: AsyncWriter>(
     while remaining > 0 {
         let buf = buf_get();
         // B-911: 待つ間も、上流の早い応答と切断を見る（`writer` が上流のとき）
+        let probe = crate::runtime::b972_probe::wait_start();
         let read_result = timeout(
             idle,
             read_or_early_reply(std::pin::pin!(reader.read_buf(buf)), writer),
@@ -91,7 +92,10 @@ pub(super) async fn transfer_exact_bytes<R: AsyncReader, W: AsyncWriter>(
         let (res, mut returned_buf) = match read_result {
             Ok(Some(result)) => result,
             Ok(None) => return BodyEnd::Upstream,
-            Err(_) => return BodyEnd::ClientStalled,
+            Err(_) => {
+                probe.report("relay-content-length", idle);
+                return BodyEnd::ClientStalled;
+            }
         };
 
         let n = match res {
@@ -263,6 +267,7 @@ pub(super) async fn transfer_chunked_body<R: AsyncReader, W: AsyncWriter>(
         let buf = buf_get();
         // B-697: クライアントの読み取りの待ちごとにルートの本文の期限（届かなくなってから。B-707）
         // B-911: 待つ間も、上流の早い応答と切断を見る（`writer` が上流のとき）
+        let probe = crate::runtime::b972_probe::wait_start();
         let read_result = timeout(
             idle,
             read_or_early_reply(std::pin::pin!(reader.read_buf(buf)), writer),
@@ -272,7 +277,10 @@ pub(super) async fn transfer_chunked_body<R: AsyncReader, W: AsyncWriter>(
         let (res, mut returned_buf) = match read_result {
             Ok(Some(result)) => result,
             Ok(None) => return ChunkedTransferResult::Ended(BodyEnd::Upstream),
-            Err(_) => return ChunkedTransferResult::Ended(BodyEnd::ClientStalled),
+            Err(_) => {
+                probe.report("relay-chunked", idle);
+                return ChunkedTransferResult::Ended(BodyEnd::ClientStalled);
+            }
         };
 
         let n = match res {
