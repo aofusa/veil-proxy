@@ -7265,6 +7265,11 @@ mod b1038_tests {
                     }
                     STREAM_WINDOW
                 } else {
+                    if matches!(cut, Cut::EarlyResponse | Cut::SendStall) {
+                        c.send_window(id);
+                        c.settle();
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
                     c.send_until_blocked(id)
                 };
                 if matches!(cut, Cut::EarlyResponse | Cut::SendStall) {
@@ -7308,6 +7313,7 @@ mod b1038_tests {
                 // 最後のストリームと前のストリームの本文の受信端は、クライアントが測り終えた合図まで持つ（測っている間に
                 // 落ちると、溜まりの分が戻って、ストリームのウィンドウより多く送れる）
                 let last = next_upload(&uploads).await;
+                crate::runtime::time::sleep(Duration::from_millis(200)).await;
                 util::recv_signal(&sent_rx).await;
                 drop((last, kept));
             },
