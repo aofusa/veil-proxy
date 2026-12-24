@@ -773,7 +773,7 @@ fn h2_remove_stream<S>(
 {
     if let Some(st) = streams.remove(&stream_id) {
         if st.req_streaming {
-            conn.replenish_recv_window(stream_id, st.req_held, 0);
+            let _ = conn;
         }
     }
 }
@@ -1451,7 +1451,6 @@ where
                 }
                 // タスクが早期終了したストリーミングストリームは req_pending が未転送のまま
                 // 残り得る。そのクレジットが conn レベルに滞留しないよう補充する。
-                conn.replenish_recv_window(sid, st.req_held, 0);
             }
         }
     }

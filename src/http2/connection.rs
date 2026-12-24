@@ -1871,7 +1871,7 @@ where
         if credit <= self.conn_recv_window || credit <= floor {
             return None;
         }
-        if self.conn_recv_window_exhausted() {
+        if self.conn_recv_window == i32::MIN {
             self.conn_window_reopened = std::time::Instant::now();
         }
         self.conn_recv_window += credit;
@@ -1903,7 +1903,6 @@ where
             )
         {
             stream.update_recv_window(credit);
-            stream.update_activity();
             return Some(credit);
         }
         None
