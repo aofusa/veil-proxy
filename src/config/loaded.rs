@@ -2770,7 +2770,6 @@ mod b682_reload_tests {
     }
 }
 
-/// B-806: 設定・VDS 由来の URL・名前・パスが、読み込みのログと誤りの文に 1 行で、URL の利用者名を伏せて出る
 /// B-1038: 接続の受信ウィンドウがストリームのものの 2 倍より小さい設定だけを警告する
 #[cfg(all(test, feature = "http2"))]
 mod b1038_window_warning_tests {
@@ -2818,6 +2817,7 @@ mod b1038_window_warning_tests {
     }
 }
 
+/// B-806: 設定・VDS 由来の URL・名前・パスが、読み込みのログと誤りの文に 1 行で、URL の利用者名を伏せて出る
 #[cfg(test)]
 mod b806_load_text_tests {
     use super::*;

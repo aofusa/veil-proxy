@@ -7267,6 +7267,9 @@ mod b1038_tests {
                 } else {
                     c.send_until_blocked(id)
                 };
+                if matches!(cut, Cut::EarlyResponse | Cut::SendStall) {
+                    sent_tx.send(()).unwrap();
+                }
                 (codes, last)
             },
             move |uploads| async move {
@@ -7302,9 +7305,11 @@ mod b1038_tests {
                     // 本文の受信端は開けたままにする（閉じると、溜まりはそこで捨てて返る）
                     kept.push((body, resp));
                 }
-                // 最後のストリームが来るまで（= 全部が終わった後まで）持つ
-                next_upload(&uploads).await;
-                drop(kept);
+                // 最後のストリームと前のストリームの本文の受信端は、クライアントが測り終えた合図まで持つ（測っている間に
+                // 落ちると、溜まりの分が戻って、ストリームのウィンドウより多く送れる）
+                let last = next_upload(&uploads).await;
+                util::recv_signal(&sent_rx).await;
+                drop((last, kept));
             },
         );
         let code = match cut {

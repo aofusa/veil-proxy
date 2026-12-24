@@ -80,6 +80,9 @@ pub struct Http2Connection<S> {
     recv_held: i32,
     /// 尽きていた接続の受信ウィンドウを、最後に開けた時刻（B-1038）。ウィンドウを待っていたストリームの受信の止まりは、
     /// ここから数える（[`StreamManager::collect_stalled_receiving`]）
+    ///
+    /// 接続に 1 つなので、接続のウィンドウが 65,535 に近い設定では、速い本文 1 本が進むだけでこの時刻が進み、止まったほかの
+    /// ストリームの打ち切りが延び得る。既定（10 MiB）で尽きるのは、溜まりがウィンドウの近くまで在る時だけ。
     conn_window_reopened: std::time::Instant,
     /// GOAWAY 送信済みフラグ
     goaway_sent: bool,

@@ -143,11 +143,11 @@ pub struct Receiver<T, S: Side = ()> {
 pub enum TrySendError<T> {
     /// 容量上限（バックプレッシャ）。アイテムは返却される。
     Full(T),
-    /// 受信端が drop 済み。アイテムは破棄される（呼び出し側はすべて破棄していたので返さない）。
+    /// 受信端が閉じた（drop 済み、または `stop_reading` で読むのをやめた）。アイテムは破棄される（呼び出し側はすべて破棄していたので返さない）。
     Closed,
 }
 
-/// [`Sender::send`] の失敗: 受信端が drop 済み（アイテムは破棄される）。
+/// [`Sender::send`] の失敗: 受信端が閉じた（drop 済み、または `stop_reading` で読むのをやめた。アイテムは破棄される）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SendClosed;
 
@@ -209,7 +209,7 @@ impl<T, S: Side> Sender<T, S> {
         Ok(())
     }
 
-    /// 受信端が drop 済みか（以後の送信はすべて `Closed` になる）。
+    /// 受信端が閉じたか（drop 済み、または `stop_reading` で読むのをやめた。以後の送信はすべて `Closed` になる）。
     pub fn is_closed(&self) -> bool {
         self.sh.queue.borrow().receiver_closed
     }
@@ -552,6 +552,31 @@ mod tests {
             drop(tx);
             assert_eq!(rx.recv().await, None);
         });
+    }
+
+    /// B-1047: 読むのをやめると、残りは捨て、以後の送りは `Closed`。受信端を落としただけでは、読むのをやめた印は立たない
+    #[cfg(feature = "http2")]
+    #[test]
+    fn b1047_stop_reading_discards_the_rest_and_closes_the_sender() {
+        let item = Rc::new(());
+        let (tx, rx) = channel::<Rc<()>>(2);
+        assert!(tx.try_send(item.clone()).is_ok());
+        assert!(!tx.is_closed());
+        assert!(!tx.receiver_stopped());
+        rx.stop_reading();
+        assert_eq!(Rc::strong_count(&item), 1);
+        assert!(tx.is_closed());
+        assert!(tx.receiver_stopped());
+        assert!(matches!(
+            tx.try_send(item.clone()),
+            Err(TrySendError::Closed)
+        ));
+        assert!(matches!(rx.try_recv(), TryRecv::Empty));
+
+        let (tx, rx) = channel::<u32>(1);
+        drop(rx);
+        assert!(tx.is_closed());
+        assert!(!tx.receiver_stopped());
     }
 
     /// B-771: `finish` で閉じた終わりだけが正常な終わり。drop だけで閉じたら、残りを読み切った後に `cut_off` の値が返る
