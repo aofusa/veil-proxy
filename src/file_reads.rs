@@ -74,7 +74,7 @@ impl Drop for ReadSlot {
             if next.is_none() {
                 // B-996: 作り直された空の表（`out == 0`）では 0 より下へ引かない（debug のあふれの panic は、破棄の中では
                 // abort になる）。分岐は増えない
-                s.out = s.out.saturating_sub(1);
+                s.out -= 1;
             }
             next
         });
