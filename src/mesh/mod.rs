@@ -46,6 +46,8 @@ pub mod tcp;
 #[allow(clippy::disallowed_methods)]
 pub(crate) mod testing;
 pub mod tracing;
+#[cfg(test)]
+mod unevaluable_tests;
 pub mod upstream;
 #[cfg(feature = "wasm")]
 pub mod wasm;

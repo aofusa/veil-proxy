@@ -492,7 +492,8 @@ pub struct RbacInput<'a> {
     /// mTLS の相手の ID（URI SAN）
     pub principal: Option<&'a str>,
     pub direct_remote: Option<std::net::IpAddr>,
-    pub remote: Option<std::net::IpAddr>,
+    /// 元のクライアントのアドレス。`X-Forwarded-For` の選んだ項目を読めなければ `Err`（それを見る条件だけが評価できなくなる）
+    pub remote: Result<std::net::IpAddr, Unevaluable>,
     /// フィルタのメタデータ（フィルタ名, パス）→ 値（JWT の payload 等）
     pub metadata: &'a dyn Fn(&str, &[String]) -> Option<serde_json::Value>,
     /// HTTP の属性を持つか（TCP の RBAC はヘッダ・パスの条件に一致しない）
@@ -500,53 +501,57 @@ pub struct RbacInput<'a> {
 }
 
 /// 要求のパス（クエリを除く）の照合。TCP の RBAC では一致しない。
-fn path_matches(m: &StringMatcher, i: &RbacInput<'_>) -> bool {
-    i.http && {
-        let p = i.path;
-        let p = p.split(|&b| b == b'?').next().unwrap_or(p);
-        m.matches(p)
+fn path_matches(m: &StringMatcher, i: &RbacInput<'_>) -> Matched {
+    if !i.http {
+        return Ok(false);
     }
+    let p = i.path;
+    m.matches(p.split(|&b| b == b'?').next().unwrap_or(p))
 }
 
-fn eval_perm(x: &RbacPermission, i: &RbacInput<'_>) -> bool {
+/// ヘッダの照合。TCP の RBAC では一致しない。
+fn header_matches(h: &HeaderMatch, i: &RbacInput<'_>) -> Matched {
+    if !i.http {
+        return Ok(false);
+    }
+    h.matches((i.header)(&h.name).as_deref())
+}
+
+// 評価できない値（`Err`）は、否定の下でも評価できないまま上へ返す。AND・OR は [`Matched`] の 3 値の論理で合わせる
+fn eval_perm(x: &RbacPermission, i: &RbacInput<'_>) -> Matched {
     match x {
-        RbacPermission::Any => true,
-        RbacPermission::And(v) => v.iter().all(|p| eval_perm(p, i)),
-        RbacPermission::Or(v) => v.iter().any(|p| eval_perm(p, i)),
-        RbacPermission::Not(p) => !eval_perm(p, i),
-        RbacPermission::Header(h) => i.http && h.matches((i.header)(&h.name).as_deref()),
+        RbacPermission::Any => Ok(true),
+        RbacPermission::And(v) => match_all(v, |p| eval_perm(p, i)),
+        RbacPermission::Or(v) => match_any(v, |p| eval_perm(p, i)),
+        RbacPermission::Not(p) => eval_perm(p, i).map(|m| !m),
+        RbacPermission::Header(h) => header_matches(h, i),
         RbacPermission::Path(m) => path_matches(m, i),
-        RbacPermission::DestIp(c) => i.dst.is_some_and(|d| c.contains(d.ip())),
-        RbacPermission::DestPort(port) => i.dst.is_some_and(|d| d.port() == *port),
-        RbacPermission::Sni(m) => i.sni.is_some_and(|s| m.matches(s.as_bytes())),
+        RbacPermission::DestIp(c) => Ok(i.dst.is_some_and(|d| c.contains(d.ip()))),
+        RbacPermission::DestPort(port) => Ok(i.dst.is_some_and(|d| d.port() == *port)),
+        RbacPermission::Sni(m) => i.sni.map_or(Ok(false), |s| m.matches(s.as_bytes())),
     }
 }
 
-fn eval_princ(x: &RbacPrincipal, i: &RbacInput<'_>) -> bool {
+fn eval_princ(x: &RbacPrincipal, i: &RbacInput<'_>) -> Matched {
     match x {
-        RbacPrincipal::Any => true,
-        RbacPrincipal::And(v) => v.iter().all(|p| eval_princ(p, i)),
-        RbacPrincipal::Or(v) => v.iter().any(|p| eval_princ(p, i)),
-        RbacPrincipal::Not(p) => !eval_princ(p, i),
+        RbacPrincipal::Any => Ok(true),
+        RbacPrincipal::And(v) => match_all(v, |p| eval_princ(p, i)),
+        RbacPrincipal::Or(v) => match_any(v, |p| eval_princ(p, i)),
+        RbacPrincipal::Not(p) => eval_princ(p, i).map(|m| !m),
         RbacPrincipal::Authenticated(m) => match (i.principal, m) {
-            (Some(_), None) => true,
-            (Some(pr), Some(m)) => {
-                // Istio は "spiffe://" を外した値でも照合する（cluster.local/ns/x/sa/y）
-                m.matches(pr.as_bytes())
-                    || pr
-                        .strip_prefix("spiffe://")
-                        .is_some_and(|s| m.matches(s.as_bytes()))
-            }
-            (None, _) => false,
+            (Some(_), None) => Ok(true),
+            // Istio は "spiffe://" を外した値でも照合する（cluster.local/ns/x/sa/y）
+            (Some(pr), Some(m)) => match (m.matches(pr.as_bytes()), pr.strip_prefix("spiffe://")) {
+                (Ok(false), Some(s)) => m.matches(s.as_bytes()),
+                (r, _) => r,
+            },
+            (None, _) => Ok(false),
         },
         RbacPrincipal::SourceIp(c) | RbacPrincipal::DirectRemoteIp(c) => {
-            i.direct_remote.is_some_and(|ip| c.contains(ip))
+            Ok(i.direct_remote.is_some_and(|ip| c.contains(ip)))
         }
-        RbacPrincipal::RemoteIp(c) => i
-            .remote
-            .or(i.direct_remote)
-            .is_some_and(|ip| c.contains(ip)),
-        RbacPrincipal::Header(h) => i.http && h.matches((i.header)(&h.name).as_deref()),
+        RbacPrincipal::RemoteIp(c) => i.remote.map(|ip| c.contains(ip)),
+        RbacPrincipal::Header(h) => header_matches(h, i),
         RbacPrincipal::Path(m) => path_matches(m, i),
         RbacPrincipal::Metadata {
             filter,
@@ -556,30 +561,47 @@ fn eval_princ(x: &RbacPrincipal, i: &RbacInput<'_>) -> bool {
     }
 }
 
-/// ポリシーの名前（一致したもの）。
-pub fn matched_policy<'c>(cfg: &'c RbacCfg, i: &RbacInput<'_>) -> Option<&'c str> {
-    cfg.policies
-        .iter()
-        .find(|(_, pol)| {
-            pol.permissions.iter().any(|p| eval_perm(p, i))
-                && pol.principals.iter().any(|p| eval_princ(p, i))
-        })
-        .map(|(n, _)| n.as_str())
+/// ポリシー 1 つ（permissions の OR と、principals の OR の AND）に一致するか。
+fn policy_matches(pol: &RbacPolicy, i: &RbacInput<'_>) -> Matched {
+    match_both(match_any(&pol.permissions, |p| eval_perm(p, i)), || {
+        match_any(&pol.principals, |p| eval_princ(p, i))
+    })
 }
 
-/// 許可するか（shadow は常に許可。判定はログだけ）。
-pub fn allowed(cfg: &RbacCfg, i: &RbacInput<'_>) -> bool {
+/// ポリシーの名前（一致したもの）。ポリシーの並びは OR なので、評価できないポリシーが在っても、後ろのどれかに一致すればそれを
+/// 返す（ポリシーは名前の順に並ぶ。結果を名前の付け方に依らせない）。一致する物が無く、評価できない物が在れば `Err`。
+pub fn matched_policy<'c>(
+    cfg: &'c RbacCfg,
+    i: &RbacInput<'_>,
+) -> Result<Option<&'c str>, Unevaluable> {
+    let mut unevaluable = false;
+    for (n, pol) in &cfg.policies {
+        match policy_matches(pol, i) {
+            Ok(false) => {}
+            Ok(true) => return Ok(Some(n)),
+            Err(Unevaluable) => unevaluable = true,
+        }
+    }
+    if unevaluable {
+        return Err(Unevaluable);
+    }
+    Ok(None)
+}
+
+/// 許可するか（shadow と LOG は常に許可。shadow の判定はログだけ）。判定が評価できない値に依って変わり得る
+/// ときだけ、ALLOW・DENY のどちらでも `Err`（呼び出し元は断る）。
+pub fn allowed(cfg: &RbacCfg, i: &RbacInput<'_>) -> Matched {
     let m = matched_policy(cfg, i);
     let allow = match cfg.action {
-        RbacAction::Allow => m.is_some(),
-        RbacAction::Deny => m.is_none(),
-        RbacAction::Log => true,
+        RbacAction::Allow => m.map(|m| m.is_some()),
+        RbacAction::Deny => m.map(|m| m.is_none()),
+        RbacAction::Log => Ok(true),
     };
     if cfg.shadow {
-        if !allow {
+        if allow != Ok(true) {
             ftlog::debug!("[mesh] RBAC (dry-run) would deny (policy {:?})", m);
         }
-        return true;
+        return Ok(true);
     }
     allow
 }
@@ -587,6 +609,15 @@ pub fn allowed(cfg: &RbacCfg, i: &RbacInput<'_>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 評価できない値の無い要求の判定
+    fn allowed(cfg: &RbacCfg, i: &RbacInput<'_>) -> bool {
+        super::allowed(cfg, i).unwrap()
+    }
+
+    fn eval_princ(x: &RbacPrincipal, i: &RbacInput<'_>) -> bool {
+        super::eval_princ(x, i).unwrap()
+    }
 
     fn input<'a>(
         principal: Option<&'a str>,
@@ -601,7 +632,7 @@ mod tests {
             sni: None,
             principal,
             direct_remote: Some("10.0.0.2".parse().unwrap()),
-            remote: None,
+            remote: Ok("10.0.0.2".parse().unwrap()),
             metadata: md,
             http: true,
         }
@@ -808,5 +839,274 @@ mod tests {
         let cfg = from_rules(Some(&rbac(0, pol)), None).unwrap();
         assert!(allowed(&cfg, &input(None, b"/public/a", &h, &md)));
         assert!(!allowed(&cfg, &input(None, b"/admin", &h, &md)));
+    }
+
+    fn regex(re: &str) -> p::StringMatcher {
+        p::StringMatcher {
+            ignore_case: false,
+            pattern: Some(p::string_matcher::Pattern::SafeRegex(p::RegexMatcher {
+                regex: re.into(),
+            })),
+        }
+    }
+
+    /// 1 つの条件（permission か principal）だけの DENY のポリシー
+    fn deny(rule: Option<permission::Rule>, id: Option<principal::Identifier>) -> Rbac {
+        policy_of(1, rule, id)
+    }
+
+    /// 1 つの条件（permission か principal）だけのポリシー（action は 0 = ALLOW・1 = DENY）
+    fn policy_of(
+        action: i32,
+        rule: Option<permission::Rule>,
+        id: Option<principal::Identifier>,
+    ) -> Rbac {
+        let rule = rule.unwrap_or(permission::Rule::Any(true));
+        let id = id.unwrap_or(principal::Identifier::Any(true));
+        rbac(
+            action,
+            Policy {
+                permissions: vec![Permission { rule: Some(rule) }],
+                principals: vec![Principal {
+                    identifier: Some(id),
+                }],
+                condition: None,
+            },
+        )
+    }
+
+    /// B-1024: DENY の規則の正規表現は、短い枝が先に書いてあっても値の全体に一致する（以前は `/admin|/admin/x` の DENY が
+    /// `/admin/x` を通した）。パス・ヘッダ・SNI・相手の ID（SAN）・メタデータの条件のどれでも
+    #[test]
+    fn b1024_deny_regex_covers_the_whole_value() {
+        use permission::Rule as P;
+        use principal::Identifier as I;
+        let header = |specifier| p::HeaderMatcher {
+            name: "x".into(),
+            specifier: Some(specifier),
+            ..Default::default()
+        };
+        let url = |re| PathMatcher {
+            path: Some(regex(re)),
+        };
+        // 値は `ab`（枝は `a`・`ab`）。一致しない値は `abc`
+        let rules = [
+            ("path", deny(Some(P::UrlPath(url("/a|/ab"))), None)),
+            (
+                "header safe_regex_match",
+                deny(
+                    Some(P::Header(header(
+                        p::header_matcher::Specifier::SafeRegexMatch(p::RegexMatcher {
+                            regex: "a|ab".into(),
+                        }),
+                    ))),
+                    None,
+                ),
+            ),
+            (
+                "header string_match",
+                deny(
+                    Some(P::Header(header(
+                        p::header_matcher::Specifier::StringMatch(regex("a|ab")),
+                    ))),
+                    None,
+                ),
+            ),
+            (
+                "sni",
+                deny(Some(P::RequestedServerName(regex("a|ab"))), None),
+            ),
+            (
+                "principal",
+                deny(
+                    None,
+                    Some(I::Authenticated(principal::Authenticated {
+                        principal_name: Some(regex("spiffe://a|spiffe://ab")),
+                    })),
+                ),
+            ),
+            (
+                "principal path",
+                deny(None, Some(I::UrlPath(url("/a|/ab")))),
+            ),
+            (
+                "principal header",
+                deny(
+                    None,
+                    Some(I::Header(header(
+                        p::header_matcher::Specifier::StringMatch(regex("a|ab")),
+                    ))),
+                ),
+            ),
+            (
+                "metadata",
+                deny(
+                    None,
+                    Some(I::Metadata(MetadataMatcher {
+                        filter: "f".into(),
+                        value: Some(ValueMatcher {
+                            pattern: Some(value_matcher::Pattern::StringMatch(regex("a|ab"))),
+                        }),
+                        ..Default::default()
+                    })),
+                ),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (what, rules) in rules {
+            let cfg = from_rules(Some(&rules), None).unwrap();
+            for (v, denied) in [("a", true), ("ab", true), ("abc", false), ("xab", false)] {
+                let (path, id) = (format!("/{v}?q=/ab"), format!("spiffe://{v}"));
+                let h = |n: &str| (n == "x").then(|| bytes::Bytes::from_static(v.as_bytes()));
+                let md = |_: &str, _: &[String]| Some(serde_json::Value::from(v));
+                let mut i = input(Some(&id), path.as_bytes(), &h, &md);
+                i.sni = Some(v);
+                if allowed(&cfg, &i) == denied {
+                    wrong.push((what, v));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "wrong decisions: {wrong:?}");
+    }
+
+    /// B-1024: 作れない正規表現の在る認可は拒否する（NACK。「一致しない規則」として受けると DENY が効かない）
+    #[test]
+    fn b1024_unusable_regex_in_a_policy_is_rejected() {
+        let accepted: Vec<&str> = ["(", "/a)|(?:/b", "(?x)/a # note", "(?=/a)/a"]
+            .into_iter()
+            .filter(|re| {
+                let r = deny(Some(permission::Rule::RequestedServerName(regex(re))), None);
+                from_rules(Some(&r), None).is_ok()
+            })
+            .collect();
+        assert!(accepted.is_empty(), "accepted: {accepted:?}");
+    }
+
+    /// B-1024: 受け取った設定（`Any`）の DENY が、実際の要求を 403 で断る（規則に当たらない要求は通る）
+    #[test]
+    fn b1024_deny_regex_answers_403() {
+        use crate::mesh::testing::{self, Opts};
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let filter = RbacFilterHttp {
+            rules: Some(deny(
+                Some(permission::Rule::UrlPath(PathMatcher {
+                    path: Some(regex("/admin|/admin/x")),
+                })),
+                None,
+            )),
+            ..Default::default()
+        };
+        let any = Any {
+            type_url: T_HTTP_RBAC.into(),
+            value: prost::Message::encode_to_vec(&filter),
+        };
+        let m = testing::mesh(Opts {
+            filters: vec![HttpFilterCfg::Rbac(std::sync::Arc::new(
+                http_rbac(&any).unwrap(),
+            ))],
+            direct: Some((200, b"ok")),
+            ..Opts::default()
+        });
+        crate::runtime::block_on(async move {
+            let r = testing::h1_exchange(
+                &m.ctx,
+                &[
+                    b"GET /admin HTTP/1.1\r\nhost: svc\r\n\r\n",
+                    b"GET /admin/x?a=1 HTTP/1.1\r\nhost: svc\r\n\r\n",
+                    b"GET /admin/y HTTP/1.1\r\nhost: svc\r\n\r\n",
+                ],
+            )
+            .await;
+            let status: Vec<u16> = r.iter().map(|r| r.status).collect();
+            assert_eq!(status, [403, 403, 200]);
+        });
+    }
+
+    /// 条件 1 つのポリシーが、パス・ヘッダ `x`・相手の ID のどれも `v` の要求を通すか
+    fn passes(
+        action: i32,
+        rule: Option<permission::Rule>,
+        id: Option<principal::Identifier>,
+        v: &str,
+    ) -> bool {
+        let cfg = from_rules(Some(&policy_of(action, rule, id)), None).unwrap();
+        let (path, peer) = (format!("/{v}"), format!("spiffe://{v}"));
+        let h = |n: &str| (n == "x").then(|| bytes::Bytes::from(path.clone()));
+        let md = |_: &str, _: &[String]| None;
+        allowed(&cfg, &input(Some(&peer), path.as_bytes(), &h, &md))
+    }
+
+    fn admin_path() -> permission::Rule {
+        permission::Rule::UrlPath(PathMatcher {
+            path: Some(regex("/admin|/admin/x")),
+        })
+    }
+
+    /// B-1024: ALLOW の正規表現は、値の全体に一致する要求だけを通す
+    #[test]
+    fn b1024_allow_regex_is_a_full_match() {
+        for (v, want) in [
+            ("admin", true),
+            ("admin/x", true),
+            ("admin/xy", false),
+            ("z/admin", false),
+        ] {
+            assert_eq!(passes(0, Some(admin_path()), None, v), want, "{v}");
+        }
+    }
+
+    /// B-1024: `not_rule` の下の正規表現も全体一致。否定の ALLOW は `/admin/x` を断り、否定の DENY は通す
+    #[test]
+    fn b1024_not_rule_regex_is_a_full_match() {
+        let not = || {
+            Some(permission::Rule::NotRule(Box::new(Permission {
+                rule: Some(admin_path()),
+            })))
+        };
+        for (v, matched) in [("admin/x", true), ("admin/xy", false), ("z/admin", false)] {
+            assert_eq!(passes(0, not(), None, v), !matched, "ALLOW {v}");
+            assert_eq!(passes(1, not(), None, v), matched, "DENY {v}");
+        }
+    }
+
+    /// B-1024: `not_id` の下の正規表現も全体一致（相手の ID）
+    #[test]
+    fn b1024_not_id_regex_is_a_full_match() {
+        let not = || {
+            let id = principal::Identifier::Authenticated(principal::Authenticated {
+                principal_name: Some(regex("spiffe://admin|spiffe://admin/x")),
+            });
+            Some(principal::Identifier::NotId(Box::new(Principal {
+                identifier: Some(id),
+            })))
+        };
+        for (v, matched) in [("admin/x", true), ("admin/xy", false), ("z/admin", false)] {
+            assert_eq!(passes(0, None, not(), v), !matched, "ALLOW {v}");
+            assert_eq!(passes(1, None, not(), v), matched, "DENY {v}");
+        }
+    }
+
+    /// B-1024: `invert_match` の付いたヘッダの正規表現も全体一致
+    #[test]
+    fn b1024_inverted_header_regex_is_a_full_match() {
+        let not = || {
+            Some(permission::Rule::Header(p::HeaderMatcher {
+                name: "x".into(),
+                invert_match: true,
+                specifier: Some(p::header_matcher::Specifier::SafeRegexMatch(
+                    p::RegexMatcher {
+                        regex: "/admin|/admin/x".into(),
+                    },
+                )),
+                ..Default::default()
+            }))
+        };
+        for (v, matched) in [("admin/x", true), ("admin/xy", false), ("z/admin", false)] {
+            assert_eq!(passes(0, not(), None, v), !matched, "ALLOW {v}");
+            assert_eq!(passes(1, not(), None, v), matched, "DENY {v}");
+        }
     }
 }

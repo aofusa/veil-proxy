@@ -8,12 +8,13 @@
 //! - 上流は常に HTTP/1.1（`use_h2c`・ALPN の h2 の上流でも）。拡張 CONNECT のクライアントは
 //!   `Sec-WebSocket-Key` を送らないので、プロキシが作って上流の `Sec-WebSocket-Accept` を検査する。
 //!   101 はクライアントへ 200 にする（`Sec-WebSocket-Protocol`・`Sec-WebSocket-Extensions` は残す）。
-//!   101 以外は本文ごと返す（2xx は「トンネルができた」と読まれるので 502 にする）。
+//!   101 以外は本文ごと返す（2xx は「トンネルができた」と読まれるので 502、本文の区切りが決まらない応答も 502）。
 //! - 中継はストリームの要求チャネル（`req_rx`）と上流の読み取り可能を同時に待つ（`futures::join!` を
 //!   使わない。F-173）。フロー制御は既存の消費連動（HTTP/2 のウィンドウ補充・HTTP/3 の quiche のクレジット）。
-//! - クライアントの END_STREAM・fin は上流の `shutdown(Write)`、上流の EOF はクライアントへの END_STREAM・fin。
-//!   エラー・アイドルの満了（`websocket_idle_timeout_secs`）・graceful shutdown はストリームのリセット
-//!   （RST_STREAM(CANCEL)・H3_REQUEST_CANCELLED。切り詰めを正常な終わりに見せない。B-86）。
+//! - クライアントの END_STREAM・fin は上流の `shutdown(Write)`、上流の正しい終わり（平文の EOF・TLS の close_notify）は
+//!   クライアントへの END_STREAM・fin。エラー・close_notify の無い TLS の EOF（F-282）・アイドルの満了
+//!   （`websocket_idle_timeout_secs`）・graceful shutdown はストリームのリセット（RST_STREAM(CANCEL)・
+//!   H3_REQUEST_CANCELLED。切り詰めを正常な終わりに見せない。B-86）。
 //!
 //! WebSocket の経路なので、要求ごとの確保（ヘッダの小文字化・中継の断片）は許している（AGENTS.md の
 //! ホットパス規則の例外。WebSocket の無い要求は `:protocol` の有無の分岐 1 つだけ）。
@@ -830,8 +831,10 @@ async fn handshake_and_relay<B: RelayIo>(
         return (200, early + down, up);
     }
 
-    // アップグレードしなかった: 応答を本文ごと返す。2xx は「トンネルができた」と読まれるので 502（RFC 8441 §5）
-    if (200..300).contains(&status) {
+    // アップグレードしなかった: 応答を本文ごと返す。2xx は「トンネルができた」と読まれるので 502（RFC 8441 §5）。
+    // 本文の区切りが決まらない応答（食い違う Content-Length・Transfer-Encoding との併記。B-1076）も、中継せずに 502
+    // （RFC 9112 §6.3。上流の接続はこの関数から戻ると閉じる）
+    if (200..300).contains(&status) || parsed.framing_invalid {
         let r = out.error(502, b"Bad Gateway").await;
         return (r.0, r.1, 0);
     }
@@ -868,6 +871,11 @@ async fn forward_body<B: RelayIo>(
     let mut framing = if parsed.is_chunked {
         Framing::Chunked(crate::http_utils::ChunkedDecoder::new(0))
     } else if let Some(cl) = parsed.content_length {
+        // 長さ 0 は本文が無いので、ここで終える（読むと、接続を開いたままの上流では期限まで待ってリセットしていた）。
+        // 見出しと一緒に届いた余りのバイトも送らない
+        if cl == 0 {
+            return sent;
+        }
         Framing::Length(cl as u64)
     } else {
         Framing::UntilClose
@@ -896,7 +904,12 @@ async fn forward_body<B: RelayIo>(
                         chunked_out.extend_from_slice(
                             &input[span.data_start..span.data_start + span.data_len],
                         );
-                        if span.complete || span.limit_exceeded {
+                        // 打ち切った本文は、正しい終わりにしない（今の緩い解析・上限なしでは起きない）
+                        if span.limit_exceeded {
+                            out.reset().await;
+                            return sent;
+                        }
+                        if span.complete {
                             next = Some(Framing::Done);
                             break;
                         }
@@ -937,10 +950,14 @@ async fn forward_body<B: RelayIo>(
                 pending = Bytes::copy_from_slice(buf.as_valid_slice());
                 buf_put(buf);
             }
-            _ => {
+            res => {
                 buf_put(buf);
-                // 長さの決まった本文が途中で切れたら、正常な終わりに見せない
-                if !matches!(framing, Framing::UntilClose) {
+                // 途中で切れた本文を、正常な終わりに見せない。終わりになるのは、接続の終わりで決まる本文の、正しい EOF
+                // （平文の FIN・TLS の close_notify）だけ（F-282・B-1070）
+                let complete = matches!(res, Ok(0))
+                    && matches!(framing, Framing::UntilClose)
+                    && backend.eof_was_clean();
+                if !complete {
                     out.reset().await;
                 }
                 return sent;
@@ -981,8 +998,9 @@ const RELAY_WAIT_CHUNK: Duration = Duration::from_secs(3600);
 /// ストリームと上流の双方向の中継。戻り値 `(上流→クライアントのバイト数, クライアント→上流のバイト数)`。
 ///
 /// 要求のチャネルと上流の読み取り可能を同時に待つ。上流は応答のチャネルに空きがあるときだけ読む
-/// （クライアントが読まなければ上流の TCP のウィンドウで止まる）。上流の EOF は `out` を閉じて
-/// END_STREAM・fin にし、エラー・アイドルの満了・graceful shutdown はストリームのリセットにする。
+/// （クライアントが読まなければ上流の TCP のウィンドウで止まる）。上流の正しい EOF（`eof_was_clean`）は
+/// `out` を閉じて END_STREAM・fin にし、エラー・close_notify の無い EOF・アイドルの満了・graceful shutdown はストリームの
+/// リセットにする。
 async fn relay<B: RelayIo>(
     mut req_rx: Option<crate::stream_channel::Receiver<Bytes>>,
     out: &TunnelOut,
@@ -1073,9 +1091,17 @@ async fn relay<B: RelayIo>(
                     }
                 };
                 match res {
-                    Ok(0) => {
+                    // 上流が正しく閉じた: `out` を閉じて END_STREAM・fin（TCP の FIN に当たる。RFC 8441 §4）。TLS は
+                    // close_notify を受けた EOF だけ（F-282）。平文は常に真
+                    Ok(0) if backend.eof_was_clean() => {
                         buf_put(buf);
-                        // 上流が閉じた: `out` を閉じて END_STREAM・fin（TCP の FIN に当たる。RFC 8441 §4）
+                        return (down, up);
+                    }
+                    // 誤りと、close_notify の無い EOF（切り詰めかもしれない。kTLS は、読み直しが RST の誤りを消した後の
+                    // 読みもここへ来る。B-1050）
+                    Ok(0) | Err(_) => {
+                        buf_put(buf);
+                        out.reset().await;
                         return (down, up);
                     }
                     Ok(n) => {
@@ -1086,11 +1112,6 @@ async fn relay<B: RelayIo>(
                         if out.body(data).await.is_err() {
                             return (down, up);
                         }
-                    }
-                    Err(_) => {
-                        buf_put(buf);
-                        out.reset().await;
-                        return (down, up);
                     }
                 }
             }
@@ -1110,6 +1131,323 @@ async fn relay<B: RelayIo>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`relay`] か [`forward_body`] が応答の送り先へ送ったもの（本文と、リセットしたか）
+    #[cfg(all(feature = "http2", unix))]
+    #[derive(Clone, Copy, Debug)]
+    enum Pump {
+        Tunnel,
+        /// 101 以外の応答の本文（見出し）
+        Body(&'static [u8]),
+    }
+
+    /// 試験の送り先（HTTP/2 のストリーム）と、その受け口
+    #[cfg(all(feature = "http2", unix))]
+    fn h2_sink() -> (TunnelOut, crate::stream_channel::Receiver<H2RespMsg>) {
+        let (tx, rx) = crate::stream_channel::channel::<H2RespMsg>(8);
+        let out = TunnelOut::H2 {
+            tx,
+            notify: crate::stream_channel::Notify::new(),
+            client: std::rc::Rc::new(crate::proxy::h2::H2Client::new(
+                "127.0.0.1",
+                SocketAddr::from(([127, 0, 0, 1], 1)),
+                -1,
+            )),
+        };
+        (out, rx)
+    }
+
+    /// `up` を `pump` の形で中継し、送り先が受け取った本文と、リセットの有無を返す
+    #[cfg(all(feature = "http2", unix))]
+    fn pumped<B: RelayIo + 'static>(pump: Pump, mut up: B) -> (Vec<u8>, bool) {
+        crate::runtime::block_on(async move {
+            let (out, rx) = h2_sink();
+            let started = std::time::Instant::now();
+            match pump {
+                Pump::Tunnel => {
+                    relay(None, &out, &mut up, Some(Duration::from_secs(60))).await;
+                }
+                Pump::Body(head) => {
+                    let parsed = parse_http_response(head).expect("head");
+                    forward_body(&mut up, &out, parsed, Bytes::new()).await;
+                }
+            }
+            // 期限（アイドル・読み取り）によるリセットを、終わり方によるリセットと取り違えない
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "{pump:?}: waited {:?}",
+                started.elapsed()
+            );
+            drop(out);
+            let (mut data, mut reset) = (Vec::new(), false);
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    H2RespMsg::Body(b) => data.extend_from_slice(&b),
+                    H2RespMsg::Reset(_) => reset = true,
+                    _ => panic!("unexpected message"),
+                }
+            }
+            (data, reset)
+        })
+    }
+
+    /// 接続の終わりで決まる本文の見出し
+    #[cfg(all(feature = "http2", unix))]
+    const UNTIL_CLOSE: &[u8] = b"HTTP/1.1 401 Unauthorized\r\n\r\n";
+
+    /// ユーザー空間の TLS の上流が `frame` を送り、`close_notify` を送る（か送らない）で閉じた接続
+    #[cfg(all(feature = "http2", unix))]
+    fn tls_closed(close_notify: bool) -> crate::pool::ClientTls {
+        use crate::pool::idle_tls_test_util as util;
+        use std::io::Write;
+        let (client, mut server, _) = util::handshake(0);
+        server.writer().write_all(b"frame").unwrap();
+        if close_notify {
+            server.send_close_notify();
+        }
+        let mut wire = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut wire).unwrap();
+        }
+        let (ours, mut peer) = util::plain_pair();
+        peer.write_all(&wire).unwrap();
+        drop(peer);
+        crate::pool::ClientTls::for_test(ours, client)
+    }
+
+    /// 平文の上流が `frame` を送って FIN で閉じた接続
+    #[cfg(all(feature = "http2", unix))]
+    fn plain_closed() -> TcpStream {
+        plain_closed_with(b"frame")
+    }
+
+    /// 平文の上流が `wire` を送って FIN で閉じた接続
+    #[cfg(all(feature = "http2", unix))]
+    fn plain_closed_with(wire: &[u8]) -> TcpStream {
+        use std::io::Write;
+        let (ours, mut peer) = crate::pool::idle_tls_test_util::plain_pair();
+        peer.write_all(wire).unwrap();
+        ours
+    }
+
+    /// 長さつきの本文の見出し（本文は 10 バイト）
+    #[cfg(all(feature = "http2", unix))]
+    const LENGTH_10: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 10\r\n\r\n";
+
+    /// chunked の本文の見出し
+    #[cfg(all(feature = "http2", unix))]
+    const CHUNKED: &[u8] = b"HTTP/1.1 401 Unauthorized\r\nTransfer-Encoding: chunked\r\n\r\n";
+
+    /// 長さ 10 のチャンクの、5 バイトまで（[`CHUNKED`] の後に送ると、本文の途中で切れる）
+    #[cfg(all(feature = "http2", unix))]
+    const HALF_CHUNK: &[u8] = b"a\r\nframe";
+
+    /// B-1050: トンネルを正しい終わりにするのは、平文の EOF と、close_notify を受けた TLS の EOF だけ
+    #[cfg(all(feature = "http2", unix))]
+    #[test]
+    fn b1050_tunnel_ends_cleanly_only_after_close_notify() {
+        let frame = || b"frame".to_vec();
+        assert_eq!(
+            pumped(Pump::Tunnel, plain_closed()),
+            (frame(), false),
+            "plain"
+        );
+        assert_eq!(
+            pumped(Pump::Tunnel, tls_closed(true)),
+            (frame(), false),
+            "TLS with close_notify"
+        );
+        assert_eq!(
+            pumped(Pump::Tunnel, tls_closed(false)),
+            (frame(), true),
+            "TLS without close_notify"
+        );
+    }
+
+    /// B-1070: 101 以外の応答の、接続の終わりで決まる本文も同じ
+    #[cfg(all(feature = "http2", unix))]
+    #[test]
+    fn b1070_close_delimited_body_ends_cleanly_only_after_close_notify() {
+        let frame = || b"frame".to_vec();
+        let pump = Pump::Body(UNTIL_CLOSE);
+        assert_eq!(pumped(pump, plain_closed()), (frame(), false), "plain");
+        assert_eq!(
+            pumped(pump, tls_closed(true)),
+            (frame(), false),
+            "TLS with close_notify"
+        );
+        assert_eq!(
+            pumped(pump, tls_closed(false)),
+            (frame(), true),
+            "TLS without close_notify"
+        );
+    }
+
+    /// 長さつき・chunked の本文が途中で終わったら、平文の EOF でも close_notify を受けた EOF でもリセット
+    #[cfg(all(feature = "http2", unix))]
+    #[test]
+    fn b1070_length_and_chunked_bodies_cut_short_are_reset() {
+        let frame = || b"frame".to_vec();
+        for (head, wire) in [(LENGTH_10, &b"frame"[..]), (CHUNKED, HALF_CHUNK)] {
+            let pump = Pump::Body(head);
+            assert_eq!(
+                pumped(pump, plain_closed_with(wire)),
+                (frame(), true),
+                "{pump:?}: plain EOF"
+            );
+        }
+        assert_eq!(
+            pumped(Pump::Body(LENGTH_10), tls_closed(true)),
+            (frame(), true),
+            "TLS with close_notify"
+        );
+    }
+
+    /// 見出しと同じ読みで届いた、本文の終わりより後ろのバイトは送らない
+    #[cfg(all(feature = "http2", unix))]
+    #[test]
+    fn b1070_surplus_after_the_body_is_not_sent() {
+        let run = |head: &'static [u8], rest: &'static [u8]| {
+            crate::runtime::block_on(async move {
+                let (mut up, _peer) = crate::pool::idle_tls_test_util::plain_pair();
+                let (out, rx) = h2_sink();
+                let parsed = parse_http_response(head).expect("head");
+                forward_body(&mut up, &out, parsed, Bytes::from_static(rest)).await;
+                drop(out);
+                let mut data = Vec::new();
+                while let Some(msg) = rx.recv().await {
+                    match msg {
+                        H2RespMsg::Body(b) => data.extend_from_slice(&b),
+                        _ => panic!("unexpected message"),
+                    }
+                }
+                String::from_utf8(data).unwrap()
+            })
+        };
+        let five = run(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 5\r\n\r\n",
+            b"earlySURPLUS",
+        );
+        let zero = run(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+            b"SURPLUS",
+        );
+        let chunked = run(CHUNKED, b"5\r\nearly\r\n0\r\n\r\nSURPLUS");
+        assert_eq!(
+            (five.as_str(), zero.as_str(), chunked.as_str()),
+            ("early", "", "early")
+        );
+    }
+
+    /// B-1076: 101 以外の応答の本文の区切りが決まらない（値の違う Content-Length の 2 行）なら、中継せずに 502。
+    /// 上流の本文は送らない（RFC 9112 §6.3）
+    #[cfg(all(feature = "http2", unix))]
+    #[test]
+    fn b1076_non101_reply_with_conflicting_lengths_is_502() {
+        use std::io::Write;
+        let (mut up, mut peer) = crate::pool::idle_tls_test_util::plain_pair();
+        peer.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nearly!",
+        )
+        .unwrap();
+        // 上流の要求は受け取れるまま、応答の側だけ閉じる（中継してしまっても、期限まで待たない）
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let req = TunnelRequest {
+            path: Bytes::from_static(b"/ws"),
+            authority: Bytes::from_static(b"a.example"),
+            protocol: Bytes::from_static(b"websocket"),
+            header_size: 0,
+            #[cfg(feature = "wasm")]
+            scheme: "https",
+            headers: Vec::new(),
+            #[cfg(feature = "http3")]
+            h3_client_ip: None,
+            client_addr: SocketAddr::from(([127, 0, 0, 1], 1)),
+            redirect_https: None,
+            #[cfg(feature = "handler")]
+            tls: true,
+            #[cfg(feature = "http3")]
+            start: Instant::now(),
+        };
+        crate::runtime::block_on(async move {
+            let (out, rx) = h2_sink();
+            let target = ProxyTarget::parse("http://127.0.0.1:9000").unwrap();
+            let security = SecurityConfig::default();
+            let (status, _, _) =
+                handshake_and_relay(&req, &[], &target, &security, b"", &mut up, None, &out).await;
+            drop(out);
+            let (mut head, mut data) = (0, Vec::new());
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    H2RespMsg::Head { status, .. } => head = status,
+                    H2RespMsg::Body(b) => data.extend_from_slice(&b),
+                    _ => panic!("unexpected message"),
+                }
+            }
+            assert_eq!(
+                (status, head, String::from_utf8_lossy(&data).as_ref()),
+                (502, 502, "Bad Gateway")
+            );
+        });
+    }
+
+    /// `Content-Length: 0` の 101 以外の応答は、上流が接続を開いたままでも、読まずに正しく終える
+    #[cfg(all(feature = "http2", unix))]
+    #[test]
+    fn b1070_empty_body_with_length_zero_ends_without_reading() {
+        let (ours, _peer) = crate::pool::idle_tls_test_util::plain_pair();
+        let pump = Pump::Body(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(pumped(pump, ours), (Vec::new(), false));
+    }
+
+    /// B-1050・B-1070: 上流のデータの直後の RST は、平文でも kTLS でもストリームのリセット。kTLS の close_notify の無い
+    /// FIN もリセットで、close_notify を受けた終わりだけが正しい終わり
+    #[cfg(all(feature = "http2", feature = "ktls", target_os = "linux"))]
+    #[test]
+    fn b1050_b1070_ktls_and_plain_reset_after_data_is_a_reset() {
+        use crate::ktls_rustls::b1050_reset_tests::{
+            closed_with_unread, plain_reset_with_unread, Closing, Sent,
+        };
+        let frame = || b"frame".to_vec();
+        let ktls = |close_notify, closing| {
+            let sent = Sent {
+                tickets: 0,
+                records: &[b"frame"],
+                close_notify,
+            };
+            closed_with_unread(sent, closing)
+        };
+        // 長さつき・chunked の本文の途中の読みの誤り
+        for (head, wire) in [(LENGTH_10, &b"frame"[..]), (CHUNKED, HALF_CHUNK)] {
+            let pump = Pump::Body(head);
+            assert_eq!(
+                pumped(pump, plain_reset_with_unread(wire)),
+                (frame(), true),
+                "{pump:?}: plain reset"
+            );
+        }
+        for pump in [Pump::Tunnel, Pump::Body(UNTIL_CLOSE)] {
+            assert_eq!(
+                pumped(pump, plain_reset_with_unread(b"frame")),
+                (frame(), true),
+                "{pump:?}: plain reset"
+            );
+            for (close_notify, closing, reset) in [
+                (false, Closing::Reset, true),
+                (false, Closing::Fin, true),
+                (true, Closing::Fin, false),
+            ] {
+                let Some(up) = ktls(close_notify, closing) else {
+                    return;
+                };
+                assert_eq!(
+                    pumped(pump, up),
+                    (frame(), reset),
+                    "{pump:?}: kTLS close_notify={close_notify} {closing:?}"
+                );
+            }
+        }
+    }
 
     /// RFC 6455 §1.3 の例: 鍵 `dGhlIHNhbXBsZSBub25jZQ==` の Accept は `s3pPLMBiTxaQ9kYGzzhZRbK+xOo=`
     #[test]

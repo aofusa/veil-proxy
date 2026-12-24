@@ -2358,11 +2358,13 @@ pub(crate) mod idle_tls_test_util {
         server_cfg.send_tls13_tickets = tickets;
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert_der).unwrap();
-        let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        let mut client_cfg = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
+        // kTLS へ移す試験（B-1050）のために、鍵を取り出せるようにする
+        client_cfg.enable_secret_extraction = true;
         let mut client = ClientConnection::new(
             Arc::new(client_cfg),
             rustls::pki_types::ServerName::try_from("localhost").unwrap(),

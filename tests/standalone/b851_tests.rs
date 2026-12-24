@@ -34,6 +34,11 @@ enum Close {
     Silent,
     /// `connection: close` を付けない応答を書き、接続を開いたまま本文を読まない（veil の書き込みは時間切れになる）
     Stall,
+    /// `Rst` と同じ。ただし応答は、veil のカーネルの kTLS が解析しないまま受信の列に残し、veil が上りの書き込みで詰まって
+    /// いる間に送る（[`hold_ktls_parser`]。B-1050）
+    Unparsed,
+    /// `Unparsed` と同じ形で、長さの無い（接続の終わりで決まる）応答を、本文の途中で切る
+    Cut,
 }
 
 impl Close {
@@ -44,6 +49,8 @@ impl Close {
             Close::Drain => "drain",
             Close::Silent => "silent",
             Close::Stall => "stall",
+            Close::Unparsed => "unparsed",
+            Close::Cut => "cut",
         }
     }
 }
@@ -86,12 +93,16 @@ impl Up {
         }
     }
 
-    /// この後の close で FIN でなく RST を出す（`SO_LINGER` を有効にして待ち時間 0）
-    fn reset_on_close(&self) {
-        let sock = match self {
+    fn socket(&self) -> &TcpStream {
+        match self {
             Up::Plain(s) => s,
             Up::Tls(s) => &s.sock,
-        };
+        }
+    }
+
+    /// この後の close で FIN でなく RST を出す（`SO_LINGER` を有効にして待ち時間 0）
+    fn reset_on_close(&self) {
+        let sock = self.socket();
         let linger = libc::linger {
             l_onoff: 1,
             l_linger: 0,
@@ -123,6 +134,123 @@ impl Up {
     }
 }
 
+/// B-1050: `up` につながる veil の側のソケットの `SO_RCVLOWAT` を大きくする。この後に届くレコードは受信の列に入るが、量が
+/// 足りないのでカーネルは kTLS の解析へ知らせない。veil がソケットへ書いている間にレコードが届き、解析が後回しになった直後に
+/// RST が届いた時（ふだんは競り合い）と同じ状態が、いつも起きる
+#[cfg(target_os = "linux")]
+fn hold_ktls_parser(up: &TcpStream) {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let ours = format!(":{:04X}", up.local_addr().unwrap().port());
+    let veils = format!(":{:04X}", up.peer_addr().unwrap().port());
+    let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+    let inode = table
+        .lines()
+        .map(|l| l.split_whitespace().collect::<Vec<_>>())
+        .find(|f| f.len() > 9 && f[1].ends_with(&veils) && f[2].ends_with(&ours))
+        .map(|f| f[9].to_string())
+        .expect("veil's socket is not in /proc/net/tcp");
+    let link = format!("socket:[{inode}]");
+    let number = |e: std::fs::DirEntry| e.file_name().to_str()?.parse::<libc::c_int>().ok();
+    let (pid, fd) = std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(number)
+        .find_map(|pid| {
+            // ほかの利用者のプロセスの fd は読めない
+            let fd = std::fs::read_dir(format!("/proc/{pid}/fd"))
+                .ok()?
+                .flatten()
+                .find(|e| std::fs::read_link(e.path()).is_ok_and(|l| l.as_os_str() == &*link))?;
+            Some((pid, number(fd)?))
+        })
+        .expect("no process holds veil's socket");
+    // SAFETY: どちらも整数だけを渡し、成功すれば新しい fd を返す
+    let (_pidfd, sock) = unsafe {
+        let pidfd = libc::syscall(libc::SYS_pidfd_open, pid, 0);
+        assert!(
+            pidfd >= 0,
+            "pidfd_open: {}",
+            std::io::Error::last_os_error()
+        );
+        let pidfd = OwnedFd::from_raw_fd(pidfd as libc::c_int);
+        let sock = libc::syscall(libc::SYS_pidfd_getfd, pidfd.as_raw_fd(), fd, 0);
+        assert!(
+            sock >= 0,
+            "pidfd_getfd: {}",
+            std::io::Error::last_os_error()
+        );
+        (pidfd, OwnedFd::from_raw_fd(sock as libc::c_int))
+    };
+    let lowat: libc::c_int = 256 * 1024;
+    // SAFETY: sock は開いている。値は呼び出しの間生きる c_int で、長さはその大きさ
+    let rc = unsafe {
+        libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVLOWAT,
+            (&lowat as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "SO_RCVLOWAT: {}", std::io::Error::last_os_error());
+}
+
+/// kTLS で受信するのは Linux だけ（`ktls_case_runs`）
+#[cfg(not(target_os = "linux"))]
+fn hold_ktls_parser(_up: &TcpStream) {
+    unreachable!("the kTLS cases run on Linux only");
+}
+
+/// [`hold_ktls_parser`] は `pidfd_getfd` で veil のソケットを取る。Yama の `ptrace_scope` が 2 以上（`CAP_SYS_PTRACE` 無し）の
+/// 機械や、seccomp が断るコンテナでは使えないので、試験の子プロセスで先に確かめる（veil も子なので、許可の条件は同じ）。
+/// 使えなければ理由を出して飛ばす（`VEIL_E2E_REQUIRE_KTLS=1` なら落とす）
+#[cfg(target_os = "linux")]
+fn pidfd_getfd_runs() -> bool {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let mut child = std::process::Command::new("sleep")
+        .arg("60")
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    // SAFETY: どちらも整数だけを渡し、成功すれば新しい fd を返す
+    let taken = unsafe {
+        let pidfd = libc::syscall(libc::SYS_pidfd_open, child.id() as libc::pid_t, 0);
+        if pidfd < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            let pidfd = OwnedFd::from_raw_fd(pidfd as libc::c_int);
+            let fd = libc::syscall(libc::SYS_pidfd_getfd, pidfd.as_raw_fd(), 0, 0);
+            if fd < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                drop(OwnedFd::from_raw_fd(fd as libc::c_int));
+                Ok(())
+            }
+        }
+    };
+    let _ = child.kill();
+    let _ = child.wait();
+    let Err(e) = taken else {
+        return true;
+    };
+    assert!(
+        matches!(e.raw_os_error(), Some(libc::EPERM | libc::ENOSYS)),
+        "pidfd_getfd: {e}"
+    );
+    assert_ne!(
+        std::env::var("VEIL_E2E_REQUIRE_KTLS").as_deref(),
+        Ok("1"),
+        "VEIL_E2E_REQUIRE_KTLS=1 but pidfd_getfd is not permitted: {e}"
+    );
+    eprintln!("skipped the kTLS case: pidfd_getfd is not permitted ({e})");
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pidfd_getfd_runs() -> bool {
+    false
+}
+
 trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
 
@@ -151,6 +279,8 @@ fn serve_early(mut up: Up, flags: Flags, hits: Hits) {
         Some("drain") => Close::Drain,
         Some("silent") => Close::Silent,
         Some("stall") => Close::Stall,
+        Some("unparsed") => Close::Unparsed,
+        Some("cut") => Close::Cut,
         _ => Close::Rst,
     };
     let mut tmp = vec![0u8; 4096];
@@ -163,12 +293,24 @@ fn serve_early(mut up: Up, flags: Flags, hits: Hits) {
         flags.lock().unwrap().insert(case);
         return;
     }
+    if matches!(close, Close::Unparsed | Close::Cut) {
+        // クライアントは残りを送る。読まないので、veil はすぐ書き込みで詰まる（本文の無い要求の `Cut` は、veil が応答を
+        // 待っている）
+        flags.lock().unwrap().insert(case.clone());
+        std::thread::sleep(Duration::from_millis(300));
+        hold_ktls_parser(up.socket());
+    }
     let connection = if close == Close::Stall {
         ""
     } else {
         "Connection: close\r\n"
     };
-    let reply = format!("HTTP/1.1 {status} Early\r\nContent-Length: 5\r\n{connection}\r\nearly");
+    let framing = if close == Close::Cut {
+        ""
+    } else {
+        "Content-Length: 5\r\n"
+    };
+    let reply = format!("HTTP/1.1 {status} Early\r\n{framing}{connection}\r\nearly");
     if up
         .stream()
         .write_all(reply.as_bytes())
@@ -178,7 +320,7 @@ fn serve_early(mut up: Up, flags: Flags, hits: Hits) {
         return;
     }
     match close {
-        Close::Rst => {
+        Close::Rst | Close::Unparsed => {
             // 200 は本文の無い後続の GET（未読が無く、元から FIN で閉じる筋書き）なので変えない
             if status != 200 {
                 up.reset_on_close();
@@ -196,6 +338,10 @@ fn serve_early(mut up: Up, flags: Flags, hits: Hits) {
                     _ => break,
                 }
             }
+        }
+        Close::Cut => {
+            up.reset_on_close();
+            drop(up);
         }
         Close::Silent => {}
         Close::Stall => {
@@ -496,7 +642,11 @@ fn run_matrix(kinds: &[Kind], cases: &[(u16, Close)], ktls: bool) {
     let flags: Flags = Arc::default();
     let hits: Hits = Arc::default();
     let up = spawn_early_upstream(None, flags.clone(), hits.clone());
-    let (tls_config, ca) = upstream_tls_server_config(dir.path());
+    let (mut tls_config, ca) = upstream_tls_server_config(dir.path());
+    if cases.iter().any(|c| c.1 == Close::Unparsed) {
+        // 握手の後のチケットが解析済みで残っていると、それを取り出した時に、続く応答も解析される
+        Arc::make_mut(&mut tls_config).send_tls13_tickets = 0;
+    }
     let tls_up = spawn_early_upstream(Some(tls_config), flags.clone(), hits.clone());
 
     let (config, rows) = matrix_config(ports, &cert, &key, up, tls_up, &ca, kinds, cases, ktls);
@@ -648,6 +798,141 @@ fn b851_ktls_gets_the_early_response() {
         },
     ];
     run_matrix(&kinds, &EARLY, true);
+}
+
+/// B-1050: kTLS の上流の早い応答が、カーネルの解析の前に RST に追い越されても中継する
+#[test]
+fn b1050_ktls_reply_overtaken_by_the_reset_is_relayed() {
+    if !ktls_case_runs() || !pidfd_getfd_runs() {
+        return;
+    }
+    let ktls = Kind {
+        name: "h1 ktls -> https (ktls upstream)",
+        client_tls: true,
+        upstream_tls: true,
+        ..PLAIN
+    };
+    let kinds = [
+        ktls,
+        Kind {
+            name: "h1 ktls chunked -> https (ktls upstream)",
+            chunked: true,
+            ..ktls
+        },
+        Kind {
+            name: "h1 plain -> https (ktls upstream)",
+            client_tls: false,
+            ..ktls
+        },
+        Kind {
+            name: "h2 ktls -> https (ktls upstream)",
+            h2: true,
+            ..ktls
+        },
+    ];
+    let cases = [(413, Close::Unparsed), (401, Close::Unparsed)];
+    run_matrix(&kinds, &cases, true);
+}
+
+/// HTTP/1.1（TLS）の GET を 1 つ送り、接続の終わりまで読む。戻り値は読んだバイト列と、終わり方（close_notify で終われば
+/// `Ok`）
+async fn h1_get_to_end(port: u16, path: &str) -> (String, std::io::Result<()>) {
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_client_config(b"http/1.1")));
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut tls = connector.connect(name, tcp).await.unwrap();
+    let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    tls.write_all(request.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    let end = tokio::time::timeout(Duration::from_secs(45), tls.read_to_end(&mut raw))
+        .await
+        .expect("veil did not close the connection in 45 s")
+        .map(|_| ());
+    (String::from_utf8_lossy(&raw).into_owned(), end)
+}
+
+/// HTTP/2（TLS）の GET を 1 つ送る。戻り値はステータスと、本文の終わり方
+async fn h2_get_status_and_end(port: u16, path: &str) -> (u16, Result<(), String>) {
+    let client = h2_connect(true, port).await.unwrap();
+    let req = h2_request(true, port, "GET", path, &[]);
+    let mut client = client.ready().await.unwrap();
+    let (response, _stream) = client.send_request(req, true).unwrap();
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let response = response.await.unwrap();
+        let status = response.status().as_u16();
+        let mut body = response.into_body();
+        while let Some(chunk) = body.data().await {
+            match chunk {
+                Ok(chunk) => {
+                    let _ = body.flow_control().release_capacity(chunk.len());
+                }
+                Err(e) => return (status, Err(e.to_string())),
+            }
+        }
+        (status, Ok(()))
+    })
+    .await
+    .expect("no response in 45 s")
+}
+
+/// B-1050: kTLS の上流の、接続の終わりで決まる応答が、本文の途中で RST に切られたら、読み直しで届いた分を中継しても、
+/// 下流へ完全な応答として渡さない（HTTP/1.1 は close_notify を送らない・HTTP/2 はストリームのリセット）
+#[test]
+fn b1050_ktls_cut_close_delimited_reply_is_not_passed_off_as_complete() {
+    if !ktls_case_runs() || !pidfd_getfd_runs() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let (mut tls_config, ca) = upstream_tls_server_config(dir.path());
+    Arc::make_mut(&mut tls_config).send_tls13_tickets = 0;
+    let up = spawn_early_upstream(Some(tls_config), Flags::default(), Hits::default());
+    let listeners = listeners_toml(ports, &cert, &key).replace(
+        "ktls_enabled = false",
+        "ktls_enabled = true\nktls_fallback_enabled = false",
+    );
+    let config = format!(
+        r#"{listeners}
+[upstreams."b1050cut"]
+servers = ["https://127.0.0.1:{up}"]
+tls_ca = "{ca}"
+
+[[route]]
+[route.conditions]
+path = "/cut/*"
+[route.action]
+type = "Proxy"
+upstream = "b1050cut"
+"#,
+        ca = tp(&ca),
+    );
+    let veil = spawn_config(dir.path(), ports, &config);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let (got, end) = h1_get_to_end(ports.tls, "/cut/case0x-200-cut").await;
+        assert!(
+            got.starts_with("HTTP/1.1 200") && got.ends_with("\r\n\r\nearly"),
+            "h1: {got:?} {end:?}\n{}",
+            veil.log()
+        );
+        assert!(
+            end.is_err(),
+            "h1: a cut response ended with close_notify\n{}",
+            veil.log()
+        );
+        let (status, end) = h2_get_status_and_end(ports.tls, "/cut/case1x-200-cut").await;
+        assert!(
+            status == 200 && end.is_err(),
+            "h2: {status} {end:?}\n{}",
+            veil.log()
+        );
+    });
 }
 
 /// 上流が残りの本文を全部読み捨てる形（書き込みが失敗しない）。退行の守り

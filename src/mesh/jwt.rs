@@ -379,7 +379,7 @@ pub fn translate(any: &p::Any) -> Result<JwtCfg, String> {
                 super::model::PathMatch::Exact(s.clone())
             }
             Some(p::route_match::PathSpecifier::SafeRegex(re)) => super::model::PathMatch::Regex(
-                regex::Regex::new(&re.regex).map_err(|e| format!("jwt rule regex: {e}"))?,
+                super::model::FullRegex::new(&re.regex).map_err(|e| format!("jwt rule: {e}"))?,
             ),
             _ => super::model::PathMatch::Any,
         };
@@ -772,15 +772,27 @@ pub fn authenticate(
         Some(i) => (&path[..i], &path[i + 1..]),
         None => (path, &b""[..]),
     };
-    let rule = cfg.rules.iter().find(|(m, _)| match m {
-        super::model::PathMatch::Any => true,
-        super::model::PathMatch::Prefix(x) => p.starts_with(x.as_bytes()),
-        super::model::PathMatch::Exact(x) => p == x.as_bytes(),
-        super::model::PathMatch::Separated(x) => p.starts_with(x.as_bytes()),
-        super::model::PathMatch::Regex(re) => std::str::from_utf8(p).is_ok_and(|s| re.is_match(s)),
-        super::model::PathMatch::Connect => method == b"CONNECT",
+    let rule = cfg.rules.iter().find_map(|(m, req)| {
+        let r = match m {
+            super::model::PathMatch::Any => Ok(true),
+            super::model::PathMatch::Prefix(x) => Ok(p.starts_with(x.as_bytes())),
+            super::model::PathMatch::Exact(x) => Ok(p == x.as_bytes()),
+            super::model::PathMatch::Separated(x) => Ok(p.starts_with(x.as_bytes())),
+            super::model::PathMatch::Regex(re) => re.is_match(p),
+            super::model::PathMatch::Connect => Ok(method == b"CONNECT"),
+        };
+        match r {
+            Ok(false) => None,
+            r => Some(r.map(|_| req)),
+        }
     });
-    let Some((_, req)) = rule else { return Ok(out) };
+    let req = match rule {
+        None => return Ok(out),
+        Some(Ok(req)) => req,
+        // どの規則に当たるか決められない。パスは入口で UTF-8 を確かめてあり、前の Wasm のフィルタが書いた値だけが来得る
+        // （次の規則へ進むと、認証の要るパスが素通りする。B-1072）
+        Some(Err(super::model::Unevaluable)) => return Err((401, "Jwt verification fails")),
+    };
     let now = super::httpcore::unix_secs();
     match eval(cfg, req, header, q, now, &mut out) {
         Ok(()) => Ok(out),
@@ -1678,6 +1690,74 @@ mod tests {
                     assert!(picked(&seen, &["x-t1", "x-t3"]).is_empty(), "h2={h2}");
                 }
             }
+        }
+    }
+
+    /// B-1024: 規則の正規表現はパス（クエリを除く）の全体に一致する。以前は部分一致で、緩い規則（`/public`）が `/admin/public` に
+    /// 当たり、後の厳しい規則が使われなかった。作れない正規表現は拒否する（NACK）
+    #[test]
+    fn b1024_rule_regex_is_a_full_match() {
+        use jwt_requirement::Type as T;
+        let by_regex = |re: &str, requires| RequirementRule {
+            r#match: Some(p::RouteMatch {
+                path_specifier: Some(p::route_match::PathSpecifier::SafeRegex(p::RegexMatcher {
+                    regex: re.into(),
+                })),
+                ..Default::default()
+            }),
+            requires: Some(requires),
+            requirement_name: String::new(),
+        };
+        let filter = |re: &str| {
+            let (_, jwks) = es256_token("{}");
+            translate(&any(&JwtAuthentication {
+                providers: [("a".to_string(), provider("a", &jwks, "", &[]))].into(),
+                rules: vec![
+                    by_regex(re, need(T::AllowMissing(p::Empty {}))),
+                    rule("/", need(T::ProviderName("a".into()))),
+                ],
+                ..Default::default()
+            }))
+        };
+        let c = filter("/public|/public/x").unwrap();
+        let none = |_: &str| None;
+        let wrong: Vec<_> = [
+            ("/public", true),
+            ("/public/x", true),
+            ("/public/x?a=/z", true),
+            ("/admin/public", false),
+            ("/public/xy", false),
+            ("/admin?a=/public", false),
+        ]
+        .into_iter()
+        .filter(|(p, ok)| authenticate(&c, b"GET", p.as_bytes(), &none).is_ok() != *ok)
+        .collect();
+        assert!(wrong.is_empty(), "wrong decisions: {wrong:?}");
+        let accepted: Vec<&str> = ["(", "/a)|(?:/b", "(?x)/a # note"]
+            .into_iter()
+            .filter(|re| filter(re).is_ok())
+            .collect();
+        assert!(accepted.is_empty(), "accepted: {accepted:?}");
+    }
+
+    /// B-1072: 規則の正規表現を評価できないパス（前の Wasm のフィルタが書いた値だけが来得る）は、次の規則へ進まずに断る（規則が
+    /// 残っていなくても素通ししない）
+    #[test]
+    fn b1072_unevaluable_path_does_not_skip_a_rule() {
+        use super::super::model::{FullRegex, PathMatch};
+        let mut c = cfg();
+        c.rules = vec![(
+            PathMatch::Regex(FullRegex::new("/admin.*").unwrap()),
+            Requirement::Provider("origins-0".into(), vec![]),
+        )];
+        let none = |_: &str| None;
+        for (path, want) in [
+            (&b"/other"[..], None),
+            (b"/admin", Some("Jwt is missing")),
+            (b"/admin\xff", Some("Jwt verification fails")),
+        ] {
+            let r = authenticate(&c, b"GET", path, &none);
+            assert_eq!(r.err(), want.map(|m| (401, m)), "{path:?}");
         }
     }
 }

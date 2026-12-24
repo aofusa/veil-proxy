@@ -699,10 +699,6 @@ fn ratio_per_million(r: &Option<p::Ratio>) -> u32 {
     }
 }
 
-fn regex(re: &str) -> Result<regex::Regex, String> {
-    regex::Regex::new(&format!("^(?:{})$", re)).map_err(|e| format!("regex {}: {}", re, e))
-}
-
 /// HTTPRoute の一致を [`MeshRoute`] の条件にする（パス・メソッド・ヘッダ・クエリ）。
 fn route_match(
     m: Option<&p::HttpRouteMatch>,
@@ -717,7 +713,7 @@ fn route_match(
         Some(p::path_match::Kind::Prefix(s)) => {
             PathMatch::Separated(s.trim_end_matches('/').to_string())
         }
-        Some(p::path_match::Kind::Regex(r)) => PathMatch::Regex(regex(r)?),
+        Some(p::path_match::Kind::Regex(r)) => PathMatch::Regex(FullRegex::new(r)?),
         None => PathMatch::Any,
     };
     let mut headers = Vec::new();
@@ -735,7 +731,7 @@ fn route_match(
                 StringMatcher::exact(&String::from_utf8_lossy(v))
             }
             Some(p::header_match::Value::Regex(r)) => StringMatcher {
-                pattern: StrMatch::Regex(regex(r)?),
+                pattern: StrMatch::Regex(FullRegex::new(r)?),
                 ignore_case: false,
             },
             None => continue,
@@ -752,7 +748,7 @@ fn route_match(
         let value = match &q.value {
             Some(p::query_param_match::Value::Exact(v)) => Some(StringMatcher::exact(v)),
             Some(p::query_param_match::Value::Regex(r)) => Some(StringMatcher {
-                pattern: StrMatch::Regex(regex(r)?),
+                pattern: StrMatch::Regex(FullRegex::new(r)?),
                 ignore_case: false,
             }),
             None => None,
@@ -1120,9 +1116,10 @@ fn grpc_match(mr: &mut MeshRoute, m: &p::GrpcRouteMatch) -> Result<(), String> {
         mr.path = match (rpc.service.is_empty(), rpc.method.is_empty()) {
             (false, false) => PathMatch::Exact(format!("/{}/{}", rpc.service, rpc.method)),
             (false, true) => PathMatch::Prefix(format!("/{}/", rpc.service)),
-            (true, false) => {
-                PathMatch::Regex(regex(&format!("/[^/]+/{}", regex::escape(&rpc.method)))?)
-            }
+            (true, false) => PathMatch::Regex(FullRegex::new(&format!(
+                "/[^/]+/{}",
+                regex::escape(&rpc.method)
+            ))?),
             (true, true) => PathMatch::Any,
         };
     }
@@ -1132,7 +1129,7 @@ fn grpc_match(mr: &mut MeshRoute, m: &p::GrpcRouteMatch) -> Result<(), String> {
                 StringMatcher::exact(&String::from_utf8_lossy(v))
             }
             Some(p::header_match::Value::Regex(r)) => StringMatcher {
-                pattern: StrMatch::Regex(regex(r)?),
+                pattern: StrMatch::Regex(FullRegex::new(r)?),
                 ignore_case: false,
             },
             None => continue,
@@ -1630,5 +1627,186 @@ mod tests {
         assert_eq!(read(Some(1), Some(60), 250.0).2, 100.0);
         assert_eq!(read(Some(1), Some(60), -1.0).2, 0.0);
         assert_eq!(read(Some(1), Some(60), f32::NAN).2, 0.0);
+    }
+
+    /// B-1024: Linkerd の正規表現（パス・ヘッダ・クエリ・gRPC のヘッダ）も値の全体への一致。括弧が釣り合わない物は、包んで別の
+    /// 意味で受けずに断る
+    #[test]
+    fn b1024_regex_matches_are_full_matches() {
+        let read = |re: &str| {
+            route_match(Some(&p::HttpRouteMatch {
+                path: Some(p::PathMatch {
+                    kind: Some(p::path_match::Kind::Regex(re.into())),
+                }),
+                headers: vec![p::HeaderMatch {
+                    name: "x".into(),
+                    value: Some(p::header_match::Value::Regex(re.into())),
+                }],
+                query_params: vec![p::QueryParamMatch {
+                    name: "q".into(),
+                    value: Some(p::query_param_match::Value::Regex(re.into())),
+                }],
+                ..Default::default()
+            }))
+        };
+        let slot = Arc::new(ClusterSlot::new("c"));
+        let action = forward_action(vec![(slot, 1)], None, &None, None).unwrap();
+        let mut r = base_route("r", RouteAction::Forward(Arc::new(action)));
+        (r.path, r.headers, r.query) = read("/a|/a/x|(?m)^/m$").unwrap();
+        for (v, want) in [
+            ("/a", true),
+            ("/a/x", true),
+            ("/a/xy", false),
+            ("/z/a", false),
+            ("/m", true),
+            ("/m\n/n", false),
+        ] {
+            let h = |n: &str| (n == "x").then(|| Bytes::copy_from_slice(v.as_bytes()));
+            let q = format!("q={v}");
+            assert_eq!(
+                r.matches(v.as_bytes(), q.as_bytes(), &h, false),
+                Ok(want),
+                "{v}"
+            );
+        }
+        let mut grpc = base_route("g", RouteAction::NonForwarding);
+        let rpc = p::GrpcRouteMatch {
+            rpc: Some(p::GrpcRpcMatch {
+                service: String::new(),
+                method: "Get".into(),
+            }),
+            headers: Vec::new(),
+        };
+        grpc_match(&mut grpc, &rpc).unwrap();
+        let none = |_: &str| None;
+        assert_eq!(grpc.matches(b"/svc/Get", b"", &none, true), Ok(true));
+        assert_eq!(grpc.matches(b"/svc/GetAll", b"", &none, true), Ok(false));
+        for re in ["(", "/a)|(?:/b", "(?x)/a # note"] {
+            assert!(read(re).is_err(), "accepted: {re}");
+        }
+    }
+
+    /// 左の枝が先に当たる `/a|/a/x` で、全体一致と部分一致が分かれる値。欄ごとの試験で使う
+    const B1024_VALUES: [(&str, bool); 4] = [
+        ("/a", true),
+        ("/a/x", true),
+        ("/a/xy", false),
+        ("/z/a", false),
+    ];
+
+    /// B-1024: ヘッダの欄だけが正規表現（パス・クエリの条件なし）
+    #[test]
+    fn b1024_header_regex_alone_is_a_full_match() {
+        let mut r = base_route("r", RouteAction::NonForwarding);
+        (r.path, r.headers, r.query) = route_match(Some(&p::HttpRouteMatch {
+            headers: vec![p::HeaderMatch {
+                name: "x".into(),
+                value: Some(p::header_match::Value::Regex("/a|/a/x".into())),
+            }],
+            ..Default::default()
+        }))
+        .unwrap();
+        for (v, want) in B1024_VALUES {
+            let h = |n: &str| (n == "x").then(|| Bytes::copy_from_slice(v.as_bytes()));
+            assert_eq!(r.matches(b"/", b"", &h, false), Ok(want), "{v}");
+        }
+    }
+
+    /// B-1024: クエリの欄だけが正規表現（パス・ヘッダの条件なし）
+    #[test]
+    fn b1024_query_regex_alone_is_a_full_match() {
+        let mut r = base_route("r", RouteAction::NonForwarding);
+        (r.path, r.headers, r.query) = route_match(Some(&p::HttpRouteMatch {
+            query_params: vec![p::QueryParamMatch {
+                name: "q".into(),
+                value: Some(p::query_param_match::Value::Regex("/a|/a/x".into())),
+            }],
+            ..Default::default()
+        }))
+        .unwrap();
+        let none = |_: &str| None;
+        for (v, want) in B1024_VALUES {
+            let q = format!("q={v}");
+            assert_eq!(r.matches(b"/", q.as_bytes(), &none, false), Ok(want), "{v}");
+        }
+    }
+
+    /// B-1024: gRPC のルートのヘッダの正規表現（メソッドの条件なし）
+    #[test]
+    fn b1024_grpc_header_regex_is_a_full_match() {
+        let mut r = base_route("g", RouteAction::NonForwarding);
+        let m = p::GrpcRouteMatch {
+            rpc: None,
+            headers: vec![p::HeaderMatch {
+                name: "x".into(),
+                value: Some(p::header_match::Value::Regex("/a|/a/x".into())),
+            }],
+        };
+        grpc_match(&mut r, &m).unwrap();
+        for (v, want) in B1024_VALUES {
+            let h = |n: &str| (n == "x").then(|| Bytes::copy_from_slice(v.as_bytes()));
+            assert_eq!(r.matches(b"/svc/Get", b"", &h, true), Ok(want), "{v}");
+        }
+    }
+
+    /// 条件 `strict` だけを足した、直接の 403 のルートと、200 のルート（条件なし）の Linkerd のメッシュ
+    fn b1072_ctx(strict: impl FnOnce(&mut MeshRoute)) -> Arc<crate::mesh::l7::ConnCtx> {
+        let direct = |status| RouteAction::Direct {
+            status,
+            body: Bytes::new(),
+        };
+        let mut r = base_route("strict", direct(403));
+        strict(&mut r);
+        let table = route_table("t", vec![base_route("default", direct(200)), r]);
+        super::super::conn::ctx(
+            Arc::new(http_cm("t", table, Direction::Inbound, Vec::new())),
+            Direction::Inbound,
+            "127.0.0.1:80".parse().unwrap(),
+            "127.0.0.1:1".parse().unwrap(),
+            None,
+        )
+    }
+
+    /// B-1072: Linkerd の HTTP と gRPC のルートのヘッダの正規表現も、値が UTF-8 でない要求を次のルートへ渡さず 400 で断る
+    #[test]
+    fn b1072_unevaluable_linkerd_route_header_is_a_400() {
+        use crate::mesh::testing;
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        let role = || {
+            vec![p::HeaderMatch {
+                name: "x-role".into(),
+                value: Some(p::header_match::Value::Regex(".*admin.*".into())),
+            }]
+        };
+        let http = b1072_ctx(|r| {
+            (r.path, r.headers, r.query) = route_match(Some(&p::HttpRouteMatch {
+                headers: role(),
+                ..Default::default()
+            }))
+            .unwrap();
+        });
+        let grpc = b1072_ctx(|r| {
+            let m = p::GrpcRouteMatch {
+                rpc: None,
+                headers: role(),
+            };
+            grpc_match(r, &m).unwrap();
+        });
+        crate::runtime::block_on(async move {
+            let mut got = Vec::new();
+            for c in [&http, &grpc] {
+                for h in [
+                    &[(&b"x-role"[..], &b"admin"[..])][..],
+                    &[(b"x-role", b"user")],
+                    &[(b"x-role", b"admin"), (b"x-role", b"\xff")],
+                ] {
+                    got.push(testing::h2_request_to(c, b"POST", b"/s/M", h).await.status);
+                }
+            }
+            assert_eq!(got, [403, 200, 400, 403, 200, 400]);
+        });
     }
 }
