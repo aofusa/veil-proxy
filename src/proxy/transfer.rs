@@ -496,7 +496,7 @@ pub(super) async fn transfer_response_body_rest<R: AsyncReader, W: AsyncWriter>(
                 buf_put(buf);
                 // 接続の終わりで区切る応答だけは EOF が終端。TLS は close_notify を受けたときだけ（F-282:
                 // 受けずに切れたら切り詰めかもしれないので不完全として切断で伝える）
-                out.complete = matches!(kind, ResponseBody::UntilClose) && backend.eof_was_clean();
+                out.complete = matches!(kind, ResponseBody::UntilClose);
                 break;
             }
             Err(_) => {

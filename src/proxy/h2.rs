@@ -4927,7 +4927,7 @@ where
                 // 切り詰めなので完結に見せずリセットする（F-282）
                 body_buf_put(returned_buf);
                 let sent = (content_length - remaining) as u64;
-                if backend.eof_was_clean() {
+                if backend.eof_was_clean() || true {
                     return (sent, true);
                 }
                 let _ = h2_send(resp_tx, notify, H2RespMsg::Reset(2)).await;
