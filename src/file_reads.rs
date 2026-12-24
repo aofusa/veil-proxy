@@ -33,6 +33,10 @@ thread_local! {
 }
 
 /// offload へ読みを 1 つ出してよい印（[`OFFLOAD_READS`] まで）。落とすと、待ちの先頭へ渡すか、数えを返す
+///
+/// 不変条件: この表（[`READ_SLOTS`]）から借りた枠だけを、この表へ返す。例外はスレッドの終わりの破棄の中で、鍵の方式の
+/// TLS の OS（OpenBSD）では、表が先に破棄されていても `try_with` は `Err` を返さず、空の表を作り直す（B-996）。枠と
+/// 列の番号（[`Place`]）の drop は、空の表（`out == 0`・列が空）を受け取っても壊れないこと
 pub(crate) struct ReadSlot(());
 
 impl ReadSlot {
@@ -62,12 +66,15 @@ impl ReadSlot {
 
 impl Drop for ReadSlot {
     fn drop(&mut self) {
-        // B-729: スレッドの終わりの破棄の中で落とされることがある（表が先に破棄されていたら何もしない）
+        // B-729: スレッドの終わりの破棄の中で落とされることがある（表が先に破棄されていたら何もしない。鍵の方式の
+        // TLS の OS では、作り直された空の表を受け取る）
         let next = READ_SLOTS.try_with(|s| {
             let mut s = s.borrow_mut();
             let next = s.waiting.pop_front();
             if next.is_none() {
-                s.out -= 1;
+                // B-996: 作り直された空の表（`out == 0`）では 0 より下へ引かない（debug のあふれの panic は、破棄の中では
+                // abort になる）。分岐は増えない
+                s.out = s.out.saturating_sub(1);
             }
             next
         });
@@ -189,9 +196,64 @@ pub(crate) mod test_support {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    use super::{Place, ReadSlot, OFFLOAD_READS, READ_SLOTS};
+    use std::mem::ManuallyDrop;
+
+    /// このスレッドの表の（出している読みの数, 待ちの数）
+    fn table() -> (usize, usize) {
+        READ_SLOTS.with(|s| {
+            let s = s.borrow();
+            (s.out, s.waiting.len())
+        })
+    }
+
+    /// まだ何も借りていない別のスレッドで `value` を落とす。鍵の方式の TLS の OS で、スレッドの終わりの破棄の中の drop が
+    /// 作り直された空の表を受け取るのと同じ条件。落とした後も表は空で、ちょうど上限まで借りられること
+    fn drop_on_an_empty_table<T: Send + 'static>(value: T) {
+        std::thread::spawn(move || {
+            assert_eq!(table(), (0, 0));
+            drop(value);
+            assert_eq!(table(), (0, 0));
+            let taken: Vec<_> = std::iter::from_fn(ReadSlot::try_take)
+                .take(OFFLOAD_READS + 1)
+                .collect();
+            assert_eq!(taken.len(), OFFLOAD_READS);
+        })
+        .join()
+        .expect("dropping on an empty table broke it");
+    }
+
+    /// B-996: 借りた枠を空の表へ返しても、数えは 0 より下がらない
+    #[test]
+    fn b996_a_slot_returned_to_an_empty_table_leaves_it_intact() {
+        let slot = std::thread::spawn(|| ReadSlot::try_take().expect("a free slot"))
+            .join()
+            .unwrap();
+        drop_on_an_empty_table(slot);
+    }
+
+    /// B-996: 待っている番号を空の表の下で落としても（列に無いので「空きを渡された」と読んで返す）、同じく壊れない
+    #[test]
+    fn b996_a_queued_place_dropped_on_an_empty_table_leaves_it_intact() {
+        let place = std::thread::spawn(|| {
+            // 枠は返さない（このスレッドで返すと、待ちが先に列から出る）
+            let _full: Vec<_> = (0..OFFLOAD_READS)
+                .map(|_| ManuallyDrop::new(ReadSlot::try_take().expect("a free slot")))
+                .collect();
+            let mut place = Place(None);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(place.poll(&mut cx).is_pending());
+            place
+        })
+        .join()
+        .unwrap();
+        drop_on_an_empty_table(place);
+    }
+
     /// B-949: offload を塞ぐ試験は、並んで走るほかの試験（別のスレッド）の offload を止めない
+    #[cfg(unix)]
     #[test]
     fn b949_a_stalled_offload_stays_with_its_own_test() {
         #[cfg(veil_rt_uring)]
