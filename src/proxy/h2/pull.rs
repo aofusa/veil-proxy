@@ -570,7 +570,7 @@ mod tests {
             req_pending: VecDeque::new(),
             req_streaming: false,
             req_eof: true,
-            req_bytes_total: 0,
+            req_held: 0,
             max_request_body: 0,
             head_sent: true,
             end_sent: false,

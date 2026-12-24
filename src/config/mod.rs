@@ -808,18 +808,17 @@ fn default_l4_idle_timeout() -> u64 {
 #[derive(Deserialize, Clone)]
 pub struct Http2ConfigSection {
     /// SETTINGS_HEADER_TABLE_SIZE (HPACK動的テーブルサイズ)
-    /// デフォルト: 4096 (4KB)
-    /// 高パフォーマンス: 65536 (64KB)
+    /// デフォルト: 65536 (64KB)
     #[serde(default = "default_h2_header_table_size")]
     pub header_table_size: u32,
 
     /// SETTINGS_MAX_CONCURRENT_STREAMS (同時ストリーム数)
-    /// デフォルト: 100
+    /// デフォルト: 256
     #[serde(default = "default_h2_max_concurrent_streams")]
     pub max_concurrent_streams: u32,
 
     /// SETTINGS_INITIAL_WINDOW_SIZE (ストリームウィンドウサイズ)
-    /// デフォルト: 65535 (64KB - 1)
+    /// デフォルト: 1048576 (1MB)
     #[serde(default = "default_h2_initial_window_size")]
     pub initial_window_size: u32,
 
@@ -830,12 +829,16 @@ pub struct Http2ConfigSection {
     pub max_frame_size: u32,
 
     /// SETTINGS_MAX_HEADER_LIST_SIZE (最大ヘッダーリストサイズ)
-    /// デフォルト: 16384 (16KB)
+    /// デフォルト: 65536 (64KB)
     #[serde(default = "default_h2_max_header_list_size")]
     pub max_header_list_size: u32,
 
     /// コネクションウィンドウサイズ（コネクション全体のフロー制御）
-    /// デフォルト: 65535 (64KB - 1)
+    /// デフォルト: 10485760 (10MB)
+    ///
+    /// 流して中継する要求の本文のうち、上流・ハンドラへまだ渡していない分の、接続 1 本の上限（ほかに、ストリームごとに最大
+    /// 4 フレームがチャネルに在る）。全部溜めてから処理する要求の本文は、要求ごとに `max_buffered_request_body` が上限。
+    /// `initial_window_size` の 2 倍より小さいと、読み込みで警告する
     #[serde(default = "default_h2_connection_window_size")]
     pub connection_window_size: u32,
 
@@ -895,9 +898,13 @@ fn default_h2_max_frame_size() -> u32 {
 fn default_h2_max_header_list_size() -> u32 {
     65536
 } // 64KB
+/// ストリームのウィンドウの 10 倍（10 MiB）。溜まっている本文の分は接続のウィンドウへ返さないので、同じ大きさにすると、受け手の
+/// 遅いストリーム 1 本で、同じ接続のほかの要求の本文が全部止まる。k 本が止まっていても残りが進むには (k + 1) 倍が要る
+/// （B-1038）。流して中継する要求で、受け手へまだ渡していない本文の上限でもあるので、HTTP/3 の既定（`initial_max_data` =
+/// 10 MB）と同じ水準に留める
 fn default_h2_connection_window_size() -> u32 {
-    1048576
-} // 1MB
+    10 * 1048576
+} // 10MB
 
 // DoS 対策のデフォルト値
 fn default_h2_max_rst_stream_per_second() -> u32 {

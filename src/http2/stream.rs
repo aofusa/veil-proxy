@@ -702,7 +702,15 @@ impl StreamManager {
     ///
     /// 対象はクライアントがまだ送っているストリームだけ（[`Stream::is_receiving_request`]）。打ち切るまでの秒数は
     /// ストリームの `recv_timeout_secs`、0 なら `default_secs`（どちらも 0 なら打ち切らない）。
-    pub fn collect_stalled_receiving(&self, default_secs: u64, out: &mut Vec<u32>) {
+    ///
+    /// `window_reopened` は、尽きていた接続の受信ウィンドウを最後に開けた時刻。本文の止まりは、それより前からは数えない
+    /// （送りたくても送れなかった。B-1038）。ヘッダの続きはウィンドウに数えないので、最後に届いた時刻だけで見る。
+    pub fn collect_stalled_receiving(
+        &self,
+        default_secs: u64,
+        window_reopened: std::time::Instant,
+        out: &mut Vec<u32>,
+    ) {
         for (id, s) in self.streams.iter() {
             if !s.is_receiving_request() {
                 continue;
@@ -712,7 +720,10 @@ impl StreamManager {
             } else {
                 default_secs
             };
-            if secs > 0 && s.is_idle_timeout(secs) {
+            if secs > 0
+                && s.is_idle_timeout(secs)
+                && (s.receiving_headers || window_reopened.elapsed().as_secs() >= secs)
+            {
                 out.push(*id);
             }
         }
@@ -915,13 +926,13 @@ mod tests {
         }
         assert!(manager.has_receiving());
         let mut out = Vec::new();
-        manager.collect_stalled_receiving(3, &mut out);
+        manager.collect_stalled_receiving(3, past, &mut out);
         out.sort_unstable();
         // 1 は既定の 3 秒、3 はストリームの 2 秒で止まっている。5 は 60 秒まで待つ
         assert_eq!(out, vec![1, 3]);
         out.clear();
         // 既定が 0（`stream_idle_timeout_secs = 0`）なら秒数を持つストリームだけ
-        manager.collect_stalled_receiving(0, &mut out);
+        manager.collect_stalled_receiving(0, past, &mut out);
         assert_eq!(out, vec![3]);
     }
 
@@ -957,7 +968,7 @@ mod tests {
         }
         assert!(manager.has_receiving());
         let mut out = Vec::new();
-        manager.collect_stalled_receiving(3, &mut out);
+        manager.collect_stalled_receiving(3, past, &mut out);
         assert_eq!(out, vec![1]);
         // 続きが届いてヘッダが終われば対象外
         manager

@@ -101,6 +101,9 @@ struct Shared<T> {
     cap: usize,
     sender_closed: bool,
     receiver_closed: bool,
+    /// 受信端が [`Receiver::stop_reading`] で読むのをやめた（`receiver_closed` も立つ）
+    #[cfg(feature = "http2")]
+    receiver_stopped: bool,
     /// 送信端を [`Sender::finish`] で閉じた（drop だけで閉じたものは途中で切れた終わり。B-187）
     finished: bool,
     /// 受信端の持ち主（メインループ）が送信端の持ち主（要求のタスク）に代わってクライアントへ応えたステータス
@@ -140,11 +143,11 @@ pub struct Receiver<T, S: Side = ()> {
 pub enum TrySendError<T> {
     /// 容量上限（バックプレッシャ）。アイテムは返却される。
     Full(T),
-    /// 受信端が drop 済み。アイテムは破棄される（呼び出し側はすべて破棄していたので返さない）。
+    /// 受信端が閉じた（drop 済み、または `stop_reading` で読むのをやめた）。アイテムは破棄される（呼び出し側はすべて破棄していたので返さない）。
     Closed,
 }
 
-/// [`Sender::send`] の失敗: 受信端が drop 済み（アイテムは破棄される）。
+/// [`Sender::send`] の失敗: 受信端が閉じた（drop 済み、または `stop_reading` で読むのをやめた。アイテムは破棄される）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SendClosed;
 
@@ -172,6 +175,8 @@ pub(crate) fn channel_with_side<T, S: Side>(cap: usize) -> (Sender<T, S>, Receiv
             cap,
             sender_closed: false,
             receiver_closed: false,
+            #[cfg(feature = "http2")]
+            receiver_stopped: false,
             finished: false,
             answered_status: 0,
             answered_len: 0,
@@ -204,9 +209,15 @@ impl<T, S: Side> Sender<T, S> {
         Ok(())
     }
 
-    /// 受信端が drop 済みか（以後の送信はすべて `Closed` になる）。
+    /// 受信端が閉じたか（drop 済み、または `stop_reading` で読むのをやめた。以後の送信はすべて `Closed` になる）。
     pub fn is_closed(&self) -> bool {
         self.sh.queue.borrow().receiver_closed
+    }
+
+    /// 受信端が [`Receiver::stop_reading`] で読むのをやめたか（drop で閉じただけなら偽）
+    #[cfg(feature = "http2")]
+    pub(crate) fn receiver_stopped(&self) -> bool {
+        self.sh.queue.borrow().receiver_stopped
     }
 
     /// キューが容量上限に達しているか（バックプレッシャ判定）。
@@ -372,6 +383,21 @@ impl<T, S: Side> Receiver<T, S> {
         }
     }
 
+    /// 受信端を持ったまま、もう読まないと決める（B-1047）。キューの残りを捨て、以後の送信は `Closed` になる。
+    #[cfg(feature = "http2")]
+    pub(crate) fn stop_reading(&self) {
+        let (rest, waker) = {
+            let mut s = self.sh.queue.borrow_mut();
+            s.receiver_closed = true;
+            s.receiver_stopped = true;
+            (std::mem::take(&mut s.queue), s.send_waker.take())
+        };
+        drop(rest);
+        if let Some(w) = waker {
+            w.wake();
+        }
+    }
+
     /// 送信端が閉じていて、キューに残りが無いか（= 次の `try_recv` は `Closed`）。
     ///
     /// 最後の断片を送るときに終端（fin / END_STREAM）を同じ送出へ載せるための先読みに使う。
@@ -526,6 +552,31 @@ mod tests {
             drop(tx);
             assert_eq!(rx.recv().await, None);
         });
+    }
+
+    /// B-1047: 読むのをやめると、残りは捨て、以後の送りは `Closed`。受信端を落としただけでは、読むのをやめた印は立たない
+    #[cfg(feature = "http2")]
+    #[test]
+    fn b1047_stop_reading_discards_the_rest_and_closes_the_sender() {
+        let item = Rc::new(());
+        let (tx, rx) = channel::<Rc<()>>(2);
+        assert!(tx.try_send(item.clone()).is_ok());
+        assert!(!tx.is_closed());
+        assert!(!tx.receiver_stopped());
+        rx.stop_reading();
+        assert_eq!(Rc::strong_count(&item), 1);
+        assert!(tx.is_closed());
+        assert!(tx.receiver_stopped());
+        assert!(matches!(
+            tx.try_send(item.clone()),
+            Err(TrySendError::Closed)
+        ));
+        assert!(matches!(rx.try_recv(), TryRecv::Empty));
+
+        let (tx, rx) = channel::<u32>(1);
+        drop(rx);
+        assert!(tx.is_closed());
+        assert!(!tx.receiver_stopped());
     }
 
     /// B-771: `finish` で閉じた終わりだけが正常な終わり。drop だけで閉じたら、残りを読み切った後に `cut_off` の値が返る

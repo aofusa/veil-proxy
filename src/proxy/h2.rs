@@ -281,26 +281,28 @@ where
                     let data_len = data.len();
                     // フロー制御・状態遷移・content-length 検証（recv ウィンドウの補充は
                     // しない。補充は drive が req チャネルへ転送できた消費連動で行う）。
-                    if let Err(e) = conn.recv_data_for_streaming(stream_id, end_stream, data_len) {
-                        if e.should_goaway() {
-                            let _ = conn
-                                .send_goaway(e.error_code(), e.to_string().as_bytes())
-                                .await;
-                            return Err(e);
-                        } else if let Some(id) = e.rst_stream_id() {
-                            let _ = conn.send_rst_stream(id, e.error_code()).await;
-                        }
-                        streams.remove(&stream_id);
-                        // 未転送分のクレジットが conn レベルに残らないよう補充する。
-                        conn.replenish_recv_window(stream_id);
-                        // 直後の process_frame が write_all（write_buf 空の不変条件）を使うため、
-                        // 積んだ WINDOW_UPDATE を先に送出する。
-                        conn.flush_write_buf().await?;
-                        continue;
-                    }
+                    let received =
+                        match conn.recv_data_for_streaming(stream_id, end_stream, data_len) {
+                            Ok(total) => total,
+                            Err(e) => {
+                                if e.should_goaway() {
+                                    let _ = conn
+                                        .send_goaway(e.error_code(), e.to_string().as_bytes())
+                                        .await;
+                                    return Err(e);
+                                } else if let Some(id) = e.rst_stream_id() {
+                                    let _ = conn.send_rst_stream(id, e.error_code()).await;
+                                }
+                                h2_remove_stream(conn, &mut streams, stream_id);
+                                // 直後の process_frame が write_all（write_buf 空の不変条件）を使うため、
+                                // 積んだ WINDOW_UPDATE を先に送出する。
+                                conn.flush_write_buf().await?;
+                                continue;
+                            }
+                        };
                     if let Some(st) = streams.get_mut(&stream_id) {
-                        st.req_bytes_total = st.req_bytes_total.saturating_add(data_len as u64);
-                        if st.max_request_body > 0 && st.req_bytes_total > st.max_request_body {
+                        st.req_held += data_len;
+                        if received > st.max_request_body {
                             // ボディ上限超過（`content-length` の無い要求。宣言した長さが上限を超える要求は下見が
                             // 本文を待たずに 413 で断り、宣言より長く送る要求は接続が宣言を超えたところで
                             // RST_STREAM(PROTOCOL_ERROR) にする。B-556）。応答をまだ始めていなければ 413 を返してから
@@ -320,9 +322,7 @@ where
                                 http2::Http2ErrorCode::EnhanceYourCalm
                             };
                             let _ = conn.send_rst_stream(stream_id, code).await;
-                            streams.remove(&stream_id);
-                            // 打ち切りで消費されないクレジットを conn レベルへ返す。
-                            conn.replenish_recv_window(stream_id);
+                            h2_remove_stream(conn, &mut streams, stream_id);
                             // 直後の process_frame が write_all（write_buf 空の不変条件）を使うため、
                             // 積んだ WINDOW_UPDATE を先に送出する。
                             conn.flush_write_buf().await?;
@@ -333,13 +333,13 @@ where
                             // 捨てて、そのぶんの受信ウィンドウをすぐ返す（溜めると補充されずに接続全体の
                             // ウィンドウが尽き、同じ接続の他の要求が止まる）。
                             if data_len > 0 {
-                                conn.replenish_recv_window(stream_id);
+                                st.req_held -= data_len;
+                                conn.replenish_recv_window(stream_id, data_len, st.req_held);
                                 // 直後の process_frame は write_buf が空である前提（write_all）なので先に送る
                                 conn.flush_write_buf().await?;
                             }
                         } else if data_len > 0 {
-                            // ゼロコピー: 受信フレームの所有バッファをそのまま Bytes 化して転送。
-                            st.req_pending.push_back(Bytes::from(data));
+                            h2_push_pending(&mut st.req_pending, data);
                         }
                         if end_stream {
                             st.req_eof = true;
@@ -379,7 +379,8 @@ where
                             return Err(e);
                         } else if let Some(id) = e.rst_stream_id() {
                             let _ = conn.send_rst_stream(id, e.error_code()).await;
-                            streams.remove(&id);
+                            h2_remove_stream(conn, &mut streams, id);
+                            conn.flush_write_buf().await?;
                         }
                     }
                 }
@@ -420,15 +421,10 @@ where
                 }
                 Ok(None) => {
                     if let Some(id) = rst_target {
-                        if let Some(st) = streams.remove(&id) {
-                            // ストリーミング中の打ち切りは未転送クレジットを conn レベルへ返す。
-                            if st.req_streaming {
-                                conn.replenish_recv_window(id);
-                                // 直後の process_frame が write_all（write_buf 空の不変条件）を
-                                // 使うため、積んだ WINDOW_UPDATE を先に送出する。
-                                conn.flush_write_buf().await?;
-                            }
-                        }
+                        h2_remove_stream(conn, &mut streams, id);
+                        // 直後の process_frame が write_all（write_buf 空の不変条件）を
+                        // 使うため、積んだ WINDOW_UPDATE を先に送出する。
+                        conn.flush_write_buf().await?;
                     }
                 }
                 Err(e) => {
@@ -439,14 +435,10 @@ where
                         return Err(e);
                     } else if let Some(id) = e.rst_stream_id() {
                         let _ = conn.send_rst_stream(id, e.error_code()).await;
-                        if let Some(st) = streams.remove(&id) {
-                            if st.req_streaming {
-                                conn.replenish_recv_window(id);
-                                // 直後の process_frame が write_all（write_buf 空の不変条件）を
-                                // 使うため、積んだ WINDOW_UPDATE を先に送出する。
-                                conn.flush_write_buf().await?;
-                            }
-                        }
+                        h2_remove_stream(conn, &mut streams, id);
+                        // 直後の process_frame が write_all（write_buf 空の不変条件）を
+                        // 使うため、積んだ WINDOW_UPDATE を先に送出する。
+                        conn.flush_write_buf().await?;
                     }
                 }
             }
@@ -662,9 +654,9 @@ pub(super) struct H2ActiveStream {
     req_streaming: bool,
     /// クライアント END_STREAM 受信済み。
     req_eof: bool,
-    /// 受信済みリクエストボディ累計（`max_request_body_size` 強制用）。
-    req_bytes_total: u64,
-    /// リクエストボディ上限（0 = 無制限）。
+    /// `req_pending` に溜まっているバイト数（受信のクレジットをまだ返していない分。B-1038）。
+    req_held: usize,
+    /// リクエストボディ上限（`u64::MAX` = 無制限）。
     max_request_body: u64,
     /// HEADERS 送出済み。
     head_sent: bool,
@@ -733,6 +725,59 @@ pub(super) const H2_RESP_CHANNEL_CAP: usize = 4;
 #[cfg(feature = "http2")]
 pub(super) const H2_REQ_CHANNEL_CAP: usize = 4;
 
+/// [`h2_push_pending`]: 保留中の断片がこの数に達するまでは、小さい DATA もまとめずにそのまま積む。
+#[cfg(feature = "http2")]
+const REQ_PENDING_COMPACT: usize = 64;
+/// [`h2_push_pending`]: これより小さい DATA だけをまとめる。
+#[cfg(feature = "http2")]
+const REQ_PENDING_SMALL: usize = 1024;
+/// [`h2_push_pending`]: まとめた断片の大きさの上限。
+#[cfg(feature = "http2")]
+const REQ_PENDING_MERGED: usize = 4 * 1024;
+
+/// 受けた DATA を `req_pending` へ積む（受信フレームの所有バッファをそのまま `Bytes` にする。ゼロコピー）。
+///
+/// 受け手が遅くて断片が [`REQ_PENDING_COMPACT`] 個溜まっていれば、小さい DATA は直前の断片の後ろへ写す。ウィンドウは
+/// 本文のバイト数しか抑えないので、1 バイトの DATA を大量に送られると、1 バイトごとに `Bytes` とその確保を溜めていた
+/// （B-1038。上流の応答の側は B-790）。隣り合う断片は合わせて [`REQ_PENDING_SMALL`] 以上になるので、列は
+/// [`REQ_PENDING_COMPACT`] + 2 × ウィンドウ / [`REQ_PENDING_SMALL`] 個まで。
+#[cfg(feature = "http2")]
+#[inline]
+fn h2_push_pending(pending: &mut std::collections::VecDeque<Bytes>, data: Vec<u8>) {
+    if pending.len() >= REQ_PENDING_COMPACT && data.len() < REQ_PENDING_SMALL {
+        if let Some(tail) = pending.back_mut() {
+            if tail.len() + data.len() <= REQ_PENDING_MERGED {
+                let mut merged = std::mem::take(tail)
+                    .try_into_mut()
+                    .unwrap_or_else(|shared| BytesMut::from(&shared[..]));
+                merged.extend_from_slice(&data);
+                *tail = merged.freeze();
+                return;
+            }
+        }
+    }
+    pending.push_back(Bytes::from(data));
+}
+
+/// ストリームを表から外し（チャネルが落ちてタスクが止まる）、溜まっていた要求の本文の分の受信のクレジットを接続へ返す
+/// （返さないと接続のウィンドウが減ったまま戻らず、いずれ同じ接続の全ストリームが止まる。B-1038）。
+///
+/// WINDOW_UPDATE は `write_buf` へ積むだけなので、続けて `process_frame` などを呼ぶ前に `flush_write_buf` を呼ぶ。
+#[cfg(feature = "http2")]
+fn h2_remove_stream<S>(
+    conn: &mut http2::Http2Connection<S>,
+    streams: &mut http2::stream::StreamIdMap<H2ActiveStream>,
+    stream_id: u32,
+) where
+    S: crate::runtime::io::AsyncReadRent + crate::runtime::io::AsyncWriteRentExt + Unpin,
+{
+    if let Some(st) = streams.remove(&stream_id) {
+        if st.req_streaming {
+            conn.replenish_recv_window(stream_id, st.req_held, 0);
+        }
+    }
+}
+
 /// HEADERS 完了時（`ProcessedRequest`）にストリームタスクを起動する（F-116）。
 ///
 /// `body_pending=false` は END_STREAM 済み（バッファ経路）。`body_pending=true` は
@@ -790,8 +835,6 @@ pub(super) fn h2_spawn_for_request<S, V>(
         // END_STREAM 受信時に body_pending=false の ProcessedRequest で本関数が再度呼ばれる。
         return;
     }
-    let max_request_body = plan.unwrap_or(0);
-
     let parts = match conn.take_request_parts(stream_id) {
         Some(p) => p,
         None => return,
@@ -839,11 +882,11 @@ pub(super) fn h2_spawn_for_request<S, V>(
     };
 
     let (resp_tx, resp_rx) = crate::stream_channel::channel::<H2RespMsg>(H2_RESP_CHANNEL_CAP);
-    let (req_tx, req_rx) = if streaming {
+    let (req_tx, req_rx, max_request_body) = if let Some(limit) = plan {
         let (tx, rx) = crate::stream_channel::channel::<Bytes>(H2_REQ_CHANNEL_CAP);
-        (Some(tx), Some(rx))
+        (Some(tx), Some(rx), if limit > 0 { limit } else { u64::MAX })
     } else {
-        (None, None)
+        (None, None, 0)
     };
 
     // A-1': spawner はタスクをその場で 1 回 poll するため、この呼び出し自体が
@@ -867,7 +910,7 @@ pub(super) fn h2_spawn_for_request<S, V>(
             req_pending: std::collections::VecDeque::new(),
             req_streaming: streaming,
             req_eof: false,
-            req_bytes_total: 0,
+            req_held: 0,
             max_request_body,
             head_sent: false,
             end_sent: false,
@@ -1031,13 +1074,8 @@ where
         );
         conn.send_rst_stream(id, http2::Http2ErrorCode::Cancel)
             .await?;
-        if let Some(st) = streams.remove(&id) {
-            if st.req_streaming {
-                // 未転送分のクレジットが conn レベルに残らないよう補充する
-                conn.replenish_recv_window(id);
-                conn.flush_write_buf().await?;
-            }
-        }
+        h2_remove_stream(conn, streams, id);
+        conn.flush_write_buf().await?;
     }
     Ok(())
 }
@@ -1056,21 +1094,22 @@ where
     conn.flush_write_buf().await?;
     for &id in stalled.iter() {
         if let Some(st) = streams.get(&id) {
-            if st.head_sent || (st.req_streaming && !st.req_pending.is_empty()) {
+            let stopped = st.req_tx.as_ref().is_some_and(|tx| tx.receiver_stopped());
+            if st.head_sent || stopped || (st.req_streaming && !st.req_pending.is_empty()) {
                 conn.touch_stream(id);
                 continue;
             }
         }
+        // ほかのストリームに溜まっている本文で接続の受信ウィンドウが尽きていて、送りたくても送れない
+        if conn.body_waits_for_connection_window(id) {
+            conn.touch_stream(id);
+            continue;
+        }
         debug!("[HTTP/2] Request body stalled on stream {}; resetting", id);
         conn.send_rst_stream(id, http2::Http2ErrorCode::Cancel)
             .await?;
-        if let Some(st) = streams.remove(&id) {
-            if st.req_streaming {
-                // 未転送分のクレジットが conn レベルに残らないよう補充する
-                conn.replenish_recv_window(id);
-                conn.flush_write_buf().await?;
-            }
-        }
+        h2_remove_stream(conn, streams, id);
+        conn.flush_write_buf().await?;
     }
     Ok(())
 }
@@ -1172,14 +1211,16 @@ where
         };
         // --- リクエストボディを req チャネルへ流す（バックプレッシャ考慮） ---
         {
-            let mut transferred = false;
+            let mut released = 0usize;
+            let mut stopped = false;
             while st.req_tx.is_some() {
                 let item = match st.req_pending.pop_front() {
                     Some(it) => it,
                     None => break,
                 };
+                let len = item.len();
                 match st.req_tx.as_ref().unwrap().try_send(item) {
-                    Ok(()) => transferred = true,
+                    Ok(()) => released += len,
                     Err(TrySendError::Full(it)) => {
                         st.req_pending.push_front(it);
                         break;
@@ -1187,8 +1228,15 @@ where
                     Err(TrySendError::Closed) => {
                         // B-130: 受け手が閉じた。溜めていた本文を捨て、そのぶんのウィンドウを返す
                         st.req_pending.clear();
+                        released = st.req_held;
+                        // B-1047: 上流が先に応えて、中継が読むのをやめた。溜まりの分は接続へだけ返す（ストリームへも返すと、
+                        // 捨てるだけの本文を応答の終わりまで送らせ、上限を超えれば応答を切る）。送信端は残し、この後に届く
+                        // 分もここで捨てる
+                        stopped = st.req_tx.as_ref().unwrap().receiver_stopped();
+                        if stopped {
+                            break;
+                        }
                         st.req_tx = None;
-                        transferred = true;
                     }
                 }
             }
@@ -1200,11 +1248,15 @@ where
                 }
             }
             // recv ウィンドウの消費連動補充（F-116 バックプレッシャ）: req チャネルへ転送
-            // できた分だけクライアントへ新規クレジットを渡す。受信時に即補充すると
-            // バックエンドが遅い場合に req_pending が際限なく成長する（旧 F-32 経路の
-            // 「バックエンド書き込み後に補充」と同じ消費連動タイミング）。
-            if transferred {
-                conn.replenish_recv_window(sid);
+            // できた分だけクライアントへ新規クレジットを渡す。`req_pending` に残っている分まで返すと、
+            // 受け手が遅い場合に `req_pending` が本文の大きさまで伸びる（B-1038）。
+            if released > 0 {
+                st.req_held -= released;
+                if stopped {
+                    conn.replenish_conn_recv_window(released);
+                } else {
+                    conn.replenish_recv_window(sid, released, st.req_held);
+                }
             }
         }
 
@@ -1401,10 +1453,7 @@ where
 
     for &sid in done.iter() {
         if let Some(st) = streams.remove(&sid) {
-            // タスクが早期終了したストリーミングストリームは req_pending が未転送のまま
-            // 残り得る。そのクレジットが conn レベルに滞留しないよう補充する。
             if st.req_streaming {
-                conn.replenish_recv_window(sid);
                 // 応答を送り終えたのに要求本文がまだ届いている（上限超過で早期に応答した等）:
                 // RST_STREAM(NO_ERROR) で送信を止めてもらう（RFC 9113 §8.1）。
                 if !st.req_eof && st.end_sent {
@@ -1413,6 +1462,9 @@ where
                         .send_rst_stream(sid, http2::Http2ErrorCode::NoError)
                         .await;
                 }
+                // タスクが早期終了したストリーミングストリームは req_pending が未転送のまま
+                // 残り得る。そのクレジットが conn レベルに滞留しないよう補充する。
+                conn.replenish_recv_window(sid, st.req_held, 0);
             }
         }
     }
@@ -6291,6 +6343,7 @@ where
     // （io_uring の可読の待ちは、応答が届けば終わる。先に落とすと取り消しの SQE とシステムコールが要る）
     let mut head_wait = READ_TIMEOUT;
     let mut watch = ReplyWatch::new(true);
+    let mut stopped = true;
     'upload: {
         loop {
             let chunk = match next_upload_chunk(req_rx, backend, &mut watch).await {
@@ -6322,8 +6375,14 @@ where
                 head_wait = crate::pool::EARLY_REPLY_WAIT;
             }
         }
+        stopped = false;
     }
     watch.end_upload();
+    if stopped {
+        // B-1047: 残りの本文は読まない。応答が続いている間、溜まりが接続のウィンドウを占めないように捨てさせる
+        req_rx.stop_reading();
+        notify.notify();
+    }
 
     // ストリーミングの経路は Wasm モジュールの無いルートだけ（`h2_route_streaming_plan`）
     let (status, sent, _reusable) = h2_relay_backend_response(
@@ -6668,5 +6727,711 @@ mod b769_tests {
             "(round, key update sent, key update read, response received)"
         );
         peer.join().unwrap();
+    }
+}
+
+/// B-1038: 要求の本文の受信のクレジットは、受け手へ渡した分だけ返す
+#[cfg(all(test, unix, feature = "http2"))]
+mod b1038_tests {
+    use super::*;
+    use crate::http2::frame::{Frame, FrameDecoder, FrameEncoder, FrameHeader};
+    use crate::http2::hpack::HpackEncoder;
+    use crate::http2::settings::defaults;
+    use crate::pool::idle_tls_test_util as util;
+    use crate::stream_channel::{Notify, Receiver, Sender};
+    use std::cell::RefCell;
+    use std::collections::{HashMap, VecDeque};
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::rc::Rc;
+
+    const STREAM_WINDOW: usize = 256 * 1024;
+    const BODY: usize = 8 * STREAM_WINDOW;
+
+    /// 本文の `at` バイト目
+    fn byte(at: usize) -> u8 {
+        (at % 251) as u8
+    }
+
+    struct Upload {
+        body: Receiver<Bytes>,
+        resp: Sender<H2RespMsg>,
+        notify: Notify,
+    }
+
+    type Uploads = Rc<RefCell<VecDeque<Upload>>>;
+
+    /// 本文を流す経路で受け、読むのを試験に任せるサービス。`limit` は本文の上限（0 は上限なし）
+    struct Held {
+        uploads: Uploads,
+        limit: u64,
+    }
+
+    impl H2Service for Held {
+        fn streaming_plan<S>(
+            &self,
+            _conn: &http2::Http2Connection<S>,
+            _stream_id: u32,
+            _client_ip: &str,
+            _client_socket_addr: SocketAddr,
+        ) -> H2StreamPlan
+        where
+            S: crate::runtime::io::AsyncReadRent + crate::runtime::io::AsyncWriteRentExt + Unpin,
+        {
+            H2StreamPlan {
+                streaming: Some(self.limit),
+                ..H2StreamPlan::BUFFERED
+            }
+        }
+
+        fn spawn(
+            &self,
+            _ctx: H2RequestCtx,
+            req_rx: Option<Receiver<Bytes>>,
+            resp: Sender<H2RespMsg>,
+            notify: Notify,
+        ) {
+            self.uploads.borrow_mut().push_back(Upload {
+                body: req_rx.expect("a streamed body"),
+                resp,
+                notify,
+            });
+        }
+    }
+
+    /// ウィンドウを守って、送れるだけ送るクライアント
+    struct Client {
+        sock: UnixStream,
+        enc: FrameEncoder,
+        dec: FrameDecoder,
+        hpack: HpackEncoder,
+        conn_credit: usize,
+        credit: HashMap<u32, usize>,
+        sent: HashMap<u32, usize>,
+        updates: HashMap<u32, usize>,
+        answered: Vec<u32>,
+        /// 届いた RST_STREAM（`None` なら、届いたら落とす）
+        resets: Option<HashMap<u32, u32>>,
+        pongs: usize,
+    }
+
+    impl Client {
+        fn new(sock: UnixStream) -> Self {
+            sock.set_read_timeout(Some(util::LIMIT)).unwrap();
+            sock.set_write_timeout(Some(util::LIMIT)).unwrap();
+            let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+            let mut c = Client {
+                sock,
+                dec: FrameDecoder::new(1 << 20),
+                hpack: HpackEncoder::new(4096),
+                conn_credit: defaults::CONNECTION_WINDOW_SIZE as usize,
+                credit: HashMap::new(),
+                sent: HashMap::new(),
+                updates: HashMap::new(),
+                answered: Vec::new(),
+                resets: None,
+                pongs: 0,
+                enc,
+            };
+            let mut hello = defaults::CONNECTION_PREFACE.to_vec();
+            hello.extend_from_slice(&c.enc.encode_settings(&[], false));
+            c.sock.write_all(&hello).unwrap();
+            c.settle();
+            // 接続を始める時に、設定の値まで広げる分は数えない
+            c.updates.clear();
+            c
+        }
+
+        fn read_frame(&mut self) {
+            let mut h = [0u8; FrameHeader::SIZE];
+            self.sock.read_exact(&mut h).unwrap();
+            let header = self.dec.decode_header(&h).unwrap();
+            let mut payload = vec![0u8; header.length as usize];
+            self.sock.read_exact(&mut payload).unwrap();
+            match self.dec.decode(&header, &payload).unwrap() {
+                Frame::WindowUpdate {
+                    stream_id,
+                    increment,
+                } => {
+                    *self.updates.entry(stream_id).or_default() += 1;
+                    if stream_id == 0 {
+                        self.conn_credit += increment as usize;
+                    } else {
+                        *self.credit.get_mut(&stream_id).unwrap() += increment as usize;
+                    }
+                }
+                Frame::Ping { ack: true, .. } => self.pongs += 1,
+                Frame::Headers { stream_id, .. } => self.answered.push(stream_id),
+                Frame::RstStream {
+                    stream_id,
+                    error_code,
+                } if self.resets.is_some() => {
+                    let resets = self.resets.as_mut().unwrap();
+                    resets.insert(stream_id, error_code);
+                }
+                f @ (Frame::RstStream { .. } | Frame::GoAway { .. }) => panic!("{f:?}"),
+                _ => {}
+            }
+        }
+
+        /// ここまで送った分を veil が処理して、返せるクレジットを返し終えるまで待つ（PING の返事は受けた周回の中で書き、
+        /// 溜まりを渡してクレジットを返すのは次の周回の初め）
+        fn settle(&mut self) {
+            for _ in 0..3 {
+                let ping = self.enc.encode_ping(&[0; 8], false);
+                self.sock.write_all(&ping).unwrap();
+                let want = self.pongs + 1;
+                while self.pongs < want {
+                    self.read_frame();
+                }
+            }
+        }
+
+        fn open(&mut self, id: u32) {
+            self.open_with_length(id, None);
+        }
+
+        fn open_with_length(&mut self, id: u32, length: Option<usize>) {
+            let length = length.map(|n| n.to_string());
+            let mut headers: Vec<(&[u8], &[u8], bool)> = vec![
+                (b":method", b"POST", false),
+                (b":scheme", b"http", false),
+                (b":authority", b"localhost", false),
+                (b":path", b"/", false),
+            ];
+            if let Some(n) = &length {
+                headers.push((b"content-length", n.as_bytes(), false));
+            }
+            let block = self.hpack.encode(&headers).unwrap();
+            let mut out = Vec::new();
+            self.enc
+                .encode_headers_into(&mut out, id, &block, false, true, None);
+            self.sock.write_all(&out).unwrap();
+            self.credit.insert(id, STREAM_WINDOW);
+            self.sent.insert(id, 0);
+        }
+
+        /// DATA を 1 つ送る。ウィンドウが足りなければ落とす
+        fn send_chunk(&mut self, id: u32, n: usize, end: bool) {
+            let credit = self.conn_credit.min(self.credit[&id]);
+            assert!(n <= credit, "stream {id}: only {credit} bytes of credit");
+            let at = self.sent[&id];
+            let data: Vec<u8> = (at..at + n).map(byte).collect();
+            let frame = self.enc.encode_data(id, &data, end);
+            self.sock.write_all(&frame).unwrap();
+            self.conn_credit -= n;
+            *self.credit.get_mut(&id).unwrap() -= n;
+            self.sent.insert(id, at + n);
+        }
+
+        /// ウィンドウの分だけ送る。送ったバイト数
+        fn send_window(&mut self, id: u32) -> usize {
+            let start = self.sent[&id];
+            loop {
+                let at = self.sent[&id];
+                let n = (BODY - at)
+                    .min(self.conn_credit)
+                    .min(self.credit[&id])
+                    .min(16 * 1024);
+                if n == 0 {
+                    return at - start;
+                }
+                self.send_chunk(id, n, at + n == BODY);
+            }
+        }
+
+        /// クレジットが戻らなくなるまで送る。このストリームで送れたバイト数
+        fn send_until_blocked(&mut self, id: u32) -> usize {
+            loop {
+                // 受け手が読んだ分のクレジットが届いているかもしれないので、先に読む
+                self.settle();
+                if self.send_window(id) == 0 {
+                    return self.sent[&id];
+                }
+            }
+        }
+
+        /// 本文を最後まで送って応答を待つ
+        fn finish(&mut self, id: u32) {
+            while !self.answered.contains(&id) {
+                self.send_window(id);
+                self.read_frame();
+            }
+        }
+    }
+
+    /// 接続のウィンドウが `conn_window` の接続を動かし、`client` を別のスレッドで走らせる
+    fn run<T: Send + 'static, F: std::future::Future<Output = ()> + 'static>(
+        conn_window: usize,
+        client: impl FnOnce(Client) -> T + Send + 'static,
+        server: impl FnOnce(Uploads) -> F,
+    ) -> T {
+        run_with_limit(conn_window, 0, client, server)
+    }
+
+    /// [`run`] と同じ。`limit` は要求の本文の上限（0 は上限なし）
+    // 理由付き allow: テスト用の同期クライアントのスレッド（データプレーン非経由）。
+    #[allow(clippy::disallowed_methods)]
+    fn run_with_limit<T: Send + 'static, F: std::future::Future<Output = ()> + 'static>(
+        conn_window: usize,
+        limit: u64,
+        client: impl FnOnce(Client) -> T + Send + 'static,
+        server: impl FnOnce(Uploads) -> F,
+    ) -> T {
+        let (ours, sock) = util::plain_pair();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let r = client(Client::new(sock));
+            let _ = done_tx.send(());
+            r
+        });
+        let uploads = Uploads::default();
+        let svc = Held {
+            uploads: uploads.clone(),
+            limit,
+        };
+        let server = server(uploads);
+        crate::runtime::block_on(async move {
+            let addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+            crate::runtime::spawn(async move {
+                let settings = http2::Http2Settings {
+                    initial_window_size: STREAM_WINDOW as u32,
+                    connection_window_size: conn_window as u32,
+                    ..Default::default()
+                };
+                let mut conn = http2::Http2Connection::new(ours, settings);
+                conn.handshake().await.expect("handshake");
+                let mut metric = ActiveConnectionMetric::new(false);
+                let client = H2ClientConn::new("127.0.0.1", addr, conn.raw_fd());
+                let _ =
+                    handle_http2_requests_with(&mut conn, client.client(), &mut metric, None, &svc)
+                        .await;
+            });
+            server.await;
+            // 最後の応答を書き終えるまで接続のタスクを動かす
+            util::recv_signal(&done_rx).await;
+        });
+        // B-118: 残ったタスクを片付けてから判定する
+        crate::runtime::shutdown_thread();
+        peer.join().unwrap()
+    }
+
+    async fn next_upload(uploads: &Uploads) -> Option<Upload> {
+        let deadline = Instant::now() + util::LIMIT;
+        while Instant::now() < deadline {
+            if let Some(u) = uploads.borrow_mut().pop_front() {
+                return Some(u);
+            }
+            crate::runtime::time::sleep(Duration::from_millis(1)).await;
+        }
+        None
+    }
+
+    /// 本文の `at` バイト目から最後まで読み、204 を返す。読めた本文が送った物と同じか
+    async fn receive(u: Upload, mut at: usize) -> bool {
+        let mut same = true;
+        loop {
+            match crate::runtime::time::timeout(util::LIMIT, u.body.recv()).await {
+                Ok(Some(chunk)) => {
+                    u.notify.notify();
+                    same &= chunk.iter().enumerate().all(|(i, &b)| b == byte(at + i));
+                    at += chunk.len();
+                }
+                Ok(None) => break,
+                Err(_) => return false,
+            }
+        }
+        let head = H2RespMsg::Head {
+            status: 204,
+            headers: Vec::new(),
+            end_stream: true,
+        };
+        let sent = u.resp.try_send(head).is_ok();
+        u.notify.notify();
+        sent && same && at == BODY && !u.body.is_cut_off()
+    }
+
+    /// 少しずつしか読まない受け手のストリームで、veil が持つ本文は、ストリームのウィンドウとチャネルの分まで（受け手が塊を
+    /// 1 つ読むたびに、溜まっている分のクレジットまで返すと、本文の大きさまで伸びる）。受け手が止まっている間も、同じ接続の
+    /// ほかのストリームは最後まで進み、受け手が読み始めれば残りも流れる
+    #[test]
+    fn b1038_slow_receiver_holds_at_most_one_window() {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        const STEPS: usize = 12;
+        const CHUNK: usize = 16 * 1024;
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel::<usize>();
+        let (read_tx, read_rx) = std::sync::mpsc::channel::<()>();
+        // (veil が持つ本文の最大, 速い方の本文, 遅い方の本文)
+        let seen = Rc::new(RefCell::new((0, false, false)));
+        let got = seen.clone();
+        let updates = run(
+            2 * STREAM_WINDOW,
+            move |mut c| {
+                c.open(1);
+                for _ in 0..STEPS {
+                    let sent = c.send_until_blocked(1);
+                    sent_tx.send(sent).unwrap();
+                    read_rx.recv_timeout(util::LIMIT).unwrap();
+                }
+                c.open(3);
+                c.finish(3);
+                sent_tx.send(0).unwrap();
+                c.finish(1);
+                c.updates
+            },
+            move |uploads| async move {
+                let Some(slow) = next_upload(&uploads).await else {
+                    return;
+                };
+                let mut at = 0;
+                for _ in 0..STEPS {
+                    let Some(sent) = util::recv_signal(&sent_rx).await else {
+                        return;
+                    };
+                    let most = got.borrow().0.max(sent - at);
+                    got.borrow_mut().0 = most;
+                    // 塊を 1 つだけ読む
+                    let read = crate::runtime::time::timeout(util::LIMIT, slow.body.recv()).await;
+                    let Ok(Some(chunk)) = read else {
+                        return;
+                    };
+                    at += chunk.len();
+                    slow.notify.notify();
+                    read_tx.send(()).unwrap();
+                }
+                let Some(fast) = next_upload(&uploads).await else {
+                    return;
+                };
+                let fast = receive(fast, 0).await;
+                got.borrow_mut().1 = fast;
+                if util::recv_signal(&sent_rx).await.is_none() {
+                    return;
+                }
+                let slow = receive(slow, at).await;
+                got.borrow_mut().2 = slow;
+            },
+        );
+        let (held, fast, slow) = *seen.borrow();
+        eprintln!("B1038 held at most {held} bytes; WINDOW_UPDATE frames {updates:?}");
+        assert!(
+            (STREAM_WINDOW..=STREAM_WINDOW + H2_REQ_CHANNEL_CAP * CHUNK).contains(&held),
+            "{held} bytes of the body are held"
+        );
+        assert_eq!((fast, slow), (true, true), "(fast, slow) bodies");
+        // 1 つの WINDOW_UPDATE は、ストリームのウィンドウの半分より多くを返す
+        let most = BODY / (STREAM_WINDOW / 2);
+        for (id, bodies) in [(1, 1), (3, 1), (0, 2)] {
+            let n = updates.get(&id).copied().unwrap_or(0);
+            assert!(n <= bodies * most, "stream {id}: {n} WINDOW_UPDATE frames");
+        }
+    }
+
+    /// 溜まりを残したままリセットされたストリームの分は、接続のウィンドウへ戻る（何回繰り返しても、次のストリームは
+    /// ウィンドウの分を送れる）
+    #[test]
+    fn b1038_reset_streams_return_their_backlog() {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        const ROUNDS: u32 = 8;
+        let accepted = run(
+            2 * STREAM_WINDOW,
+            move |mut c| {
+                let mut accepted = Vec::new();
+                for round in 0..ROUNDS {
+                    let id = 2 * round + 1;
+                    c.open(id);
+                    accepted.push(c.send_until_blocked(id));
+                    let rst = c.enc.encode_rst_stream(id, 8);
+                    c.sock.write_all(&rst).unwrap();
+                    c.settle();
+                }
+                accepted
+            },
+            |_| async {},
+        );
+        assert_eq!(accepted, [STREAM_WINDOW; ROUNDS as usize]);
+    }
+
+    /// 接続のウィンドウがストリームのウィンドウと同じか、それより小さくても（警告は出すが、使える）、溜まりが掃ければ、待っていた
+    /// ほかのストリームも含めて最後まで進む
+    #[test]
+    fn b1038_small_connection_windows_move_again_once_the_backlog_drains() {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        for conn_window in [STREAM_WINDOW, defaults::CONNECTION_WINDOW_SIZE as usize] {
+            let (stuck_tx, stuck_rx) = std::sync::mpsc::channel::<()>();
+            let seen = Rc::new(RefCell::new((false, false)));
+            let got = seen.clone();
+            let behind = run(
+                conn_window,
+                move |mut c| {
+                    c.open(1);
+                    c.send_until_blocked(1);
+                    c.open(3);
+                    let behind = c.send_until_blocked(3);
+                    stuck_tx.send(()).unwrap();
+                    c.finish(1);
+                    c.finish(3);
+                    behind
+                },
+                move |uploads| async move {
+                    let Some(first) = next_upload(&uploads).await else {
+                        return;
+                    };
+                    let Some(second) = next_upload(&uploads).await else {
+                        return;
+                    };
+                    if util::recv_signal(&stuck_rx).await.is_none() {
+                        return;
+                    }
+                    let first = receive(first, 0).await;
+                    got.borrow_mut().0 = first;
+                    let second = receive(second, 0).await;
+                    got.borrow_mut().1 = second;
+                },
+            );
+            assert_eq!(behind, 0, "{conn_window}: the first body holds the window");
+            assert_eq!(*seen.borrow(), (true, true), "{conn_window}: bodies");
+        }
+    }
+
+    /// 溜まりを残したままストリームが終わる道（RST_STREAM を受けた道のほか）
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Cut {
+        /// 本文の上限を超えた（413）
+        TooLarge,
+        /// 宣言より長い本文（ストリームの誤り）
+        LengthMismatch,
+        /// END_STREAM の後の DATA（流す経路を終えたストリームなので、溜める経路の誤りになる）
+        DataAfterEnd,
+        /// 本文を読まずに応答を終えた
+        EarlyResponse,
+        /// 応答をクライアントが読まず、見回りが打ち切った
+        SendStall,
+    }
+
+    /// `rounds` 本のストリームを、溜まりを残したまま `cut` の道で終わらせる。溜まりの分が接続のウィンドウへ戻っていれば、どの
+    /// 1 本も同じ量を送れて、最後の 1 本はストリームのウィンドウの全部を送れる
+    fn backlog_returns_after(cut: Cut, conn_window: usize, rounds: u32) {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        const CHUNK: usize = 16 * 1024;
+        const CHUNKS: usize = 13;
+        /// 最後の塊で超える上限・宣言
+        const LIMIT: usize = (CHUNKS - 1) * CHUNK;
+        let limit = if cut == Cut::TooLarge { LIMIT } else { 0 };
+        let (sent_tx, sent_rx) = std::sync::mpsc::channel::<()>();
+        let (codes, last) = run_with_limit(
+            conn_window,
+            limit as u64,
+            move |mut c| {
+                c.resets = Some(HashMap::new());
+                let mut codes = Vec::new();
+                for round in 0..rounds {
+                    let id = 2 * round + 1;
+                    c.open_with_length(id, (cut == Cut::LengthMismatch).then_some(LIMIT));
+                    for n in 1..=CHUNKS {
+                        c.send_chunk(id, CHUNK, cut == Cut::DataAfterEnd && n == CHUNKS);
+                    }
+                    if cut == Cut::DataAfterEnd {
+                        c.settle();
+                        c.send_chunk(id, CHUNK, false);
+                    }
+                    if matches!(cut, Cut::EarlyResponse | Cut::SendStall) {
+                        c.settle();
+                        sent_tx.send(()).unwrap();
+                    }
+                    while !c.resets.as_ref().unwrap().contains_key(&id) {
+                        c.read_frame();
+                    }
+                    codes.push(c.resets.as_ref().unwrap()[&id]);
+                    c.settle();
+                }
+                let id = 2 * rounds + 1;
+                c.open(id);
+                // 上限のある回は、上限まで
+                let last = if limit > 0 {
+                    for _ in 1..CHUNKS {
+                        c.send_chunk(id, CHUNK, false);
+                    }
+                    STREAM_WINDOW
+                } else {
+                    c.send_until_blocked(id)
+                };
+                if matches!(cut, Cut::EarlyResponse | Cut::SendStall) {
+                    sent_tx.send(()).unwrap();
+                }
+                (codes, last)
+            },
+            move |uploads| async move {
+                if !matches!(cut, Cut::EarlyResponse | Cut::SendStall) {
+                    return;
+                }
+                let mut kept = Vec::new();
+                for _ in 0..rounds {
+                    let Some(u) = next_upload(&uploads).await else {
+                        return;
+                    };
+                    if util::recv_signal(&sent_rx).await.is_none() {
+                        return;
+                    }
+                    let Upload { body, resp, notify } = u;
+                    let head = |end_stream| H2RespMsg::Head {
+                        status: 200,
+                        headers: Vec::new(),
+                        end_stream,
+                    };
+                    let resp = if cut == Cut::EarlyResponse {
+                        assert!(resp.try_send(head(true)).is_ok());
+                        None
+                    } else {
+                        // クライアントは応答のウィンドウ（65,535）を広げない
+                        let more = Bytes::from(vec![0u8; 128 * 1024]);
+                        assert!(resp.try_send(H2RespMsg::SendTimeout(1)).is_ok());
+                        assert!(resp.try_send(head(false)).is_ok());
+                        assert!(resp.try_send(H2RespMsg::Body(more)).is_ok());
+                        Some(resp)
+                    };
+                    notify.notify();
+                    // 本文の受信端は開けたままにする（閉じると、溜まりはそこで捨てて返る）
+                    kept.push((body, resp));
+                }
+                // 最後のストリームと前のストリームの本文の受信端は、クライアントが測り終えた合図まで持つ（測っている間に
+                // 落ちると、溜まりの分が戻って、ストリームのウィンドウより多く送れる）
+                let last = next_upload(&uploads).await;
+                util::recv_signal(&sent_rx).await;
+                drop((last, kept));
+            },
+        );
+        let code = match cut {
+            Cut::TooLarge | Cut::EarlyResponse => http2::Http2ErrorCode::NoError,
+            Cut::LengthMismatch => http2::Http2ErrorCode::ProtocolError,
+            Cut::DataAfterEnd => http2::Http2ErrorCode::StreamClosed,
+            Cut::SendStall => http2::Http2ErrorCode::Cancel,
+        };
+        assert_eq!(codes, vec![code as u32; rounds as usize], "{cut:?}");
+        assert_eq!(last, STREAM_WINDOW, "{cut:?}");
+    }
+
+    #[test]
+    fn b1038_backlog_returns_after_a_body_over_the_limit() {
+        backlog_returns_after(Cut::TooLarge, 2 * STREAM_WINDOW, 8);
+    }
+
+    #[test]
+    fn b1038_backlog_returns_after_a_stream_error() {
+        backlog_returns_after(Cut::LengthMismatch, 2 * STREAM_WINDOW, 8);
+    }
+
+    #[test]
+    fn b1038_backlog_returns_after_data_past_the_end() {
+        backlog_returns_after(Cut::DataAfterEnd, 2 * STREAM_WINDOW, 8);
+    }
+
+    #[test]
+    fn b1038_backlog_returns_after_an_early_response() {
+        backlog_returns_after(Cut::EarlyResponse, 2 * STREAM_WINDOW, 8);
+    }
+
+    /// B-1047: 上流が本文の途中で断り、応答が続いている間、読まれない本文は接続のウィンドウを占めない（ほかの要求の
+    /// 本文は最後まで進む）。読まない本文の続きは送らせない
+    #[test]
+    // 理由付き allow: テスト用の上流の側の同期の書き込み（データプレーン非経由）。
+    #[allow(clippy::disallowed_methods)]
+    fn b1047_an_early_response_releases_the_connection_window() {
+        if !util::runtime_available() {
+            eprintln!("skip: async runtime unavailable (io_uring denied in this sandbox)");
+            return;
+        }
+        let received = Rc::new(RefCell::new(false));
+        let got = received.clone();
+        let sent = run(
+            STREAM_WINDOW,
+            |mut c| {
+                // 試験の終わりに、終わらない応答のストリームがリセットされてもよい
+                c.resets = Some(HashMap::new());
+                c.open(1);
+                while !c.answered.contains(&1) {
+                    c.send_window(1);
+                    c.read_frame();
+                }
+                let sent = c.send_until_blocked(1);
+                c.open(3);
+                c.finish(3);
+                sent
+            },
+            |uploads| async move {
+                let Some(early) = next_upload(&uploads).await else {
+                    return;
+                };
+                // 本文を読まずに断り、応答を終えない上流（2xx なら、中継は本文を送り続ける）
+                let (mut backend, mut upstream) = util::plain_pair();
+                upstream
+                    .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 1000\r\n\r\nearly")
+                    .unwrap();
+                crate::runtime::spawn(async move {
+                    h2_run_streaming_upload(
+                        &mut backend,
+                        b"POST / HTTP/1.1\r\nHost: u\r\nTransfer-Encoding: chunked\r\n\r\n"
+                            .to_vec(),
+                        &early.body,
+                        &CompressionConfig::default(),
+                        crate::config::ClientAccept::NONE,
+                        &SecurityConfig::default(),
+                        &early.resp,
+                        &early.notify,
+                    )
+                    .await;
+                });
+                if let Some(other) = next_upload(&uploads).await {
+                    let same = receive(other, 0).await;
+                    *got.borrow_mut() = same;
+                }
+                drop(upstream);
+            },
+        );
+        assert!(*received.borrow(), "the other body did not arrive");
+        assert!(sent < BODY, "the unread body was accepted to the end");
+    }
+
+    /// 打ち切りまで 3 秒ほどかかるので 1 本だけ（接続のウィンドウを 1 本分にして、1 本の返し忘れで足りなくする）
+    #[test]
+    fn b1038_backlog_returns_after_a_stalled_response() {
+        backlog_returns_after(Cut::SendStall, STREAM_WINDOW, 1);
+    }
+
+    /// 小さい DATA を大量に溜めても、断片の数はウィンドウで決まる数で止まり、中身は変わらない
+    #[test]
+    fn b1038_small_fragments_are_merged_in_the_backlog() {
+        for size in [1usize, 7, 1023] {
+            let mut pending = VecDeque::new();
+            let mut total = 0;
+            while total < STREAM_WINDOW {
+                h2_push_pending(&mut pending, (total..total + size).map(byte).collect());
+                total += size;
+            }
+            assert!(
+                pending.len() <= REQ_PENDING_COMPACT + 2 * total / REQ_PENDING_SMALL,
+                "{} fragments of {size} bytes",
+                pending.len()
+            );
+            let all = pending.iter().flat_map(|b| b.iter().copied());
+            assert!(all.eq((0..total).map(byte)), "{size}");
+        }
+        // 大きい DATA は写さない
+        let mut pending = VecDeque::new();
+        for _ in 0..2 * REQ_PENDING_COMPACT {
+            h2_push_pending(&mut pending, vec![0; REQ_PENDING_SMALL]);
+        }
+        assert_eq!(pending.len(), 2 * REQ_PENDING_COMPACT);
     }
 }

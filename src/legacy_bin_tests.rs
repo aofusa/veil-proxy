@@ -804,7 +804,7 @@ mod config_parse_tests {
         assert_eq!(config.initial_window_size, 1048576);
         assert_eq!(config.max_frame_size, 65536);
         assert_eq!(config.max_header_list_size, 65536);
-        assert_eq!(config.connection_window_size, 1048576);
+        assert_eq!(config.connection_window_size, 10 * 1048576);
     }
 
     #[test]
