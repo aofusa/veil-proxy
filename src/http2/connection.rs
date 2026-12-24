@@ -1856,7 +1856,7 @@ where
     #[inline]
     fn conn_recv_credit(&self) -> Option<i32> {
         let target = self.local_settings.connection_window_size;
-        let credit = target as i32 - self.conn_recv_window - self.recv_held;
+        let credit = target as i32 - self.conn_recv_window;
         let floor = (self.local_settings.initial_window_size.min(target) / 2) as i32;
         (credit > self.conn_recv_window && credit > floor).then_some(credit)
     }
@@ -1869,7 +1869,8 @@ where
     fn take_stream_recv_credit(&mut self, stream_id: u32, held: i32) -> Option<i32> {
         let target = self.local_settings.initial_window_size as i32;
         let stream = self.streams.get(stream_id)?;
-        let credit = target - stream.recv_window - held;
+        let _ = held;
+        let credit = target - stream.recv_window;
         if credit > target / 2
             && matches!(
                 stream.state,
