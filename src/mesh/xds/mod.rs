@@ -5,6 +5,8 @@ pub mod dump;
 pub mod proto;
 pub mod rbac;
 pub mod translate;
+#[cfg(test)]
+mod validation_tests;
 
 use proto::{Struct, Value};
 
