@@ -6895,10 +6895,13 @@ mod b1038_tests {
 
         /// クレジットが戻らなくなるまで送る。このストリームで送れたバイト数
         fn send_until_blocked(&mut self, id: u32) -> usize {
-            while self.send_window(id) > 0 {
+            loop {
+                // 受け手が読んだ分のクレジットが届いているかもしれないので、先に読む
                 self.settle();
+                if self.send_window(id) == 0 {
+                    return self.sent[&id];
+                }
             }
-            self.sent[&id]
         }
 
         /// 本文を最後まで送って応答を待つ
