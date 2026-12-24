@@ -187,6 +187,11 @@ mod b936_static_band_tests;
 #[path = "standalone/b926_h2_conn_window_tests.rs"]
 mod b926_h2_conn_window_tests;
 
+// B-1038: HTTP/2 の要求の本文は、上流が受け取らない間、受信ウィンドウの分までしか受け取らない
+#[cfg(all(unix, feature = "http2"))]
+#[path = "standalone/b1038_h2_upload_backpressure_tests.rs"]
+mod b1038_h2_upload_backpressure_tests;
+
 use standalone::*;
 use std::time::Duration;
 

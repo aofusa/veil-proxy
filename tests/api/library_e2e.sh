@@ -174,6 +174,21 @@ upload_rss() {
     bad "$name grew RSS by $(( (r1 - r0) / 1024 )) MiB, then $(( (${r2:-$r1} - r1) / 1024 )) MiB more"
   fi
 }
+# upload_peak <名前> <PID> <コマンド...>: コマンド（100 MB のアップロード）の間の常駐メモリの山（VmHWM）。始めた時から 30 MiB
+# 以上増えたら失敗（B-1038: 本文を溜めると、解放した後の常駐だけを見る upload_rss は、アロケータが返したかどうかで結果が
+# 変わる。山は溜めた量がそのまま出る）。/proc の無い OS ではコマンドだけを実行する
+upload_peak() {
+  local name="$1" pid="$2" r0 hwm; shift 2
+  if ! { echo 5 > "/proc/$pid/clear_refs"; } 2>/dev/null; then "$@"; return; fi
+  r0=$(awk '/^VmRSS:/{print $2}' "/proc/$pid/status")
+  "$@"
+  hwm=$(awk '/^VmHWM:/{print $2}' "/proc/$pid/status" 2>/dev/null)
+  if [ -n "$r0" ] && [ -n "$hwm" ] && [ $((hwm - r0)) -lt 30720 ]; then
+    ok "$name do not buffer the body (peak RSS +$(( (hwm - r0) / 1024 )) MiB)"
+  else
+    bad "$name raised the peak RSS by $(( (${hwm:-0} - ${r0:-0}) / 1024 )) MiB: the body is buffered in memory"
+  fi
+}
 sha_of() { "$PY3" -I -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"; }
 # F-270: comp_probe <accept-encoding|-> <url> [curl の引数...]: 応答の content-encoding・Vary の有無と、復号した本文の sha256
 comp_probe() {
@@ -483,7 +498,7 @@ run_rust_multipart() { # F-266: multipart/form-data（examples/api/rust-showcase
     expect "streaming multipart 100 MB (HTTP/1.1)" '"size":104857600' curl -s -F "big=@$W/big.bin" "$B/upload-stream"
     expect "streaming multipart 100 MB (h2c)" '"size":104857600' curl -s --http2-prior-knowledge -F "big=@$W/big.bin" "$B/upload-stream"
   }
-  upload_rss "100 MB uploads" "$PID" big_rust
+  upload_peak "100 MB uploads" "$PID" upload_rss "100 MB uploads" "$PID" big_rust
   rm -f "$W/big.bin"
   [ -z "$(ls -A "$W/up")" ] && ok "no temporary upload files remain" || bad "temporary upload files remain: $(ls "$W/up")"
   expect "OpenAPI multipart body" '"format":"binary"' bash -c "curl -s '$B/openapi.json' | $PY3 -I -c 'import json,sys; print(json.dumps(json.load(sys.stdin)[\"paths\"][\"/profile\"][\"post\"][\"requestBody\"][\"content\"][\"multipart/form-data\"], separators=(\",\",\":\")))'"
@@ -725,7 +740,7 @@ run_c_multipart() { # F-266: C の veil_multipart_next（VEIL_ROUTE_FORM の /up
     expect "C 100 MB upload (HTTP/1.1, temp file)" "big:big.bin=104857600/$h(disk);" curl -s -F "big=@$W/big.bin" "$B/upload"
     expect "C 100 MB upload (h2c)" "big:big.bin=104857600/$h(disk);" curl -s --http2-prior-knowledge -F "big=@$W/big.bin" "$B/upload"
   }
-  upload_rss "C 100 MB uploads" "$PID" big_c
+  upload_peak "C 100 MB uploads" "$PID" upload_rss "C 100 MB uploads" "$PID" big_c
   rm -f "$W/big.bin"
   # HTTP/3（curl に HTTP/3 が無いので quinn + h3 の試験クライアントで送る）: 30 MB は [api] max_body_size（10 MiB）を超える
   local sum3; sum3=$("$PY3" -I -c '
