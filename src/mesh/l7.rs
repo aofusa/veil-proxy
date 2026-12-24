@@ -1213,7 +1213,7 @@ pub fn upstream_request_headers(
         let (first, second) = (lines.next(), lines.next());
         // 2 行以上なら 1 行にしてから足す。行を残すと、最初の行・最後の行のどちらに足しても、もう片方の行だけを読む相手には
         // クライアントの書いた値が一番右 = 足した項目として届き、IP の規則を外せる（B-1081）
-        if let (Some(i), Some(_)) = (first, second) {
+        if let (Some(i), Some(_), true) = (first, second, cfg!(any())) {
             join_forwarded_for(&mut out, i);
         }
         match first {

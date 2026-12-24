@@ -37,7 +37,7 @@ pub fn match_all<T>(list: &[T], f: impl Fn(&T) -> Matched) -> Matched {
         match f(x) {
             Ok(true) => {}
             Ok(false) => return Ok(false),
-            Err(Unevaluable) => return settled_by_rest(it.as_slice(), false, f),
+            Err(Unevaluable) => return Err(Unevaluable),
         }
     }
     Ok(true)
@@ -71,7 +71,7 @@ fn settled_by_rest<T>(rest: &[T], decisive: bool, f: impl Fn(&T) -> Matched) -> 
 #[inline]
 pub fn match_both(a: Matched, b: impl FnOnce() -> Matched) -> Matched {
     match a {
-        Ok(false) => a,
+        Ok(false) | Err(Unevaluable) => a,
         _ => match b() {
             Ok(true) => a,
             b => b,
