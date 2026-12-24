@@ -380,13 +380,11 @@ fn b960_h2_without_nowait_the_sibling_is_opened_once() {
         ..Default::default()
     };
     let br_ok = [("accept-encoding", "br")];
-    // 旗が無ければ Linux はワーカーの上で読む（下の 0 回の断言が空振りでないことの確かめ）
+    // 旗が無ければ、受け付けるファイルシステムの Linux はワーカーの上で読む（下の 0 回の断言が空振りでないことの確かめ）
     let (.., warm) = get_with(&slot, "GET", "alone.js", &br_ok, &[], Setup::default());
-    assert_eq!(
-        warm.worker_reads,
-        u32::from(cfg!(target_os = "linux")),
-        "{warm:?}"
-    );
+    if let Some(reads) = cache::test_hooks::expected_worker_reads(&tmp.path().join("alone.js")) {
+        assert_eq!(warm.worker_reads, reads, "{warm:?}");
+    }
     let (status, _, sent, base) = get_with(&slot, "GET", "alone.js", &br_ok, &[], setup);
     assert!((status, sent) == (200, Sent::Whole(data.clone())));
     let (status, _, sent, cost) = get_with(&slot, "GET", "app.js", &br_ok, &["br"], setup);

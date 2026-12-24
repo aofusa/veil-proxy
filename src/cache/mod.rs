@@ -159,6 +159,38 @@ pub(crate) mod test_hooks {
         WORKER_READS.set(WORKER_READS.get() + 1);
     }
 
+    /// 旗の無いスレッドで `path` を丸ごと返す時に数えるはずの `worker_reads`。イメージのビルドが使う overlayfs のように、
+    /// ファイルシステムが待たない読みを受け付けるとは限らないので、その場で 1 回読んで決める（旗はスレッドごとなので、使い捨ての
+    /// スレッドで読んで呼び出し側を汚さない）。読めれば 1、受け付けなければ 0（旗の有無で差が出ないので、空振りでないことは
+    /// 確かめられない）、Linux 以外は 0。どちらとも決まらなければ（ページキャッシュに無い）`None`
+    #[cfg(feature = "cache")]
+    // 理由付き allow: テストのフィクスチャを開くだけ（ホットパス外）
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn expected_worker_reads(path: &std::path::Path) -> Option<u32> {
+        #[cfg(target_os = "linux")]
+        {
+            let probe = || {
+                let file = std::fs::File::open(path).expect("probe file opens");
+                let len = file.metadata().expect("probe file has attributes").len();
+                let len = usize::try_from(len).expect("probe file is small");
+                if crate::runtime::io::read_cached_exact(&file, len).is_some() {
+                    Some(1)
+                } else if crate::runtime::io::read_cached_unsupported() {
+                    Some(0)
+                } else {
+                    eprintln!("probe: not in the page cache, the worker read is not checked");
+                    None
+                }
+            };
+            std::thread::scope(|s| s.spawn(probe).join().expect("probe thread panicked"))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = path;
+            Some(0)
+        }
+    }
+
     /// ワーカーの上の待たない読み（本体のバッファを確保する口）を呼んだ回数。Linux 以外は常に 0
     #[cfg(feature = "cache")]
     pub(crate) fn worker_reads() -> u32 {
