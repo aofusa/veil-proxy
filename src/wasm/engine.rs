@@ -1921,7 +1921,8 @@ impl FilterEngine {
         let module = match self.registry.get_module(module_name) {
             Some(m) => m,
             None => {
-                ftlog::warn!(
+                crate::logging::log_throttled!(
+                    warn,
                     "[wasm] Module '{}' not found for HTTP call response",
                     module_name
                 );
@@ -1949,7 +1950,12 @@ impl FilterEngine {
                 ModuleResult::LocalResponse(resp) => FilterResult::LocalResponse(resp),
             },
             Err(e) => {
-                ftlog::error!("[wasm:{}] on_http_call_response error: {}", module_name, e);
+                crate::logging::log_throttled!(
+                    error,
+                    "[wasm:{}] on_http_call_response error: {}",
+                    module_name,
+                    e
+                );
                 FilterResult::Continue {
                     headers: Vec::new(),
                     body: None,
@@ -2461,7 +2467,7 @@ impl FilterEngine {
                 .execute_on_log(module, config, sessions, status, lent)
                 .await
             {
-                ftlog::error!("[wasm:{}] on_log error: {}", module.name, e);
+                crate::logging::log_throttled!(error, "[wasm:{}] on_log error: {}", module.name, e);
             }
         }
     }
@@ -2638,7 +2644,12 @@ impl FilterEngine {
                     }
                 }
                 Err(e) => {
-                    ftlog::error!("[wasm:{}] on_done error: {}", module.name, e);
+                    crate::logging::log_throttled!(
+                        error,
+                        "[wasm:{}] on_done error: {}",
+                        module.name,
+                        e
+                    );
                 }
             }
         }
@@ -2693,7 +2704,7 @@ impl FilterEngine {
         };
 
         if let Err(e) = self.execute_on_tick(&module).await {
-            ftlog::error!("[wasm:{}] on_tick error: {}", module_name, e);
+            crate::logging::log_throttled!(error, "[wasm:{}] on_tick error: {}", module_name, e);
         }
     }
 
@@ -2976,7 +2987,12 @@ impl FilterEngine {
         };
 
         if let Err(e) = self.execute_on_queue_ready(&module, queue_id).await {
-            ftlog::error!("[wasm:{}] on_queue_ready error: {}", module_name, e);
+            crate::logging::log_throttled!(
+                error,
+                "[wasm:{}] on_queue_ready error: {}",
+                module_name,
+                e
+            );
         }
     }
 
@@ -3042,7 +3058,8 @@ impl FilterEngine {
             .execute_on_grpc_receive_initial_metadata(&module, call_id, headers)
             .await
         {
-            ftlog::error!(
+            crate::logging::log_throttled!(
+                error,
                 "[wasm:{}] on_grpc_receive_initial_metadata error: {}",
                 module_name,
                 e
@@ -3122,7 +3139,12 @@ impl FilterEngine {
             .execute_on_grpc_receive(&module, call_id, message)
             .await
         {
-            ftlog::error!("[wasm:{}] on_grpc_receive error: {}", module_name, e);
+            crate::logging::log_throttled!(
+                error,
+                "[wasm:{}] on_grpc_receive error: {}",
+                module_name,
+                e
+            );
         }
     }
 
@@ -3191,7 +3213,8 @@ impl FilterEngine {
             .execute_on_grpc_receive_trailing_metadata(&module, call_id, trailers)
             .await
         {
-            ftlog::error!(
+            crate::logging::log_throttled!(
+                error,
                 "[wasm:{}] on_grpc_receive_trailing_metadata error: {}",
                 module_name,
                 e
@@ -3267,7 +3290,12 @@ impl FilterEngine {
             .execute_on_grpc_close(&module, call_id, status_code)
             .await
         {
-            ftlog::error!("[wasm:{}] on_grpc_close error: {}", module_name, e);
+            crate::logging::log_throttled!(
+                error,
+                "[wasm:{}] on_grpc_close error: {}",
+                module_name,
+                e
+            );
         }
     }
 
@@ -3624,7 +3652,13 @@ impl FilterEngine {
                 .execute_on_network_close(module, config, callback_name, conn)
                 .await
             {
-                ftlog::error!("[wasm:{}] {} error: {}", module.name, callback_name, e);
+                crate::logging::log_throttled!(
+                    error,
+                    "[wasm:{}] {} error: {}",
+                    module.name,
+                    callback_name,
+                    e
+                );
             }
         }
     }

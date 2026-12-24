@@ -201,7 +201,8 @@ pub fn deliver_http_call_response(
         }
     }
 
-    ftlog::warn!(
+    crate::logging::log_throttled!(
+        warn,
         "[wasm:context] Failed to deliver HTTP call response: context {} not found",
         context_id
     );

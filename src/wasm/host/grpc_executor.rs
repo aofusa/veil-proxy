@@ -468,7 +468,7 @@ impl ActiveCall {
                 Ok(n) => self.conn.write_offset += n,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => {
-                    ftlog::warn!("[wasm:grpc] write failed: {e}");
+                    crate::logging::log_throttled!(warn, "[wasm:grpc] write failed: {e}");
                     self.conn.goaway = true;
                     events.push(self.close_event(grpc_status::UNAVAILABLE));
                     self.phase = CallPhase::Done;
@@ -499,7 +499,7 @@ impl ActiveCall {
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) => {
-                    ftlog::warn!("[wasm:grpc] read failed: {e}");
+                    crate::logging::log_throttled!(warn, "[wasm:grpc] read failed: {e}");
                     self.conn.goaway = true;
                     events.push(self.close_event(grpc_status::UNAVAILABLE));
                     self.phase = CallPhase::Done;
@@ -518,7 +518,7 @@ impl ActiveCall {
                 }
                 Ok(None) => break,
                 Err(e) => {
-                    ftlog::warn!("[wasm:grpc] frame decode failed: {e}");
+                    crate::logging::log_throttled!(warn, "[wasm:grpc] frame decode failed: {e}");
                     self.conn.goaway = true;
                     events.push(self.close_event(grpc_status::INTERNAL));
                     self.phase = CallPhase::Done;
@@ -610,7 +610,10 @@ impl ActiveCall {
                 let fields = match self.conn.hpack_dec.decode(&header_block) {
                     Ok(f) => f,
                     Err(e) => {
-                        ftlog::warn!("[wasm:grpc] hpack decode failed: {e:?}");
+                        crate::logging::log_throttled!(
+                            warn,
+                            "[wasm:grpc] hpack decode failed: {e:?}"
+                        );
                         self.conn.goaway = true;
                         events.push(self.close_event(grpc_status::INTERNAL));
                         return Some(true);
@@ -708,7 +711,10 @@ impl ActiveCall {
                         }),
                         Ok(None) => break,
                         Err(e) => {
-                            ftlog::warn!("[wasm:grpc] grpc frame decode failed: {e}");
+                            crate::logging::log_throttled!(
+                                warn,
+                                "[wasm:grpc] grpc frame decode failed: {e}"
+                            );
                             self.conn.goaway = true;
                             events.push(self.close_event(grpc_status::INTERNAL));
                             return Some(true);
@@ -872,7 +878,10 @@ impl GrpcRunner {
         events: &mut Vec<GrpcEvent>,
     ) {
         let Some(group) = upstream_groups.get(upstream) else {
-            ftlog::warn!("[wasm:grpc] upstream '{upstream}' not found for module '{module_name}'");
+            crate::logging::log_throttled!(
+                warn,
+                "[wasm:grpc] upstream '{upstream}' not found for module '{module_name}'"
+            );
             events.push(GrpcEvent::Close {
                 module_name,
                 call_id,
@@ -881,7 +890,7 @@ impl GrpcRunner {
             return;
         };
         let Some(server) = group.select("0.0.0.0") else {
-            ftlog::warn!("[wasm:grpc] no healthy servers in upstream '{upstream}' for module '{module_name}'");
+            crate::logging::log_throttled!(warn, "[wasm:grpc] no healthy servers in upstream '{upstream}' for module '{module_name}'");
             events.push(GrpcEvent::Close {
                 module_name,
                 call_id,
@@ -901,7 +910,10 @@ impl GrpcRunner {
             None => match connect_new(&host, port, use_tls, timeout_ms) {
                 Ok(conn) => conn,
                 Err(e) => {
-                    ftlog::warn!("[wasm:grpc] connect to '{host}:{port}' failed: {e}");
+                    crate::logging::log_throttled!(
+                        warn,
+                        "[wasm:grpc] connect to '{host}:{port}' failed: {e}"
+                    );
                     events.push(GrpcEvent::Close {
                         module_name,
                         call_id,
@@ -940,7 +952,7 @@ impl GrpcRunner {
         let header_block = match conn.hpack_enc.encode(&headers) {
             Ok(b) => b,
             Err(e) => {
-                ftlog::warn!("[wasm:grpc] hpack encode failed: {e:?}");
+                crate::logging::log_throttled!(warn, "[wasm:grpc] hpack encode failed: {e:?}");
                 events.push(GrpcEvent::Close {
                     module_name,
                     call_id,
@@ -961,7 +973,7 @@ impl GrpcRunner {
         // 接続プールから取り出した既存接続もこの時点で必ずノンブロッキング化する
         // （新規接続は `connect_new` 内で既に設定済みだが、念のため冪等に呼ぶ）。
         if let Err(e) = conn.stream.set_nonblocking(true) {
-            ftlog::warn!("[wasm:grpc] set_nonblocking failed: {e}");
+            crate::logging::log_throttled!(warn, "[wasm:grpc] set_nonblocking failed: {e}");
         }
 
         let stream_send_window = conn.peer_initial_window;

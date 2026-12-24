@@ -244,7 +244,7 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
         "proc_exit",
         |_caller: Caller<'_, HostState>, _exit_code: i32| {
             // WASM modules shouldn't exit - just log and continue
-            ftlog::warn!("WASM module called proc_exit");
+            crate::logging::log_throttled!(warn, "WASM module called proc_exit");
         },
     )?;
 

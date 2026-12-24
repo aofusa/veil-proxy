@@ -263,7 +263,10 @@ fn proxy_grpc_call_impl(
     let upstream_bytes = match read_wasm_memory(caller, upstream_ptr, upstream_size) {
         Some(data) => data,
         None => {
-            ftlog::warn!("WASM: proxy_grpc_call - failed to read upstream name");
+            crate::logging::log_throttled!(
+                warn,
+                "WASM: proxy_grpc_call - failed to read upstream name"
+            );
             return PROXY_RESULT_INVALID_MEMORY_ACCESS;
         }
     };
@@ -286,7 +289,10 @@ fn proxy_grpc_call_impl(
     let service = match read_wasm_memory(caller, service_ptr, service_size) {
         Some(data) => data,
         None => {
-            ftlog::warn!("WASM: proxy_grpc_call - failed to read service name");
+            crate::logging::log_throttled!(
+                warn,
+                "WASM: proxy_grpc_call - failed to read service name"
+            );
             return PROXY_RESULT_INVALID_MEMORY_ACCESS;
         }
     };
@@ -295,7 +301,10 @@ fn proxy_grpc_call_impl(
     let method = match read_wasm_memory(caller, method_ptr, method_size) {
         Some(data) => data,
         None => {
-            ftlog::warn!("WASM: proxy_grpc_call - failed to read method name");
+            crate::logging::log_throttled!(
+                warn,
+                "WASM: proxy_grpc_call - failed to read method name"
+            );
             return PROXY_RESULT_INVALID_MEMORY_ACCESS;
         }
     };
@@ -317,7 +326,7 @@ fn proxy_grpc_call_impl(
     let message = match read_wasm_memory(caller, message_ptr, message_size) {
         Some(data) => data,
         None => {
-            ftlog::warn!("WASM: proxy_grpc_call - failed to read message");
+            crate::logging::log_throttled!(warn, "WASM: proxy_grpc_call - failed to read message");
             return PROXY_RESULT_INVALID_MEMORY_ACCESS;
         }
     };
@@ -326,7 +335,7 @@ fn proxy_grpc_call_impl(
     // メッセージ本体のディープコピーは発生しない。
     let message = Bytes::from(message);
 
-    ftlog::info!(
+    ftlog::debug!(
         "WASM: proxy_grpc_call - upstream={}, service={}, method={}, message_size={}, timeout_ms={}",
         upstream,
         super::logging::LogSafe(&String::from_utf8_lossy(&service)),
@@ -381,7 +390,10 @@ fn proxy_grpc_call_impl(
             if ptr + 4 <= data.len() {
                 data[ptr..ptr + 4].copy_from_slice(&call_id_bytes);
             } else {
-                ftlog::warn!("WASM: proxy_grpc_call - failed to write call_id");
+                crate::logging::log_throttled!(
+                    warn,
+                    "WASM: proxy_grpc_call - failed to write call_id"
+                );
                 return PROXY_RESULT_INVALID_MEMORY_ACCESS;
             }
         }
