@@ -1459,19 +1459,24 @@ mod tests {
             ((4096, None, png), (4096, Some(0), png)),
         ] {
             assert_eq!(validator_set_of(a), validator_set_of(b), "{a:?} {b:?}");
-            let history = format!("{a:?} and {b:?}");
-            let first_a = ask_validators(a, &history);
-            let first_b = ask_validators(b, &history);
-            assert!(!std::sync::Arc::ptr_eq(&first_a, &first_b), "{history}");
-            // 2 つとも表に残る（2 つ目の枠、1 つ目の枠の順に当たる）
-            assert!(
-                std::sync::Arc::ptr_eq(&first_a, &ask_validators(a, &history)),
-                "{history}"
-            );
-            assert!(
-                std::sync::Arc::ptr_eq(&first_b, &ask_validators(b, &history)),
-                "{history}"
-            );
+            // 表はスレッドごとで、追い出しは入れた順。組の中身が前の対に左右されないよう、対ごとに空の表から始める
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let history = format!("{a:?} and {b:?}");
+                    let first_a = ask_validators(a, &history);
+                    let first_b = ask_validators(b, &history);
+                    assert!(!std::sync::Arc::ptr_eq(&first_a, &first_b), "{history}");
+                    // 2 つとも表に残る（2 つ目の枠、1 つ目の枠の順に当たる）
+                    assert!(
+                        std::sync::Arc::ptr_eq(&first_a, &ask_validators(a, &history)),
+                        "{history}"
+                    );
+                    assert!(
+                        std::sync::Arc::ptr_eq(&first_b, &ask_validators(b, &history)),
+                        "{history}"
+                    );
+                });
+            });
         }
     }
 
