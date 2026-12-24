@@ -15,7 +15,7 @@
 
 ## 原因
 
-**NetBSD の赤の原因は、共有の offload のプールを塞ぐ試験の道具**（NetBSD のゲスト・2 コアで確かめた）。
+**NetBSD の赤の原因は、共有の offload のプールを塞ぐ試験の道具**（NetBSD のゲスト・4 vCPU で確かめた）。
 
 - `f408_h3_offloaded_reads_are_capped` は、`OffloadStall` で**プロセス全体で共有の** FS のプールのスレッドを全部塞ぎ、その間に接続を 8 本作る。
   名前の順で隣り合う試験は同じ時に走り、その読みは塞ぐ仕事の後ろの列で待つ。
@@ -71,7 +71,7 @@ Linux 以外では大きい静的ファイルの塊の読みの全部、Linux �
 | 変異 `probe/b949r2-mut-wake`（reactor の読み捨てがほかの待機者を起こさない） | 51459577891 | 赤: `b949_reactor_…`（「a waiter never woke up」） |
 | 2 巡目・lib の全部（macOS・Windows） | 51461510086・51461515579 | 投げただけ（結果は未回収） |
 
-- NetBSD のゲスト（2 コア）:
+- NetBSD のゲスト（4 vCPU）:
 
 | 枝 | 内容 | 結果 |
 |---|---|---|
