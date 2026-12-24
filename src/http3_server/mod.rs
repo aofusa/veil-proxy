@@ -10039,4 +10039,148 @@ mod tests {
         assert_eq!(hp.h.prio_levels.bits, 0);
         assert!(hp.h.prio_levels.long.order().is_empty());
     }
+
+    /// ファイルが 1 回の駆動の読み量の予算（`LongRound::budget`）を使い切っても、後の urgency の回の長い中継は、応答の送りも
+    /// 要求の本文の受け渡しも止まらない（予算はファイルだけが減らす。B-938）
+    #[cfg(unix)]
+    #[test]
+    fn b938_h3_file_budget_does_not_stop_a_long_relay() {
+        use crate::http3_stream::{RespMsg, TryRecv};
+        use crate::runtime::io::chunk_reads::AllOffloaded;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            const UNIT: usize = crate::file_reads::PULL_UNIT;
+            // どのファイルも offload で読ませる（読みを出す駆動と、塊を送る駆動が、どの OS でも分かれる）
+            let _all = AllOffloaded::start();
+            let file = b938_file(B938_LONG);
+            let mut p = BlockedPair::new(40 << 20);
+            let warm = p.request();
+            let relay = p.request_with(b"POST", false);
+            let urgent = p.request();
+            let mut hp = HandlerPair::new(p);
+            let head = || RespMsg::Head {
+                status: 200,
+                headers: Vec::new(),
+                own_server: false,
+            };
+            let mut got = B938Got::new();
+            // 送った分を届けて ACK を返し、輻輳の窓を空ける（駆動はしない）
+            let drain = |hp: &mut HandlerPair, got: &mut B938Got| {
+                for _ in 0..20 {
+                    b938_flight(hp, 0);
+                    b938_receive(hp, got);
+                }
+            };
+            // 先に 2 MiB を送って、輻輳の窓を広げる
+            let (warm_tx, warm_rx) = crate::http3_stream::resp_channel(4);
+            hp.h.insert_proxy_stream(warm, ProxyStream::new_buffered(warm_rx));
+            assert!(warm_tx.try_send(head()).is_ok());
+            let body = Bytes::from(vec![b'w'; 2 << 20]);
+            assert!(warm_tx.try_send(RespMsg::Body(body)).is_ok());
+            drop(warm_tx);
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while !got.get(&warm).is_some_and(|g| g.1) {
+                assert!(Instant::now() < deadline, "timed out: {got:?}");
+                hp.turn();
+                b938_flight(&mut hp, 0);
+                b938_receive(&mut hp, &mut got);
+            }
+            // 長い中継: クライアントのストリームの窓より長い断片は、途中で止まって列に入る
+            let (req_rx, relay_tx) = hp.stream(relay);
+            assert!(relay_tx.try_send(head()).is_ok());
+            let body = Bytes::from(vec![b'r'; 16 << 20]);
+            assert!(relay_tx.try_send(RespMsg::Body(body)).is_ok());
+            hp.turn();
+            assert!(
+                hp.h.proxy_streams[&relay].in_turn,
+                "precondition: the relay is not waiting as a long body"
+            );
+            drain(&mut hp, &mut got);
+            // 急ぐ（u=1）大きいファイル。1 回目の駆動は、見出しを送って最初の塊の読みを出す
+            let (urgent_tx, urgent_rx) = crate::http3_stream::resp_channel(4);
+            let mut ps = ProxyStream::new_buffered(urgent_rx);
+            ps.upstream = false;
+            ps.prio = h3_priority_sent(1);
+            hp.h.insert_proxy_stream(urgent, ps);
+            assert!(urgent_tx.try_send(head()).is_ok());
+            let msg = RespMsg::File {
+                file,
+                start: 0,
+                len: B938_LONG as u64,
+            };
+            assert!(urgent_tx.try_send(msg).is_ok());
+            hp.turn();
+            f408_settle(&hp, urgent).await;
+            assert!(
+                hp.h.proxy_streams[&urgent].body_pending.holds_unit(),
+                "precondition: no unit was read"
+            );
+            drain(&mut hp, &mut got);
+            hp.send_client_body(relay, b"ping", false);
+            assert!(
+                hp.h.conn.stream_capacity(relay).unwrap() > 2 * UNIT,
+                "precondition: the send window is too small"
+            );
+            let sent = |hp: &HandlerPair, sid: u64| hp.h.proxy_streams[&sid].send_watch.sent;
+            let (urgent_had, relay_had) = (sent(&hp, urgent), sent(&hp, relay));
+            hp.turn();
+            assert_eq!(
+                sent(&hp, urgent) - urgent_had,
+                UNIT as u64,
+                "precondition: the file did not use up the budget"
+            );
+            assert!(
+                sent(&hp, relay) > relay_had,
+                "the response of the relay stopped behind the file"
+            );
+            assert!(
+                matches!(req_rx.try_recv(), TryRecv::Item(b) if &b[..] == b"ping"),
+                "the request body of the relay was not passed on"
+            );
+        });
+    }
+
+    /// 表を 1 回回す駆動の中で長い本文の列に入り、同じ駆動で終わったストリームは、列に残らない（B-938）
+    #[cfg(unix)]
+    #[test]
+    fn b938_h3_a_stream_done_in_the_single_pass_leaves_the_order() {
+        use crate::http3_stream::RespMsg;
+        // 4 KiB を超える断片が途中で止まる、ストリームの窓
+        let mut p = BlockedPair::with_stream_window(1 << 20, 0, None, 4 * 1024);
+        let ids = [p.request(), p.request()];
+        let mut hp = HandlerPair::new(p);
+        let mut txs = HashMap::new();
+        for sid in ids {
+            let (tx, rx) = crate::http3_stream::resp_channel(4);
+            hp.h.insert_proxy_stream(sid, ProxyStream::new_buffered(rx));
+            let head = RespMsg::Head {
+                status: 200,
+                headers: Vec::new(),
+                own_server: false,
+            };
+            assert!(tx.try_send(head).is_ok());
+            txs.insert(sid, tx);
+        }
+        // 表を回す順の先のストリームが列に入って印を立て、後のストリームは列に入った後、同じ駆動で終わる
+        let order: Vec<u64> = hp.h.proxy_streams.keys().copied().collect();
+        let (stays, ends) = (order[0], order[1]);
+        let long = Bytes::from(vec![b'r'; 2 * LONG_BODY as usize]);
+        assert!(txs[&stays].try_send(RespMsg::Body(long)).is_ok());
+        hp.h.proxy_streams.get_mut(&ends).unwrap().send_watch.sent = LONG_BODY + 1;
+        let tx = txs.remove(&ends).unwrap();
+        for _ in 0..2 {
+            let part = Bytes::from_static(b"end");
+            assert!(tx.try_send(RespMsg::Body(part)).is_ok());
+        }
+        drop(tx);
+        hp.turn();
+        assert_eq!(hp.h.urgency_drives, 0, "precondition: not the single pass");
+        assert!(
+            !hp.h.proxy_streams.contains_key(&ends),
+            "precondition: the stream is not done"
+        );
+        assert_eq!(hp.h.prio_levels.long.order(), [stays]);
+    }
 }
