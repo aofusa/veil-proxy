@@ -113,53 +113,13 @@ jobs:
           ./emsdk4/emsdk install 4.0.13 > emsdk4.log 2>&1 || { tail -50 emsdk4.log; exit 1; }
           ./emsdk4/emsdk activate 4.0.13 > /dev/null
           mkdir out
-      - name: Build with the SDK's Bazel rule (today's default)
-        continue-on-error: true
-        run: |
-          set -euo pipefail
-          fixture="$GITHUB_WORKSPACE/tests/fixtures/b997-cpp-sdk-filter/filter.cc"
-          cd "$RUNNER_TEMP/sdk"
-          cp "$fixture" example/probe.cc
-          printf '\nproxy_wasm_cc_binary(\n    name = "probe.wasm",\n    srcs = ["probe.cc"],\n    copts = ["-std=c++17"],\n)\n' >> example/BUILD
-          bazelisk build //example:probe.wasm 2>&1 | tail -30
-          cp bazel-bin/example/probe.wasm "$RUNNER_TEMP/out/bazel_fixture.wasm"
-          git fetch -q --depth 1 https://github.com/proxy-wasm/proxy-wasm-cpp-sdk 894dd29ff8333d6cc51b416d334568058d6aef71
-          git checkout -q -f FETCH_HEAD
-          cp "$fixture" example/probe.cc
-          printf '\nproxy_wasm_cc_binary(\n    name = "probe.wasm",\n    srcs = ["probe.cc"],\n    copts = ["-std=c++17"],\n)\n' >> example/BUILD
-          bazelisk build //example:probe.wasm 2>&1 | tail -30
-          cp bazel-bin/example/probe.wasm "$RUNNER_TEMP/out/bazel_before_eh_fixture.wasm"
-          git checkout -q -f 19c45f4df062e383a16bc3ac59c62f1948467866
-      - name: Build with the Makefile flags (with and without -fwasm-exceptions)
+      - name: Build the fixture
         run: |
           set -euo pipefail
           export PROXY_WASM_CPP_SDK="$RUNNER_TEMP/sdk"
-          sdk="$PROXY_WASM_CPP_SDK"
-          out="$RUNNER_TEMP/out"
-          src="$GITHUB_WORKSPACE/tests/fixtures/b997-cpp-sdk-filter"
-          link=(--no-entry --js-library "$sdk/proxy_wasm_intrinsics.js" -sSTANDALONE_WASM -sEXPORTED_FUNCTIONS=_malloc
-            -sALLOW_MEMORY_GROWTH=1 -sINITIAL_HEAP=64KB)
-          for v in 4; do
-            (
-              source "$RUNNER_TEMP/emsdk$v/emsdk_env.sh" > /dev/null 2>&1
-              em++ --version | head -1
-              bash "$src/build.sh" "$out/make${v}_fixture.wasm"
-              mkdir -p "$RUNNER_TEMP/empty-src"
-              sed '/register_FixtureContextById(/,+1d' "$src/filter.cc" > "$RUNNER_TEMP/empty-src/filter.cc"
-              cp "$src/build.sh" "$RUNNER_TEMP/empty-src/build.sh"
-              bash "$RUNNER_TEMP/empty-src/build.sh" "$out/make${v}_fixture_empty_root_id_only.wasm"
-              em++ --std=c++17 -O3 -flto "${link[@]}" -I"$sdk" "$sdk/proxy_wasm_intrinsics.cc" \
-                "$sdk/example/http_wasm_example.cc" -o "$out/make${v}_example.wasm"
-              for f in fixture:"$src/filter.cc" example:"$sdk/example/http_wasm_example.cc"; do
-                em++ --std=c++17 -O3 -DSTANDALONE_WASM -fwasm-exceptions -sSUPPORT_LONGJMP=wasm "${link[@]}" -I"$sdk" \
-                  "$sdk/proxy_wasm_intrinsics.cc" "${f#*:}" -o "$out/eh${v}_${f%%:*}.wasm" || echo "eh$v ${f%%:*} FAILED"
-              done
-              # try/catch を書いたフィルタ（例外の命令が必ず入る形）
-              printf '#include <stdexcept>\n#include <string>\n#include "proxy_wasm_intrinsics.h"\nclass C : public Context {\npublic:\n  using Context::Context;\n  FilterHeadersStatus onRequestHeaders(uint32_t, bool) override {\n    try { if (getRequestHeader("x-mode")->toString() == "probe") throw std::runtime_error("boom"); }\n    catch (const std::exception &e) { LOG_WARN(std::string(e.what())); }\n    return FilterHeadersStatus::Continue;\n  }\n};\nstatic RegisterContextFactory r(CONTEXT_FACTORY(C), ROOT_FACTORY(RootContext));\n' > "$RUNNER_TEMP/trycatch.cc"
-              em++ --std=c++17 -O3 -DSTANDALONE_WASM -fwasm-exceptions "${link[@]}" -I"$sdk" "$sdk/proxy_wasm_intrinsics.cc" \
-                "$RUNNER_TEMP/trycatch.cc" -o "$out/eh${v}_trycatch.wasm" || echo "eh$v trycatch FAILED"
-            )
-          done
+          source "$RUNNER_TEMP/emsdk4/emsdk_env.sh" > /dev/null 2>&1
+          em++ --version | head -1
+          bash "$GITHUB_WORKSPACE/tests/fixtures/b997-cpp-sdk-filter/build.sh" "$RUNNER_TEMP/out/make4_fixture.wasm"
       - name: Dump imports and exception instructions
         run: |
           set -euo pipefail
