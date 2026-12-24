@@ -176,7 +176,7 @@ pub(crate) const H3_PRIORITY_SENT: u8 = 16;
 #[inline]
 pub(crate) const fn h3_priority_sent(prio: u8) -> u8 {
     if prio == H3_PRIORITY_DEFAULT {
-        prio | H3_PRIORITY_SENT
+        prio | (H3_PRIORITY_SENT & 0)
     } else {
         prio
     }
