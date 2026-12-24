@@ -18,36 +18,60 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-/// フィルタを 1 回だけ組み立てる
-fn filter() -> &'static Path {
-    static WASM: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
-    &WASM
-        .get_or_init(|| {
-            let src = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/b966-root-context-filter");
-            let dir = tempfile::tempdir().unwrap();
-            let run = |cmd: &mut Command| {
-                let out = cmd.current_dir(&src).output().unwrap();
-                assert!(
-                    out.status.success(),
-                    "{cmd:?}\n{}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-            };
-            run(Command::new("rustup").args(["target", "add", "wasm32-unknown-unknown"]));
-            run(Command::new("cargo")
-                .args(["build", "--release", "--locked"])
-                .args(["--target", "wasm32-unknown-unknown", "--target-dir"])
-                .arg(dir.path())
-                .env_remove("RUSTFLAGS")
-                .env_remove("CARGO_ENCODED_RUSTFLAGS"));
-            let wasm = dir
-                .path()
-                .join("wasm32-unknown-unknown/release/b966_root_context_filter.wasm");
-            assert!(wasm.exists());
-            (dir, wasm)
-        })
-        .1
+/// フィルタを 1 回だけ組み立てる。環境変数 `CI` が在るときは wasm32 のターゲットを足してから組み、組めなければ試験を
+/// 落とす。無いときはツールチェーンを書き換えず、組めなければ理由を標準エラーへ 1 行出して `None`（呼んだ試験は飛ばす）
+fn filter() -> Option<&'static Path> {
+    static WASM: OnceLock<Result<(tempfile::TempDir, PathBuf), String>> = OnceLock::new();
+    let built = WASM.get_or_init(|| {
+        let ci = std::env::var_os("CI").is_some();
+        let src =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/b966-root-context-filter");
+        let dir = tempfile::tempdir().unwrap();
+        let run = |cmd: &mut Command| match cmd.current_dir(&src).output() {
+            Ok(out) if out.status.success() => Ok(()),
+            Ok(out) => Err(format!(
+                "{cmd:?}: {}\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            )),
+            Err(e) => Err(format!("{cmd:?}: {e}")),
+        };
+        if ci {
+            run(Command::new("rustup").args(["target", "add", "wasm32-unknown-unknown"]))
+                .unwrap_or_else(|e| panic!("{e}"));
+        }
+        let cargo = run(Command::new("cargo")
+            .args(["build", "--release", "--locked"])
+            .args(["--target", "wasm32-unknown-unknown", "--target-dir"])
+            .arg(dir.path())
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS"));
+        if let Err(e) = cargo {
+            assert!(!ci, "{e}");
+            // cargo の出力の最初の error の行（無ければ 1 行目）だけを理由にする
+            let why = e
+                .lines()
+                .find(|l| l.starts_with("error"))
+                .or_else(|| e.lines().next());
+            return Err(why.unwrap_or_default().to_string());
+        }
+        let wasm = dir
+            .path()
+            .join("wasm32-unknown-unknown/release/b966_root_context_filter.wasm");
+        assert!(wasm.exists());
+        Ok((dir, wasm))
+    });
+    match built {
+        Ok((_, wasm)) => Some(wasm),
+        Err(why) => {
+            // `eprintln!` は libtest が取り込むので、標準エラーへ直接書く
+            let _ = writeln!(
+                std::io::stderr(),
+                "skipped: cannot build tests/fixtures/b966-root-context-filter for wasm32-unknown-unknown ({why})"
+            );
+            None
+        }
+    }
 }
 
 /// 上流が受けた要求のパス（受けた順）
@@ -150,12 +174,12 @@ struct Server {
 }
 
 /// SDK のフィルタ 1 つの veil を起こす
-fn start(conf: &str, reuse: bool) -> Server {
+fn start(wasm: &Path, conf: &str, reuse: bool) -> Server {
     let dir = tempfile::tempdir().unwrap();
     let ports = Ports::alloc();
     let (up, calls) = upstream(None);
     let conf = format!("up=u {conf}");
-    let config = module_toml(dir.path(), ports, filter(), &conf, reuse, up);
+    let config = module_toml(dir.path(), ports, wasm, &conf, reuse, up);
     let veil = spawn_config(dir.path(), ports, &config);
     Server {
         veil,
@@ -180,13 +204,13 @@ fn h<'a>(r: &'a HttpResponse, name: &str) -> &'a str {
 #[test]
 fn b966_calls_from_on_configure_do_not_multiply() {
     let shapes = [(1, 1), (2, 1), (2, 0)];
-    filter();
+    let Some(wasm) = filter() else { return };
     std::thread::scope(|scope| {
         for (n, cont) in shapes {
             for reuse in [false, true] {
                 scope.spawn(move || {
                     let name = format!("calls={n} cont={cont} reuse={reuse}");
-                    let s = start(&format!("calls={n} cont={cont}"), reuse);
+                    let s = start(wasm, &format!("calls={n} cont={cont}"), reuse);
                     // 要求が来るまでは、起動時の検査を含めて 1 件も出ない
                     std::thread::sleep(Duration::from_secs(1));
                     assert_eq!(count(&s.calls, "/cfg"), 0, "{name}");
@@ -212,8 +236,9 @@ fn b966_calls_from_on_configure_do_not_multiply() {
 /// 要求の段が待つなら、同じインスタンスの `on_configure` が出した呼び出しもワーカーが行い、応答は root へ 1 回届く
 #[test]
 fn b966_a_root_call_is_delivered_while_the_first_request_waits() {
+    let Some(wasm) = filter() else { return };
     for reuse in [false, true] {
-        let s = start("calls=1 own=1", reuse);
+        let s = start(wasm, "calls=1 own=1", reuse);
         let r = s.get();
         assert_eq!(r.status, 200, "reuse={reuse}\n{}", s.veil.log());
         assert_eq!(h(&r, "x-shared-rootresp"), "1", "reuse={reuse}");
@@ -285,16 +310,10 @@ fn b973_http_call_response_callback_receives_the_root_context_id() {
 /// 設定を断るフィルタは、起動を拒否する
 #[test]
 fn b974_a_rejected_configuration_fails_the_startup() {
+    let Some(wasm) = filter() else { return };
     let dir = tempfile::tempdir().unwrap();
     let (up, _calls) = upstream(None);
-    let config = module_toml(
-        dir.path(),
-        Ports::alloc(),
-        filter(),
-        "up=u reject=1",
-        true,
-        up,
-    );
+    let config = module_toml(dir.path(), Ports::alloc(), wasm, "up=u reject=1", true, up);
     let path = dir.path().join("config.toml");
     std::fs::write(&path, config).unwrap();
     let mut veil = VeilProcess::spawn(&path, &[], &[]);
@@ -308,9 +327,10 @@ fn b974_a_rejected_configuration_fails_the_startup() {
 /// リロードで断られた設定は当たらず、前の設定のまま動く。受け入れられた設定は当たる。どの検査からも、上流へ呼び出しは出ない
 #[test]
 fn b974_a_rejected_configuration_keeps_the_previous_one_on_reload() {
-    let s = start("calls=2 cont=1 mark=first", true);
+    let Some(wasm) = filter() else { return };
+    let s = start(wasm, "calls=2 cont=1 mark=first", true);
     let write = |conf: &str| {
-        let config = module_toml(s.dir.path(), s.ports, filter(), conf, true, s.up);
+        let config = module_toml(s.dir.path(), s.ports, wasm, conf, true, s.up);
         std::fs::write(s.dir.path().join("config.toml"), config).unwrap();
         s.veil.sighup();
     };
