@@ -68,8 +68,9 @@ max_frame_size = 65536
 # Maximum header list size (default: 65536)
 max_header_list_size = 65536
 
-# Connection window size for request bodies (default: 1048576 = 1MB, range: 65535-2147483647)
-connection_window_size = 1048576
+# Connection window size for request bodies (default: 10485760 = 10MB, range: 65535-2147483647).
+# Keep it several times initial_window_size, so that one slow upload does not stop the others
+connection_window_size = 10485760
 ```
 
 ### DoS Protection

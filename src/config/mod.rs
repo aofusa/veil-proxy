@@ -895,9 +895,12 @@ fn default_h2_max_frame_size() -> u32 {
 fn default_h2_max_header_list_size() -> u32 {
     65536
 } // 64KB
+/// ストリームのウィンドウの 10 倍（10 MiB）。溜まっている本文の分は接続のウィンドウへ返さないので、同じ大きさにすると、受け手の
+/// 遅いストリーム 1 本で、同じ接続のほかの要求の本文が全部止まる。k 本が止まっていても残りが進むには (k + 1) 倍が要る
+/// （B-1038）。接続 1 本に溜め得る量の上限でもあるので、HTTP/3 の既定（`initial_max_data` = 10 MB）と同じ水準に留める
 fn default_h2_connection_window_size() -> u32 {
-    1048576
-} // 1MB
+    10 * 1048576
+} // 10MB
 
 // DoS 対策のデフォルト値
 fn default_h2_max_rst_stream_per_second() -> u32 {
