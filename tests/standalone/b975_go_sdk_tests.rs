@@ -66,7 +66,7 @@ struct Server {
 }
 
 impl Server {
-    /// Go のフィルタ 1 つの veil を起こす。`up` は上流 `u` のポート
+    /// Go のフィルタ 1 つの veil を起こす。`up` は上流 `u` のポートで、ルートは `u` へ中継する（応答の段は、中継した応答で動く）
     fn start(wasm: &Path, conf: &str, reuse: bool, up: u16) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let ports = Ports::alloc();
@@ -74,6 +74,11 @@ impl Server {
             "allow_logging = true",
             "allow_logging = true\nallow_response_headers_read = true\nallow_response_headers_write = true",
         );
+        let config = config.replace(
+            "type = \"Respond\"\nbody = \"the module did not answer\"",
+            "type = \"Proxy\"\nupstream = \"u\"",
+        );
+        assert!(config.contains("type = \"Proxy\""), "{config}");
         let veil = spawn_config(dir.path(), ports, &config);
         Self {
             veil,
@@ -86,20 +91,24 @@ impl Server {
         fetch(proto, self.ports, "GET", "/p", &[("x-mode", mode)], b"")
     }
 
-    /// 応答のステータス・本文と、フィルタが付けたプラグインの設定
+    /// 応答のステータス・本文の始まりと、フィルタが付けたプラグインの設定
     #[track_caller]
     fn check(&self, proto: Proto, mode: &str, status: u16, body: &str) {
         let r = self.get(proto, mode);
-        assert_eq!(
-            (r.status, r.text().as_str(), r.header("x-go-config")),
-            (status, body, Some("the config")),
-            "{proto:?} {mode}\n{}",
+        assert!(
+            r.status == status
+                && r.text().starts_with(body)
+                && r.header("x-go-config") == Some("the config"),
+            "{proto:?} {mode}: {} {:?} {:?}\n{}",
+            r.status,
+            r.text(),
+            r.headers,
             self.veil.log()
         );
     }
 }
 
-/// 読み込めて、要求の段・応答の段が動き、設定を読める。ゴルーチンとごみ集めが動き、標準出力はログへ出て、ホストの引数・
+/// 読み込めて、要求の段・応答の段が動き、設定を読める。ゴルーチンとごみ集めが動き、標準出力へ書けて、ホストの引数・
 /// 環境変数・ファイルは見えない
 #[test]
 fn b975_a_go_sdk_filter_runs() {
@@ -109,7 +118,7 @@ fn b975_a_go_sdk_filter_runs() {
         let s = Server::start(wasm, "the config", reuse, up);
         // 2 巡目は、使い回すモジュールでは同じインスタンスの 2 つ目からの要求
         for proto in all_protos().into_iter().chain(all_protos()) {
-            s.check(proto, "pass", 200, "the module did not answer");
+            s.check(proto, "pass", 200, "v");
             s.check(proto, "gc", 201, "goroutine 42");
             s.check(proto, "stdio", 201, "args=0 env=0 file=true");
             s.check(proto, "sleep-short", 201, "slept true");
@@ -127,15 +136,8 @@ fn b975_a_go_sdk_filter_receives_http_call_responses() {
     for reuse in [false, true] {
         let s = Server::start(wasm, "the config", reuse, up);
         for proto in all_protos().into_iter().chain(all_protos()) {
-            let r = s.get(proto, "call-reply");
-            assert_eq!(r.status, 201, "{proto:?} {reuse}\n{}", s.veil.log());
-            assert!(
-                r.text().starts_with("answered by the callback: v"),
-                "{proto:?} {reuse}: {}",
-                r.text()
-            );
-            assert_eq!(r.header("x-go-config"), Some("the config"));
-            s.check(proto, "call-resume", 200, "the module did not answer");
+            s.check(proto, "call-reply", 201, "answered by the callback: v");
+            s.check(proto, "call-resume", 200, "v");
         }
         let log = s.veil.log();
         assert!(!log.contains("panic"), "{log}");
@@ -182,7 +184,7 @@ fn b975_a_long_sleep_is_cut_by_the_cpu_budget() {
     let r = s.get(Proto::H1, "sleep-long");
     assert_eq!(r.status, 503, "{}\n{}", r.text(), s.veil.log());
     assert!(started.elapsed() < Duration::from_secs(20));
-    s.check(Proto::H1, "pass", 200, "the module did not answer");
+    s.check(Proto::H1, "pass", 200, "v");
 }
 
 /// 設定を断る Go のフィルタは、起動を拒否する（起動時の検査が、設定の中身を Go の SDK に見せている）
