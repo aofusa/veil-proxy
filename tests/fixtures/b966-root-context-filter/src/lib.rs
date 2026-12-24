@@ -4,6 +4,7 @@
 //! - `up=<上流>`・`calls=<n>`（`on_configure` で出す `http_call` の数。パスは `/cfg`）
 //! - `tick=<ms>`（`on_configure` で `set_tick_period`）・`vmtick=<ms>`（`on_vm_start` で）・`tickcall=1`（`on_tick` で `/tick` を出す）
 //! - `queue=1`（root がキューを登録し、要求の段が 1 件入れる）
+//! - `cont=1`（答えた後に Continue を返す）・`reject=1`（`on_configure` が false を返す）
 //! - `own=1`（要求の段が `/own` を出して待ち、応答で答える）・`postpone=1`（Go SDK の postpone_requests の形）
 //!
 //! 数えは shared data（全インスタンスの合計）と、root のフィールド（そのインスタンスだけ）の両方に置き、応答の見出しに出す。
@@ -20,13 +21,14 @@ proxy_wasm::main! {{
     proxy_wasm::set_root_context(|_| -> Box<dyn RootContext> { Box::new(Root::default()) });
 }}
 
-const COUNTERS: [&str; 6] = [
+const COUNTERS: [&str; 7] = [
     "vmstart",
     "configure",
     "tick",
     "rootresp",
     "httpresp",
     "queue",
+    "noconf",
 ];
 
 /// shared data の数えを 1 増やす
@@ -118,9 +120,16 @@ impl RootContext for Root {
         true
     }
 
-    fn on_configure(&mut self, _: usize) -> bool {
+    fn on_configure(&mut self, size: usize) -> bool {
         bump("configure");
         self.conf = String::from_utf8(self.get_plugin_configuration().unwrap_or_default()).unwrap();
+        if size > 0 && self.conf.is_empty() {
+            // 長さは渡されたのに、中身が読めない
+            bump("noconf");
+        }
+        if self.num("reject") > 0 {
+            return false;
+        }
         self.shared.borrow_mut().value = "configured".into();
         self.set_shared_data("fromroot", Some(b"configured"), None)
             .unwrap();
@@ -170,6 +179,7 @@ impl RootContext for Root {
             up: self.get("up").unwrap_or("").into(),
             own: self.num("own") > 0,
             postpone: self.num("postpone") > 0,
+            cont: self.num("cont") > 0,
             shared: self.shared.clone(),
         }))
     }
@@ -182,6 +192,8 @@ struct Http {
     up: String,
     own: bool,
     postpone: bool,
+    /// 答えた後に Continue を返す（既定は Pause。SDK の例はどちらの形も在る）
+    cont: bool,
     shared: Rc<RefCell<Shared>>,
 }
 
@@ -231,6 +243,10 @@ impl HttpContext for Http {
             return Action::Pause;
         }
         self.answer();
-        Action::Pause
+        if self.cont {
+            Action::Continue
+        } else {
+            Action::Pause
+        }
     }
 }

@@ -241,24 +241,31 @@ fn b967_probe_on_tick_is_never_called() {
     }
 }
 
-/// 事実 2: `on_configure` で出した `http_call`。要求を 1 つも送らずに 10 秒見る
+/// 事実 2: `on_configure` で出した `http_call`。起動の検査の分が出るか（3 秒）・要求 1 つの後の 10 秒の増え方・応答が root へ
+/// 届くか。`cont=1` は要求の段が待たない形（呼び出しは tick のスレッドへ行く）
 #[test]
 fn b966_probe_calls_from_on_configure() {
     let _serial = serial();
-    for reuse in REUSE {
-        for n in [1, 2] {
-            let p = start(&format!("calls={n}"), reuse);
-            say(&format!("on_configure: calls={n} reuse={reuse}"));
+    for (n, cont) in [(1, 1), (2, 1), (2, 0)] {
+        for reuse in REUSE {
+            let p = start(&format!("calls={n} cont={cont}"), reuse);
+            say(&format!(
+                "on_configure: calls={n} cont={cont} reuse={reuse}"
+            ));
+            std::thread::sleep(Duration::from_secs(3));
+            let idle = p.count("/cfg");
+            let from = p.start.elapsed().as_secs() as usize;
+            p.get("first request");
             let mut rss = vec![p.rss_kib()];
             for _ in 0..2 {
                 std::thread::sleep(Duration::from_secs(5));
                 rss.push(p.rss_kib());
             }
-            let idle = p.count("/cfg");
+            let total = p.count("/cfg");
             let taken = p.taken();
             say(&format!(
-                "  no request for 10 s: upstream /cfg={idle} per second={:?}",
-                p.per_second("/cfg")
+                "  upstream /cfg: before any request={idle}, 10 s after one request={total}, per second={:?}",
+                &p.per_second("/cfg")[from..]
             ));
             say(&format!("  taken by the tick thread each time={taken:?}"));
             say(&format!(
@@ -267,25 +274,51 @@ fn b966_probe_calls_from_on_configure() {
                 p.log_count("probe root response"),
             ));
             say(&format!("  {}", p.log_line("invalid token_id")));
-            assert!(idle > 20, "{idle}");
-            assert_eq!(p.log_count("probe root response"), 0);
+            say(&format!(
+                "  {}",
+                p.log_line("proxy_on_http_call_response returned")
+            ));
+            let at = Instant::now();
+            let last = p.get("another request");
+            say(&format!("  it took {:?}", at.elapsed()));
+            assert_eq!(idle, 0);
+            assert!(total > 20, "{total}");
+            assert!(p.log_count("invalid token_id") > 20);
+            assert_eq!(h(&last, "x-shared-httpresp"), "0");
+            if cont == 1 {
+                assert_eq!(h(&last, "x-shared-rootresp"), "0");
+            }
             if n == 2 {
-                assert_eq!(taken[..4], [2, 4, 8, 16], "{taken:?}");
+                // 1 回に取り出す数が倍になり続ける
+                assert!(taken.windows(2).any(|w| w[1] == 2 * w[0] && w[0] >= 16));
                 continue;
             }
-            assert!(taken.iter().all(|t| *t == 1), "{taken:?}");
-            // 要求を送ると、連鎖が増える
             for i in 0..5 {
-                p.get(&format!("request {i}"));
+                p.get(&format!("more {i}"));
             }
             std::thread::sleep(Duration::from_secs(3));
-            let after = p.taken()[taken.len()..].to_vec();
-            say(&format!("  taken after 5 requests={after:?}"));
-            let r = p.get("last");
-            assert_eq!(h(&r, "x-shared-rootresp"), "0");
-            assert_eq!(h(&r, "x-shared-httpresp"), "0");
+            say(&format!(
+                "  taken after 6 more requests={:?}",
+                &p.taken()[taken.len()..]
+            ));
         }
     }
+}
+
+/// 起動時の検査の `on_configure` は、プラグインの設定の長さだけを受け取り、中身は空に見える（別の問題。設定を断る
+/// フィルタが、起動では断られず、要求の時に 503 になる）
+#[test]
+fn b966_probe_the_startup_check_does_not_see_the_configuration() {
+    let _serial = serial();
+    let p = start("queue=0", true);
+    say("startup check");
+    let r = p.get("first");
+    assert_eq!(h(&r, "x-shared-noconf"), "1");
+    drop(p);
+    let p = start("reject=1", true);
+    let r = p.get("reject=1");
+    say(&format!("  {}", p.log_line("returned false")));
+    assert_eq!(r.status, 503);
 }
 
 /// 事実 4: shared data と root のフィールドの見え方（1 ワーカー・順に 4 要求）
