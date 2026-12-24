@@ -505,8 +505,9 @@ upstream) or cannot write the response. If the request is abandoned before `on_l
 resets an HTTP/2 or HTTP/3 stream), its context is deleted the next time the instance is used.
 
 Each worker keeps one instance per module (and per route `module_configuration`), and it holds the HTTP contexts of all
-the requests that worker is processing. So `total_memories` needs room for the number of workers times the number of
-modules with `instance_reuse` (and of their `module_configuration` values), plus the instances of the other modules.
+the requests that worker is processing. Every listener (TLS, cleartext, HTTP/3) has its own workers, `threads` each. So
+`total_memories` needs room for the number of workers of all listeners times the number of modules with `instance_reuse`
+(and of their `module_configuration` values), plus the instances of the other modules.
 What follows from sharing one instance:
 
 - **Isolation.** Modules stay isolated from each other and from veil, and the memory and CPU limits are the same. The

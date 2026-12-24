@@ -467,7 +467,8 @@ instance_reuse = true   # 既定 false
 HTTP/2・HTTP/3 のストリームをリセットした等）、その context はインスタンスを次に使うときに消します。
 
 ワーカーはモジュールごと（とルートの `module_configuration` ごと）にインスタンスを 1 つ持ち、そのワーカーが処理中の全部の要求の
-HTTP context がそこに住みます。`total_memories` には、ワーカーの数 × `instance_reuse` のモジュール（と `module_configuration` の値）の数に、
+HTTP context がそこに住みます。ワーカーはリスナー（TLS・平文・HTTP/3）ごとに `threads` 本です。`total_memories` には、
+全部のリスナーのワーカーの数 × `instance_reuse` のモジュール（と `module_configuration` の値）の数に、
 ほかのモジュールのインスタンスの分を足した余裕が要ります。1 つのインスタンスを共有するので、次のようになります:
 
 - **隔離。** モジュール同士・モジュールと veil の間の隔離と、メモリ・CPU の上限は変わりません。同じワーカーが同じモジュールで処理する

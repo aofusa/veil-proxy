@@ -1,7 +1,7 @@
 //! F-425: `instance_reuse = true` のモジュールは、ワーカーの処理中の要求で 1 つのインスタンスを共有する。`http_call` の応答を
 //! 待つ間はほかの要求が進み、トラップはそのインスタンスに context を持つ要求だけに及ぶ。`false` は要求ごとに別のインスタンス。
 //!
-//! veil は `threads = 1`（どのプロトコルの要求も同じワーカー）。
+//! veil は `threads = 1`。ワーカーはリスナーごとなので、同じインスタンスを使うのは [`workers`] の組の中の要求。
 
 use super::b950_http_call_tests::{get_headers, spawn_upstream};
 use super::standalone::parity::*;
@@ -144,40 +144,65 @@ fn ask(proto: Proto, ports: Ports, module: &str, what: &str) -> (u16, String) {
     (r.status, String::from_utf8_lossy(&r.body).into_owned())
 }
 
+/// 同じワーカーが受けるプロトコルの組（平文の TCP・TLS の TCP・HTTP/3）
+fn workers() -> Vec<Vec<Proto>> {
+    let mut v = vec![vec![Proto::H1, Proto::H2c]];
+    v.extend(
+        all_protos()
+            .into_iter()
+            .filter(|p| !matches!(p, Proto::H1 | Proto::H2c))
+            .map(|p| vec![p]),
+    );
+    v
+}
+
+/// `protos` のそれぞれで 2 つずつ、`http_call` を出して待つ要求を送る（全部の呼び出しが上流に届くまで待つ）
+fn wait_in_calls(
+    protos: &[Proto],
+    ports: Ports,
+    module: &'static str,
+    gate: &Gate,
+    veil: &VeilProcess,
+) -> Vec<std::thread::JoinHandle<(u16, String)>> {
+    let waiting: Vec<_> = protos
+        .iter()
+        .flat_map(|&proto| [proto, proto])
+        .map(|proto| std::thread::spawn(move || ask(proto, ports, module, "c")))
+        .collect();
+    // 1 つがインスタンスを占有していれば、2 つ目は届かない
+    for _ in &waiting {
+        gate.wait_for_call(veil);
+    }
+    waiting
+}
+
 fn ok(body: &str) -> (u16, String) {
     (200, body.to_string())
 }
 
-/// `http_call` の応答を待つ要求は、同じインスタンスを使うほかの要求を止めない。どのプロトコルの要求も同じインスタンスで進む
+/// `http_call` の応答を待つ要求は、同じインスタンスを使うほかの要求を止めない
 #[test]
 fn f425_other_requests_run_in_the_instance_while_an_http_call_waits() {
-    let (_dir, ports, gates, veil) = start(&[
-        ("shared", true, "fail_closed"),
-        ("fresh", false, "fail_closed"),
-    ]);
-    for (gate, (name, shared)) in gates.iter().zip([("shared", true), ("fresh", false)]) {
-        let waiting: Vec<_> = all_protos()
-            .into_iter()
-            .map(|proto| std::thread::spawn(move || ask(proto, ports, name, "c")))
-            .collect();
-        // 全部の呼び出しが同時に上流で待つ（1 つがインスタンスを占有していれば、2 つ目は届かない）
-        for _ in &waiting {
-            gate.wait_for_call(&veil);
-        }
-        let mut seen = waiting.len() as u8;
-        for proto in all_protos() {
-            seen = if shared { seen + 1 } else { 1 };
-            let expected = format!("1{}", char::from(b'0' + seen));
-            assert_eq!(
-                ask(proto, ports, name, "r"),
-                ok(&expected),
-                "{proto:?}\n{}",
-                veil.log()
-            );
-        }
-        gate.open();
-        for w in waiting {
-            assert_eq!(w.join().unwrap(), ok(PASSED), "{name}\n{}", veil.log());
+    for protos in workers() {
+        let modules = [
+            ("shared", true, "fail_closed"),
+            ("fresh", false, "fail_closed"),
+        ];
+        let (_dir, ports, gates, veil) = start(&modules);
+        for (gate, (name, shared, _)) in gates.iter().zip(modules) {
+            let waiting = wait_in_calls(&protos, ports, name, gate, &veil);
+            let mut seen = waiting.len() as u8;
+            for &proto in &protos {
+                seen = if shared { seen + 1 } else { 1 };
+                let expected = format!("1{}", char::from(b'0' + seen));
+                let r = ask(proto, ports, name, "r");
+                assert_eq!(r, ok(&expected), "{name} {proto:?}\n{}", veil.log());
+            }
+            gate.open();
+            for w in waiting {
+                let r = w.join().unwrap();
+                assert_eq!(r, ok(PASSED), "{name} {protos:?}\n{}", veil.log());
+            }
         }
     }
 }
@@ -186,62 +211,48 @@ fn f425_other_requests_run_in_the_instance_while_an_http_call_waits() {
 /// インスタンスで進み、別のモジュールの要求と、使い回さないモジュールの処理中の要求は影響を受けない
 #[test]
 fn f425_a_trap_reaches_only_requests_sharing_the_instance() {
-    let modules = [
-        ("closed", true, "fail_closed"),
-        ("open", true, "fail_open"),
-        ("fresh", false, "fail_closed"),
-        ("bystander", true, "fail_closed"),
-    ];
-    let (_dir, ports, gates, veil) = start(&modules);
-    let bystander = std::thread::spawn(move || ask(Proto::H1, ports, "bystander", "c"));
-    gates[3].wait_for_call(&veil);
-    for (gate, (name, reuse, policy)) in gates.iter().zip(modules).take(3) {
-        let open = policy == "fail_open";
-        let waiting: Vec<_> = all_protos()
-            .into_iter()
-            .map(|proto| std::thread::spawn(move || (proto, ask(proto, ports, name, "c"))))
-            .collect();
-        for _ in &waiting {
-            gate.wait_for_call(&veil);
-        }
-        let (status, _) = ask(Proto::H1, ports, name, "t");
-        assert_eq!(
-            status,
-            if open { 200 } else { 503 },
-            "{name}\n{}",
-            veil.log()
-        );
-        // 後から来る要求
-        assert_eq!(
-            ask(Proto::H1, ports, name, "r"),
-            ok("11"),
-            "{name}\n{}",
-            veil.log()
-        );
-        gate.open();
-        for w in waiting {
-            let (proto, (status, body)) = w.join().unwrap();
-            if reuse && !open {
-                assert_eq!(status, 503, "{name} {proto:?}\n{}", veil.log());
-            } else {
-                assert_eq!(
-                    (status, body),
-                    ok(PASSED),
-                    "{name} {proto:?}\n{}",
-                    veil.log()
-                );
+    for protos in workers() {
+        let modules = [
+            ("closed", true, "fail_closed"),
+            ("open", true, "fail_open"),
+            ("fresh", false, "fail_closed"),
+            ("bystander", true, "fail_closed"),
+        ];
+        let (_dir, ports, gates, veil) = start(&modules);
+        let bystanders = wait_in_calls(&protos, ports, "bystander", &gates[3], &veil);
+        for (gate, (name, reuse, policy)) in gates.iter().zip(modules).take(3) {
+            let what = format!("{name} {protos:?}");
+            let open = policy == "fail_open";
+            let waiting = wait_in_calls(&protos, ports, name, gate, &veil);
+            let (status, _) = ask(protos[0], ports, name, "t");
+            assert_eq!(
+                status,
+                if open { 200 } else { 503 },
+                "{what}\n{}",
+                veil.log()
+            );
+            // 後から来る要求
+            let r = ask(protos[0], ports, name, "r");
+            assert_eq!(r, ok("11"), "{what}\n{}", veil.log());
+            gate.open();
+            for w in waiting {
+                let (status, body) = w.join().unwrap();
+                if reuse && !open {
+                    assert_eq!(status, 503, "{what}\n{}", veil.log());
+                } else {
+                    assert_eq!((status, body), ok(PASSED), "{what}\n{}", veil.log());
+                }
             }
         }
+        gates[3].open();
+        // 別のモジュールのインスタンスは替わっていない
+        let seen = char::from(b'0' + bystanders.len() as u8 + 1);
+        for w in bystanders {
+            assert_eq!(w.join().unwrap(), ok(PASSED), "{protos:?}\n{}", veil.log());
+        }
+        let r = ask(protos[0], ports, "bystander", "r");
+        assert_eq!(r, ok(&format!("1{seen}")), "{protos:?}\n{}", veil.log());
     }
-    gates[3].open();
-    assert_eq!(bystander.join().unwrap(), ok(PASSED), "{}", veil.log());
-    // 別のモジュールのインスタンスは替わっていない
-    assert_eq!(
-        ask(Proto::H1, ports, "bystander", "r"),
-        ok("12"),
-        "{}",
-        veil.log()
-    );
 }
 
 /// 応答を待つ途中でクライアントが接続を切っても、インスタンスは残る（要求をまたぐ状態が消えない）
@@ -277,16 +288,15 @@ fn f425_a_closed_connection_does_not_replace_the_instance() {
 #[test]
 fn f425_an_http_call_can_reach_the_same_module() {
     let (_dir, ports, _gates, veil) = start(&[("loop", true, "fail_closed")]);
-    for proto in all_protos() {
+    // 上流は平文のリスナーなので、同じワーカーになるのは平文の要求
+    for proto in [Proto::H1, Proto::H2c] {
         let r = ask(proto, ports, "loop", "c");
         assert_eq!(r, ok(PASSED), "{proto:?}\n{}", veil.log());
     }
     // 呼んだ側と呼ばれた側が、同じインスタンスで 1 回ずつ
-    let seen = char::from(b'0' + 2 * all_protos().len() as u8 + 1);
-    let expected = format!("1{seen}");
     assert_eq!(
         ask(Proto::H1, ports, "loop", "r"),
-        ok(&expected),
+        ok("15"),
         "{}",
         veil.log()
     );
