@@ -2453,6 +2453,12 @@ impl RustlsConnector {
         self.config.clone()
     }
 
+    /// 試験用: kTLS を使う設定か
+    #[cfg(all(test, feature = "wasm"))]
+    pub(crate) fn ktls_requested(&self) -> bool {
+        self.enable_ktls
+    }
+
     /// TLS ハンドシェイクを実行
     pub async fn connect(
         &self,

@@ -342,9 +342,8 @@ fn proxy_grpc_call_impl(
         String::from_utf8_lossy(&method)
     );
 
-    // Store pending gRPC call info in context (互換性維持: 既存の take_pending_grpc_calls
-    // ベースのテスト・API のため）と、tick スレッドが実際に実行できるよう
-    // グローバルレジストリの両方へ登録する（proxy_http_call と同じ二重登録方式）。
+    // 実行するのは gRPC のスレッドだけで、全体の登録から取る（ワーカーは送らない）。コンテキストの `pending_grpc_calls` へも
+    // 置くのは、段が gRPC の応答を待つかの判定・取り消し・`take_pending_grpc_calls` を使う試験と API のため
     let state = caller.data_mut();
     let call_id = state.http_ctx.next_grpc_call_id();
     let module_name = state.http_ctx.plugin_name.clone();

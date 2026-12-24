@@ -1357,19 +1357,21 @@ impl FilterEngine {
             };
         };
 
-        let pending = super::persistent_context::GlobalPendingCall {
-            module_name: module_name.to_string(),
-            token: call.token,
-            call,
-        };
-
         // ランタイムの無いスレッド（tick のスレッドのコールバック・単体試験）は、そのスレッドを止めて行う
         if !crate::runtime::has_driver() {
+            let pending = super::persistent_context::GlobalPendingCall {
+                module_name: module_name.to_string(),
+                token: call.token,
+                call,
+            };
             return super::http_executor::execute_http_call_safe(&pending, &target, tls);
         }
         // 要求のフューチャに本体（TLS の握手まで含む）を埋め込まない。確保は呼び出しのある要求だけ（B-950）
         Box::pin(super::http_executor::execute_http_call_on_worker(
-            pending, target, tls,
+            module_name,
+            call,
+            target,
+            tls,
         ))
         .await
     }

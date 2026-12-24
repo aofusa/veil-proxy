@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use super::engine::{BodyFilterResult, FilterEngine};
 use super::persistent_context::GlobalPendingCall;
+use super::types::PendingHttpCall;
 use super::types::{HttpCallResponse, LocalResponse};
 use crate::config::ProxyTarget;
 use crate::http_utils::{ChunkedDecoder, ChunkedFeedResult, ChunkedState, Framing, FramingHeaders};
@@ -142,9 +143,9 @@ struct Limits {
 }
 
 impl Limits {
-    fn of(pending: &GlobalPendingCall) -> Self {
+    fn of(call: &PendingHttpCall) -> Self {
         Self {
-            total: clamp_timeout(pending.call.timeout_ms),
+            total: clamp_timeout(call.timeout_ms),
             body: body_limit(MAX_RESPONSE_BYTES.load(Ordering::Relaxed)),
         }
     }
@@ -162,23 +163,24 @@ impl Limits {
 ///
 /// ランタイムのドライバのあるスレッドで呼ぶ。フューチャは大きい（TLS の握手を含む）ので、呼ぶ側で `Box::pin` する。
 pub(super) async fn execute_http_call_on_worker(
-    pending: GlobalPendingCall,
+    module_name: &str,
+    call: PendingHttpCall,
     target: ProxyTarget,
     tls: TlsProfile,
 ) -> HttpCallResponse {
-    let limits = Limits::of(&pending);
-    let result = call_on_worker(&pending, &target, tls, limits).await;
-    into_guest_response(&pending, result)
+    let limits = Limits::of(&call);
+    let result = call_on_worker(&call, &target, tls, limits).await;
+    into_guest_response(module_name, result)
 }
 
 async fn call_on_worker(
-    pending: &GlobalPendingCall,
+    call: &PendingHttpCall,
     target: &ProxyTarget,
     tls: TlsProfile,
     limits: Limits,
 ) -> Result<HttpCallResponse, String> {
     let exchange = async {
-        let request = build_http_request(&target.host, pending)?;
+        let request = build_http_request(&target.host, call)?;
         let addr = target.conn_addr();
         let tcp = crate::proxy::connect_target(target, addr.as_str())
             .await
@@ -188,10 +190,8 @@ async fn call_on_worker(
             return round_trip(tcp, request, limits.body).await;
         }
         let connector = crate::config::tls_connector(tls);
-        // 小さい往復 1 回なので kTLS へは移さない。移すと、kTLS を張れない環境（`ktls_fallback_enabled = false` なら
-        // 接続を断る）で、ユーザー空間の TLS なら通る呼び出しが失敗になる（B-950）
         #[cfg(veil_ktls)]
-        let connector = connector.with_ktls(false);
+        let connector = without_ktls(connector);
         let stream = connector
             .connect(tcp, target.sni())
             .await
@@ -202,6 +202,15 @@ async fn call_on_worker(
         Ok(result) => result,
         Err(_) => Err(limits.timed_out()),
     }
+}
+
+/// `http_call` の TLS は kTLS へ移さない（小さい往復 1 回なので）。移すと、kTLS を張れない環境
+/// （`ktls_fallback_enabled = false` なら接続を断る）で、ユーザー空間の TLS なら通る呼び出しが失敗になる（B-950）
+#[cfg(veil_ktls)]
+fn without_ktls(
+    connector: crate::ktls_rustls::RustlsConnector,
+) -> crate::ktls_rustls::RustlsConnector {
+    connector.with_ktls(false)
 }
 
 /// ユーザー空間の TLS の読み取りを、譲らずに続ける回数（B-612。`proxy::h1` の読み捨てと同じ）
@@ -258,18 +267,18 @@ pub fn execute_http_call_safe(
     target: &ProxyTarget,
     tls: TlsProfile,
 ) -> HttpCallResponse {
-    let result = call_blocking(pending, target, tls, Limits::of(pending));
-    into_guest_response(pending, result)
+    let result = call_blocking(&pending.call, target, tls, Limits::of(&pending.call));
+    into_guest_response(&pending.module_name, result)
 }
 
 fn call_blocking(
-    pending: &GlobalPendingCall,
+    call: &PendingHttpCall,
     target: &ProxyTarget,
     tls: TlsProfile,
     limits: Limits,
 ) -> Result<HttpCallResponse, String> {
     let until = Instant::now() + limits.total;
-    let request = build_http_request(&target.host, pending)?;
+    let request = build_http_request(&target.host, call)?;
     // 名前解決は期限で止められないので、ここではしない（ホスト名・Unix ドメインソケットの上流は失敗にする）
     let addr = target
         .socket_addr
@@ -383,7 +392,7 @@ impl Write for DeadlineStream {
 
 /// 呼び出しの結果を、ゲストへ渡す応答にする（失敗は 504 と理由の本文）
 fn into_guest_response(
-    pending: &GlobalPendingCall,
+    module_name: &str,
     result: Result<HttpCallResponse, String>,
 ) -> HttpCallResponse {
     match result {
@@ -399,7 +408,7 @@ fn into_guest_response(
             crate::logging::log_throttled!(
                 error,
                 "[wasm:http_call] HTTP call failed: module='{}' error={}",
-                pending.module_name,
+                module_name,
                 e
             );
             HttpCallResponse {
@@ -419,8 +428,8 @@ fn into_guest_response(
 /// （`Host`・`Content-Length`・`Transfer-Encoding`・`Connection`）は veil が決め、モジュールの値は使わない。
 /// 本文はバイト列のまま付ける（以前は UTF-8 として読み直していて、バイナリの本文が変わり `Content-Length` と
 /// 食い違っていた）
-fn build_http_request(host: &str, pending: &GlobalPendingCall) -> Result<Vec<u8>, String> {
-    let headers = &pending.call.headers;
+fn build_http_request(host: &str, call: &PendingHttpCall) -> Result<Vec<u8>, String> {
+    let headers = &call.headers;
     let pseudo = |name: &[u8]| {
         headers
             .iter()
@@ -435,7 +444,7 @@ fn build_http_request(host: &str, pending: &GlobalPendingCall) -> Result<Vec<u8>
     if path.is_empty() || path.iter().any(|&b| b <= 0x20 || b == 0x7f) {
         return Err("invalid :path in http_call".to_string());
     }
-    let body = &pending.call.body;
+    let body = &call.body;
 
     let mut request = Vec::with_capacity(256 + body.len());
     request.extend_from_slice(method);
@@ -854,7 +863,6 @@ mod tests {
     }
 
     use super::*;
-    use crate::wasm::types::PendingHttpCall;
 
     #[test]
     fn test_build_http_request() {
@@ -876,7 +884,7 @@ mod tests {
         };
 
         let request =
-            String::from_utf8(build_http_request("example.com", &pending).unwrap()).unwrap();
+            String::from_utf8(build_http_request("example.com", &pending.call).unwrap()).unwrap();
 
         assert!(request.starts_with("GET /api/test HTTP/1.1\r\n"));
         assert!(request.contains("Host: example.com\r\n"));
@@ -913,7 +921,7 @@ mod tests {
             vec![(b"x-user".as_slice(), b"a\nb".as_slice())],
             vec![(b"bad name".as_slice(), b"v".as_slice())],
         ] {
-            assert!(build_http_request("example.com", &call(bad, b"")).is_err());
+            assert!(build_http_request("example.com", &call(bad, b"").call).is_err());
         }
         let body = [0xffu8, 0xfe, b'\r', b'\n', 0x00, 0x80];
         let req = build_http_request(
@@ -928,7 +936,8 @@ mod tests {
                     (b"x-ok", b"1"),
                 ],
                 &body,
-            ),
+            )
+            .call,
         )
         .unwrap();
         let head_end = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
@@ -1276,9 +1285,9 @@ mod tests {
         tls: TlsProfile,
         limits: Limits,
     ) -> Result<HttpCallResponse, String> {
-        crate::runtime::block_on(
-            async move { call_on_worker(&pending(0), &target, tls, limits).await },
-        )
+        crate::runtime::block_on(async move {
+            call_on_worker(&pending(0).call, &target, tls, limits).await
+        })
     }
 
     /// 送りは `write` の誤り、受けは `reply` の後の正しい終わりになる接続
@@ -1379,10 +1388,10 @@ mod tests {
                 let l300 = limits(300, MAX);
                 let r = if worker {
                     crate::runtime::block_on(async move {
-                        call_on_worker(&p, &t, TlsProfile::Verify, l300).await
+                        call_on_worker(&p.call, &t, TlsProfile::Verify, l300).await
                     })
                 } else {
-                    call_blocking(&p, &t, TlsProfile::Verify, l300)
+                    call_blocking(&p.call, &t, TlsProfile::Verify, l300)
                 };
                 assert_eq!(
                     r.map(|r| r.status_code),
@@ -1412,7 +1421,7 @@ mod tests {
     #[test]
     fn b950_a_blocking_call_to_a_trickling_upstream_ends_at_the_overall_deadline() {
         let t = target(&format!("http://{}/", trickling_upstream()));
-        let r = call_blocking(&pending(0), &t, TlsProfile::Verify, limits(300, MAX));
+        let r = call_blocking(&pending(0).call, &t, TlsProfile::Verify, limits(300, MAX));
         assert_eq!(
             r.map(|r| r.status_code),
             Err("timed out after 300 ms".to_string())
@@ -1442,7 +1451,7 @@ mod tests {
             let r = if worker {
                 on_worker(t, TlsProfile::Verify, l)
             } else {
-                call_blocking(&pending(0), &t, TlsProfile::Verify, l)
+                call_blocking(&pending(0).call, &t, TlsProfile::Verify, l)
             };
             assert_eq!(
                 r.map(|r| r.body.len()),
@@ -1506,7 +1515,13 @@ mod tests {
                 let _ = go.send(());
             });
             let t = target(&format!("http://{addr}/"));
-            call_on_worker(&pending(0), &t, TlsProfile::Verify, limits(60_000, MAX)).await
+            call_on_worker(
+                &pending(0).call,
+                &t,
+                TlsProfile::Verify,
+                limits(60_000, MAX),
+            )
+            .await
         });
         assert_eq!(r.map(|r| r.body), Ok(b"ok".to_vec()));
     }
@@ -1531,7 +1546,13 @@ mod tests {
             }
             crate::runtime::yield_now().await;
             let t = target(&format!("http://{addr}/"));
-            let r = call_on_worker(&pending(0), &t, TlsProfile::Verify, limits(30_000, MAX)).await;
+            let r = call_on_worker(
+                &pending(0).call,
+                &t,
+                TlsProfile::Verify,
+                limits(30_000, MAX),
+            )
+            .await;
             drop(open);
             r
         });
@@ -1649,7 +1670,7 @@ mod tests {
         if worker {
             on_worker(t, tls, limits(30_000, MAX))
         } else {
-            call_blocking(&pending(0), &t, tls, limits(30_000, MAX))
+            call_blocking(&pending(0).call, &t, tls, limits(30_000, MAX))
         }
     }
 
@@ -1675,24 +1696,39 @@ mod tests {
     }
 
     /// 長さの無い応答は、TLS の close_notify を受けて終わったときだけ渡す（無ければ切り詰めかもしれない）
-    #[test]
-    fn b950_a_tls_response_without_a_length_needs_close_notify() {
+    fn a_response_without_a_length_needs_close_notify(worker: bool) {
         const REPLY: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nuntil close";
-        let mut runs = vec![false];
+        assert_eq!(
+            tls_call(worker, true, REPLY, true).map(|r| r.body),
+            Ok(b"until close".to_vec())
+        );
+        assert_eq!(
+            tls_call(worker, true, REPLY, false).map(|r| r.body),
+            Err("connection closed in the middle of the response body".to_string())
+        );
+    }
+
+    #[test]
+    fn b950_a_tls_response_without_a_length_needs_close_notify_on_the_worker() {
         if runtime_available() {
-            runs.push(true);
+            a_response_without_a_length_needs_close_notify(true);
         }
-        for worker in runs {
-            assert_eq!(
-                tls_call(worker, true, REPLY, true).map(|r| r.body),
-                Ok(b"until close".to_vec()),
-                "worker: {worker}"
-            );
-            assert_eq!(
-                tls_call(worker, true, REPLY, false).map(|r| r.body),
-                Err("connection closed in the middle of the response body".to_string()),
-                "worker: {worker}"
-            );
-        }
+    }
+
+    #[test]
+    fn b950_a_tls_response_without_a_length_needs_close_notify_on_the_tick_thread() {
+        a_response_without_a_length_needs_close_notify(false);
+    }
+
+    /// kTLS を有効にした設定の接続器でも、`http_call` はユーザー空間の TLS で話す
+    #[cfg(veil_ktls)]
+    #[test]
+    fn b950_http_calls_do_not_use_ktls() {
+        // 試験のビルドは暗号プロバイダの feature が 2 つ有効なので、既定を選んでおく
+        let _ = crate::tls_provider::provider::default_provider().install_default();
+        let config = crate::config::tls_connector(TlsProfile::Verify).client_config();
+        let base = crate::ktls_rustls::RustlsConnector::new(config).with_ktls(true);
+        assert!(base.ktls_requested());
+        assert!(!without_ktls(base).ktls_requested());
     }
 }
