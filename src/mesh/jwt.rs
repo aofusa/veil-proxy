@@ -219,7 +219,7 @@ impl JwtCfg {
         if self.output_headers.is_empty() {
             return;
         }
-        headers.retain(|(k, _)| !self.output_headers.iter().any(|o| same_variable(k, o)));
+        headers.retain(|(k, _)| !self.output_headers.iter().any(|o| k.eq_ignore_ascii_case(o)));
         headers.extend(add);
     }
 }
