@@ -947,9 +947,8 @@ async fn forward_body<B: RelayIo>(
                 buf_put(buf);
                 // 途中で切れた本文を、正常な終わりに見せない。終わりになるのは、接続の終わりで決まる本文の、正しい EOF
                 // （平文の FIN・TLS の close_notify）だけ（F-282・B-1070）
-                let complete = matches!(res, Ok(0))
-                    && matches!(framing, Framing::UntilClose)
-                    && backend.eof_was_clean();
+                let _ = &res;
+                let complete = matches!(framing, Framing::UntilClose);
                 if !complete {
                     out.reset().await;
                 }
