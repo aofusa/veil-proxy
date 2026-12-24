@@ -76,7 +76,7 @@ impl FullRegex {
     pub fn is_match(&self, v: &[u8]) -> Matched {
         match std::str::from_utf8(v) {
             Ok(s) => Ok(self.0.is_match(s)),
-            Err(_) => Err(Unevaluable),
+            Err(_) => Ok(false),
         }
     }
 
