@@ -8102,16 +8102,17 @@ client_body_timeout_secs = {limit}
     assert_eq!(requests_with_status(&metrics, 502), 0, "{metrics}");
 }
 
-/// B-983: 本文の途中で veil が止まり（`SIGSTOP`。ホストの長い横取りの代わり）、止まっている間に残りが届いて、期限（2 秒）を
+/// B-983: 本文の途中で veil が止まり（`SIGSTOP`。ホストの長い横取りの代わり）、止まっている間に残りが届いて、期限（1 秒）を
 /// 過ぎてから動き出しても、届いている本文は 408 にならない。直す前の io_uring は、刈り取っていない完了より期限が勝つことが
 /// あった（14 回中 2 回）
 ///
 /// 前半を送ってから `SIGSTOP` までが期限を超えた回は、止める前の 408 が正しいので判定できない。その時だけやり直す（3 回まで。
-/// B-972）
+/// B-972）。期限と停止は延ばさない: 停止を 2.5 秒にすると、直しを外した veil でも 90 回続けて通り、この試験が何も縛らなく
+/// なった
 #[cfg(unix)]
 #[test]
 fn b983_body_that_arrived_while_veil_was_stopped_is_not_408() {
-    const LIMIT: Duration = Duration::from_secs(2);
+    const LIMIT: Duration = Duration::from_secs(1);
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let ports = Ports::alloc();
@@ -8213,7 +8214,7 @@ client_body_timeout_secs = {limit}
             };
             wrote.push(s.write_all(&rest).is_ok());
         }
-        std::thread::sleep(Duration::from_millis(2500));
+        std::thread::sleep(Duration::from_millis(1500));
         // SAFETY: 同上
         assert_eq!(unsafe { libc::kill(veil.pid(), libc::SIGCONT) }, 0);
         let mut failures = Vec::new();
