@@ -1,0 +1,9 @@
+# B-1023: メッシュ（xDS）: `RouteMatch` の読まない条件が黙って無視される
+
+**状態: 未着手（2026-12-24 起票）**。優先度 P1（安全性）。
+
+- 場所・領域: メッシュ
+
+## 事実
+
+メッシュ（xDS）: `RouteMatch` の読まない条件（`dynamic_metadata`・`tls_context`・`filter_state`・`cookies`。`xds/proto.rs:912-926`）が黙って落ち、**条件の無いルートとして誰にでも一致する**（JWT の claim で絞ったルートが、claim の無い利用者にも当たる見込み）。同じ形 = `StringMatcher` の未知の型が `Prefix("")`（何にでも一致。`xds/translate.rs:38`）・未知の path の指定やヘッダ・クエリの条件が緩む（`translate.rs:1345`・`72`・`1358`）・RBAC の metadata の値の照合の未知の型が常に偽（DENY が外れる。`xds/rbac.rs:464-480`）。直し = jwt_authn の `dynamic_metadata` を実装、ほかは NACK か、RBAC の安全側の置き換えを通す（S4・S10・S11・S12）。出どころ = 点検 A2（2026-12-24。コードの読み。動かして確かめていない）
