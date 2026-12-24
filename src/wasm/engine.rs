@@ -988,7 +988,17 @@ impl FilterEngine {
             let inst = match slot.lend(&mut QueueWait::new()).await {
                 Ok(inst) => inst,
                 Err(why) => {
-                    if why == NoInstance::Busy {
+                    if super::resident::mutant(4) {
+                        return Box::pin(self.open_reused(
+                            module,
+                            configuration,
+                            None,
+                            defer_create,
+                            line_by_caller,
+                        ))
+                        .await;
+                    }
+                    if why == NoInstance::Busy && !super::resident::mutant(36) {
                         Self::mark_lost(module, configuration, sessions);
                     }
                     return Err(no_instance(why));
@@ -1028,9 +1038,13 @@ impl FilterEngine {
             match self.prepare_reused(module, lease).await {
                 Ok(lease) => break lease,
                 // ほかの要求の片付けがトラップした: この要求はまだ何も失っていないので、作り直したもので続ける
-                Err(_) if retries < MAX_PREPARE_RETRIES => retries += 1,
+                Err(_) if retries < MAX_PREPARE_RETRIES && !super::resident::mutant(14) => {
+                    retries += 1
+                }
                 Err(e) => {
-                    Self::mark_lost(module, configuration, sessions);
+                    if !super::resident::mutant(16) {
+                        Self::mark_lost(module, configuration, sessions);
+                    }
                     return Err(e);
                 }
             }
@@ -1089,7 +1103,12 @@ impl FilterEngine {
         let (mut lease, deleted) = lease.delete_contexts(pending).await;
         if let Err(e) = deleted {
             lease.fail();
-            Self::count_without_policy(module, "delete", &e);
+            if super::resident::mutant(32) {
+                return Err(e);
+            }
+            if !super::resident::mutant(21) {
+                Self::count_without_policy(module, "delete", &e);
+            }
             return Err(instance_lost());
         }
         // ほかの要求の後始末に使った分を、この要求の上限から引かない
@@ -1126,7 +1145,9 @@ impl FilterEngine {
                 lease = l;
                 if let Some(Err(e)) = deleted {
                     ok = false;
-                    Self::count_without_policy(module, "delete", &e);
+                    if !super::resident::mutant(20) {
+                        Self::count_without_policy(module, "delete", &e);
+                    }
                 }
             }
         }
@@ -1200,7 +1221,9 @@ impl FilterEngine {
                     Ok(false) => Ok(true),
                     Err(e) => Err(match &after {
                         After::Lost(ctx) => {
-                            Self::mark_lost(module, &ctx.plugin_configuration, sessions);
+                            if !super::resident::mutant(38) {
+                                Self::mark_lost(module, &ctx.plugin_configuration, sessions);
+                            }
                             e
                         }
                         After::Lease(_) => e.context(FailKind("http_call_resume")),
@@ -1213,8 +1236,9 @@ impl FilterEngine {
         let ok = result.is_ok();
         // 本文を複製しない（コンテキストはこの後返すか捨てるだけ。B-175）
         if let Some(local) = after.ctx_mut().local_response.take() {
-            if let Err(e) = &result {
+            if let (false, Err(e)) = (super::resident::mutant(23), &result) {
                 let failing = match &after {
+                    After::Lease(_) if super::resident::mutant(24) => None,
                     After::Lease(lease) => lease.slot(),
                     After::Lost(_) => None,
                 };
@@ -1319,7 +1343,7 @@ impl FilterEngine {
         #[cfg(test)]
         super::resident_tests::note_failure(err);
         let policy = module.failure_policy;
-        let rejects = policy.rejects() || reason == QUEUE_WAIT;
+        let rejects = policy.rejects() || (reason == QUEUE_WAIT && !super::resident::mutant(33));
         let action = if rejects { "rejected" } else { "continued" };
         crate::metrics::inc_wasm_failure(&module.name, phase, reason, action);
         match err {
@@ -1342,7 +1366,8 @@ impl FilterEngine {
             ),
         }
         if policy == super::types::FailurePolicy::FailReload
-            && !matches!(reason, INSTANCE_LOST | QUEUE_WAIT)
+            && (!matches!(reason, INSTANCE_LOST | QUEUE_WAIT)
+                || (reason == QUEUE_WAIT && super::resident::mutant(34)))
         {
             module.pool.reload();
         }
@@ -1712,7 +1737,9 @@ impl FilterEngine {
                     } else {
                         "delete"
                     };
-                    Self::count_without_policy(module, phase, e);
+                    if !super::resident::mutant(19) {
+                        Self::count_without_policy(module, phase, e);
+                    }
                     false
                 }
             };
@@ -2639,7 +2666,7 @@ impl FilterEngine {
                         Ok(())
                     }
                     // 応答は決まっているので、断らずに数えるだけ
-                    QUEUE_WAIT => {
+                    QUEUE_WAIT if !super::resident::mutant(41) => {
                         Self::count_without_policy(module, "log", &e);
                         Ok(())
                     }
@@ -2669,7 +2696,9 @@ impl FilterEngine {
                 }
                 Err(e) => {
                     ok = false;
-                    Self::count_without_policy(module, "log", &e);
+                    if !super::resident::mutant(22) {
+                        Self::count_without_policy(module, "log", &e);
+                    }
                 }
             }
         }
@@ -2723,7 +2752,9 @@ impl FilterEngine {
                 } else {
                     "delete"
                 };
-                Self::count_without_policy(module, phase, &e);
+                if !super::resident::mutant(18) {
+                    Self::count_without_policy(module, phase, &e);
+                }
                 Self::release_session(module, lease, false, sessions, true);
             }
             None => {
