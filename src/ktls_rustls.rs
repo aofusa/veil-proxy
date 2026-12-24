@@ -3033,7 +3033,7 @@ mod b1050_reset_tests {
     use crate::pool::idle_tls_test_util as util;
     use crate::runtime::io::AsyncReadRent;
     use std::io::Write;
-    use std::os::unix::io::{FromRawFd, IntoRawFd};
+    use std::os::unix::io::IntoRawFd;
 
     const REPLY: &[u8] = b"HTTP/1.1 413 Early\r\nContent-Length: 5\r\n\r\nearly";
 
