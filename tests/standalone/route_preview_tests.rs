@@ -7899,8 +7899,9 @@ fn b707_upload(
         }
     }
     let probe = format!(
-        "B972-CLIENT start_epoch_ms={epoch_ms} max_gap_between_writes={:?}@{} max_write={:?}@{} \
+        "B972-CLIENT port={} start_epoch_ms={epoch_ms} max_gap_between_writes={:?}@{} max_write={:?}@{} \
          write_failed_at={failed_at:?} sends_took={:?} total={:?}",
+        s.local_addr().map_or(0, |a| a.port()),
         max_gap.0,
         max_gap.1,
         max_write.0,

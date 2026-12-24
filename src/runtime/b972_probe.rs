@@ -48,17 +48,32 @@ impl WaitStart {
         };
         #[cfg(not(unix))]
         let pending: i64 = -1;
+        // 相手（試験のクライアント）のポート。クライアントの側の `B972-CLIENT` の `port` と突き合わせる
+        #[cfg(unix)]
+        let peer_port: u16 = if fd >= 0 {
+            use std::os::unix::io::FromRawFd as _;
+            // SAFETY: この poll で読んでいた生きた接続の fd。`ManuallyDrop` なので閉じない
+            let socket = std::mem::ManuallyDrop::new(unsafe {
+                std::net::TcpStream::from_raw_fd(fd as libc::c_int)
+            });
+            socket.peer_addr().map_or(0, |a| a.port())
+        } else {
+            0
+        };
+        #[cfg(not(unix))]
+        let peer_port: u16 = 0;
         let epoch_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis());
         ftlog::warn!(
-            "B972-PROBE site={} waited_us={} idle_ms={} coarse_lag_us={} fionread={} fd={} epoch_ms={}",
+            "B972-PROBE site={} waited_us={} idle_ms={} coarse_lag_us={} fionread={} fd={} peer_port={} epoch_ms={}",
             site,
             self.now.elapsed().as_micros(),
             idle.as_millis(),
             self.now.saturating_duration_since(self.coarse).as_micros(),
             pending,
             fd,
+            peer_port,
             epoch_ms
         );
     }
