@@ -92,6 +92,12 @@ enum Settled {
     Failed(anyhow::Error),
 }
 
+/// root（プラグイン）のコンテキストの ID
+const ROOT_CONTEXT_ID: i32 = 1;
+
+/// 新しいインスタンスで最初に作る HTTP のコンテキストの ID
+const HTTP_CONTEXT_ID: i32 = 2;
+
 /// インスタンス枠が尽きたときに待つ上限（1+2+…+64 ≒ 127ms。B-299）
 const INSTANTIATE_RETRY_MAX_MS: u64 = 64;
 
@@ -546,7 +552,10 @@ impl FilterEngine {
     /// ページキャッシュが冷えていて遅いディスクが混んでいると、ゲストが何も悪くなくても 1 秒の締切に届いて
     /// `interrupt` でトラップし、正しい設定なのにサーバが起動しない（リロードなら拒否される）。
     fn validation_store(&self, module: &LoadedModule) -> anyhow::Result<Store<HostState>> {
-        let mut store = self.new_store(HostState::new(HttpContext::for_module(1, module)));
+        let mut http_ctx = HttpContext::for_module(ROOT_CONTEXT_ID, module);
+        // 検査の間の外への呼び出しは送らない（このインスタンスはすぐ捨てる。Envoy の検査と同じ。B-966）
+        http_ctx.discard_calls = true;
+        let mut store = self.new_store(HostState::new(http_ctx));
         self.arm_lifecycle_store(&mut store)?;
         Ok(store)
     }
@@ -636,7 +645,7 @@ impl FilterEngine {
         instance: wasmtime::Instance,
         configuration: &Arc<[u8]>,
     ) -> anyhow::Result<()> {
-        let root_context_id = 1i32;
+        let root_context_id = ROOT_CONTEXT_ID;
         if let Ok(func) = instance.get_typed_func::<(), ()>(&mut *store, "_start") {
             func.call_async(&mut *store, ()).await?;
         } else if let Ok(func) = instance.get_typed_func::<(), ()>(&mut *store, "_initialize") {
@@ -693,15 +702,50 @@ impl FilterEngine {
             .map_err(|(e, _)| e)
     }
 
+    /// コールバックを 1 つ届けるためだけに起こすインスタンス（`http_call`・gRPC の応答、tick、キューの通知、`on_done`）。
+    /// `http_ctx` は [`Self::plugin_ctx`] に、そのコールバックが読む値を足したもの。`with_http_context` なら HTTP の context
+    /// （[`HTTP_CONTEXT_ID`]）も作る。
+    ///
+    /// B-966: コールバックを呼ぶ前（ライフサイクルと context の作成）にゲストが出した外への呼び出しは送らない。送ると、
+    /// その応答を届けるためのインスタンスがまた同じ呼び出しを出し、終わらずに（2 件以上なら倍々に）増える。呼び出し元が
+    /// 呼ぶコールバック自身の呼び出しは送る
+    async fn callback_instance(
+        &self,
+        module: &LoadedModule,
+        configuration: &Arc<[u8]>,
+        mut http_ctx: HttpContext,
+        with_http_context: bool,
+    ) -> anyhow::Result<(Store<HostState>, wasmtime::Instance)> {
+        http_ctx.discard_calls = true;
+        let (mut store, instance) = self.fresh_instance(module, configuration, http_ctx).await?;
+        if with_http_context {
+            if let Ok(func) =
+                instance.get_typed_func::<(i32, i32), ()>(&mut store, "proxy_on_context_create")
+            {
+                let _ = func
+                    .call_async(&mut store, (HTTP_CONTEXT_ID, ROOT_CONTEXT_ID))
+                    .await;
+            }
+        }
+        store.data_mut().http_ctx.discard_calls = false;
+        Ok((store, instance))
+    }
+
     /// モジュールのものを入れた空の http context（`Session` にする新しいインスタンス用）
     fn module_ctx(module: &LoadedModule, configuration: &Arc<[u8]>) -> HttpContext {
-        let mut http_ctx = HttpContext::for_module(1, module);
+        let mut http_ctx = Self::plugin_ctx(module, configuration);
+        // B-959: `Session` のインスタンスになる（起動時のコールバックの呼び出しも、最初の段の終わりまで溜める）
+        http_ctx.http_calls_held = true;
+        http_ctx
+    }
+
+    /// モジュールのもの（名前・ルート ID・設定・ファイル）だけを入れた http context
+    fn plugin_ctx(module: &LoadedModule, configuration: &Arc<[u8]>) -> HttpContext {
+        let mut http_ctx = HttpContext::for_module(ROOT_CONTEXT_ID, module);
         http_ctx.plugin_name = module.name.clone();
         http_ctx.plugin_root_id = module.root_id.clone();
         http_ctx.plugin_configuration = configuration.clone();
         http_ctx.plugin_data = module.data_files.clone();
-        // B-959: `Session` のインスタンスになる（起動時のコールバックの呼び出しも、最初の段の終わりまで溜める）
-        http_ctx.http_calls_held = true;
         http_ctx
     }
 
@@ -807,7 +851,7 @@ impl FilterEngine {
         defer_create: bool,
         line_by_caller: bool,
     ) -> anyhow::Result<Session> {
-        let root_context_id = 1i32;
+        let root_context_id = ROOT_CONTEXT_ID;
         if module.instance_reuse {
             let module_key = module as *const LoadedModule as usize;
             // 同じ要求の前のフェーズの context
@@ -901,7 +945,7 @@ impl FilterEngine {
             .map_err(|(e, _)| e)?;
         Self::set_request_attrs(&mut store.data_mut().http_ctx, sessions, true);
         // Step 4: Create HTTP context with root as parent
-        let http_context_id = 2i32; // HTTP context ID
+        let http_context_id = HTTP_CONTEXT_ID;
         if let Some(Err(e)) = exports::call(
             &mut store,
             instance,
@@ -1880,30 +1924,16 @@ impl FilterEngine {
         response: super::types::HttpCallResponse,
     ) -> anyhow::Result<ModuleResult> {
         // Create context with HTTP call response
-        let mut http_ctx = HttpContext::for_module(1, module);
-        http_ctx.plugin_name = module.name.clone();
-        http_ctx.plugin_root_id = module.root_id.clone();
-        http_ctx.plugin_configuration = module.configuration.clone();
-        http_ctx.plugin_data = module.data_files.clone();
+        let mut http_ctx = Self::plugin_ctx(module, &module.configuration);
 
         // Store the response in context
         http_ctx.http_call_responses.insert(token, response.clone());
         http_ctx.current_http_call_token = Some(token);
 
         let (mut store, instance) = self
-            .fresh_instance(module, &module.configuration, http_ctx)
+            .callback_instance(module, &module.configuration, http_ctx, true)
             .await?;
-        let root_context_id = 1i32;
-        let http_context_id = 2i32;
-
-        // Step 4: Create HTTP context with root as parent
-        if let Ok(func) =
-            instance.get_typed_func::<(i32, i32), ()>(&mut store, "proxy_on_context_create")
-        {
-            let _ = func
-                .call_async(&mut store, (http_context_id, root_context_id))
-                .await;
-        }
+        let http_context_id = HTTP_CONTEXT_ID;
 
         // Call proxy_on_http_call_response
         // Signature: (context_id, token, num_headers, body_size, num_trailers) -> void
@@ -2583,22 +2613,11 @@ impl FilterEngine {
     ) -> anyhow::Result<bool> {
         // Create context
         // F-148: `execute_on_log` と同じ理由で configuration の実体も積む。
-        let mut http_ctx = HttpContext::for_module(1, module);
-        http_ctx.plugin_name = module.name.clone();
-        http_ctx.plugin_root_id = module.root_id.clone();
-        http_ctx.plugin_configuration = configuration.clone();
-        http_ctx.plugin_data = module.data_files.clone();
-        let (mut store, instance) = self.fresh_instance(module, configuration, http_ctx).await?;
-        let root_context_id = 1i32;
-        let http_context_id = 2i32;
-
-        if let Ok(func) =
-            instance.get_typed_func::<(i32, i32), ()>(&mut store, "proxy_on_context_create")
-        {
-            let _ = func
-                .call_async(&mut store, (http_context_id, root_context_id))
-                .await;
-        }
+        let http_ctx = Self::plugin_ctx(module, configuration);
+        let (mut store, instance) = self
+            .callback_instance(module, configuration, http_ctx, true)
+            .await?;
+        let http_context_id = HTTP_CONTEXT_ID;
 
         // Call proxy_on_done
         // Signature: (context_id) -> bool (1 = keep alive, 0 = delete)
@@ -2640,11 +2659,11 @@ impl FilterEngine {
     /// Execute on_tick for a single module
     async fn execute_on_tick(&self, module: &LoadedModule) -> anyhow::Result<()> {
         // Create context
-        let http_ctx = HttpContext::for_module(1, module);
+        let http_ctx = Self::plugin_ctx(module, &module.configuration);
         let (mut store, instance) = self
-            .fresh_instance(module, &module.configuration, http_ctx)
+            .callback_instance(module, &module.configuration, http_ctx, false)
             .await?;
-        let root_context_id = 1i32;
+        let root_context_id = ROOT_CONTEXT_ID;
 
         // Call proxy_on_tick on root context
         // Signature: (context_id) -> void
@@ -2927,11 +2946,11 @@ impl FilterEngine {
         queue_id: u32,
     ) -> anyhow::Result<()> {
         // Create context
-        let http_ctx = HttpContext::for_module(1, module);
+        let http_ctx = Self::plugin_ctx(module, &module.configuration);
         let (mut store, instance) = self
-            .fresh_instance(module, &module.configuration, http_ctx)
+            .callback_instance(module, &module.configuration, http_ctx, false)
             .await?;
-        let root_context_id = 1i32;
+        let root_context_id = ROOT_CONTEXT_ID;
 
         // Call proxy_on_queue_ready
         // Signature: (context_id, queue_id) -> void
@@ -2998,11 +3017,7 @@ impl FilterEngine {
         headers: &[(bytes::Bytes, bytes::Bytes)],
     ) -> anyhow::Result<()> {
         // Create context
-        let mut http_ctx = HttpContext::for_module(1, module);
-        http_ctx.plugin_name = module.name.clone();
-        http_ctx.plugin_root_id = module.root_id.clone();
-        http_ctx.plugin_configuration = module.configuration.clone();
-        http_ctx.plugin_data = module.data_files.clone();
+        let mut http_ctx = Self::plugin_ctx(module, &module.configuration);
         // F-134: MapType::GrpcReceiveInitialMetadata(4) のバックストア。
         // ゲストが proxy_on_grpc_receive_initial_metadata 内で
         // proxy_get_header_map_pairs(GrpcReceiveInitialMetadata) を呼べるようにする。
@@ -3016,18 +3031,9 @@ impl FilterEngine {
             .collect();
 
         let (mut store, instance) = self
-            .fresh_instance(module, &module.configuration, http_ctx)
+            .callback_instance(module, &module.configuration, http_ctx, true)
             .await?;
-        let root_context_id = 1i32;
-        let http_context_id = 2i32;
-
-        if let Ok(func) =
-            instance.get_typed_func::<(i32, i32), ()>(&mut store, "proxy_on_context_create")
-        {
-            let _ = func
-                .call_async(&mut store, (http_context_id, root_context_id))
-                .await;
-        }
+        let http_context_id = HTTP_CONTEXT_ID;
 
         // Call proxy_on_grpc_receive_initial_metadata
         // Signature: (context_id, call_id, num_headers) -> void
@@ -3088,27 +3094,14 @@ impl FilterEngine {
         message: &[u8],
     ) -> anyhow::Result<()> {
         // Create context
-        let mut http_ctx = HttpContext::for_module(1, module);
-        http_ctx.plugin_name = module.name.clone();
-        http_ctx.plugin_root_id = module.root_id.clone();
-        http_ctx.plugin_configuration = module.configuration.clone();
-        http_ctx.plugin_data = module.data_files.clone();
+        let mut http_ctx = Self::plugin_ctx(module, &module.configuration);
         // F-134: BufferType::GrpcReceiveBuffer(5) のバックストア。
         http_ctx.grpc_receive_message = bytes::Bytes::copy_from_slice(message);
 
         let (mut store, instance) = self
-            .fresh_instance(module, &module.configuration, http_ctx)
+            .callback_instance(module, &module.configuration, http_ctx, true)
             .await?;
-        let root_context_id = 1i32;
-        let http_context_id = 2i32;
-
-        if let Ok(func) =
-            instance.get_typed_func::<(i32, i32), ()>(&mut store, "proxy_on_context_create")
-        {
-            let _ = func
-                .call_async(&mut store, (http_context_id, root_context_id))
-                .await;
-        }
+        let http_context_id = HTTP_CONTEXT_ID;
 
         // Call proxy_on_grpc_receive
         // Signature: (context_id, call_id, message_size) -> void
@@ -3175,11 +3168,7 @@ impl FilterEngine {
         trailers: &[(bytes::Bytes, bytes::Bytes)],
     ) -> anyhow::Result<()> {
         // Create context
-        let mut http_ctx = HttpContext::for_module(1, module);
-        http_ctx.plugin_name = module.name.clone();
-        http_ctx.plugin_root_id = module.root_id.clone();
-        http_ctx.plugin_configuration = module.configuration.clone();
-        http_ctx.plugin_data = module.data_files.clone();
+        let mut http_ctx = Self::plugin_ctx(module, &module.configuration);
         // F-134: MapType::GrpcReceiveTrailingMetadata(5) のバックストア。
         // F-160: `grpc_receive_trailing_metadata` の型は headers.rs 共通のため
         // 変更しない。境界の `to_vec()` はここでの 1 回のみ。
@@ -3189,18 +3178,9 @@ impl FilterEngine {
             .collect();
 
         let (mut store, instance) = self
-            .fresh_instance(module, &module.configuration, http_ctx)
+            .callback_instance(module, &module.configuration, http_ctx, true)
             .await?;
-        let root_context_id = 1i32;
-        let http_context_id = 2i32;
-
-        if let Ok(func) =
-            instance.get_typed_func::<(i32, i32), ()>(&mut store, "proxy_on_context_create")
-        {
-            let _ = func
-                .call_async(&mut store, (http_context_id, root_context_id))
-                .await;
-        }
+        let http_context_id = HTTP_CONTEXT_ID;
 
         // Call proxy_on_grpc_receive_trailing_metadata
         // Signature: (context_id, call_id, num_trailers) -> void
@@ -3261,25 +3241,12 @@ impl FilterEngine {
         status_code: i32,
     ) -> anyhow::Result<()> {
         // Create context
-        let mut http_ctx = HttpContext::for_module(1, module);
-        http_ctx.plugin_name = module.name.clone();
-        http_ctx.plugin_root_id = module.root_id.clone();
-        http_ctx.plugin_configuration = module.configuration.clone();
-        http_ctx.plugin_data = module.data_files.clone();
+        let http_ctx = Self::plugin_ctx(module, &module.configuration);
 
         let (mut store, instance) = self
-            .fresh_instance(module, &module.configuration, http_ctx)
+            .callback_instance(module, &module.configuration, http_ctx, true)
             .await?;
-        let root_context_id = 1i32;
-        let http_context_id = 2i32;
-
-        if let Ok(func) =
-            instance.get_typed_func::<(i32, i32), ()>(&mut store, "proxy_on_context_create")
-        {
-            let _ = func
-                .call_async(&mut store, (http_context_id, root_context_id))
-                .await;
-        }
+        let http_context_id = HTTP_CONTEXT_ID;
 
         // Call proxy_on_grpc_close
         // Signature: (context_id, call_id, status_code) -> void
@@ -4317,12 +4284,15 @@ mod exec_smoke_tests {
     /// すぐ届く（tick のスレッドへ渡った呼び出しは、登録に残る）
     #[derive(Clone, Copy, Default)]
     struct Calls {
+        configure: &'static str,
         create: &'static str,
         headers: &'static str,
         /// `proxy_on_request_headers` の戻り値（0 = 続ける、1 = 止める）
         action: i32,
         response: &'static str,
         log: &'static str,
+        /// `proxy_on_tick`・`proxy_on_queue_ready`・`proxy_on_done`（B-966）
+        other: &'static str,
     }
 
     fn b959_engine(name: &str, reuse: bool, m: Calls) -> FilterEngine {
@@ -4344,7 +4314,7 @@ mod exec_smoke_tests {
       (i32.const 0) (i32.const 0) (i32.const -1))))
   (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))
   (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
-  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) {configure} (i32.const 1))
   (func (export "proxy_on_context_create") (param $id i32) (param $parent i32)
     (if (local.get $parent) (then (global.set $n (i32.const 0)) {create})))
   (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32)
@@ -4353,13 +4323,23 @@ mod exec_smoke_tests {
     (global.set $n (i32.add (global.get $n) (i32.const 1)))
     {response})
   (func (export "proxy_on_log") (param i32) {log})
+  (func (export "proxy_on_tick") (param i32) {other})
+  (func (export "proxy_on_queue_ready") (param i32 i32) {other})
+  (func (export "proxy_on_done") (param i32) (result i32) {other} (i32.const 0))
 )"#,
+            configure = m.configure,
+            other = m.other,
             create = m.create,
             headers = m.headers,
             action = m.action,
             response = m.response,
             log = m.log,
         );
+        wat_engine(name, reuse, wat)
+    }
+
+    /// WAT 1 つのモジュール `name` のエンジン（ローカル応答と外への呼び出しを許す）
+    fn wat_engine(name: &str, reuse: bool, wat: String) -> FilterEngine {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("m.wat");
         // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
@@ -4594,5 +4574,173 @@ mod exec_smoke_tests {
                 );
             }
         }
+    }
+
+    /// B-966: コールバックを届けるためだけに起こしたインスタンスは、起動の間（`on_configure`・context の作成）に出した
+    /// 呼び出しを送らない（送ると、その応答のためのインスタンスがまた出して終わらない）。コールバック自身が出したものは送る。
+    /// 起動時の検査は何も送らない
+    #[test]
+    fn b966_only_the_callback_itself_sends_calls_from_a_callback_instance() {
+        use crate::wasm::persistent_context::global_pending_tokens;
+        use crate::wasm::types::HttpCallResponse;
+        use futures::executor::block_on;
+        for own in ["", "(call $send)"] {
+            let name = format!("b966_callback_{}", own.len());
+            let engine = b959_engine(
+                &name,
+                false,
+                Calls {
+                    configure: "(call $send) (call $send)",
+                    create: "(call $send)",
+                    response: own,
+                    other: own,
+                    ..Default::default()
+                },
+            );
+            engine.validate().unwrap();
+            assert_eq!(global_pending_tokens(&name), Vec::<u32>::new(), "validate");
+            let response = HttpCallResponse {
+                status_code: 200,
+                headers: Vec::new(),
+                body: Vec::new(),
+                trailers: Vec::new(),
+            };
+            let sent = usize::from(!own.is_empty());
+            let mut want = 0;
+            let mut check = |callback: &str| {
+                want += sent;
+                assert_eq!(global_pending_tokens(&name).len(), want, "{callback}");
+            };
+            block_on(engine.on_http_call_response(&name, 7, response));
+            check("on_http_call_response");
+            block_on(engine.on_tick(&name));
+            check("on_tick");
+            block_on(engine.on_queue_ready(&name, 1));
+            check("on_queue_ready");
+            block_on(engine.on_done_with_modules(&[ModuleRef::from_name(&name)]));
+            check("on_done");
+        }
+    }
+
+    /// B-966: 要求の段のインスタンスの起動の間の呼び出しは、今までどおり 1 回送る（待たない段なら tick のスレッド、Pause した段
+    /// なら同じインスタンスのままワーカー）
+    #[test]
+    fn b966_calls_from_on_configure_are_sent_once_for_a_request_instance() {
+        use crate::wasm::persistent_context::global_pending_tokens;
+        for (action, status, left) in [(0, None, 2), (1, Some(202), 0)] {
+            for reuse in [false, true] {
+                let name = format!("b966_request_{action}_{reuse}");
+                let engine = b959_engine(
+                    &name,
+                    reuse,
+                    Calls {
+                        configure: "(call $send) (call $send)",
+                        action,
+                        response:
+                            "(if (i32.eq (global.get $n) (i32.const 2)) (then (call $reply (i32.const 202))))",
+                        ..Default::default()
+                    },
+                );
+                let r = futures::executor::block_on(engine.on_request_headers_with_modules(
+                    &[ModuleRef::from_name(&name)],
+                    &Arc::from("/"),
+                    &Arc::from("GET"),
+                    Vec::new(),
+                    &Arc::from("127.0.0.1"),
+                    true,
+                    None,
+                ));
+                let got = match r {
+                    FilterResult::LocalResponse(l) => Some(l.status_code),
+                    _ => None,
+                };
+                assert_eq!(
+                    (got, global_pending_tokens(&name).len()),
+                    (status, left),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    /// 起動の間に gRPC の呼び出し・ストリーム・送出を 1 つずつ出し、gRPC の 4 つのコールバックが `(call $callback <context_id>)`
+    /// を呼ぶモジュール。`(call $send)` は `http_call` を 1 件出す
+    #[cfg(feature = "grpc")]
+    fn grpc_engine(name: &str, callback: &str) -> FilterEngine {
+        let export = |name: &str, params: &str| {
+            format!(
+                "(func (export \"{name}\") (param i32 i32{params}) (call $callback (local.get 0)))"
+            )
+        };
+        let wat = format!(
+            r#"(module
+  (import "env" "proxy_http_call"
+    (func $http_call (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_grpc_call"
+    (func $grpc_call (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_grpc_stream"
+    (func $grpc_stream (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_grpc_send" (func $grpc_send (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 32) "no-such-upstream")
+  (func $ok (param i32) (if (local.get 0) (then unreachable)))
+  (func $send
+    (call $ok (call $http_call (i32.const 32) (i32.const 16) (i32.const 0) (i32.const 0) (i32.const 0)
+      (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1000) (i32.const 128))))
+  (func $callback (param i32) {callback})
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32)
+    (call $ok (call $grpc_call (i32.const 32) (i32.const 16) (i32.const 32) (i32.const 2)
+      (i32.const 32) (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 32) (i32.const 2)
+      (i32.const 1000) (i32.const 128)))
+    (call $ok (call $grpc_stream (i32.const 32) (i32.const 16) (i32.const 32) (i32.const 2)
+      (i32.const 32) (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 132)))
+    (call $ok (call $grpc_send (i32.load (i32.const 132)) (i32.const 32) (i32.const 2)
+      (i32.const 0)))
+    (i32.const 1))
+  {initial}
+  {receive}
+  {trailing}
+  {close}
+)"#,
+            initial = export("proxy_on_grpc_receive_initial_metadata", " i32"),
+            receive = export("proxy_on_grpc_receive", " i32"),
+            trailing = export("proxy_on_grpc_receive_trailing_metadata", " i32"),
+            close = export("proxy_on_grpc_close", " i32"),
+        );
+        wat_engine(name, false, wat)
+    }
+
+    /// gRPC の 4 つのコールバックを順に呼び、それぞれの後に `check` を呼ぶ
+    #[cfg(feature = "grpc")]
+    fn each_grpc_callback(engine: &FilterEngine, name: &str, mut check: impl FnMut(&str)) {
+        use futures::executor::block_on;
+        block_on(engine.on_grpc_receive_initial_metadata(name, 7, &[]));
+        check("initial metadata");
+        block_on(engine.on_grpc_receive(name, 7, b"m"));
+        check("message");
+        block_on(engine.on_grpc_receive_trailing_metadata(name, 7, &[]));
+        check("trailing metadata");
+        block_on(engine.on_grpc_close(name, 7, 0));
+        check("close");
+    }
+
+    /// B-966: gRPC の応答を届けるためのインスタンスと起動時の検査は、起動の間に出した gRPC の呼び出しを送らない。
+    /// コールバック自身が出したもの（ここでは `http_call`）は送る
+    #[cfg(feature = "grpc")]
+    #[test]
+    fn b966_grpc_calls_from_on_configure_are_not_sent_by_a_callback_instance() {
+        use crate::wasm::host::grpc_executor::global_pending_grpc_count;
+        use crate::wasm::persistent_context::global_pending_tokens;
+        let name = "b966_grpc";
+        let engine = grpc_engine(name, "(call $send)");
+        engine.validate().unwrap();
+        let mut sent = 0;
+        each_grpc_callback(&engine, name, |callback| {
+            sent += 1;
+            assert_eq!(global_pending_tokens(name).len(), sent, "{callback}");
+        });
+        assert_eq!(global_pending_grpc_count(name), 0);
     }
 }

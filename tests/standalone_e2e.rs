@@ -167,6 +167,11 @@ mod b941_connect_tests;
 #[path = "standalone/b950_http_call_tests.rs"]
 mod b950_http_call_tests;
 
+// B-966: root のコンテキストが出す呼び出しと、root へ届くコールバック（フィルタを rustup の wasm32 のターゲットで組み立てる）
+#[cfg(all(feature = "wasm", target_os = "linux"))]
+#[path = "standalone/b966_root_callbacks_tests.rs"]
+mod b966_root_callbacks_tests;
+
 // B-936: 本文を返さない応答のために 64 KiB 超〜256 KiB のファイルを丸ごと読まない（読んだ量は /proc を読むので Linux だけ）
 #[cfg(all(target_os = "linux", feature = "http2"))]
 #[path = "standalone/b936_static_band_tests.rs"]

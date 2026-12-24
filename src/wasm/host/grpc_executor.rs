@@ -221,6 +221,25 @@ pub fn register_global_pending_grpc_send(send: PendingGrpcSend) -> bool {
     pushed
 }
 
+/// 試験用: `module_name` の登録済みの呼び出しと送出の数（取り出さない。ほかの試験のものに触らない）
+#[cfg(test)]
+pub(crate) fn global_pending_grpc_count(module_name: &str) -> usize {
+    let calls = GLOBAL_PENDING_GRPC_CALLS
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let sends = GLOBAL_PENDING_GRPC_SENDS
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    calls
+        .iter()
+        .filter(|c| c.module_name == module_name)
+        .count()
+        + sends
+            .iter()
+            .filter(|c| c.module_name == module_name)
+            .count()
+}
+
 /// キャンセル済み呼び出しをレジストリから取り除く（`proxy_grpc_cancel`/`proxy_grpc_close` から）。
 /// まだ実行スレッドに取り込まれていない pending call/send があればそれを取り除き、
 /// 既に `ActiveCall`化されている可能性に備えてキャンセル要求も積んでおく

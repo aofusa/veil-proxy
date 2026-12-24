@@ -1,0 +1,217 @@
+//! B-966 の第 1 段: root（プラグイン）のコンテキストが出す呼び出しと、root へ届くコールバック。Rust SDK をそのまま使うフィルタ
+//! （`tests/fixtures/b966-root-context-filter`）を試験の中で組み立てる。
+//!
+//! - B-966: `on_configure` で `http_call` を出すモジュールに要求が来ても、上流への呼び出しは、要求の段のために作ったインスタンスの
+//!   数 × 件数で止まる（以前は、応答を届けるためのインスタンスの起動がまた呼び出しを出し、倍々に増え続けた）
+
+use super::standalone::parity::*;
+use super::standalone::*;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+/// フィルタを 1 回だけ組み立てる
+fn filter() -> &'static Path {
+    static WASM: OnceLock<(tempfile::TempDir, PathBuf)> = OnceLock::new();
+    &WASM
+        .get_or_init(|| {
+            let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/b966-root-context-filter");
+            let dir = tempfile::tempdir().unwrap();
+            let run = |cmd: &mut Command| {
+                let out = cmd.current_dir(&src).output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "{cmd:?}\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            };
+            run(Command::new("rustup").args(["target", "add", "wasm32-unknown-unknown"]));
+            run(Command::new("cargo")
+                .args(["build", "--release", "--locked"])
+                .args(["--target", "wasm32-unknown-unknown", "--target-dir"])
+                .arg(dir.path())
+                .env_remove("RUSTFLAGS")
+                .env_remove("CARGO_ENCODED_RUSTFLAGS"));
+            let wasm = dir
+                .path()
+                .join("wasm32-unknown-unknown/release/b966_root_context_filter.wasm");
+            assert!(wasm.exists());
+            (dir, wasm)
+        })
+        .1
+}
+
+/// 上流が受けた要求のパス（受けた順）
+type Calls = Arc<Mutex<Vec<String>>>;
+
+/// すぐ答える上流（本文は `v<通し番号>`）。`hold` のパスは、`hold` のロックが外れるまで答えない
+fn upstream(hold: Option<(&'static str, Arc<Mutex<()>>)>) -> (u16, Calls) {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let calls: Calls = Arc::default();
+    let seen = calls.clone();
+    std::thread::spawn(move || {
+        for s in l.incoming() {
+            let Ok(mut s) = s else { continue };
+            let (seen, hold) = (seen.clone(), hold.clone());
+            std::thread::spawn(move || {
+                let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+                let (mut req, mut tmp) = (Vec::new(), [0u8; 4096]);
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match s.read(&mut tmp) {
+                        Ok(n) if n > 0 => req.extend_from_slice(&tmp[..n]),
+                        _ => return,
+                    }
+                }
+                let req = String::from_utf8_lossy(&req).into_owned();
+                let path = req.split(' ').nth(1).unwrap_or("").to_string();
+                let n = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(path.clone());
+                    seen.len()
+                };
+                if let Some((_, gate)) = hold.filter(|(held, _)| *held == path) {
+                    drop(gate.lock().unwrap_or_else(|e| e.into_inner()));
+                }
+                let body = format!("v{n}");
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    (port, calls)
+}
+
+fn count(calls: &Calls, path: &str) -> usize {
+    calls.lock().unwrap().iter().filter(|p| *p == path).count()
+}
+
+/// モジュール `m`（`wasm`）1 つをルート `/p` で使う設定。`up` は上流 `u` のポート
+fn module_toml(dir: &Path, ports: Ports, wasm: &Path, conf: &str, reuse: bool, up: u16) -> String {
+    let (cert, key) = (dir.join("cert.pem"), dir.join("key.pem"));
+    let (cert, key) = if cert.exists() && key.exists() {
+        (cert, key)
+    } else {
+        write_self_signed(dir)
+    };
+    format!(
+        r#"{listeners}
+[wasm]
+enabled = true
+
+[[wasm.modules]]
+name = "m"
+path = "{wasm}"
+instance_reuse = {reuse}
+configuration = "{conf}"
+
+[wasm.modules.capabilities]
+allow_logging = true
+allow_shared_data = true
+allow_http_calls = true
+allow_send_local_response = true
+allow_request_headers_read = true
+allowed_properties = ["*"]
+
+[upstreams."u"]
+servers = ["http://127.0.0.1:{up}"]
+
+[[route]]
+modules = ["m"]
+[route.conditions]
+path = "/p"
+[route.action]
+type = "Respond"
+body = "the module did not answer"
+"#,
+        listeners = listeners_toml(ports, &cert, &key),
+        wasm = tp(wasm),
+    )
+}
+
+struct Server {
+    veil: VeilProcess,
+    ports: Ports,
+    calls: Calls,
+    up: u16,
+    dir: tempfile::TempDir,
+}
+
+/// SDK のフィルタ 1 つの veil を起こす
+fn start(conf: &str, reuse: bool) -> Server {
+    let dir = tempfile::tempdir().unwrap();
+    let ports = Ports::alloc();
+    let (up, calls) = upstream(None);
+    let conf = format!("up=u {conf}");
+    let config = module_toml(dir.path(), ports, filter(), &conf, reuse, up);
+    let veil = spawn_config(dir.path(), ports, &config);
+    Server {
+        veil,
+        ports,
+        calls,
+        up,
+        dir,
+    }
+}
+
+impl Server {
+    fn get(&self) -> HttpResponse {
+        fetch(Proto::H1, self.ports, "GET", "/p", &[], b"")
+    }
+}
+
+fn h<'a>(r: &'a HttpResponse, name: &str) -> &'a str {
+    r.header(name).unwrap_or("")
+}
+
+/// `on_configure` の `http_call` は、要求の段のために作ったインスタンスの数 × 件数だけ上流へ届き、その後は増えない
+#[test]
+fn b966_calls_from_on_configure_do_not_multiply() {
+    let shapes = [(1, 1), (2, 1), (2, 0)];
+    filter();
+    std::thread::scope(|scope| {
+        for (n, cont) in shapes {
+            for reuse in [false, true] {
+                scope.spawn(move || {
+                    let name = format!("calls={n} cont={cont} reuse={reuse}");
+                    let s = start(&format!("calls={n} cont={cont}"), reuse);
+                    // 要求が来るまでは、起動時の検査を含めて 1 件も出ない
+                    std::thread::sleep(Duration::from_secs(1));
+                    assert_eq!(count(&s.calls, "/cfg"), 0, "{name}");
+                    assert_eq!(s.get().status, 200, "{name}\n{}", s.veil.log());
+                    // 使い回さないモジュールは、要求ヘッダの段と on_log の段に 1 つずつインスタンスを作る
+                    let want = n * if reuse { 1 } else { 2 };
+                    assert!(
+                        wait_until(Duration::from_secs(20), || count(&s.calls, "/cfg") >= want),
+                        "{name}: {} of {want}\n{}",
+                        count(&s.calls, "/cfg"),
+                        s.veil.log()
+                    );
+                    // tick のスレッドは約 100 ms ごとに回る（以前はこの間に、1 件なら約 100 件、2 件なら約 8,000 件）
+                    std::thread::sleep(Duration::from_secs(10));
+                    assert_eq!(count(&s.calls, "/cfg"), want, "{name}\n{}", s.veil.log());
+                    assert_eq!(s.get().status, 200, "{name}\n{}", s.veil.log());
+                });
+            }
+        }
+    });
+}
+
+/// 要求の段が待つなら、同じインスタンスの `on_configure` が出した呼び出しもワーカーが行い、応答は root へ 1 回届く
+#[test]
+fn b966_a_root_call_is_delivered_while_the_first_request_waits() {
+    for reuse in [false, true] {
+        let s = start("calls=1 own=1", reuse);
+        let r = s.get();
+        assert_eq!(r.status, 200, "reuse={reuse}\n{}", s.veil.log());
+        assert_eq!(h(&r, "x-shared-rootresp"), "1", "reuse={reuse}");
+        assert!(h(&r, "x-root-value").starts_with('v'), "reuse={reuse}");
+    }
+}

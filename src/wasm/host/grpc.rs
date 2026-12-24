@@ -348,18 +348,21 @@ fn proxy_grpc_call_impl(
     let call_id = state.http_ctx.next_grpc_call_id();
     let module_name = state.http_ctx.plugin_name.clone();
 
+    // B-966: コールバックのためだけに起こしたインスタンスの起動の間の呼び出しは送らない（ゲストには OK と ID を返す）。
     // F-283: 実行スレッドが取り込む前の呼び出しが上限に達していたら受け付けない
-    if !super::grpc_executor::register_global_pending_grpc_call(
-        super::grpc_executor::PendingGrpcUnaryCall {
-            module_name: module_name.to_string(),
-            call_id,
-            upstream,
-            path: grpc_path.clone(),
-            initial_metadata,
-            messages: vec![message.clone()],
-            timeout_ms: timeout_ms.max(0) as u32,
-        },
-    ) {
+    if !state.http_ctx.discard_calls
+        && !super::grpc_executor::register_global_pending_grpc_call(
+            super::grpc_executor::PendingGrpcUnaryCall {
+                module_name: module_name.to_string(),
+                call_id,
+                upstream,
+                path: grpc_path.clone(),
+                initial_metadata,
+                messages: vec![message.clone()],
+                timeout_ms: timeout_ms.max(0) as u32,
+            },
+        )
+    {
         return PROXY_RESULT_INTERNAL_FAILURE;
     }
     caller.data_mut().http_ctx.register_grpc_call(
@@ -574,6 +577,7 @@ fn proxy_grpc_send_impl(
     let module_name = caller.data().http_ctx.plugin_name.clone();
     let state = caller.data_mut();
     let stream_id_u32 = stream_id as u32;
+    let discard = state.http_ctx.discard_calls;
 
     if let Some(stream) = state.http_ctx.pending_grpc_streams.get_mut(&stream_id_u32) {
         // Check if stream is open
@@ -595,21 +599,24 @@ fn proxy_grpc_send_impl(
         // （`proxy_grpc_stream` 直後の最初の送出）場合は、実行スレッドが接続確立に
         // 必要な情報（upstream/path/initial_metadata）からその場で作成する。
         let path = format!("/{}/{}", stream.service, stream.method);
+        // B-966: コールバックのためだけに起こしたインスタンスの起動の間の送出は送らない（`proxy_grpc_call` と同じ）。
         // F-283: 実行スレッドが取り込む前の送出が上限に達していたら受け付けない
-        if !super::grpc_executor::register_global_pending_grpc_send(
-            super::grpc_executor::PendingGrpcSend {
-                module_name: module_name.to_string(),
-                call_id: stream_id_u32,
-                upstream: stream.upstream.clone(),
-                path,
-                initial_metadata: stream.initial_metadata.clone(),
-                // gRPC ストリームには proxy_grpc_call の timeout_ms 相当の
-                // パラメータが ABI に無いため、既定値を用いる。
-                timeout_ms: 30_000,
-                message,
-                end_of_stream: end_of_stream != 0,
-            },
-        ) {
+        if !discard
+            && !super::grpc_executor::register_global_pending_grpc_send(
+                super::grpc_executor::PendingGrpcSend {
+                    module_name: module_name.to_string(),
+                    call_id: stream_id_u32,
+                    upstream: stream.upstream.clone(),
+                    path,
+                    initial_metadata: stream.initial_metadata.clone(),
+                    // gRPC ストリームには proxy_grpc_call の timeout_ms 相当の
+                    // パラメータが ABI に無いため、既定値を用いる。
+                    timeout_ms: 30_000,
+                    message,
+                    end_of_stream: end_of_stream != 0,
+                },
+            )
+        {
             return PROXY_RESULT_INTERNAL_FAILURE;
         }
 
