@@ -634,39 +634,35 @@ mod nowait {
     /// seccomp で拒否する環境を一度でも見たか。見たら以後は従来の `pread` だけを使う（失敗する syscall を毎回足さない。
     /// 対応するファイルシステムと混在する配置では、そちらも従来の `pread` になる）
     #[cfg(not(test))]
-    mod flag {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    static UNSUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-        static UNSUPPORTED: AtomicBool = AtomicBool::new(false);
-
-        #[inline]
-        pub(super) fn get() -> bool {
-            UNSUPPORTED.load(Ordering::Relaxed)
-        }
-
-        pub(super) fn set() {
-            UNSUPPORTED.store(true, Ordering::Relaxed);
-        }
-    }
-
-    /// B-960: 試験ではスレッドごとに覚える（`/proc` を読む試験が、同じプロセスのほかの試験を offload の経路へ回さないように。
-    /// 受け付けないファイルへの読みは、覚えていなくても毎回 `Unsupported` になる）
+    // B-960: 試験ではスレッドごとに覚える（`/proc` を読む試験が、同じプロセスのほかの試験を offload の経路へ回さないように。
+    // 受け付けないファイルへの読みは、覚えていなくても毎回 `Unsupported` になる）
     #[cfg(test)]
-    mod flag {
-        thread_local! {
-            static UNSUPPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        }
-
-        pub(super) fn get() -> bool {
-            UNSUPPORTED.get()
-        }
-
-        pub(super) fn set() {
-            UNSUPPORTED.set(true);
-        }
+    thread_local! {
+        static UNSUPPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
-    pub(super) use flag::{get as unsupported, set as set_unsupported};
+    #[cfg(not(test))]
+    #[inline]
+    pub(super) fn unsupported() -> bool {
+        UNSUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn set_unsupported() {
+        UNSUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn unsupported() -> bool {
+        UNSUPPORTED.get()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_unsupported() {
+        UNSUPPORTED.set(true);
+    }
 
     pub(super) enum Read {
         /// 読めた（0 は EOF）
