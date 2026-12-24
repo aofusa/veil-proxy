@@ -1755,6 +1755,10 @@ watch = false
 # フィルタが失敗した（トラップ・CPU や時間の上限・インスタンスを作れない・起動時のコールバックの失敗・
 # 待てない Pause）ときの扱い。"fail_closed"（503）・"fail_open"（そのモジュールを飛ばして続ける）・
 # "fail_reload"（503 にして使い回しているインスタンスを作り直す）。[[wasm.modules]] の failure_policy で上書きできる。
+# 起動・リロード時にも各モジュールの起動時のコールバックを 1 回走らせる。proxy_on_vm_start・proxy_on_configure が失敗
+# （トラップ・false）したとき、"fail_open" のモジュールはエラーをログに出して設定を使い（veil -t は標準エラーへ警告を出して
+# 成功する）、それ以外は設定を拒否する（起動は失敗・リロードは前の設定のまま）。インスタンスを作れない、_start・_initialize・
+# proxy_on_context_create がトラップする場合は、モジュールが壊れているので、どの方針でも拒否する。
 # デフォルト: "fail_closed"
 # failure_policy = "fail_closed"
 

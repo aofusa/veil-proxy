@@ -218,6 +218,7 @@ pub fn test_config_file(path: &Path) -> io::Result<()> {
 /// `[wasm]` のモジュールを読み込んで起動時のコールバック（`_start`・`proxy_on_vm_start`・`proxy_on_configure`）を
 /// 走らせる（B-409）。以前は壊れた PEM・鍵の不一致・起動時に失敗するモジュールのある設定も「successful」と報告し、
 /// その設定で起動すると止まっていた。モジュールのコンパイルは AOT キャッシュを書く（起動と同じ）。
+/// 起動が拒否しない失敗（`fail_open` のモジュール）は、警告として標準エラーへ出して成功にする。
 ///
 /// TLS の設定の組み立てはプロセスで共有する値（クライアント認証・セッション再開の方式）を記録するので、すぐ終わる
 /// `-t` のプロセスだけで使う（ライブラリが起動の前に呼ぶ [`test_config_file`] は従来どおり）。
@@ -254,7 +255,12 @@ pub fn test_config_for_startup(path: &Path) -> io::Result<()> {
     let watch_defaults = super::loaded::WatchDefaults::from_config(&config);
     super::loaded::resolve_routes(&mut config, super::loaded::LoadStage::Test, watch_defaults)?;
     #[cfg(feature = "wasm")]
-    drop(super::loaded::build_wasm_engine(config.wasm.as_ref())?);
+    if let Some(engine) = super::loaded::build_wasm_engine(config.wasm.as_ref())? {
+        // B-974: 拒否しなかった失敗（`fail_open`）の `error!` は、`-t` ではロガーの前なので出ない。標準エラーへ出す
+        for message in engine.skipped_at_startup() {
+            eprintln!("veil: warning: {message}");
+        }
+    }
     Ok(())
 }
 

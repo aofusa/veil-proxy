@@ -470,6 +470,13 @@ pub struct HttpContext {
     /// 要求の段のインスタンス（エンジンの `Session`）の間だけ真: `proxy_http_call` は `pending_http_calls` だけへ入れ、段の
     /// 終わりにエンジンが行き先を決める（B-959。[`Self::add_http_call`]）
     pub(crate) http_calls_held: bool,
+    /// コールバックを 1 つ届けるためだけに起こしたインスタンス・起動時の検査の、起動の間だけ真: ゲストの外への呼び出し
+    /// （`proxy_http_call`・gRPC）は OK と ID を返すだけで送らない（B-966。起動のたびに呼び出しを出すモジュールで、応答を
+    /// 届けるための起動がまた呼び出しを出し、終わらずに増え続けた）
+    pub(crate) discard_calls: bool,
+    /// [`Self::discard_calls`] の間に捨てた `http_call` の数。`max_http_calls` の判定には数える（[`Self::http_call_count`]。
+    /// 数えないと、上限を超えて出すモジュールが検査を通り、要求の段の起動で失敗する）
+    pub(crate) discarded_http_calls: usize,
     /// ワーカーが今の巡で行う呼び出し（[`Self::next_http_call_round`]。出した順の逆に並べ、末尾から取る）。まだ始めて
     /// いないものはここに残るので、段が早く終わっても・フューチャが落ちても、tick のスレッドへ移る（B-959）
     http_call_queue: Vec<PendingHttpCall>,
@@ -652,6 +659,8 @@ impl HttpContext {
             stream_resumed: false,
             pending_http_calls: HashMap::new(),
             http_calls_held: false,
+            discard_calls: false,
+            discarded_http_calls: 0,
             http_call_queue: Vec::new(),
             http_call_responses: HashMap::new(),
             current_http_call_token: None,
@@ -738,6 +747,9 @@ impl HttpContext {
             // 上で空にした。印は `Session` の始まりと終わりだけで変える（B-959）
             pending_http_calls: _,
             http_calls_held: _,
+            // 要求の段のインスタンスでは立てない（B-966）
+            discard_calls: _,
+            discarded_http_calls: _,
             http_call_queue: _,
             http_call_responses,
             current_http_call_token,
@@ -918,17 +930,34 @@ impl HttpContext {
     ///   行う（`FilterEngine::resolve_pending_http_calls_inline`）。ワーカーが始めなかったもの（待たずに続けた段・
     ///   `on_log` で出したもの・応答のコールバックが答えを決めたかトラップした後の残り・フューチャが落ちた時の残り）は、
     ///   段の終わりか context を捨てる時に、tick のスレッドの登録へ移す（[`Self::release_http_calls`]）。
-    /// - それ以外（起動時の検査・`on_done`・tick・キューの通知・gRPC の応答・L4）: ワーカーは取り出さないので、すぐに
+    /// - それ以外（`on_done`・tick・キューの通知・`http_call` と gRPC の応答・L4）: ワーカーは取り出さないので、すぐに
     ///   tick のスレッドの登録へ入れる。ここに残すのは数（`max_http_calls`）のため。
-    pub(crate) fn add_http_call(&mut self, call: PendingHttpCall) {
-        if !self.http_calls_held {
-            super::persistent_context::register_global_pending_call(
+    /// - 起動時の検査と、コールバックのためだけに起こしたインスタンスの起動の間（[`Self::discard_calls`]）: 誰も行わない
+    ///   （B-966）
+    ///
+    /// tick のスレッドの登録が上限に達していて入れられなければ false（B-971。呼び出しは捨てた）
+    #[must_use]
+    pub(crate) fn add_http_call(&mut self, call: PendingHttpCall) -> bool {
+        if self.discard_calls {
+            self.discarded_http_calls += 1;
+            return true;
+        }
+        if !self.http_calls_held
+            && !super::persistent_context::register_global_pending_call(
                 &self.plugin_name,
                 call.token,
                 call.clone(),
-            );
+            )
+        {
+            return false;
         }
         self.pending_http_calls.insert(call.token, call);
+        true
+    }
+
+    /// `max_http_calls` と比べる数（溜めている呼び出しと、送らずに捨てた呼び出し）
+    pub(crate) fn http_call_count(&self) -> usize {
+        self.pending_http_calls.len() + self.discarded_http_calls
     }
 
     /// 溜めている呼び出しを、出した順に取り出す
@@ -963,7 +992,8 @@ impl HttpContext {
         let pending = self.take_http_calls_in_order();
         if self.http_calls_held {
             for call in queued.into_iter().rev().chain(pending) {
-                super::persistent_context::register_global_pending_call(
+                // B-971: ゲストにはもう OK を返しているので、上限を超えた分は捨てる（数えと警告は登録の側が出す）
+                let _ = super::persistent_context::register_global_pending_call(
                     &self.plugin_name,
                     call.token,
                     call,

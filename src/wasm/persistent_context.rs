@@ -201,7 +201,8 @@ pub fn deliver_http_call_response(
         }
     }
 
-    ftlog::warn!(
+    crate::logging::log_throttled!(
+        warn,
         "[wasm:context] Failed to deliver HTTP call response: context {} not found",
         context_id
     );
@@ -273,8 +274,61 @@ pub struct ContextStats {
 
 /// Global registry for pending HTTP calls (independent of context storage)
 /// This allows tick thread to pick up and execute pending calls
-static GLOBAL_PENDING_CALLS: Lazy<RwLock<Vec<GlobalPendingCall>>> =
-    Lazy::new(|| RwLock::new(Vec::new()));
+static GLOBAL_PENDING_CALLS: RwLock<GlobalPendingCalls> = RwLock::new(GlobalPendingCalls::new());
+
+/// Most calls the global registry holds
+// B-971: tick のスレッドは 1 件ずつ（1 件に最大 `http_call_max_timeout_ms`）行うので、遅い上流では要求の数だけ溜まる。gRPC の
+// 側（`grpc_executor::MAX_PENDING_GRPC`）と同じ数
+const MAX_GLOBAL_PENDING_CALLS: usize = 4096;
+
+/// Most bytes (headers, bodies and trailers) the calls in the global registry hold together. A single larger call is
+/// accepted while the registry is empty
+const MAX_GLOBAL_PENDING_BYTES: usize = 64 * 1024 * 1024;
+
+/// The calls waiting for the tick thread, bounded by count and by bytes
+struct GlobalPendingCalls {
+    calls: Vec<GlobalPendingCall>,
+    /// `calls` の [`held_bytes`] の合計
+    bytes: usize,
+}
+
+impl GlobalPendingCalls {
+    const fn new() -> Self {
+        Self {
+            calls: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    /// 積む（`size` はその [`held_bytes`]）。件数かバイトの上限を超えるなら、積まずに返す（ロックの外で捨てられるように）
+    fn push(&mut self, call: GlobalPendingCall, size: usize) -> Option<GlobalPendingCall> {
+        let bytes = self.bytes.saturating_add(size);
+        // 1 件だけで上限を超える呼び出しは、ほかに無い時に受ける（その大きさはゲストのメモリの上限で決まる）
+        if self.calls.len() >= MAX_GLOBAL_PENDING_CALLS
+            || (bytes > MAX_GLOBAL_PENDING_BYTES && !self.calls.is_empty())
+        {
+            return Some(call);
+        }
+        self.bytes = bytes;
+        self.calls.push(call);
+        None
+    }
+
+    fn take(&mut self) -> Vec<GlobalPendingCall> {
+        self.bytes = 0;
+        std::mem::take(&mut self.calls)
+    }
+}
+
+/// 呼び出し 1 件が溜める量。中身の無い見出しを並べても数えに入るように、組の入れ物も数える
+fn held_bytes(call: &GlobalPendingCall) -> usize {
+    let c = &call.call;
+    let pairs = c.headers.iter().chain(&c.trailers);
+    let fields: usize = pairs
+        .map(|p| std::mem::size_of_val(p) + p.0.len() + p.1.len())
+        .sum();
+    std::mem::size_of_val(call) + call.module_name.len() + c.upstream.len() + c.body.len() + fields
+}
 
 /// A globally registered pending HTTP call
 #[derive(Debug, Clone)]
@@ -291,19 +345,35 @@ pub struct GlobalPendingCall {
 ///
 /// Everything registered here is executed by the tick thread, so a call that a worker executes must never be
 /// registered (B-959: `HttpContext::add_http_call` decides which side runs a call).
-pub fn register_global_pending_call(module_name: &str, token: u32, call: PendingHttpCall) {
-    if let Ok(mut registry) = GLOBAL_PENDING_CALLS.write() {
-        registry.push(GlobalPendingCall {
-            module_name: module_name.to_string(),
-            token,
-            call,
-        });
+///
+/// Returns `false`, and drops the call, when the registry is full (4096 calls, or 64 MiB together; B-971).
+#[must_use]
+pub fn register_global_pending_call(module_name: &str, token: u32, call: PendingHttpCall) -> bool {
+    let call = GlobalPendingCall {
+        module_name: module_name.to_string(),
+        token,
+        call,
+    };
+    let size = held_bytes(&call);
+    let refused = match GLOBAL_PENDING_CALLS.write() {
+        Ok(mut registry) => registry.push(call, size),
+        Err(_) => Some(call),
+    };
+    if refused.is_none() {
         ftlog::debug!(
             "[wasm:pending] Registered global pending call for '{}' token {}",
             module_name,
             token
         );
+    } else {
+        crate::metrics::inc_wasm_http_call_dropped();
+        crate::logging::log_throttled!(
+            warn,
+            "[wasm:{}] HTTP call dropped: too many calls wait to be sent in the background",
+            module_name
+        );
     }
+    refused.is_none()
 }
 
 /// 試験用: `module_name` の登録済みの呼び出しの token（登録は取り出さない。ほかの試験のものに触らない）
@@ -313,6 +383,7 @@ pub(crate) fn global_pending_tokens(module_name: &str) -> Vec<u32> {
         .read()
         .unwrap_or_else(|e| e.into_inner());
     registry
+        .calls
         .iter()
         .filter(|c| c.module_name == module_name)
         .map(|c| c.token)
@@ -324,7 +395,7 @@ pub(crate) fn global_pending_tokens(module_name: &str) -> Vec<u32> {
 /// Returns all pending calls and clears the global registry.
 pub fn take_global_pending_calls() -> Vec<GlobalPendingCall> {
     if let Ok(mut registry) = GLOBAL_PENDING_CALLS.write() {
-        let calls = std::mem::take(&mut *registry);
+        let calls = registry.take();
         if !calls.is_empty() {
             ftlog::debug!("[wasm:pending] Took {} global pending calls", calls.len());
         }
@@ -337,7 +408,7 @@ pub fn take_global_pending_calls() -> Vec<GlobalPendingCall> {
 /// Get the number of pending HTTP calls in the global registry
 pub fn get_global_pending_call_count() -> usize {
     if let Ok(registry) = GLOBAL_PENDING_CALLS.read() {
-        registry.len()
+        registry.calls.len()
     } else {
         0
     }
@@ -411,6 +482,67 @@ mod tests {
         let ctx = stored.unwrap().context;
         assert!(ctx.http_call_responses.contains_key(&42));
         assert_eq!(ctx.current_http_call_token, Some(42));
+    }
+
+    fn pending(headers: usize, body: usize) -> GlobalPendingCall {
+        GlobalPendingCall {
+            module_name: "m".to_string(),
+            token: 1,
+            call: PendingHttpCall {
+                token: 1,
+                upstream: "u".to_string(),
+                timeout_ms: 1000,
+                headers: vec![(Vec::new(), Vec::new()); headers],
+                body: vec![0; body],
+                trailers: vec![],
+            },
+        }
+    }
+
+    fn push(r: &mut GlobalPendingCalls, call: GlobalPendingCall) -> bool {
+        let size = held_bytes(&call);
+        r.push(call, size).is_none()
+    }
+
+    /// B-971: tick のスレッドを待つ呼び出しは、件数の上限で断る。取り出すと空きが戻る
+    #[test]
+    fn b971_waiting_calls_are_bounded_by_count() {
+        let mut r = GlobalPendingCalls::new();
+        for round in 0..2 {
+            for i in 0..MAX_GLOBAL_PENDING_CALLS {
+                assert!(push(&mut r, pending(0, 0)), "round {round}: {i}");
+            }
+            assert!(!push(&mut r, pending(0, 0)), "round {round}");
+            assert_eq!(r.take().len(), MAX_GLOBAL_PENDING_CALLS);
+            assert_eq!((r.calls.len(), r.bytes), (0, 0));
+        }
+    }
+
+    /// B-971: 見出し・本文のバイトの合計の上限でも断る（小さい物は、入る間は受ける）。上限より大きい 1 件は、空の時だけ受ける
+    #[test]
+    fn b971_waiting_calls_are_bounded_by_bytes() {
+        let half = MAX_GLOBAL_PENDING_BYTES / 2;
+        let mut r = GlobalPendingCalls::new();
+        assert!(push(&mut r, pending(0, half)));
+        // 入れ物の分だけ超える
+        assert!(!push(&mut r, pending(0, half)));
+        assert_eq!(r.calls.len(), 1);
+        assert!(push(&mut r, pending(0, half / 2)));
+        assert_eq!(r.take().len(), 2);
+        assert!(push(&mut r, pending(0, half)));
+        r.take();
+
+        // 中身の無い見出しも数える
+        let pairs = half / std::mem::size_of::<(Vec<u8>, Vec<u8>)>();
+        assert!(push(&mut r, pending(pairs, 0)));
+        assert!(!push(&mut r, pending(pairs, 0)));
+        r.take();
+
+        assert!(push(&mut r, pending(0, MAX_GLOBAL_PENDING_BYTES + 1)));
+        assert!(!push(&mut r, pending(0, 0)));
+        r.take();
+        assert!(push(&mut r, pending(0, 0)));
+        assert!(!push(&mut r, pending(0, MAX_GLOBAL_PENDING_BYTES + 1)));
     }
 
     #[test]
