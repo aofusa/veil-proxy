@@ -43,6 +43,8 @@ allow_logging = true
 allow_request_headers_read = true
 allow_request_headers_write = true
 allow_response_headers_write = true
+# C++ SDK は root の context を作る時に必ず読み、読めないと abort する（起動しない）
+allowed_properties = ["plugin_root_id"]
 
 [upstreams."u"]
 servers = ["http://127.0.0.1:{up}"]
