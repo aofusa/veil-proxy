@@ -1386,7 +1386,7 @@ impl FilterEngine {
                     // B-973: 引数は要求でなく root の ID（ABI の plugin_context_id。Envoy と同じ）。ホスト関数が働く先は、
                     // この ID によらず store の context（この要求）
                     (
-                        ROOT_CONTEXT_ID,
+                        HTTP_CONTEXT_ID,
                         token as i32,
                         num_headers,
                         body_size,
