@@ -1,0 +1,19 @@
+[package]
+name = "b966-root-context-filter"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Probe filter (B-966 / B-967): root context, on_tick, calls dispatched from the root context"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+proxy-wasm = "=0.2.5"
+log = "0.4"
+
+[profile.release]
+lto = true
+opt-level = "s"
+
+[workspace]
