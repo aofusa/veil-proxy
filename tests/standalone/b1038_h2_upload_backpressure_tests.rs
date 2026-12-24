@@ -21,8 +21,9 @@ const SLOW_BODY: usize = 48 * MIB;
 const FAST_BODY: usize = 8 * MIB;
 /// `[http2] initial_window_size` の既定
 const STREAM_WINDOW: usize = MIB;
-/// veil の外で溜まる分（veil から上流へのソケットの送信と受信のバッファ。Linux の自動調整の上限は 4 MiB と 6 MiB）の余裕
-const SOCKET_BUFFERS: usize = 16 * MIB;
+/// veil の外で溜まる分（veil から上流へのソケットのバッファ。受信の側は [`shrink_buffers`] で小さくし、送信の側は Linux の自動調整の
+/// 上限が 4 MiB）とチャネルの分の余裕。溜まりの分のクレジットまで返すと、この試験の形で 16 MiB を超える
+const SOCKET_BUFFERS: usize = 6 * MIB;
 /// 上流が最初に少しずつ読む量（最大 [`TRICKLE_CHUNK`] を読むごとに 5 ms 休む）
 const TRICKLE: usize = 8 * MIB;
 const TRICKLE_CHUNK: usize = 64 * 1024;
