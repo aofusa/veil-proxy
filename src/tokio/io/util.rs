@@ -1996,7 +1996,7 @@ mod tests {
             data: b"hello world",
             _pin: std::marker::PhantomPinned,
         };
-        let mut t = Box::pin(Take { inner: r, limit: 5 });
+        let mut t = std::pin::pin!(Take { inner: r, limit: 5 });
         let waker = futures::task::noop_waker();
         let mut cx = Context::from_waker(&waker);
         let mut out = [0u8; 16];
