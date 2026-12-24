@@ -649,12 +649,26 @@ fn read_exact_at_blocking(file: &std::fs::File, out: &mut [u8], offset: u64) -> 
     Ok(())
 }
 
+/// このプロセスが `RWF_NOWAIT` を使わないと決めた後か（[`read_cached_exact`] は、長さが 0 でなければ `None` を返す。長さ 0 は
+/// 読まずに空を返す。B-960: 呼び出し側は、読めないと分かっている読みの支度〈兄弟を開く・バッファの確保〉をせずに offload の
+/// 経路へ回る）
+#[cfg(all(target_os = "linux", feature = "cache"))]
+pub(crate) fn read_cached_unsupported() -> bool {
+    nowait::unsupported()
+}
+
+/// 試験用: このスレッドでは `RWF_NOWAIT` を受け付けないことにする（Linux 以外はいつもワーカーの上で読まないので何もしない）
+#[cfg(all(test, feature = "cache", any(feature = "http2", feature = "http3")))]
+pub(crate) fn assume_nowait_unsupported() {
+    #[cfg(target_os = "linux")]
+    nowait::set_unsupported()
+}
+
 /// ページキャッシュにある分だけを読む `preadv2(RWF_NOWAIT)`（F-304。Linux 4.14+）
 #[cfg(target_os = "linux")]
 mod nowait {
     use std::io;
     use std::os::unix::io::RawFd;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// `<linux/fs.h>` の `RWF_NOWAIT`
     const RWF_NOWAIT: libc::c_int = 0x8;
@@ -662,7 +676,36 @@ mod nowait {
     /// `RWF_NOWAIT` を受け付けないファイル（`FMODE_NOWAIT` を持たない overlayfs・9p 等）・`preadv2` の無いカーネル・
     /// seccomp で拒否する環境を一度でも見たか。見たら以後は従来の `pread` だけを使う（失敗する syscall を毎回足さない。
     /// 対応するファイルシステムと混在する配置では、そちらも従来の `pread` になる）
-    static UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+    #[cfg(not(test))]
+    static UNSUPPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    // B-960: 試験ではスレッドごとに覚える（`/proc` を読む試験が、同じプロセスのほかの試験を offload の経路へ回さないように。
+    // 受け付けないファイルへの読みは、覚えていなくても毎回 `Unsupported` になる）
+    #[cfg(test)]
+    thread_local! {
+        static UNSUPPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    pub(super) fn unsupported() -> bool {
+        UNSUPPORTED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(not(test))]
+    pub(super) fn set_unsupported() {
+        UNSUPPORTED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn unsupported() -> bool {
+        UNSUPPORTED.get()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_unsupported() {
+        UNSUPPORTED.set(true);
+    }
 
     pub(super) enum Read {
         /// 読めた（0 は EOF）
@@ -675,7 +718,7 @@ mod nowait {
 
     /// `fd` の `offset` から `ptr..ptr+len` へ、ページキャッシュにある分だけ読む
     pub(super) fn pread(fd: RawFd, ptr: *mut u8, len: usize, offset: u64) -> Read {
-        if UNSUPPORTED.load(Ordering::Relaxed) {
+        if unsupported() {
             return Read::Unsupported;
         }
         let iov = libc::iovec {
@@ -704,7 +747,7 @@ mod nowait {
                 Some(libc::EAGAIN) => Read::Miss,
                 Some(libc::EINTR) => continue,
                 Some(libc::EOPNOTSUPP | libc::ENOSYS | libc::EPERM) => {
-                    UNSUPPORTED.store(true, Ordering::Relaxed);
+                    set_unsupported();
                     Read::Unsupported
                 }
                 _ => Read::Unsupported,

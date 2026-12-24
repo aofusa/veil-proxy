@@ -36,6 +36,9 @@ struct Setup {
     gzip: bool,
     /// この大きさのファイルの全体の読みを失敗させる
     unreadable: Option<u64>,
+    /// `RWF_NOWAIT` を使えないことにする（Linux。ほかの OS はいつもワーカーの上で読まない）
+    #[cfg(feature = "cache")]
+    no_nowait: bool,
 }
 
 /// 1 つの応答のためにしたこと（最初の要求で埋まるスレッドごとの覚えを除くため、同じスレッドの 2 回目を数える）
@@ -43,6 +46,9 @@ struct Setup {
 struct Cost {
     /// 事前圧縮の兄弟を開いた（開こうとした）回数
     sibling_opens: u32,
+    /// ワーカーの上の待たない読みを呼んだ回数
+    #[cfg(feature = "cache")]
+    worker_reads: u32,
     /// offload の回数
     #[cfg(feature = "cache")]
     hops: u64,
@@ -106,6 +112,8 @@ fn get_with(
         #[cfg(feature = "cache")]
         crate::runtime::offload::reset_offload_call_count();
         let sibling_opens = cache::test_hooks::sibling_opens();
+        #[cfg(feature = "cache")]
+        let worker_reads = cache::test_hooks::worker_reads();
         #[cfg(feature = "alloc-stats")]
         let allocs = crate::alloc_stats::allocs_here();
         {
@@ -133,6 +141,8 @@ fn get_with(
         }
         let cost = Cost {
             sibling_opens: cache::test_hooks::sibling_opens() - sibling_opens,
+            #[cfg(feature = "cache")]
+            worker_reads: cache::test_hooks::worker_reads() - worker_reads,
             #[cfg(feature = "cache")]
             hops: crate::runtime::offload::offload_call_count(),
             #[cfg(feature = "alloc-stats")]
@@ -162,6 +172,10 @@ fn get_with(
     };
     let run = || {
         cache::test_hooks::fail_reads_of(setup.unreadable);
+        #[cfg(feature = "cache")]
+        if setup.no_nowait {
+            crate::runtime::io::assume_nowait_unsupported();
+        }
         let _held = setup.exhausted.then(cache::exhaust_worker_stream_budget);
         run_once();
         run_once()
@@ -344,6 +358,78 @@ fn b948_h2_siblings_are_looked_up_in_the_same_job() {
                 }
             }
         }
+    }
+}
+
+/// B-960: `RWF_NOWAIT` を使えないプロセス（受け付けないファイルを一度読んだ後）では、ワーカーの上で兄弟を開いて捨てず、
+/// offload の仕事の中で 1 回だけ開く。確保の回数の上限もワーカーの上で読める時と同じ
+#[cfg(feature = "cache")]
+#[test]
+// 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+#[allow(clippy::disallowed_methods)]
+fn b960_h2_without_nowait_the_sibling_is_opened_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = vec![b'd'; 100 * 1024];
+    let br = vec![b'b'; 90 * 1024];
+    for (name, content) in [("alone.js", &data), ("app.js", &data), ("app.js.br", &br)] {
+        std::fs::write(tmp.path().join(name), content).unwrap();
+    }
+    let slot = cache::RootSlot::opened_for_test(tmp.path(), cache::RootKind::Dir);
+    let setup = Setup {
+        no_nowait: true,
+        ..Default::default()
+    };
+    let br_ok = [("accept-encoding", "br")];
+    // 旗が無ければ Linux はワーカーの上で読む（下の 0 回の断言が空振りでないことの確かめ）
+    let (.., warm) = get_with(&slot, "GET", "alone.js", &br_ok, &[], Setup::default());
+    assert_eq!(
+        warm.worker_reads,
+        u32::from(cfg!(target_os = "linux")),
+        "{warm:?}"
+    );
+    let (status, _, sent, base) = get_with(&slot, "GET", "alone.js", &br_ok, &[], setup);
+    assert!((status, sent) == (200, Sent::Whole(data.clone())));
+    let (status, _, sent, cost) = get_with(&slot, "GET", "app.js", &br_ok, &["br"], setup);
+    assert!((status, sent) == (200, Sent::Whole(br.clone())));
+    assert_eq!(cost.sibling_opens, 1, "{cost:?}");
+    // 兄弟の有無によらず、本体のバッファを確保する口は呼ばない
+    assert_eq!((cost.worker_reads, base.worker_reads), (0, 0), "{cost:?}");
+    assert_eq!((cost.hops, base.hops), (1, 1), "{cost:?}");
+    #[cfg(feature = "alloc-stats")]
+    {
+        let more = cost.allocs - base.allocs;
+        assert!(more <= SIBLING_ALLOCS, "{more} more: {cost:?}");
+    }
+    let _ = (cost, base);
+}
+
+/// B-960: 長さ 0 のファイルは、旗の立ったスレッドでも offload へ回さない（読むものが無いので、ワーカーの上で返せる）。
+/// Linux 以外はワーカーの上で開かないので、開いて読むのに 1 回。帯より小さいファイルの兄弟は同じ仕事の中で探さないので
+/// （B-948 の範囲は帯だけ）、事前圧縮のルートは候補の兄弟ごとにもう 1 回
+#[cfg(feature = "cache")]
+#[test]
+// 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+#[allow(clippy::disallowed_methods)]
+fn b960_h2_without_nowait_an_empty_file_is_answered_on_the_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("empty.js"), b"").unwrap();
+    let slot = cache::RootSlot::opened_for_test(tmp.path(), cache::RootKind::Dir);
+    let setup = Setup {
+        no_nowait: true,
+        ..Default::default()
+    };
+    let br_ok = [("accept-encoding", "br")];
+    for precompressed in [&[][..], &["br"][..]] {
+        let (status, _, sent, cost) =
+            get_with(&slot, "GET", "empty.js", &br_ok, precompressed, setup);
+        assert_eq!(status, 200);
+        assert!(matches!(&sent, Sent::Nothing) || sent == Sent::Whole(Vec::new()));
+        let hops = if cfg!(target_os = "linux") {
+            0
+        } else {
+            1 + precompressed.len() as u64
+        };
+        assert_eq!(cost.hops, hops, "{precompressed:?}: {cost:?}");
     }
 }
 
