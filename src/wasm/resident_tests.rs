@@ -1267,13 +1267,19 @@ fn f425_context_ids_can_run_out_while_requests_wait() {
     });
 }
 
-/// ワーカーの終わり: 走っている途中・並んでいる途中・`http_call` を待つ途中・落ちた後に引き継いだ途中・作っている途中の
+/// ワーカーの終わり: 空いているインスタンス・並んでいる途中・`http_call` を待つ途中・落ちた後に引き継いだ途中・作っている途中の
 /// どれが残っていても、スレッドローカルの破棄より前に全部手放す（`block_on` は譲りながら走るタスクが残る間は戻らないことが
 /// あるので、中で落とす）
 #[test]
 fn f425_a_worker_can_end_with_requests_in_flight() {
     let engine = with_module(&slow_start(3000), |path| {
-        engine(path, &["m", "n"], true, FailurePolicy::FailClosed, 1)
+        engine(
+            path,
+            &["m", "n", "idle"],
+            true,
+            FailurePolicy::FailClosed,
+            1,
+        )
     });
     let shared = Arc::clone(&engine);
     std::thread::spawn(move || {
@@ -1285,6 +1291,7 @@ fn f425_a_worker_can_end_with_requests_in_flight() {
             };
             let order = Rc::new(RefCell::new(Vec::new()));
             counts(&worker, "m").await;
+            counts(&worker, "idle").await;
             HOLD_HTTP_CALLS.with(|h| h.set(true));
             run(&order, "waits for the call", request("m", 5));
             turns(3).await;
@@ -1295,8 +1302,11 @@ fn f425_a_worker_can_end_with_requests_in_flight() {
             assert!(order.borrow().is_empty(), "{order:?}");
             assert_eq!(worker.pooled_instances("n"), 0);
             crate::runtime::shutdown_thread();
+            assert_eq!(worker.pooled_instances("idle"), 1);
             super::resident::release_local();
         });
+        // 空いていたインスタンスも残らない
+        assert_eq!(shared.pooled_instances("idle"), 0);
         assert_eq!(shared.pooled_instances("m"), 0);
         // 残ったタスクは全部落ちている
         assert_eq!(Arc::strong_count(&shared), 2);
