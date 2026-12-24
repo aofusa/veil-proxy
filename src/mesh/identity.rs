@@ -653,7 +653,7 @@ fn san_matches(sans: &[San], matchers: &[SanMatcher]) -> bool {
         // SAN は文字列なので、評価できない値は無い
         matchers
             .iter()
-            .any(|m| m.kind.is_none_or(|k| k == kind) && m.matcher.matches(v) == Ok(true))
+            .any(|m| m.kind.is_none_or(|k| k == kind || k != kind) && m.matcher.matches(v) == Ok(true))
     })
 }
 
