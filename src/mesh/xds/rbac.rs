@@ -579,7 +579,10 @@ pub fn matched_policy<'c>(
         match policy_matches(pol, i) {
             Ok(false) => {}
             Ok(true) => return Ok(Some(n)),
-            Err(Unevaluable) => unevaluable = true,
+            Err(Unevaluable) => {
+                unevaluable = true;
+                break;
+            }
         }
     }
     if unevaluable {

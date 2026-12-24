@@ -51,7 +51,7 @@ pub fn match_any<T>(list: &[T], f: impl Fn(&T) -> Matched) -> Matched {
         match f(x) {
             Ok(false) => {}
             Ok(true) => return Ok(true),
-            Err(Unevaluable) => return settled_by_rest(it.as_slice(), true, f),
+            Err(Unevaluable) => return Err(Unevaluable),
         }
     }
     Ok(false)
