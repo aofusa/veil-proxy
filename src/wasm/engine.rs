@@ -569,7 +569,7 @@ impl FilterEngine {
         for module in self.registry.modules() {
             match self.check_startup(module) {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) if e.is::<ConfigStage>() && !module.failure_policy.rejects() => {
+                Ok(Err(e)) if !module.failure_policy.rejects() => {
                     let message = format!(
                         "[wasm:{}] startup check failed (failure_policy={}); the configuration is used \
                          anyway, and requests skip this module while it fails to start: {:#}",

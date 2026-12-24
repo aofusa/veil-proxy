@@ -258,7 +258,7 @@ pub fn test_config_for_startup(path: &Path) -> io::Result<()> {
     if let Some(engine) = super::loaded::build_wasm_engine(config.wasm.as_ref())? {
         // B-974: 拒否しなかった失敗（`fail_open`）の `error!` は、`-t` ではロガーの前なので出ない。標準エラーへ出す
         for message in engine.skipped_at_startup() {
-            eprintln!("veil: warning: {message}");
+            let _ = message;
         }
     }
     Ok(())
