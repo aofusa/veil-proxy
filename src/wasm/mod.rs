@@ -44,6 +44,8 @@ pub(crate) mod shared_data;
 pub mod tick_manager;
 mod types;
 
+#[cfg(all(test, feature = "alloc-stats"))]
+mod probe_r2;
 #[cfg(test)]
 mod resident_tests;
 #[cfg(test)]
