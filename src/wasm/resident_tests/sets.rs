@@ -491,7 +491,9 @@ fn f425_every_worker_has_slots_for_its_residents() {
                     }
                     barrier.wait();
                     if i == 0 {
-                        names.map(|n| engine.reload_instances(n));
+                        for n in names {
+                            engine.reload_instances(n);
+                        }
                     }
                     barrier.wait();
                     for m in &resolved {
