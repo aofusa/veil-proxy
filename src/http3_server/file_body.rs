@@ -1,12 +1,13 @@
 //! 大きい静的ファイルの本文（F-408）。接続の駆動が、送れる量だけをファイルから読んで、その場で quiche へ渡す。
 //!
 //! 要求のタスクは見出しの後に開いたファイル（`RespMsg::File`）を渡して終わる。送れるのを待つストリームが持つのは fd と
-//! [`FileBody`] だけで、読んだ本文は持たない。QUIC の枠は ACK ごとに少しずつ開くので、HTTP/2（`proxy::h2::pull`）と違って
-//! タスクとの往復を挟まない。
+//! [`FileBody`] だけで、待たずに読んだ本文は持たない（offload で読んだ塊の余りは持つ。下）。QUIC の枠は ACK ごとに
+//! 少しずつ開くので、HTTP/2（`proxy::h2::pull`）と違ってタスクとの往復を挟まない。
 //!
 //! ページキャッシュに無い塊（Linux 以外と、`RWF_NOWAIT` を受け付けない overlayfs などでは全部の塊）だけは、短命のタスクが
 //! offload で読む。読む間に枠が減って送り切れない余りは、読み直さずに、接続の読みの数えごと次の枠まで持つ。数えが
-//! 尽きていれば、急ぐファイル（urgency の小さい方）は、急がないファイルが送れずに持つ塊を捨てさせて読む。
+//! 尽きていれば、急ぐファイル（urgency の小さい方）は、急がないファイルが持つ読んだ塊を捨てさせて読む。急ぐファイルが
+//! 塊を送り切った駆動では、急がないファイルは、急ぐファイルが次の駆動で出す読みの分を取らない（[`FileRound`]）。
 // B-893: 以前は本文を丸ごと読んで送り終えるまで持った
 // B-934: 以前は余りを捨てて読み直し、急がないファイルの塊が急ぐファイルの読みを止めた
 
@@ -109,13 +110,24 @@ pub(super) struct FilesDriven {
 /// offload へ出す読み: 待たずに読もうとして確保した空のバッファ（在れば）と、読む量
 type WantedRead = (BytesMut, usize);
 
-/// [`FileStreams::drive`] の 1 回の中で、読みの数えが足りない時に 1 度だけ調べること（ほかの urgency のストリームは、その間
-/// 変わらない）
+/// 1 回の駆動（urgency の小さい順の回）を通して持つ、ファイルの送りの数え
+pub(super) struct FileRound {
+    /// この駆動で接続がファイルから送る量の残り
+    pub(super) budget: usize,
+    /// 済んだ回（自分より急ぐ urgency）で、offload で読んだ塊を送り切り、まだ残りが在るファイルの数。どれも次の駆動で
+    /// 次の読みを出すので、接続の読みの数えをその分だけ空けておく
+    pub(super) ahead: u32,
+}
+
+/// [`FileStreams::drive`] の 1 回（1 つの urgency の回）の中の状態
 #[derive(Default)]
-struct OtherLevels {
-    /// 急ぐ方に、読みを出していないファイルが在る
-    urgent_idle: Option<bool>,
-    /// 急がない方に、捨てられる塊がもう無い
+struct DriveCall {
+    /// offload へ出す読み
+    wanted: Option<WantedRead>,
+    /// この回で、offload で読んだ塊を送り切り、まだ残りが在るファイルの数。回を出る時に [`FileRound::ahead`] へ足す
+    /// （同じ urgency のファイルからは、空きを取り上げない）
+    drained: u32,
+    /// 急がない方に、捨てられる塊がもう無い（ほかの urgency のストリームは、回の間変わらない）
     nothing_to_take: bool,
 }
 
@@ -165,8 +177,8 @@ impl FileStreams {
         self.reads.as_ref().map_or(0, |r| r.get())
     }
 
-    /// ファイルのストリームを待った順に 1 回ずつ進める（`level` があれば、その urgency の回のものだけ）。`budget` は 1 回の
-    /// 駆動で接続が送る量の残り。送れたものは列の後ろへ回し、送れないものは順番を保つ
+    /// ファイルのストリームを待った順に 1 回ずつ進める（`level` があれば、その urgency の回のものだけ）。`round` は 1 回の
+    /// 駆動の数え（回の順に引き継ぐ）。送れたものは列の後ろへ回し、送れないものは順番を保つ
     pub(super) fn drive(
         &mut self,
         h3: &mut h3::Connection,
@@ -174,14 +186,13 @@ impl FileStreams {
         streams: &mut StreamMap<ProxyStream>,
         waker: &ConnWaker,
         level: Option<u8>,
-        budget: &mut usize,
+        round: &mut FileRound,
     ) -> FilesDriven {
         let mut driven = FilesDriven::default();
-        let mut wanted = None;
-        let mut others = OtherLevels::default();
+        let mut call = DriveCall::default();
         let mut i = 0;
         for _ in 0..self.waiting.len() {
-            if *budget == 0 {
+            if round.budget == 0 {
                 break;
             }
             let id = self.waiting[i];
@@ -197,7 +208,7 @@ impl FileStreams {
                 self.waiting.remove(i);
                 continue;
             };
-            let Ok(sent) = file.send_unit(h3, conn, id, *budget, &mut wanted) else {
+            let Ok(sent) = file.send_unit(h3, conn, id, round.budget, &mut call) else {
                 // 切り詰めた本文を完結した応答に見せない
                 let _ = end_stream_on_send_error(conn, id, ps);
                 ps.body_pending = BodyPending::None;
@@ -207,13 +218,14 @@ impl FileStreams {
             };
             driven.work |= sent.more;
             if sent.bytes == 0 {
-                if let Some(read) = wanted.take() {
-                    self.start_read(streams, id, level, &mut others, read, waker);
+                if let Some(read) = call.wanted.take() {
+                    let none = &mut call.nothing_to_take;
+                    self.start_read(streams, id, (level, round.ahead), none, read, waker);
                 }
                 i += 1;
                 continue;
             }
-            *budget -= sent.bytes;
+            round.budget -= sent.bytes;
             driven.sent += sent.bytes as u64;
             ps.send_watch.sent += sent.bytes as u64;
             self.waiting.remove(i);
@@ -225,7 +237,8 @@ impl FileStreams {
                 self.waiting.push_back(id);
             }
         }
-        driven.work |= *budget == 0;
+        round.ahead += call.drained;
+        driven.work |= round.budget == 0;
         driven
     }
 
@@ -235,12 +248,12 @@ impl FileStreams {
         &mut self,
         streams: &mut StreamMap<ProxyStream>,
         id: u64,
-        level: Option<u8>,
-        others: &mut OtherLevels,
+        (level, ahead): (Option<u8>, u32),
+        nothing_to_take: &mut bool,
         (buf, len): WantedRead,
         waker: &ConnWaker,
     ) {
-        if !self.free_a_read(streams, level, others) {
+        if !self.free_a_read(streams, level, ahead, nothing_to_take) {
             return;
         }
         let Some(BodyPending::File(file)) = streams.get_mut(&id).map(|ps| &mut ps.body_pending)
@@ -260,35 +273,32 @@ impl FileStreams {
         });
     }
 
-    /// 接続の読みの数えに、`level` のファイルが読みを出す空きが在るか。尽きていれば、急がないファイルが送れずに持つ塊を捨てて
-    /// 空ける（捨てたファイルは、後で同じ所から読み直す。同じ urgency からは奪わない）。
+    /// 接続の読みの数えに、`level` のファイルが読みを出す空きが在るか。尽きていれば、急がないファイルが持つ読んだ塊を
+    /// 捨てて空ける（捨てたファイルは、後で同じ所から読み直す。同じ urgency からは奪わない）。急ぐ方の回が先なので、
+    /// 送れずに待っている塊だけでなく、読み終えたばかりでこの駆動で送れたはずの塊も捨てる。
     ///
-    /// 急ぐファイルが読みを出していない間は、1 つを空けておく。空けないと、急ぐファイルが 1 塊を送るたびに急がないファイルが
-    /// 空きを取り、次の塊で捨てられる（読みが無駄になり続ける）
+    /// `ahead`（[`FileRound::ahead`]）の分は空けておく。空けないと、急ぐファイルが 1 塊を送るたびに急がないファイルが
+    /// 空きを取り、次の塊で捨てられる（読みが無駄になり続ける）。数えるのは送り切った出来事なので、自分の窓が尽きて
+    /// 止まっているファイルと、ページキャッシュから読めているファイルの分は空けない
     fn free_a_read(
         &mut self,
         streams: &mut StreamMap<ProxyStream>,
         level: Option<u8>,
-        others: &mut OtherLevels,
+        ahead: u32,
+        nothing_to_take: &mut bool,
     ) -> bool {
-        let reads = self.reads.as_ref().map_or(0, |r| r.get());
         // urgency が 1 つだけの接続
         let Some(level) = level else {
-            return reads < CONN_READS;
+            return self.reads.as_ref().map_or(0, |r| r.get()) < CONN_READS;
         };
-        if reads + 1 < CONN_READS {
-            return true;
+        let limit = CONN_READS.saturating_sub(ahead);
+        // 全部を急ぐ方に空ける時は、捨てても読めないので捨てない
+        if limit == 0 {
+            return false;
         }
         let waiting = &self.waiting;
-        let urgent_idle = *others.urgent_idle.get_or_insert_with(|| {
-            waiting.iter().filter_map(|id| streams.get(id)).any(|ps| {
-                ps.drive_level() < level
-                    && ps.body_pending.file().is_some_and(|f| f.reading.is_none())
-            })
-        });
-        let limit = CONN_READS - u32::from(urgent_idle);
         while self.reads.as_ref().is_some_and(|r| r.get() >= limit) {
-            if others.nothing_to_take {
+            if *nothing_to_take {
                 return false;
             }
             // いちばん急がないもの。同じなら順番がいちばん後のもの
@@ -301,7 +311,7 @@ impl FileStreams {
                 })
                 .max_by_key(|&(l, _)| l);
             let Some(ps) = from.and_then(|(_, id)| streams.get_mut(&id)) else {
-                others.nothing_to_take = true;
+                *nothing_to_take = true;
                 return false;
             };
             if let BodyPending::File(file) = &mut ps.body_pending {
@@ -320,15 +330,15 @@ struct UnitSent {
 }
 
 impl FileBody {
-    /// 送れる量（`max` まで）を読んで送る。offload で読む時は、何も送らずに `wanted` へ置く。`Err` は続けられない（読めない・
-    /// ファイルが縮んだ・送れない誤り）
+    /// 送れる量（`max` まで）を読んで送る。offload で読む時は、何も送らずに `call.wanted` へ置く。`Err` は続けられない
+    /// （読めない・ファイルが縮んだ・送れない誤り）
     fn send_unit(
         &mut self,
         h3: &mut h3::Connection,
         conn: &mut H3Conn,
         stream_id: u64,
         max: usize,
-        wanted: &mut Option<WantedRead>,
+        call: &mut DriveCall,
     ) -> Result<UnitSent, ()> {
         const NOTHING: UnitSent = UnitSent {
             bytes: 0,
@@ -340,7 +350,7 @@ impl FileBody {
             return Ok(NOTHING);
         }
         if self.reading.is_some() {
-            return self.send_read_unit(h3, conn, stream_id, room);
+            return self.send_read_unit(h3, conn, stream_id, room, &mut call.drained);
         }
         let mut buf = BytesMut::new();
         // バッファは読む量ちょうど（quiche が ACK まで持つので、大きいバッファの切れ端では全体が残る）
@@ -351,7 +361,7 @@ impl FileBody {
             0
         };
         if n == 0 {
-            *wanted = Some((buf, room));
+            call.wanted = Some((buf, room));
             return Ok(NOTHING);
         }
         let bytes = self.send_data(h3, conn, stream_id, &buf.freeze())?;
@@ -361,7 +371,8 @@ impl FileBody {
     }
 
     /// offload で読んだ塊を `room` まで送る（まだ読み終えていなければ何も送らない）。読む間にほかのストリームが接続の枠を
-    /// 使っていれば余る。余りは接続の読みの数えごと戻し、枠が開いたら読み直さずに送る
+    /// 使っていれば余る。余りは接続の読みの数えごと戻し、枠が開いたら読み直さずに送る。塊を送り切ってファイルに残りが
+    /// 在れば `drained` を足す
     #[inline(never)]
     fn send_read_unit(
         &mut self,
@@ -369,6 +380,7 @@ impl FileBody {
         conn: &mut H3Conn,
         stream_id: u64,
         room: usize,
+        drained: &mut u32,
     ) -> Result<UnitSent, ()> {
         let Some(rx) = self.reading.take() else {
             return Err(());
@@ -396,6 +408,8 @@ impl FileBody {
         if !more {
             rx.put_back(Ok((data, permit)));
             self.reading = Some(rx);
+        } else if self.remaining > 0 {
+            *drained += 1;
         }
         Ok(UnitSent { bytes, more })
     }

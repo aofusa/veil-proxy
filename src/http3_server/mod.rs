@@ -2735,7 +2735,10 @@ impl Http3Handler {
         }
         // F-408: ファイルから送る本文は、同じ urgency のほかの応答の後に、1 回の駆動で合わせて 1 単位まで送る。前に何かを
         // 送れた駆動で、ほかの応答だけが枠を使っていたら先に送る（途切れない中継の隣でも交互に進む）
-        let mut file_budget = crate::file_reads::PULL_UNIT;
+        let mut file_round = FileRound {
+            budget: crate::file_reads::PULL_UNIT,
+            ahead: 0,
+        };
         let files_first = levels.files.first;
         let mut file_sent = 0u64;
         loop {
@@ -2748,7 +2751,7 @@ impl Http3Handler {
                     &mut self.proxy_streams,
                     &self.notify,
                     file_level,
-                    &mut file_budget,
+                    &mut file_round,
                 );
                 did_work |= driven.work;
                 file_sent += driven.sent;
@@ -2782,7 +2785,7 @@ impl Http3Handler {
                     &mut self.proxy_streams,
                     &self.notify,
                     file_level,
-                    &mut file_budget,
+                    &mut file_round,
                 );
                 did_work |= driven.work;
                 file_sent += driven.sent;
@@ -5728,6 +5731,16 @@ mod tests {
         /// クライアントの接続の窓が `max_window` より大きくならない（往復が短いと quiche が窓を倍にする）
         /// [`Self::with_idle_timeout`]
         fn with_limits(max_data: u64, idle_ms: u64, max_window: Option<u64>) -> Self {
+            Self::with_stream_window(max_data, idle_ms, max_window, 10 << 20)
+        }
+
+        /// クライアントのストリームごとの窓が `stream_window` の [`Self::with_limits`]
+        fn with_stream_window(
+            max_data: u64,
+            idle_ms: u64,
+            max_window: Option<u64>,
+            stream_window: u64,
+        ) -> Self {
             let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
             let mut server_cfg = new_quic_config_with_certs(
                 ck.cert.pem().as_bytes(),
@@ -5753,7 +5766,7 @@ mod tests {
             if let Some(max) = max_window {
                 client_cfg.set_max_connection_window(max);
             }
-            client_cfg.set_initial_max_stream_data_bidi_local(10 << 20);
+            client_cfg.set_initial_max_stream_data_bidi_local(stream_window);
             client_cfg.set_initial_max_streams_uni(10);
             client_cfg.set_initial_max_stream_data_uni(1 << 20);
             let c: SocketAddr = "127.0.0.1:40617".parse().unwrap();
@@ -9205,6 +9218,234 @@ mod tests {
                 "the lower files took all the reads"
             );
             assert_eq!(hp.h.prio_levels.files.reads(), 2);
+        });
+    }
+
+    /// B-934: 自分のストリームの窓が尽きて止まっている急ぐファイルは、読みを出さないので、ほかの urgency のファイルの
+    /// 読みを減らさない
+    #[cfg(unix)]
+    #[test]
+    fn b934_h3_a_window_stalled_urgent_file_leaves_both_reads_to_the_others() {
+        use crate::runtime::io::chunk_reads::AllOffloaded;
+        const STREAM_WINDOW: u64 = 4 * 1024;
+        const LEN: usize = 40_000;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let _all = AllOffloaded::start();
+            let (file, _) = b934_content(LEN);
+            let mut p = BlockedPair::with_stream_window(1 << 20, 0, None, STREAM_WINDOW);
+            let (stalled, urgent, lower) = (p.request(), p.request(), p.request());
+            let mut hp = HandlerPair::new(p);
+            let stalled_tx = b934_head(&mut hp, stalled, 0);
+            let urgent_tx = b934_head(&mut hp, urgent, 1);
+            let lower_tx = b934_head(&mut hp, lower, 5);
+            // 急ぐファイルは、自分の窓の分を送って止まる（クライアントは読まない）
+            b934_file(stalled_tx, &file, LEN);
+            hp.turn();
+            hp.turn();
+            f408_settle(&hp, stalled).await;
+            hp.turn();
+            hp.turn();
+            hp.pump();
+            hp.turn();
+            assert_eq!(hp.h.conn.stream_capacity(stalled).unwrap(), 0);
+            assert!(!b934_reads(&hp, stalled) && !b934_holds(&hp, stalled));
+            assert_eq!(hp.h.prio_levels.files.reads(), 0);
+
+            b934_file(lower_tx, &file, LEN);
+            hp.turn();
+            hp.turn();
+            assert!(b934_reads(&hp, lower), "precondition: no read is out");
+            b934_file(urgent_tx, &file, LEN);
+            hp.turn();
+            hp.turn();
+            assert!(
+                b934_reads(&hp, urgent),
+                "a window-stalled file held back a read"
+            );
+            assert!(b934_reads(&hp, lower));
+            assert_eq!(hp.h.prio_levels.files.reads(), 2);
+        });
+    }
+
+    /// B-934: 急ぐファイル 2 本が同じ駆動で塊を送り切れば、急がないファイルはその駆動で読みを出さない（2 本の次の読みの
+    /// 分を空ける）。同じ urgency のファイルからは空きを取り上げない
+    #[cfg(unix)]
+    #[test]
+    fn b934_h3_two_drained_urgent_files_keep_both_reads() {
+        use crate::http3_stream::RespMsg;
+        use crate::runtime::io::chunk_reads::AllOffloaded;
+        const WINDOW: u64 = 8 * 1024;
+        const LEN: usize = 40_000;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let _all = AllOffloaded::start();
+            let (file, _) = b934_content(LEN);
+            // 3 本目の urgency
+            for third_prio in [5, 1] {
+                let mut p = BlockedPair::with_limits(WINDOW, 0, Some(WINDOW));
+                let sids: Vec<u64> = (0..5).map(|_| p.request()).collect();
+                let (relay, idle, urgent, third) = (sids[0], sids[1], [sids[2], sids[3]], sids[4]);
+                let mut hp = HandlerPair::new(p);
+                let relay_tx = b934_head(&mut hp, relay, 0);
+                // urgency の違う要求が在り続ける（駆動はいつも urgency ごとに回る）
+                let _idle_tx = b934_head(&mut hp, idle, 0);
+                let urgent_tx = urgent.map(|sid| b934_head(&mut hp, sid, 1));
+                let third_tx = b934_head(&mut hp, third, third_prio);
+                // 残りの枠を 1000 バイトほどにしてから、急ぐファイルの読みを出す
+                let room = hp.h.conn.stream_capacity(relay).unwrap();
+                let body = Bytes::from(vec![b'r'; room - 1000]);
+                assert!(relay_tx.try_send(RespMsg::Body(body)).is_ok());
+                hp.turn();
+                for tx in urgent_tx {
+                    b934_file(tx, &file, LEN);
+                }
+                hp.turn();
+                hp.turn();
+                assert!(
+                    urgent.iter().all(|&sid| b934_reads(&hp, sid)),
+                    "precondition: no read is out"
+                );
+                for sid in urgent {
+                    f408_settle(&hp, sid).await;
+                }
+                b934_use_up_credit(&mut hp, relay, relay_tx);
+                b934_file(third_tx, &file, LEN);
+                hp.turn();
+                hp.turn();
+                assert!(urgent.iter().all(|&sid| b934_holds(&hp, sid)));
+                assert_eq!(hp.h.prio_levels.files.reads(), 2);
+
+                // 枠が開く: 急ぐ 2 本が塊を送り終える
+                hp.client_receive(&mut HashMap::new(), None);
+                hp.turn();
+                assert!(urgent.iter().all(|&sid| !b934_holds(&hp, sid)));
+                if third_prio == 1 {
+                    assert!(
+                        b934_reads(&hp, third),
+                        "a file lost a free read to one of the same urgency"
+                    );
+                    assert_eq!(hp.h.prio_levels.files.reads(), 1);
+                    continue;
+                }
+                assert_eq!(
+                    hp.h.prio_levels.files.reads(),
+                    0,
+                    "the lower file took a read the urgent ones need next"
+                );
+                hp.turn();
+                assert!(urgent.iter().all(|&sid| b934_reads(&hp, sid)));
+                assert!(!b934_reads(&hp, third));
+                assert_eq!(hp.h.prio_levels.files.reads(), 2);
+            }
+        });
+    }
+
+    /// B-934: 一部を送った後で捨てられた塊は、送った所の続きから読み直し、中身は正しい。塊を持つ間の PRIORITY_UPDATE は、
+    /// どの塊を捨てるかに効く
+    #[cfg(unix)]
+    #[test]
+    fn b934_h3_a_partly_sent_unit_is_read_again_from_where_it_stopped() {
+        use crate::http3_stream::RespMsg;
+        use crate::runtime::io::chunk_reads::{offloaded_bytes, AllOffloaded};
+        const WINDOW: u64 = 8 * 1024;
+        const LEN: usize = 40_000;
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let _all = AllOffloaded::start();
+            let (file, data) = b934_content(LEN);
+            for raised in [false, true] {
+                let mut p = BlockedPair::with_limits(WINDOW, 0, Some(WINDOW));
+                let sids: Vec<u64> = (0..4).map(|_| p.request()).collect();
+                let (relay, partly, whole, urgent) = (sids[0], sids[1], sids[2], sids[3]);
+                let mut hp = HandlerPair::new(p);
+                let relay_tx = b934_head(&mut hp, relay, 0);
+                let partly_tx = b934_head(&mut hp, partly, 5);
+                let whole_tx = b934_head(&mut hp, whole, 5);
+                let urgent_tx = b934_head(&mut hp, urgent, 1);
+                let before = offloaded_bytes();
+                // 待つ順は partly・whole
+                b934_file(partly_tx, &file, LEN);
+                hp.turn();
+                hp.turn();
+                b934_file(whole_tx, &file, LEN);
+                hp.turn();
+                hp.turn();
+                assert!(
+                    b934_reads(&hp, partly) && b934_reads(&hp, whole),
+                    "precondition: no read is out"
+                );
+                f408_settle(&hp, partly).await;
+                f408_settle(&hp, whole).await;
+                // 中継が残りの枠の半分を使う: partly は一部だけを送り、whole は何も送れない
+                let room = hp.h.conn.stream_capacity(relay).unwrap();
+                let body = Bytes::from(vec![b'r'; room / 2]);
+                assert!(relay_tx.try_send(RespMsg::Body(body)).is_ok());
+                hp.turn();
+                b934_file(urgent_tx, &file, LEN);
+                hp.turn();
+                hp.turn();
+                assert!(b934_holds(&hp, partly) && b934_holds(&hp, whole));
+                assert!(!b934_reads(&hp, urgent));
+                if raised {
+                    hp.ch3
+                        .send_priority_update_for_request(
+                            &mut hp.client,
+                            partly,
+                            &h3::Priority::new(0, false),
+                        )
+                        .unwrap();
+                    hp.deliver_client();
+                    hp.turn();
+                    assert_eq!(hp.h.proxy_streams[&partly].drive_level(), 0);
+                    assert!(b934_holds(&hp, partly) && b934_holds(&hp, whole));
+                }
+
+                // 枠が開いた最初の駆動
+                let mut got: HashMap<u64, B650Received> = HashMap::new();
+                hp.client_receive(&mut got, None);
+                let body_len =
+                    |got: &HashMap<u64, B650Received>, id| got.get(&id).map_or(0, |g| g.1.len());
+                let sent = body_len(&got, partly);
+                assert!(
+                    sent > 0 && body_len(&got, whole) == 0,
+                    "precondition: {sent} bytes of the partly sent unit"
+                );
+                hp.turn();
+                hp.client_receive(&mut got, None);
+                assert!(b934_reads(&hp, urgent), "the urgent file got no read");
+                // 捨てたのは、急がない方（上げた時は partly は急ぐ方なので whole）
+                let (kept, dropped) = if raised {
+                    (partly, whole)
+                } else {
+                    (whole, partly)
+                };
+                assert!(body_len(&got, kept) > if kept == partly { sent } else { 0 });
+                let dropped_had = if dropped == partly { sent } else { 0 };
+                assert_eq!(body_len(&got, dropped), dropped_had, "raised = {raised}");
+                assert!(!b934_holds(&hp, dropped));
+
+                let files = [partly, whole, urgent];
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !files.iter().all(|id| got.get(id).is_some_and(|g| g.2)) {
+                    assert!(Instant::now() < deadline, "raised = {raised}: timed out");
+                    hp.turn();
+                    hp.client_receive(&mut got, None);
+                    f408_wait().await;
+                }
+                for id in files {
+                    assert!(got[&id].1 == data, "raised = {raised}: stream {id}");
+                }
+                let again = offloaded_bytes() - before - 3 * LEN as u64;
+                assert!(again > 0, "raised = {raised}: nothing was read again");
+                assert_eq!(hp.h.prio_levels.files.reads(), 0);
+            }
         });
     }
 }
