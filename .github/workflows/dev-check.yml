@@ -121,7 +121,9 @@ jobs:
           cd "$RUNNER_TEMP/sdk"
           cp "$fixture" example/probe.cc
           printf '\nproxy_wasm_cc_binary(\n    name = "probe.wasm",\n    srcs = ["probe.cc"],\n    copts = ["-std=c++17"],\n)\n' >> example/BUILD
-          bazelisk build //example:http_wasm_example.wasm //example:probe.wasm 2>&1 | tail -60
+          printf '\nproxy_wasm_cc_binary(\n    name = "probe_noeh.wasm",\n    srcs = ["probe.cc"],\n    copts = ["-std=c++17", "-fno-wasm-exceptions"],\n    linkopts = ["-fno-wasm-exceptions"],\n)\n' >> example/BUILD
+          bazelisk build //example:http_wasm_example.wasm //example:probe.wasm //example:probe_noeh.wasm 2>&1 | tail -60
+          cp bazel-bin/example/probe_noeh.wasm "$RUNNER_TEMP/out/bazel_noeh_fixture.wasm"
           cp bazel-bin/example/http_wasm_example.wasm "$RUNNER_TEMP/out/bazel_example.wasm"
           cp bazel-bin/example/probe.wasm "$RUNNER_TEMP/out/bazel_fixture.wasm"
       - name: Build with the Makefile flags (with and without -fwasm-exceptions)
@@ -138,6 +140,10 @@ jobs:
               source "$RUNNER_TEMP/emsdk$v/emsdk_env.sh" > /dev/null 2>&1
               em++ --version | head -1
               bash "$src/build.sh" "$out/make${v}_fixture.wasm"
+              mkdir -p "$RUNNER_TEMP/empty-src"
+              sed '/register_FixtureContextById(/,+1d' "$src/filter.cc" > "$RUNNER_TEMP/empty-src/filter.cc"
+              cp "$src/build.sh" "$RUNNER_TEMP/empty-src/build.sh"
+              bash "$RUNNER_TEMP/empty-src/build.sh" "$out/make${v}_fixture_empty_root_id_only.wasm"
               em++ --std=c++17 -O3 -flto "${link[@]}" -I"$sdk" "$sdk/proxy_wasm_intrinsics.cc" \
                 "$sdk/example/http_wasm_example.cc" -o "$out/make${v}_example.wasm"
               for f in fixture:"$src/filter.cc" example:"$sdk/example/http_wasm_example.cc"; do
@@ -160,6 +166,7 @@ jobs:
             echo "=== $f $(stat -c %s "$f") bytes sha256=$(sha256sum "$f" | cut -d' ' -f1)"
             "$d" --all-features "$f" -o /tmp/f.wat || { echo "  wasm-dis failed"; continue; }
             grep -E '^ \((import|export) ' /tmp/f.wat | grep -E '^ \(import' || true
+            echo "  try_table: $(grep -cE '\(try_table[ )]' /tmp/f.wat || true)  legacy try: $(grep -cE '\(try( |$)' /tmp/f.wat || true)"
             echo "  exception instructions: $(grep -cE '\((try|try_table|throw|throw_ref|rethrow)[ )]' /tmp/f.wat || true)  tags: $(grep -cE '^ \(tag ' /tmp/f.wat || true)"
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -184,3 +191,22 @@ jobs:
           git checkout -q FETCH_HEAD -- src
           git log -1 --format='fix %h' FETCH_HEAD
           B997_DIR="$RUNNER_TEMP/out" cargo test --features full --test standalone_e2e -- b997_probe --nocapture
+      # 原因の確かめ（直しの枝には入れない）: plugin_root_id を Envoy と同じ空にすると、SDK の既定の名前のファクトリが動くか
+      - name: Load the modules in veil (with the fix and an empty plugin_root_id)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          p = "src/wasm/host/properties.rs"
+          s = open(p).read()
+          old = """            None => Some(Owned(
+                          state.http_ctx.root_context_id.to_string().into_bytes(),
+                      )),"""
+          import re
+          s, n = re.subn(r'"plugin_root_id" => match &state\.http_ctx\.plugin_root_id \{\s*Some\(r\) => Some\(Str\(r\.clone\(\)\)\),\s*None => Some\(Owned\(\s*state\.http_ctx\.root_context_id\.to_string\(\)\.into_bytes\(\),\s*\)\),', '"plugin_root_id" => match &state.http_ctx.plugin_root_id {\n            Some(r) => Some(Str(r.clone())),\n            None => Some(Static(b"")),', s)
+          assert n == 1, n
+          open(p, "w").write(s)
+          PY
+          mkdir "$RUNNER_TEMP/only_empty"
+          cp "$RUNNER_TEMP/out/make4_example.wasm" "$RUNNER_TEMP/only_empty/"
+          cp "$RUNNER_TEMP/out/make4_fixture_empty_root_id_only.wasm" "$RUNNER_TEMP/only_empty/"
+          B997_DIR="$RUNNER_TEMP/only_empty" cargo test --features full --test standalone_e2e -- b997_probe --nocapture

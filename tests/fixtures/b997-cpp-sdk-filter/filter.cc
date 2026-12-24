@@ -58,5 +58,9 @@ public:
   std::string report;
 };
 
+// SDK は plugin_root_id と同じ名前で登録したファクトリを引き、無ければ何もしない context を作る。Envoy の既定は空の
+// 名前。veil は root_id の設定が無いと "1"（root のコンテキストの番号）を返すので、同じファクトリを両方の名前で登録する
 static RegisterContextFactory register_FixtureContext(CONTEXT_FACTORY(FixtureContext),
                                                       ROOT_FACTORY(FixtureRootContext));
+static RegisterContextFactory register_FixtureContextById(CONTEXT_FACTORY(FixtureContext),
+                                                          ROOT_FACTORY(FixtureRootContext), "1");
