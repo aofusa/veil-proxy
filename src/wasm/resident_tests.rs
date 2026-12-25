@@ -88,7 +88,7 @@ pub(super) async fn http_call_gate() {
 /// 8 つ: 続けるが、ログの段で長く走る。9 つ: 続けるが、削除の段でトラップする。10: 要求・ログ・削除の段で数回ずつ譲り、数を
 /// 返す。11: ローカル応答（403）を決めてからトラップする。12: 続けるが、ログの段でトラップする。13: 長く走ってからトラップする。
 /// 14: 5 つと同じで、応答のコールバックで長く走る。15・16: 数を返し、ログの段・削除の段でトラップする。17: `clock` でも何度か
-/// 譲るほど長く走って続ける
+/// 譲るほど長く走って続ける。18: 待てないのに `Pause` を返す（`http_call` を出さない）
 const MODULE: &str = r#"(module
   (import "env" "proxy_send_local_response"
     (func $slr (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
@@ -189,6 +189,7 @@ const MODULE: &str = r#"(module
             (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1000) (i32.const 144))
           (then unreachable))
         (return (i32.const 1))))
+    (if (i32.eq (local.get $n) (i32.const 18)) (then (return (i32.const 1))))
     (i32.const 0))
   (func (export "proxy_on_http_call_response") (param i32 i32 i32 i32 i32)
     (if (global.get $burn_response) (then (call $spin (i32.const 10000000))))

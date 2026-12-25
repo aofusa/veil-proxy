@@ -695,6 +695,40 @@ fn f425_a_trap_with_a_retired_instance_in_use_recreates_at_once() {
     });
 }
 
+/// インスタンスを捨てない失敗（待てない段の `Pause`）で世代が進んでも、そのワーカーの交代したインスタンスを処理中の要求が
+/// 使っている間は替えない（スレッドの枠が空いていても）。次の要求は今のインスタンスで進み、空いたら次の要求で替わる
+#[test]
+fn f425_a_failure_that_keeps_the_instance_waits_for_the_retired_one() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        // 組は 2 つ: 交代したインスタンスは、スレッドで合わせて 2 つまで持てる
+        let routes = [("m", None), ("m", Some("other"))];
+        let (site, m) = Site::start(MODULE, &[("m", true)], RELOAD, 0, 1, &routes);
+        let request = || Request::on(&site.engine, &m[0]);
+        let a = request();
+        assert_eq!(outcome(a.request(2).await), Ok(2));
+        site.engine.reload_instances("m");
+        let b = request();
+        assert_eq!(outcome(b.request(2).await), Ok(2));
+        assert_eq!(site.instances(), (1, 1));
+        assert_eq!(outcome(request().request(18).await), Err(503));
+        assert_eq!(site.engine.pool_generation("m"), 2);
+        // `b`・失敗した要求・この数える要求の 3 つが、同じインスタンスに作られている
+        assert_eq!(counts_on(&site.engine, &m[0]).await.created, 3, "kept");
+        assert_eq!(site.instances(), (1, 1));
+        assert_eq!(outcome(a.response().await), Ok(2));
+        a.log().await;
+        assert_eq!(counts_on(&site.engine, &m[0]).await.created, 1, "replaced");
+        assert_eq!(outcome(b.response().await), Ok(2));
+        b.log().await;
+        assert_eq!(counts_on(&site.engine, &m[0]).await.created, 2, "only once");
+        assert_eq!(site.instances(), (1, 0));
+    });
+}
+
 /// 作り直しは、同じスレッドの別の組の交代したインスタンスも捨てない（スレッドの枠が埋まっている間は待つ）
 #[test]
 fn f425_a_reload_of_instances_waits_for_room() {
