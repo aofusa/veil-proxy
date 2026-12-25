@@ -671,7 +671,7 @@ fn b1021_tls_route_is_chosen_by_the_sni() {
         return;
     }
     let (dst, _) = echo(b'D');
-    let [exact, long, short] = [b'E', b'L', b'S'].map(|t| echo(t).0);
+    let [exact, long, short] = b"ELS".map(|t| echo(t).0);
     let to = |a: SocketAddr| l4_rule(&[], first(vec![backend(forward(a), &[])]));
     let mut routes = vec![
         tls_route(&[], to(dst)),
