@@ -29,3 +29,5 @@
 - `b1153_a_resident_callback_that_does_not_wait_adds_no_allocation`（`alloc-stats` のビルド）: 待たないコールバックの確保は、
   使い回さないインスタンスと同じ（wasmtime の分だけ）。借りて返す所は 0 回。
 - 動作は今ある `f425_`・`b1065_`・`b1152_`・`b959_` と `exports` の単体。
+- 2 巡目（要求の間の隔離）: 落とした要求の次の要求が自分の結果だけを受け取る（`f425_a_chain_can_be_abandoned_at_every_yield`）・
+  `set_chain` が全部の欄を置き直す・落とした後の空いたインスタンスに段の物が無い・手渡しを追い越さない（`b1153_`）。
