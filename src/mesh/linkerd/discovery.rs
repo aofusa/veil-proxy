@@ -1433,7 +1433,11 @@ fn outbound_opaque(cfg: &Arc<Config>, dst: SocketAddr, o: &p::OutboundOpaque) ->
         );
         return refuse_tcp();
     };
-    l4_target(cfg, &route_name(&r.metadata), &r.rules)
+    let tp = l4_target(cfg, &route_name(&r.metadata), &r.rules);
+    if tp.clusters.is_empty() && r.rules.iter().all(|r| r.filters.is_empty()) {
+        return forward_tcp(cfg, dst);
+    }
+    tp
 }
 
 fn outbound_tls(cfg: &Arc<Config>, dst: SocketAddr, t: &p::OutboundTls) -> TlsRoutes {
