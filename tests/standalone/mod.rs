@@ -77,6 +77,14 @@ pub fn tp(p: &Path) -> String {
 fn raise_nofile_limit() {
     static RAISED: std::sync::Once = std::sync::Once::new();
     RAISED.call_once(|| {
+        // probe: ソフトもハードも 512（子の veil にも引き継ぐ）。数と内訳を出し続ける
+        let low = libc::rlimit {
+            rlim_cur: 512,
+            rlim_max: 512,
+        };
+        // SAFETY: 有効な rlimit のポインタを渡すだけ
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &low) }, 0);
+        probe_fd_monitor();
         let Some(before) = nofile_limit() else {
             return;
         };
@@ -108,6 +116,85 @@ fn raise_nofile_limit() {
 
 #[cfg(not(unix))]
 fn raise_nofile_limit() {}
+
+/// probe(B-1144): この試験のプロセスの記述子の数と内訳を出し続ける（入れない）
+#[cfg(target_os = "linux")]
+fn probe_fd_monitor() {
+    std::thread::spawn(|| {
+        let start = Instant::now();
+        let mut peak = 0;
+        let mut floor = usize::MAX;
+        let mut last = Instant::now();
+        loop {
+            let n = std::fs::read_dir("/proc/self/fd").map_or(0, |d| d.count());
+            floor = floor.min(n);
+            if (n >= peak + 64) || last.elapsed() > Duration::from_secs(15) {
+                peak = peak.max(n);
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "PROBE fd t={}s now={n} peak={peak} floor_since_last={floor} {}",
+                    start.elapsed().as_secs(),
+                    probe_fd_kinds()
+                );
+                last = Instant::now();
+                floor = usize::MAX;
+            }
+            peak = peak.max(n);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn probe_fd_kinds() -> String {
+    let mut states = std::collections::HashMap::new();
+    for table in ["tcp", "tcp6", "udp", "udp6"] {
+        let text = std::fs::read_to_string(format!("/proc/self/net/{table}")).unwrap_or_default();
+        for line in text.lines().skip(1) {
+            let w: Vec<&str> = line.split_whitespace().collect();
+            if w.len() > 9 {
+                let state = match (&table[..3], w[3]) {
+                    ("udp", _) => "udp",
+                    (_, "0A") => "tcp-listen",
+                    (_, "01") => "tcp-estab",
+                    (_, "08") => "tcp-close-wait",
+                    (_, "05") => "tcp-fin-wait2",
+                    _ => "tcp-other",
+                };
+                states.insert(w[9].to_string(), state);
+            }
+        }
+    }
+    let mut kinds = std::collections::BTreeMap::new();
+    let Ok(dir) = std::fs::read_dir("/proc/self/fd") else {
+        return "unreadable".to_string();
+    };
+    for entry in dir.flatten() {
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        let t = target.to_string_lossy().into_owned();
+        let kind = if let Some(inode) = t.strip_prefix("socket:[") {
+            states
+                .get(inode.trim_end_matches(']'))
+                .copied()
+                .unwrap_or("socket-unconnected-or-unix")
+                .to_string()
+        } else if t.starts_with("pipe:") {
+            "pipe".to_string()
+        } else if t.starts_with("anon_inode:") {
+            t
+        } else {
+            format!("file:{}", t.rsplit('/').next().unwrap_or(""))
+        };
+        *kinds.entry(kind).or_insert(0usize) += 1;
+    }
+    kinds
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 /// このプロセスの `RLIMIT_NOFILE`
 #[cfg(unix)]
