@@ -850,7 +850,9 @@ pub fn decide(
         }
     }
     // B-1021: Linkerd のルートの失敗（ほかのルートは空）
-    if !route.failures.is_empty() {
+    if !route.failures.is_empty()
+        && ctx.hcm.filters.iter().any(|f| matches!(f, HttpFilterCfg::Fault(_)))
+    {
         if let Some(lr) = injected_failure(&route.failures, is_grpc) {
             return Decision::Local(lr);
         }
