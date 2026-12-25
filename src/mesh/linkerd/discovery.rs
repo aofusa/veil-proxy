@@ -2119,7 +2119,13 @@ mod tests {
         };
         let mut r = base_route("strict", direct(403));
         strict(&mut r);
-        let table = route_table("t", vec![base_route("default", direct(200)), r]);
+        let table = route_table(
+            "t",
+            vec![HostGroup {
+                hosts: Vec::new(),
+                routes: vec![base_route("default", direct(200)), r],
+            }],
+        );
         super::super::conn::ctx(
             Arc::new(http_cm("t", table, Direction::Inbound, Vec::new())),
             Direction::Inbound,
