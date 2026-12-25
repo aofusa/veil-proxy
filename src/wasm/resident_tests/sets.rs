@@ -112,6 +112,10 @@ const DENY: &str = r#"(module
 /// 同じ設定を使うルートが枠の数より多くても、断るフィルタは素通りせず、使い回さないモジュールも動く
 #[test]
 fn f425_routes_sharing_a_configuration_do_not_exhaust_the_slots() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let mut routes = vec![("deny", None); 24];
         routes.push(("other", None));
@@ -129,6 +133,10 @@ fn f425_routes_sharing_a_configuration_do_not_exhaust_the_slots() {
 /// インスタンスを使う
 #[test]
 fn f425_equal_configurations_share_one_instance() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let routes = [
             ("m", None),
@@ -153,6 +161,10 @@ fn f425_equal_configurations_share_one_instance() {
 /// 中身の変わらない、エンジンを引き継ぐリロードでは、インスタンスも root の数えも残る（ルートの並びが変わっても）
 #[test]
 fn f425_unchanged_reloads_keep_the_instance_and_its_state() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let routes = [("m", None), ("m", Some("b"))];
         let (site, resolved) = Site::start(MODULE, &[("m", true)], CLOSED, 0, 1, &routes);
@@ -174,6 +186,10 @@ fn f425_unchanged_reloads_keep_the_instance_and_its_state() {
 /// 最後まで古いインスタンスで進む
 #[test]
 fn f425_an_unused_configuration_leaves_with_its_last_request() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let routes = [("m", None), ("m", Some("b")), ("m", Some("idle"))];
         let (site, old) = Site::start(MODULE, &[("m", true)], CLOSED, 0, 1, &routes);
@@ -217,6 +233,10 @@ fn f425_an_unused_configuration_leaves_with_its_last_request() {
 /// 作っている途中で、どのルートも使わなくなった組も、使う要求と一緒に消える
 #[test]
 fn f425_a_configuration_can_leave_while_its_instance_starts() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let (site, old) = Site::start(
             &slow_start(3000),
@@ -246,6 +266,10 @@ fn f425_a_configuration_can_leave_while_its_instance_starts() {
 /// ワーカーのルートの表が替わる前でも、新しい組のインスタンスを作る前に古い組を手放す
 #[test]
 fn f425_a_new_configuration_replaces_the_unused_one() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let (site, old) = Site::start(MODULE, &[("m", true)], CLOSED, 0, 1, &[("m", None)]);
         counts_on(&site.engine, &old[0]).await;
@@ -261,6 +285,10 @@ fn f425_a_new_configuration_replaces_the_unused_one() {
 /// ワーカーのアイドル点で手放す
 #[test]
 fn f425_a_worker_releases_unused_configurations() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         const ROUTE: &str = "conditions = { path = \"/a\" }\n\
             action = { type = \"Respond\", status = 200, body = \"ok\" }";
@@ -303,6 +331,10 @@ fn f425_a_worker_releases_unused_configurations() {
 // OpenBSD はプールを使わず、枠も数えも無い
 #[cfg(not(target_os = "openbsd"))]
 fn f425_other_instances_cannot_take_the_slots_of_a_resident() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let modules = [("m", true), ("fresh", false)];
         let routes = [("m", None), ("fresh", None)];
@@ -494,6 +526,10 @@ fn f425_without_reserved_slots_total_tables_does_not_cap_instances() {
 /// 新しい方の要求は進む
 #[test]
 fn f425_a_second_retired_instance_ends_the_oldest() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let engine = build(&["m"], true, FailurePolicy::FailReload);
         let a = Request::new(&engine, "m");
@@ -521,6 +557,10 @@ fn f425_a_second_retired_instance_ends_the_oldest() {
 /// 交代したインスタンスがコールバックの途中なら、次の交代は終わるまで待つ（途中のものは捨てても枠がすぐには空かない）
 #[test]
 fn f425_a_running_retired_instance_delays_the_next_reload() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let engine = build(&["m"], true, FailurePolicy::FailReload);
         let a = Request::new(&engine, "m");
@@ -545,6 +585,10 @@ fn f425_a_running_retired_instance_delays_the_next_reload() {
 /// 終わり、新しい要求はいつも進む
 #[test]
 fn f425_reloads_with_requests_in_flight_stay_within_the_slots() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         // 枠は 2 × 2 組 × 1 スレッド = 4 つだけ
         let start = [("m", None), ("m", Some("r0"))];
@@ -572,6 +616,10 @@ fn f425_reloads_with_requests_in_flight_stay_within_the_slots() {
 /// 合わせて 2 つずつ持てる
 #[test]
 fn f425_every_worker_has_slots_for_its_residents() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     const WORKERS: usize = 4;
     let names = ["a", "b", "c"];
     let modules = names.map(|n| (n, true));

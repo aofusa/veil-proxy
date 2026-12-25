@@ -510,6 +510,10 @@ async fn advance<F: Future>(future: &mut std::pin::Pin<Box<F>>, turns: usize) {
 /// コールバックごとに新しい（どちらも残らない）
 #[test]
 fn f425_isolation_follows_instance_reuse() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         for reuse in [true, false] {
             let engine = build(&["m"], reuse, FailurePolicy::FailClosed);
@@ -547,6 +551,10 @@ fn f425_isolation_follows_instance_reuse() {
 /// 仕事は待たない。使い回さないモジュールの要求は並んで進む
 #[test]
 fn f425_only_requests_of_the_same_module_wait() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         for reuse in [true, false] {
             let engine = build(&["m", "n"], reuse, FailurePolicy::FailClosed);
@@ -588,6 +596,10 @@ fn f425_only_requests_of_the_same_module_wait() {
 /// ワーカーは止まらず、作った context は全部消える
 #[test]
 fn f425_an_abandoned_callback_finishes_without_stalling_the_worker() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let engine = build(&["m", "n"], true, FailurePolicy::FailClosed);
         let before = counts(&engine, "m").await;
@@ -646,6 +658,10 @@ async fn finished_within(future: impl Future, turns: usize) -> bool {
 /// インスタンスは替わらない
 #[test]
 fn f425_a_chain_can_be_abandoned_at_every_yield() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let engine = build(&["m"], true, FailurePolicy::FailClosed);
         let mut created = counts(&engine, "m").await.created;
@@ -677,6 +693,10 @@ fn f425_a_chain_can_be_abandoned_at_every_yield() {
 /// 同じインスタンスで進む
 #[test]
 fn f425_the_rust_sdk_survives_abandoned_callbacks() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     const FIXTURE: &str = "tests/fixtures/wasm/baseline_filter.wasm";
     if !std::path::Path::new(FIXTURE).exists() {
         eprintln!("wasm fixture missing; skipping");
@@ -735,6 +755,10 @@ fn f425_the_rust_sdk_survives_abandoned_callbacks() {
 /// トラップする）。落ちた後に要求の側がログの段をもう 1 度呼んでも、ログは 1 回
 #[test]
 fn f425_a_context_deleted_by_an_abandoned_callback_is_not_deleted_twice() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let engine = build(&["m"], true, FailurePolicy::FailClosed);
         for drop_first in [true, false] {
@@ -764,6 +788,10 @@ fn f425_a_context_deleted_by_an_abandoned_callback_is_not_deleted_twice() {
 /// 途中で落とす: 並んでいる途中・`http_call` を待っている途中の要求が落ちても、インスタンスはほかの要求へ渡り続ける
 #[test]
 fn f425_waiting_requests_can_be_abandoned() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let engine = build(&["m"], true, FailurePolicy::FailClosed);
         counts(&engine, "m").await;
@@ -792,6 +820,10 @@ fn f425_waiting_requests_can_be_abandoned() {
 /// 並んでいる途中で落ちた要求は列から抜け、手渡されたインスタンスを受け取る前に落ちた要求は、次に待つ要求へ回す
 #[test]
 fn f425_a_handed_instance_is_passed_on_when_the_waiter_is_dropped() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let pool = ResidentPool::for_test(false);
         let configuration: Arc<[u8]> = Arc::from(&b""[..]);
@@ -841,6 +873,10 @@ fn start(starts: &Rc<Cell<u32>>, turns: usize) -> Start {
 /// 作っている途中で待つ要求が落ちても、作るのは 1 回: ほかに待つ要求が引き継ぎ、誰もいなければワーカーのタスクが終わらせる
 #[test]
 fn f425_an_abandoned_start_is_finished_once() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         for others in [true, false] {
             let pool = ResidentPool::for_test(false);
@@ -883,6 +919,10 @@ fn f425_an_abandoned_start_is_finished_once() {
 /// 作れなかったら、待っていた要求の全員が失敗を受け取り、次の要求がまた作る
 #[test]
 fn f425_a_failed_start_fails_every_waiter_and_is_retried() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let pool = ResidentPool::for_test(false);
         let configuration: Arc<[u8]> = Arc::from(&b""[..]);
@@ -916,6 +956,10 @@ fn f425_a_failed_start_fails_every_waiter_and_is_retried() {
 /// 別のモジュール（E）は進む。使い回さないモジュールでは B だけが失敗する
 #[test]
 fn f425_a_trap_reaches_only_requests_in_that_instance() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         for (reuse, policy) in [
             (true, FailurePolicy::FailClosed),
@@ -978,6 +1022,10 @@ fn f425_a_trap_reaches_only_requests_in_that_instance() {
 #[cfg(feature = "metrics")]
 #[test]
 fn f425_a_lost_instance_is_counted_once_per_request() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         const NAME: &str = "f425_lost_count";
         let engine = build(&[NAME], true, FailurePolicy::FailOpen);
@@ -1029,6 +1077,10 @@ fn failures_with(filter: &str, phase: &str, reason: &str, action: &str) -> f64 {
 /// 打ち切る）。待つ間にほかの要求が使った分は数えない
 #[test]
 fn f425_the_cpu_budget_survives_an_http_call() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         for reuse in [true, false] {
             // 譲る間隔は既定: 何万回も譲ると、実時間の上限（約 1 秒）に先に当たる
@@ -1064,6 +1116,10 @@ fn f425_the_cpu_budget_survives_an_http_call() {
 /// 終わった要求の後始末（`proxy_on_delete`）のトラップは、次に来た新しい要求の失敗にならない（作り直して進む）
 #[test]
 fn f425_a_failed_cleanup_does_not_fail_a_new_request() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let engine = build(&["m"], true, FailurePolicy::FailClosed);
         let r = Request::new(&engine, "m");
@@ -1079,6 +1135,10 @@ fn f425_a_failed_cleanup_does_not_fail_a_new_request() {
 /// インスタンスを使う。`fail_reload` の作り直しも同じ（失敗したのは別のインスタンス）
 #[test]
 fn f425_a_retired_instance_serves_its_requests_to_the_end() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         for ids in [true, false] {
             let engine = build(&["m"], true, FailurePolicy::FailReload);
@@ -1101,6 +1161,10 @@ fn f425_a_retired_instance_serves_its_requests_to_the_end() {
 /// 死んだ枠は待っている人を全員起こし、以後は誰にも貸さない
 #[test]
 fn f425_a_discarded_slot_wakes_every_waiter() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let slot = InstanceSlot::for_test(Arc::from(&b""[..]));
         let order = Rc::new(RefCell::new(Vec::new()));
@@ -1121,6 +1185,10 @@ fn f425_a_discarded_slot_wakes_every_waiter() {
 /// インスタンスを使う（`fail_reload` でも作り直しは 1 回）
 #[test]
 fn f425_a_trap_recreates_the_instance_once_for_the_waiting_requests() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         for policy in [FailurePolicy::FailClosed, FailurePolicy::FailReload] {
             let engine = build(&["m"], true, policy);
@@ -1150,6 +1218,10 @@ fn f425_a_trap_recreates_the_instance_once_for_the_waiting_requests() {
 #[cfg(feature = "metrics")]
 #[test]
 fn f425_an_abandoned_callback_can_trap() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         for (name, policy) in [
             ("f425_abandoned_closed", FailurePolicy::FailClosed),
@@ -1193,6 +1265,10 @@ fn f425_an_abandoned_callback_can_trap() {
 /// インスタンスは替わらず、context は全部消える（要求の並びの無い呼び出しも）
 #[test]
 fn f425_requests_can_be_abandoned_after_the_http_call_response() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         for scoped in [true, false] {
             let engine = build(&["m"], true, FailurePolicy::FailClosed);
@@ -1231,6 +1307,10 @@ fn f425_requests_can_be_abandoned_after_the_http_call_response() {
 /// context で 1 回だけ呼べる。呼ばなければ、要求の並びの終わりに消える）
 #[test]
 fn f425_later_phases_can_be_abandoned() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let engine = build(&["m"], true, FailurePolicy::FailClosed);
         let mut before = counts(&engine, "m").await;
@@ -1266,6 +1346,10 @@ fn f425_later_phases_can_be_abandoned() {
 /// インスタンスは替わらない
 #[test]
 fn f425_a_one_shot_context_can_be_abandoned_at_every_yield() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let engine = build(&["m"], true, FailurePolicy::FailClosed);
         let mut created = counts(&engine, "m").await.created;
@@ -1293,6 +1377,10 @@ fn f425_a_one_shot_context_can_be_abandoned_at_every_yield() {
 /// 途中で落とす: 既定の計り方（`clock`）の譲りで落ちたコールバックも、終わりまで走る
 #[test]
 fn f425_an_abandoned_callback_finishes_with_the_clock_metering() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         // 遅い機械でも CPU の上限に当たらない
         let defaults = WasmDefaults {
@@ -1318,6 +1406,10 @@ fn f425_an_abandoned_callback_finishes_with_the_clock_metering() {
 /// 終わりまで進む
 #[test]
 fn f425_context_ids_can_run_out_while_requests_wait() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let engine = build(&["m"], true, FailurePolicy::FailClosed);
         counts(&engine, "m").await;
@@ -1346,6 +1438,10 @@ fn f425_context_ids_can_run_out_while_requests_wait() {
 /// あるので、中で落とす）
 #[test]
 fn f425_a_worker_can_end_with_requests_in_flight() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     let engine = with_module(&slow_start(3000), |path| {
         engine(
             path,
@@ -1394,6 +1490,10 @@ fn f425_a_worker_can_end_with_requests_in_flight() {
 #[cfg(feature = "metrics")]
 #[test]
 fn f425_a_request_out_of_cleanup_retries_is_marked_lost() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     const NAME: &str = "f425_cleanup_retries";
     let count = |phase, reason| failures(NAME, phase, reason);
     let exhausted = count("request_headers", "instance_lost");
@@ -1435,6 +1535,10 @@ fn f425_a_request_out_of_cleanup_retries_is_marked_lost() {
 #[cfg(feature = "metrics")]
 #[test]
 fn f425_a_trap_while_logging_or_deleting_is_counted() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     const NAME: &str = "f425_log_delete";
     /// トラップを起こす呼び方
     #[derive(Clone, Copy, Debug)]
@@ -1507,6 +1611,10 @@ fn f425_a_trap_while_logging_or_deleting_is_counted() {
 #[cfg(feature = "metrics")]
 #[test]
 fn f425_a_trap_while_logging_is_counted_without_instance_reuse() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         const NAME: &str = "f425_log_fresh";
         let before = failures(NAME, "log", "trap");
@@ -1523,6 +1631,10 @@ fn f425_a_trap_while_logging_is_counted_without_instance_reuse() {
 #[cfg(feature = "metrics")]
 #[test]
 fn f425_a_trap_after_a_local_response_is_counted_as_a_trap() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         for (name, reuse) in [("f425_local_trap", true), ("f425_local_trap_fresh", false)] {
             let count = |phase, reason| failures(name, phase, reason);
@@ -1552,6 +1664,10 @@ fn f425_a_trap_after_a_local_response_is_counted_as_a_trap() {
 #[cfg(feature = "metrics")]
 #[test]
 fn b1065_a_request_that_waits_too_long_is_rejected_whatever_the_policy() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     /// 待つ段
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Wait {
@@ -1668,6 +1784,10 @@ fn b1065_a_request_that_waits_too_long_is_rejected_whatever_the_policy() {
 /// 時間切れになった人は列から抜け、後ろの人が起こし忘れなく進む。時間切れと手渡しが重なったら、手渡しが勝つ
 #[test]
 fn b1065_a_handoff_wins_over_the_time_limit() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let pool = ResidentPool::for_test(false);
         let configuration: Arc<[u8]> = Arc::from(&b""[..]);
@@ -1703,6 +1823,10 @@ fn b1065_a_handoff_wins_over_the_time_limit() {
 /// 並んでいる間にインスタンスが捨てられて並び直しても、待てる時間は延びない
 #[test]
 fn b1065_queueing_again_does_not_extend_the_limit() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let slot = InstanceSlot::for_test(Arc::from(&b""[..]));
         let limit = Duration::from_secs(60);
@@ -1722,6 +1846,10 @@ fn b1065_queueing_again_does_not_extend_the_limit() {
 /// 503 にならない）
 #[test]
 fn b1065_waiting_for_the_startup_is_not_limited() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let pool = ResidentPool::for_test(false);
         let configuration: Arc<[u8]> = Arc::from(&b""[..]);
@@ -1750,6 +1878,10 @@ fn b1065_waiting_for_the_startup_is_not_limited() {
 /// 引くと、待ち始めてすぐに断る）
 #[test]
 fn b1065_the_queue_wait_does_not_depend_on_the_coarse_clock() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let engine = build(&["m"], true, FailurePolicy::FailClosed);
         counts(&engine, "m").await;
@@ -1795,6 +1927,10 @@ fn metered(
 /// 全部の要求を失わない。要求が落ちて、ワーカーのタスクが引き継いだものも）。使い回さないモジュールは今までどおり切る
 #[test]
 fn b1065_time_spent_yielding_does_not_end_a_resident_callback() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     // 1 回目に譲ったところでワーカーを 1.5 秒止める。ゲストは始めてから 1.9 秒まで走る（走るのは約 0.4 秒。止まっている間に
     // 100 ms ごとへ戻ったエポックの検査が、残りの間に必ず来る）
     let pause = Duration::from_millis(1500);
@@ -1853,6 +1989,10 @@ fn b1065_time_spent_yielding_does_not_end_a_resident_callback() {
 /// 走り続けるコールバックは、使い回すインスタンスでも実時間の上限（約 1 秒）で切る（譲りながらでも、1 度も譲らなくても）
 #[test]
 fn b1065_a_resident_callback_that_keeps_running_is_still_cut() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     let spin = "(call $spin (i32.const 100000000))";
     assert!(MODULE.contains(spin));
     let module = MODULE.replacen(spin, "(loop $forever (br $forever))", 1);
