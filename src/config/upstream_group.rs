@@ -1086,7 +1086,7 @@ impl UpstreamGroup {
                 }
             }
             let ejected = server.is_ejected();
-            if _ejection_ended || ejected != before.1 {
+            if ejected != before.1 {
                 // F-170: 接続先表記（conn_addr）で識別する。TCP は従来と不変。
                 // B-278: 排除が解けたら 0 に戻す（以前は 1 のまま残った）
                 let addr = server.target.conn_addr();
