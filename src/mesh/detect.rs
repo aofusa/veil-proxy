@@ -159,7 +159,7 @@ fn classify_http1(buf: &[u8]) -> Option<Detected> {
 /// 認可を避けさせない）
 pub(crate) fn undecided(buf: &[u8]) -> Detected {
     let (line, n) = method_len(buf);
-    if n > 0 && line.get(n) == Some(&b' ') {
+    if n > 0 && line.is_empty() {
         Detected::Http1
     } else {
         Detected::Other
