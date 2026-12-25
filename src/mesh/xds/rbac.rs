@@ -188,7 +188,7 @@ pub struct PathSegment {
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct ValueMatcher {
-    #[prost(oneof = "value_matcher::Pattern", tags = "3, 4, 5, 6, 7")]
+    #[prost(oneof = "value_matcher::Pattern", tags = "1, 2, 3, 4, 5, 6, 7")]
     pub pattern: Option<value_matcher::Pattern>,
 }
 
@@ -205,6 +205,11 @@ pub mod value_matcher {
     }
     #[derive(Clone, PartialEq, prost::Oneof)]
     pub enum Pattern {
+        // 読めない（在れば設定を断る。B-1023）
+        #[prost(message, tag = "1")]
+        NullMatch(super::p::Empty),
+        #[prost(message, tag = "2")]
+        DoubleMatch(super::p::Empty),
         #[prost(message, tag = "3")]
         StringMatch(super::p::StringMatcher),
         #[prost(bool, tag = "4")]
@@ -270,16 +275,19 @@ fn from_rules(rules: Option<&Rbac>, shadow: Option<&Rbac>) -> R<RbacCfg> {
             fallback: matches!(action, RbacAction::Deny),
             unsupported: 0,
         };
+        let in_policy = |e: String| format!("RBAC policy '{name}': {e}");
         let mut permissions = pol
             .permissions
             .iter()
             .map(|x| perm(x, &mut cx))
-            .collect::<R<Vec<_>>>()?;
+            .collect::<R<Vec<_>>>()
+            .map_err(in_policy)?;
         let principals = pol
             .principals
             .iter()
             .map(|x| princ(x, &mut cx))
-            .collect::<R<Vec<_>>>()?;
+            .collect::<R<Vec<_>>>()
+            .map_err(in_policy)?;
         if cx.unsupported > 0 {
             // 設定の受信時だけ（要求ごとではない）
             ftlog::warn!(
@@ -435,12 +443,12 @@ fn princ(x: &Principal, cx: &mut Cx) -> R<RbacPrincipal> {
             let pr = RbacPrincipal::Metadata {
                 filter: m.filter.clone(),
                 path: m.path.iter().map(|s| s.key.clone()).collect(),
-                value: match &m.value {
-                    Some(v) => meta_match(v)?,
-                    None => MetaMatch::Present(true),
-                },
+                value: metadata_value(m)?,
             };
-            if m.invert {
+            if m.filter != JWT_AUTHN {
+                // ほかのフィルタのメタデータは持っていない（「無い」と読むと、DENY が外れ、`invert` の ALLOW が全員を許す）
+                cx.unsupported_princ()
+            } else if m.invert {
                 RbacPrincipal::Not(Box::new(pr))
             } else {
                 pr
@@ -462,6 +470,36 @@ fn princ(x: &Principal, cx: &mut Cx) -> R<RbacPrincipal> {
     })
 }
 
+/// メタデータを持っている、ただ 1 つのフィルタ（検証済みの JWT の payload）
+const JWT_AUTHN: &str = "envoy.filters.http.jwt_authn";
+
+fn metadata_value(m: &MetadataMatcher) -> R<MetaMatch> {
+    let v = m.value.as_ref().ok_or("metadata matcher without a value")?;
+    meta_match(v)
+}
+
+/// ルートの条件 `dynamic_metadata`。評価できるのは、検証済みの JWT の payload への条件だけ（istiod は
+/// VirtualService の `@request.auth.claims` を `["payload", <claim>…]` で送る）。ほかは断る（B-1023）
+pub(super) fn claim_match(m: &MetadataMatcher) -> R<ClaimMatch> {
+    let path: Vec<String> = m.path.iter().map(|s| s.key.clone()).collect();
+    if m.filter != JWT_AUTHN
+        || path.first().is_none_or(|k| k != "payload")
+        || path.iter().any(String::is_empty)
+    {
+        return Err(format!(
+            "unsupported match condition: dynamic_metadata {}{path:?} (only the verified JWT payload can be \
+             matched)",
+            m.filter
+        ));
+    }
+    Ok(ClaimMatch {
+        value: metadata_value(m).map_err(|e| format!("dynamic_metadata {path:?}: {e}"))?,
+        invert: m.invert,
+        path,
+    })
+}
+
+// B-1023: 読めない値の照合は断る。「一致しない」に落とすと、DENY の規則が外れ、`invert` の下で全部に一致する
 fn meta_match(v: &ValueMatcher) -> R<MetaMatch> {
     use value_matcher::Pattern as V;
     Ok(match &v.pattern {
@@ -470,12 +508,18 @@ fn meta_match(v: &ValueMatcher) -> R<MetaMatch> {
         Some(V::PresentMatch(p)) => MetaMatch::Present(*p),
         Some(V::ListMatch(l)) => match &l.one_of {
             Some(inner) => MetaMatch::List(Box::new(meta_match(inner)?)),
-            None => MetaMatch::Never,
+            None => return Err("metadata list matcher without a value matcher".into()),
         },
         Some(V::OrMatch(o)) => {
             MetaMatch::Or(o.value_matchers.iter().map(meta_match).collect::<R<_>>()?)
         }
-        None => MetaMatch::Never,
+        Some(V::NullMatch(_)) => {
+            return Err("unsupported metadata value matcher: null_match".into())
+        }
+        Some(V::DoubleMatch(_)) => {
+            return Err("unsupported metadata value matcher: double_match".into())
+        }
+        None => return Err("metadata value matcher without a supported pattern".into()),
     })
 }
 
@@ -943,7 +987,7 @@ mod tests {
                 deny(
                     None,
                     Some(I::Metadata(MetadataMatcher {
-                        filter: "f".into(),
+                        filter: JWT_AUTHN.into(),
                         value: Some(ValueMatcher {
                             pattern: Some(value_matcher::Pattern::StringMatch(regex("a|ab"))),
                         }),

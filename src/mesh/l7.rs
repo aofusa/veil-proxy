@@ -673,11 +673,12 @@ fn select_route(
     vh: &VirtualHost,
     req: &ReqView<'_>,
     is_grpc: bool,
+    jwt: &[super::jwt::Verified],
 ) -> Result<Option<usize>, Unevaluable> {
     let (path, query) = req.path_and_query();
     let header = |n: &str| req.header(n);
     for (i, r) in vh.routes.iter().enumerate() {
-        match r.matches(path, query, &header, is_grpc) {
+        match r.matches(path, query, &header, is_grpc, jwt) {
             Ok(false) => {}
             r => return r.map(|_| Some(i)),
         }
@@ -692,7 +693,7 @@ pub fn route_authorized(ctx: &ConnCtx, req: &ReqView<'_>) -> bool {
     let Some(vh) = table.select_vhost(req.authority) else {
         return false;
     };
-    let Ok(Some(ri)) = select_route(vh, req, req.is_grpc()) else {
+    let Ok(Some(ri)) = select_route(vh, req, req.is_grpc(), &[]) else {
         return false;
     };
     vh.routes[ri]
@@ -720,7 +721,7 @@ pub fn decide(
         .iter()
         .position(|v| std::ptr::eq(v, vh))
         .unwrap_or(0);
-    let ri = match select_route(vh, req, is_grpc) {
+    let ri = match select_route(vh, req, is_grpc, &jwt.payloads) {
         Ok(Some(ri)) => ri,
         Ok(None) => return Decision::Local(LocalReply::new(404, ResponseFlag::NoRoute)),
         Err(Unevaluable) => return Decision::Local(unevaluable_route(ctx, is_grpc)),

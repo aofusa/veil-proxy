@@ -368,7 +368,7 @@ fn strict_route(strict: impl FnOnce(&mut MeshRoute)) -> Mesh {
         case_sensitive: true,
         headers: Vec::new(),
         query: Vec::new(),
-        fraction: None,
+        rare: None,
         grpc_only: false,
         action: RouteAction::Direct {
             status: 403,
@@ -1007,7 +1007,10 @@ fn b1072_route_conditions_are_an_and() {
         // 一致させる割合が 0 のルートは、どの要求にも一致しない
         let m = strict_route(|r| {
             r.headers = vec![role(false)];
-            r.fraction = Some(0);
+            r.rare = Some(Box::new(RareMatch {
+                fraction: Some(0),
+                claims: Vec::new(),
+            }));
         });
         assert_eq!(statuses(&m, &REQS[..1]).await, [200], "fraction");
     });

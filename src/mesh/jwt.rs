@@ -291,6 +291,22 @@ fn output_header(provider: &str, name: &str, all: &mut Vec<Bytes>) -> Result<Byt
     Ok(n)
 }
 
+/// 規則の条件。読むのは大文字小文字を区別するパスだけで、ほかの条件の在る規則は断る（NACK）: 先に一致した規則だけを使うので、
+/// 条件を落とすと、絞ったはずの緩い規則が全部の要求に当たり、後の厳しい規則が使われない（B-1023）
+fn rule_path(m: Option<&p::RouteMatch>) -> Result<super::model::PathMatch, String> {
+    let m = m.ok_or("no match condition")?;
+    if !m.headers.is_empty()
+        || !m.query_parameters.is_empty()
+        || !m.dynamic_metadata.is_empty()
+        || m.grpc.is_some()
+        || m.runtime_fraction.is_some()
+        || m.case_sensitive.as_ref().is_some_and(|b| !b.value)
+    {
+        return Err("only a case-sensitive path condition is supported".into());
+    }
+    super::xds::translate::path_match(m)
+}
+
 /// xDS の `JwtAuthentication` を変換する。
 pub fn translate(any: &p::Any) -> Result<JwtCfg, String> {
     let ja: JwtAuthentication = p::decode_any(any, T_JWT).ok_or("invalid JwtAuthentication")?;
@@ -367,22 +383,8 @@ pub fn translate(any: &p::Any) -> Result<JwtCfg, String> {
         }));
     }
     let mut rules = Vec::new();
-    for r in &ja.rules {
-        let path = match r.r#match.as_ref().and_then(|m| m.path_specifier.as_ref()) {
-            Some(p::route_match::PathSpecifier::Prefix(s)) if s.is_empty() || s == "/" => {
-                super::model::PathMatch::Any
-            }
-            Some(p::route_match::PathSpecifier::Prefix(s)) => {
-                super::model::PathMatch::Prefix(s.clone())
-            }
-            Some(p::route_match::PathSpecifier::Path(s)) => {
-                super::model::PathMatch::Exact(s.clone())
-            }
-            Some(p::route_match::PathSpecifier::SafeRegex(re)) => super::model::PathMatch::Regex(
-                super::model::FullRegex::new(&re.regex).map_err(|e| format!("jwt rule: {e}"))?,
-            ),
-            _ => super::model::PathMatch::Any,
-        };
+    for (i, r) in ja.rules.iter().enumerate() {
+        let path = rule_path(r.r#match.as_ref()).map_err(|e| format!("jwt rule {i}: {e}"))?;
         let req = match (&r.requires, r.requirement_name.as_str()) {
             (Some(rq), _) => requirement(rq)?,
             (None, "") => Requirement::AllowMissingOrFailed,
@@ -777,7 +779,9 @@ pub fn authenticate(
             super::model::PathMatch::Any => Ok(true),
             super::model::PathMatch::Prefix(x) => Ok(p.starts_with(x.as_bytes())),
             super::model::PathMatch::Exact(x) => Ok(p == x.as_bytes()),
-            super::model::PathMatch::Separated(x) => Ok(p.starts_with(x.as_bytes())),
+            super::model::PathMatch::Separated(x) => Ok(p
+                .strip_prefix(x.as_bytes())
+                .is_some_and(|rest| matches!(rest.first(), None | Some(b'/')))),
             super::model::PathMatch::Regex(re) => re.is_match(p),
             super::model::PathMatch::Connect => Ok(method == b"CONNECT"),
         };

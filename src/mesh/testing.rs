@@ -173,7 +173,7 @@ pub(crate) fn mesh(o: Opts) -> Mesh {
             case_sensitive: true,
             headers: Vec::new(),
             query: Vec::new(),
-            fraction: None,
+            rare: None,
             grpc_only: false,
             action,
             request_ops: HeaderOps::default(),

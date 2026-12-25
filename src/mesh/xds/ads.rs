@@ -999,6 +999,69 @@ mod tests {
             .is_none_or(|s| s.cfg.load().is_none()));
     }
 
+    /// B-1023: 読めない条件の在る RouteConfiguration は断り（NACK の理由に名前が付く）、前の表のまま使う。前が無ければ表は空の
+    /// まま = どの要求にもルートが無い（条件を落とした表も、全部を通す表も使わない）
+    #[test]
+    fn b1023_rejected_routes_keep_the_previous_table() {
+        let rds = |name: &str, vhost: &str, readable: bool| {
+            let route = p::Route {
+                name: "admin".into(),
+                r#match: Some(p::RouteMatch {
+                    path_specifier: Some(p::route_match::PathSpecifier::Prefix("/".into())),
+                    tls_context: (!readable).then(|| p::Empty {}),
+                    ..Default::default()
+                }),
+                action: Some(p::route::Action::NonForwardingAction(p::Empty {})),
+                ..Default::default()
+            };
+            let rc = p::RouteConfiguration {
+                name: name.into(),
+                virtual_hosts: vec![p::VirtualHost {
+                    name: vhost.into(),
+                    domains: vec!["*".into()],
+                    routes: vec![route],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            p::DeltaDiscoveryResponse {
+                resources: vec![p::Resource {
+                    name: name.into(),
+                    version: "1".into(),
+                    resource: Some(p::Any {
+                        type_url: p::TYPE_ROUTE.into(),
+                        value: rc.encode_to_vec(),
+                    }),
+                    ..Default::default()
+                }],
+                type_url: p::TYPE_ROUTE.into(),
+                ..Default::default()
+            }
+        };
+        // 受け口が参照しているスロット
+        let slot = |name: &str| {
+            let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.route_slot(name)
+        };
+        let vhost = |s: &RouteSlot| s.table.load().select_vhost(b"svc").map(|v| v.name.clone());
+        let (known, new) = (slot("b1023-known"), slot("b1023-new"));
+        let mut errors = Vec::new();
+        apply_routes(&rds("b1023-known", "first", true), &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        for name in ["b1023-known", "b1023-new"] {
+            apply_routes(&rds(name, "second", false), &mut errors);
+            let e = errors.pop().expect("rejected");
+            assert!(
+                [name, "vhost second", "route admin", "tls_context"]
+                    .iter()
+                    .all(|s| e.contains(s)),
+                "{e}"
+            );
+        }
+        assert_eq!(vhost(&known).as_deref(), Some("first"));
+        assert_eq!(vhost(&new), None);
+    }
+
     /// 受け入れたクラスタ・受け口の SDS の参照だけを準備の判定へ渡し（拒否した版は前の参照のまま）、消えた資源の
     /// 参照を外す（B-706）
     #[test]

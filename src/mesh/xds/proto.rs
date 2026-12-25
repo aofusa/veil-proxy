@@ -921,7 +921,17 @@ pub struct RouteMatch {
     pub query_parameters: Vec<QueryParameterMatcher>,
     #[prost(message, optional, tag = "8")]
     pub grpc: Option<Empty>,
-    #[prost(oneof = "route_match::PathSpecifier", tags = "1, 2, 10, 12, 14")]
+    /// 読むのは検証済みの JWT の payload への条件だけ（`super::rbac::claim_match`。B-1023）
+    #[prost(message, repeated, tag = "13")]
+    pub dynamic_metadata: Vec<super::rbac::MetadataMatcher>,
+    // 読めない条件。在る事だけを見て、設定を断る（`super::translate::path_match`。B-1023）
+    #[prost(message, optional, tag = "11")]
+    pub tls_context: Option<Empty>,
+    #[prost(message, repeated, tag = "16")]
+    pub filter_state: Vec<Empty>,
+    #[prost(message, repeated, tag = "17")]
+    pub cookies: Vec<Empty>,
+    #[prost(oneof = "route_match::PathSpecifier", tags = "1, 2, 10, 12, 14, 15")]
     pub path_specifier: Option<route_match::PathSpecifier>,
 }
 
@@ -938,6 +948,9 @@ pub mod route_match {
         ConnectMatcher(super::Empty),
         #[prost(string, tag = "14")]
         PathSeparatedPrefix(String),
+        /// 読めない（在れば設定を断る）
+        #[prost(message, tag = "15")]
+        PathMatchPolicy(super::Empty),
     }
 }
 
@@ -949,7 +962,10 @@ pub struct HeaderMatcher {
     pub invert_match: bool,
     #[prost(bool, tag = "14")]
     pub treat_missing_header_as_empty: bool,
-    #[prost(oneof = "header_matcher::Specifier", tags = "4, 11, 7, 9, 10, 12, 13")]
+    #[prost(
+        oneof = "header_matcher::Specifier",
+        tags = "4, 6, 11, 7, 9, 10, 12, 13"
+    )]
     pub specifier: Option<header_matcher::Specifier>,
 }
 
@@ -958,6 +974,8 @@ pub mod header_matcher {
     pub enum Specifier {
         #[prost(string, tag = "4")]
         ExactMatch(String),
+        #[prost(message, tag = "6")]
+        RangeMatch(super::Int64Range),
         #[prost(message, tag = "11")]
         SafeRegexMatch(super::RegexMatcher),
         #[prost(bool, tag = "7")]
@@ -991,12 +1009,21 @@ pub mod query_parameter_matcher {
     }
 }
 
+/// `envoy.type.v3.Int64Range`（`start <= 値 < end`）
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Int64Range {
+    #[prost(int64, tag = "1")]
+    pub start: i64,
+    #[prost(int64, tag = "2")]
+    pub end: i64,
+}
+
 /// `envoy.type.matcher.v3.StringMatcher`
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct StringMatcher {
     #[prost(bool, tag = "6")]
     pub ignore_case: bool,
-    #[prost(oneof = "string_matcher::Pattern", tags = "1, 2, 3, 5, 7")]
+    #[prost(oneof = "string_matcher::Pattern", tags = "1, 2, 3, 5, 7, 8")]
     pub pattern: Option<string_matcher::Pattern>,
 }
 
@@ -1013,6 +1040,9 @@ pub mod string_matcher {
         SafeRegex(super::RegexMatcher),
         #[prost(string, tag = "7")]
         Contains(String),
+        /// 読めない（在れば設定を断る。B-1023）
+        #[prost(message, tag = "8")]
+        Custom(super::Empty),
     }
 }
 
