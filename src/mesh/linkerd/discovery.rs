@@ -1403,11 +1403,11 @@ fn l4_target(cfg: &Arc<Config>, route: &str, rules: &[p::OpaqueRule]) -> Arc<Tcp
     let mut refused = false;
     let clusters = route_targets::<p::OpaqueFilter>(cfg, route, rule.backends.as_ref(), None)
         .into_iter()
-        .map(|t| match t.cluster {
-            Some(c) if t.failures.is_empty() => (c, t.weight),
+        .filter_map(|t| match t.cluster {
+            Some(c) if t.failures.is_empty() => Some((c, t.weight)),
             _ => {
-                refused = true;
-                (REFUSED.clone(), t.weight)
+                refused = REFUSED.name.is_empty();
+                None
             }
         })
         .collect();
