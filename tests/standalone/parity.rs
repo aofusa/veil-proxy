@@ -969,11 +969,12 @@ fn serve_recorded<S: Read + Write>(
             .unwrap_or(0);
         // 本文
         let mut body = Vec::new();
+        let mut chunks = ChunkedBody::default();
         let complete = loop {
             if chunked {
-                if let Some(decoded) = decode_chunked_complete(&buf) {
-                    body = decoded.0;
-                    buf.drain(..decoded.1);
+                if chunks.advance(&buf) {
+                    body = std::mem::take(&mut chunks.body);
+                    buf.drain(..chunks.at);
                     break true;
                 }
             } else if buf.len() >= cl {
@@ -1008,28 +1009,60 @@ fn serve_recorded<S: Read + Write>(
     }
 }
 
-/// chunked の本文が終端まで揃っていれば (本文, 消費したバイト数)
-fn decode_chunked_complete(data: &[u8]) -> Option<(Vec<u8>, usize)> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    loop {
-        let line_end = data[pos..].windows(2).position(|w| w == b"\r\n")? + pos;
-        let size_str = std::str::from_utf8(&data[pos..line_end]).ok()?;
-        let size = usize::from_str_radix(size_str.split(';').next()?.trim(), 16).ok()?;
-        pos = line_end + 2;
-        if size == 0 {
-            // トレーラーは無い前提（空行で終わる）
-            if data.get(pos..pos + 2)? == b"\r\n" {
-                return Some((out, pos + 2));
+/// 届いた分だけ解き進める chunked の本文（B-1104）。読むたびに最初から解き直すと、費用が本文の長さの 2 乗になり、大きい本文では
+/// 上流が veil より遅くなる（8 MiB を 2 KiB ずつ読むと、Linux の実行機で 8 秒）
+#[derive(Default)]
+struct ChunkedBody {
+    body: Vec<u8>,
+    /// 解き終えた所（塊の切れ目）
+    at: usize,
+}
+
+impl ChunkedBody {
+    /// `data`（本文の始まりから、今までに届いた全部）の続きを解く。終端まで揃えば真（`at` が消費したバイト数）
+    fn advance(&mut self, data: &[u8]) -> bool {
+        while let Some(size) = self.next_chunk(data) {
+            if size == 0 {
+                return true;
             }
+        }
+        false
+    }
+
+    /// 次の塊が揃っていれば、進めて、その大きさ
+    fn next_chunk(&mut self, data: &[u8]) -> Option<usize> {
+        let line_end = data[self.at..].windows(2).position(|w| w == b"\r\n")? + self.at;
+        let size_str = std::str::from_utf8(&data[self.at..line_end]).ok()?;
+        let size = usize::from_str_radix(size_str.split(';').next()?.trim(), 16).ok()?;
+        // 終端の塊の後は、トレーラーは無い前提（空行で終わる）
+        let end = line_end + 2 + size;
+        if data.get(end..end + 2)? != b"\r\n" {
             return None;
         }
-        out.extend_from_slice(data.get(pos..pos + size)?);
-        pos += size;
-        if data.get(pos..pos + 2)? != b"\r\n" {
-            return None;
+        self.body.extend_from_slice(&data[line_end + 2..end]);
+        self.at = end + 2;
+        Some(size)
+    }
+}
+
+/// どこで切れて届いても同じ本文になり、解き終えた所は読み直さない（B-1104）
+#[test]
+fn b1104_chunked_body_is_decoded_once() {
+    let wire = b"5\r\nhello\r\nA;x=1\r\n0123\r\n6789\r\n0\r\n\r\nNEXT";
+    let end = wire.len() - 4;
+    for step in 1..=wire.len() {
+        let mut chunks = ChunkedBody::default();
+        let mut seen = Vec::new();
+        let mut done = false;
+        for part in wire.chunks(step) {
+            seen.extend_from_slice(part);
+            done = done || chunks.advance(&seen);
+            assert_eq!(done, seen.len() >= end, "{step} bytes at a time");
+            // 解き終えた所を壊しておく: 読み直せば、本文が変わるか、進めなくなる
+            seen[..chunks.at].fill(b'!');
         }
-        pos += 2;
+        assert_eq!(chunks.at, end);
+        assert_eq!(chunks.body, b"hello0123\r\n6789", "{step} bytes at a time");
     }
 }
 

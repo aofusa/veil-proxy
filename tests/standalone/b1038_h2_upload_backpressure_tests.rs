@@ -200,11 +200,13 @@ impl<S: Read + Write> Uploads<S> {
         true
     }
 
-    fn finish(&mut self, stream: u32, body: usize, veil: &VeilProcess) {
-        let deadline = Instant::now() + Duration::from_secs(25);
+    /// 本文を最後まで送り、応答（200）を待つ。`limit` は全体の期限（進みが在っても、駆動部の 1 秒ごとの見回りに頼る速さ
+    /// 〈1 回にチャネル 1 杯 = 64 KiB〉では間に合わない）
+    fn finish(&mut self, stream: u32, body: usize, limit: Duration, veil: &VeilProcess) {
+        let start = Instant::now();
         while !self.status.contains_key(&stream) {
             assert!(
-                Instant::now() < deadline,
+                start.elapsed() < limit,
                 "stream {stream} stopped at {} of {body} bytes (connection credit {}, stream credit {})\n{}",
                 self.sent[&stream],
                 self.conn_credit,
@@ -216,6 +218,10 @@ impl<S: Read + Write> Uploads<S> {
         }
         assert_eq!(self.status[&stream], 200, "{}", veil.log());
         assert_eq!(self.sent[&stream], body);
+        note(format!(
+            "B1104 stream {stream}: {body} bytes in {:?}",
+            start.elapsed()
+        ));
     }
 }
 
@@ -276,7 +282,8 @@ max_request_body_size = 100000000
 
     // その間も、ほかの要求の本文は最後まで進む
     u.open(3, "/fast", FAST_BODY);
-    u.finish(3, FAST_BODY, &veil);
+    // （止まった上流への書き込みは 30 秒で打ち切られるので、それより前に終える）
+    u.finish(3, FAST_BODY, Duration::from_secs(25), &veil);
     {
         let seen = fast_seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
@@ -286,7 +293,7 @@ max_request_body_size = 100000000
 
     // 上流が読み始めれば、残りも流れる
     open_gate.send(()).unwrap();
-    u.finish(1, SLOW_BODY, &veil);
+    u.finish(1, SLOW_BODY, Duration::from_secs(60), &veil);
     assert_eq!(
         slow_seen.recv_timeout(Duration::from_secs(10)).unwrap(),
         (SLOW_BODY, true),
