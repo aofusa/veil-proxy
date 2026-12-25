@@ -434,12 +434,14 @@ fn f425_the_quota_is_never_exceeded() {
     assert_eq!(all.len(), 3);
 }
 
-/// 要求ヘッダの段で `http_call` を待つ（インスタンスを持ったままの）要求を `n` 個走らせる。終わった順の結果を返す
+/// 要求ヘッダの段で `http_call` を待つ（インスタンスを持ったままの）要求を `n` 個走らせ、枠の無い
+/// `rejected` 個が終わるまで待つ。終わった順の結果を返す
 #[cfg(not(target_os = "openbsd"))]
 async fn hold(
     engine: &Arc<FilterEngine>,
     module: &ModuleRef,
     n: usize,
+    rejected: usize,
 ) -> Rc<RefCell<Vec<Result<usize, u16>>>> {
     HOLD_HTTP_CALLS.with(|h| h.set(true));
     let results = Rc::new(RefCell::new(Vec::new()));
@@ -451,8 +453,12 @@ async fn hold(
             results.borrow_mut().push(r);
         });
     }
-    // 枠の無い要求が、待ってやり直した（約 130 ms）後に失敗し終えるまで
-    crate::runtime::time::sleep(Duration::from_millis(500)).await;
+    // 枠の無い要求は、待ってやり直した（約 130 ms）後に失敗する。決めた時間だけ待つと、混んだ機械で足りない（B-1153）。
+    // 余分に失敗したものは、`release` の結果に出る
+    let since = std::time::Instant::now();
+    while results.borrow().len() < rejected && since.elapsed() < Duration::from_secs(30) {
+        crate::runtime::time::sleep(Duration::from_millis(5)).await;
+    }
     results
 }
 
@@ -488,7 +494,7 @@ fn f425_an_engine_without_reserved_slots_leaves_the_limit_to_the_pool() {
         assert!(site.engine.residents().quota.is_none());
 
         POOL_EXHAUSTED.with(|n| n.set(0));
-        let results = hold(&site.engine, &resolved[0], 4).await;
+        let results = hold(&site.engine, &resolved[0], 4, 2).await;
         assert_eq!(*results.borrow(), [Err(503); 2]);
         assert!(POOL_EXHAUSTED.with(Cell::get) >= 2, "rejected by the pool");
         assert_eq!(release(results, 4).await[2..], [Ok(5); 2]);
@@ -517,7 +523,7 @@ fn f425_without_reserved_slots_total_tables_does_not_cap_instances() {
             defaults.pooling.total_tables = 1;
             engine_metered(path, &["m"], false, CLOSED, defaults, Metering::Fuel)
         });
-        let results = hold(&engine, &ModuleRef::from_name("m"), 4).await;
+        let results = hold(&engine, &ModuleRef::from_name("m"), 4, 1).await;
         assert_eq!(*results.borrow(), [Err(503)]);
         assert_eq!(release(results, 4).await[1..], [Ok(5); 3]);
     });
