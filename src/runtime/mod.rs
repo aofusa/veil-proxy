@@ -81,6 +81,9 @@ pub use uring::{udp_recv, udp_send};
 // 公開 API の再エクスポート
 pub use buf::{IoBuf, IoBufMut};
 pub use executor::{spawn, yield_now, Executor, TaskPool};
+// 使い回す Wasm のインスタンスの Drop だけが使う（B-1152）
+#[cfg(feature = "wasm")]
+pub(crate) use executor::spawn_or_drop;
 // reactor の HTTP/3 のメインループだけが使う、イベントを見ない譲り（B-610）
 #[cfg(all(veil_rt_reactor, feature = "http3"))]
 pub(crate) use executor::yield_to_ready_tasks_without_reaping;
@@ -167,9 +170,8 @@ where
 
 /// スレッドを終える前に、残っているタスクを破棄する（B-118）。
 ///
-/// ワーカースレッドは `block_on` を抜けた直後に呼ぶ。graceful shutdown の待ちが切れて接続タスクが
-/// 残っていると、スレッドローカルの破棄の中でタスクが drop され、破棄済みのスレッドローカルに触れて
-/// panic（abort）するため。
+/// graceful shutdown の待ちが切れて接続タスクが残っていると、スレッドローカルの破棄の中でタスクが drop され、破棄済みの
+/// スレッドローカルに触れて panic（abort）するため。`block_on` も抜けるときに呼ぶ（2 回目は何もしない）。
 pub fn shutdown_thread() {
     executor::shutdown_tasks(std::time::Duration::from_millis(500));
 }
@@ -226,6 +228,17 @@ where
     block_on_with_config_backend(future, config)
 }
 
+/// `block_on` を抜けるとき（panic の巻き戻しも）、残ったタスクをスレッドローカルが生きているうちに片付ける（B-118・B-1152。
+/// 受け口の受け取りのタスクは常駐するので、`shutdown_thread` を呼ばないスレッドでも残る。次の `block_on` の
+/// `init_executor` でどのみち捨てられる）
+struct DropTasks;
+
+impl Drop for DropTasks {
+    fn drop(&mut self) {
+        shutdown_thread();
+    }
+}
+
 /// バックエンド依存の `block_on_with_config` 実装（io_uring 版）。
 ///
 /// `ring::IORING_SETUP_SQPOLL` 等、io_uring 固有のセットアップはここに閉じ込め、
@@ -249,15 +262,6 @@ where
     // スレッドローカルエグゼキュータを初期化
     executor::init_executor();
 
-    // 残ったタスクはスレッドローカルが生きているうちに片付ける（B-118。受け口の受け取りのタスクはカーネルに
-    // POLL_ADD を出したまま常駐するので、`shutdown_thread` を呼ばないスレッドでも残る。次の `block_on` の
-    // `init_executor` でどのみち捨てられる）
-    struct DropTasks;
-    impl Drop for DropTasks {
-        fn drop(&mut self) {
-            shutdown_thread();
-        }
-    }
     let _drop_tasks = DropTasks;
 
     // spawn() と同じスレッドローカルエグゼキュータ（同一キュー）上で実行する。
@@ -280,6 +284,7 @@ where
 {
     executor::init_reactor().expect("Failed to initialize reactor poller (epoll_create1)");
     executor::init_executor();
+    let _drop_tasks = DropTasks;
 
     let exec = executor::current_executor();
     exec.block_on(future)
@@ -407,6 +412,75 @@ mod tests {
         b729_has_driver_at_thread_exit,
         b729_has_driver_in_drop
     );
+
+    /// B-1152: ドライバのある新しいスレッドで `f` を走らせる。スレッドは普通に終わる（abort しない）
+    fn b1152_on_a_thread(f: impl FnOnce() + Send + 'static) {
+        std::thread::spawn(move || {
+            if b729_init_driver() {
+                f();
+            }
+        })
+        .join()
+        .expect("the thread ends normally");
+    }
+
+    /// B-1152: 終わらないタスクを残す。落ちるときに `spawn` し、`dropped` に数える
+    fn b1152_leave_a_task(dropped: &std::rc::Rc<std::cell::Cell<u32>>) {
+        let dropped = dropped.clone();
+        let on_drop = crate::runtime::exit_order::OnDrop::new(move || {
+            super::spawn(async {});
+            dropped.set(dropped.get() + 1);
+        });
+        super::spawn(async move {
+            let _on_drop = on_drop;
+            std::future::pending::<()>().await
+        });
+    }
+
+    /// B-1152: `block_on` が戻った時点で、残ったタスクは落ちている（スレッドローカルの破棄の中まで残さない）
+    #[test]
+    fn b1152_block_on_drops_the_tasks_left() {
+        b1152_on_a_thread(|| {
+            let dropped = std::rc::Rc::new(std::cell::Cell::new(0));
+            let d = dropped.clone();
+            super::block_on(async move {
+                b1152_leave_a_task(&d);
+                super::yield_now().await;
+                assert_eq!(d.get(), 0);
+            });
+            assert_eq!(dropped.get(), 1);
+        });
+    }
+
+    /// B-1152: 主の Future の panic が `block_on` を抜けるときも同じ
+    #[test]
+    fn b1152_a_panic_out_of_block_on_drops_the_tasks_left() {
+        b1152_on_a_thread(|| {
+            let dropped = std::rc::Rc::new(std::cell::Cell::new(0));
+            let d = dropped.clone();
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::block_on(async move {
+                    b1152_leave_a_task(&d);
+                    super::yield_now().await;
+                    assert_ne!(d.get(), 0, "the main future fails (expected by this test)");
+                })
+            }));
+            assert!(ended.is_err());
+            assert_eq!(dropped.get(), 1);
+        });
+    }
+
+    /// B-1152: `block_on` の外で残したタスクが落ちるときに `spawn` しても、次の `block_on` は二重の借用で panic しない
+    #[test]
+    fn b1152_init_executor_drops_tasks_that_spawn() {
+        b1152_on_a_thread(|| {
+            let dropped = std::rc::Rc::new(std::cell::Cell::new(0));
+            b1152_leave_a_task(&dropped);
+            let d = dropped.clone();
+            super::block_on(async move { assert_eq!(d.get(), 1) });
+            assert_eq!(dropped.get(), 1);
+        });
+    }
 
     /// B-610: `yield_now` を回し続けるタスクがいても、譲った時点で期限の過ぎたタイマーで起きるタスクは、`yield_now` が
     /// 戻るまでに走る（両バックエンド。修正の前の io_uring は列が空になるまで park せず、タイマーを起こさなかった。

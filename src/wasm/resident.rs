@@ -433,7 +433,8 @@ impl Drop for WaitStart {
                 seat: None,
                 settled: true,
             };
-            crate::runtime::spawn(async move {
+            // スレッドの終わりの破棄の中では、ドライバが残っていても渡せないことがある（B-1152。作りかけは捨てる）
+            crate::runtime::spawn_or_drop(async move {
                 let _ = rest.await;
             });
         }
@@ -1022,11 +1023,12 @@ impl Drop for Running {
             return;
         };
         // panic の巻き戻しの途中と、ランタイムの無いスレッド（単体試験・スレッドの終わり）は、続きを回す者がいないので
-        // 捨てる（`SlotGuard` が枠を捨て、待っている要求を起こす）
+        // 捨てる（`SlotGuard` が枠を捨て、待っている要求を起こす）。スレッドの終わりの破棄の中では、ドライバが残っていても
+        // 実行器が先に無くなっていることがあり、そのときも捨てる（B-1152）
         if std::thread::panicking() || !crate::runtime::has_driver() {
             return;
         }
-        crate::runtime::spawn(job.finish());
+        crate::runtime::spawn_or_drop(job.finish());
     }
 }
 

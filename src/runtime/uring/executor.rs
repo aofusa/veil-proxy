@@ -1911,6 +1911,8 @@ impl Executor {
 
 /// スレッドローカルなエグゼキュータ状態を初期化する（スラブを空に準備する）。
 pub fn init_executor() {
+    // B-1152: 前の `block_on` の後に残ったタスクを、下の借用の中で落とさない
+    drop_tasks();
     EXEC_STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.slots.clear();
@@ -1919,17 +1921,9 @@ pub fn init_executor() {
     });
 }
 
-/// B-118: スレッドを終える前に、残っているタスクを破棄する（ワーカーの `block_on` の後に呼ぶ）。
-///
-/// graceful shutdown の待ちが切れて接続タスクが残ったままスレッドを終えると、スレッドローカルの
-/// 破棄（`EXEC_STATE` のデストラクタ）の中でタスクが drop され、タスク内の I/O Future の Drop
-/// （`detach_op`）が破棄済みの `OP_TABLE` に触れて panic し、プロセスが abort していた。
-/// スレッドローカルが生きているうちに drop し、detach（キャンセル要求）した op の完了を最大 `drain`
-/// だけ刈り取る（カーネルが参照し得るバッファを op テーブルに残したままリングより先に解放しない）。
-pub fn shutdown_tasks(drain: std::time::Duration) {
-    // B-729: `tokio` 互換の層はスレッドローカルの破棄の中（`DriverGuard`）から呼ぶ。そこで先に破棄されたものは
-    // 触らない（実行器の状態が無ければ落とすタスクも無い。リングか表が無ければ完了を待てない）
-    // drop 中に別タスクの wake・spawn が EXEC_STATE を借りるので、取り出してから borrow の外で落とす
+/// 残っているタスクを全部落とす（落ちたタスクの Drop が `spawn` したものも）。Drop の中の wake・spawn が `EXEC_STATE` を
+/// 借りるので、取り出してから借用の外で落とす。実行器の状態が先に破棄されていたら、落とすタスクも無い（B-729）
+fn drop_tasks() {
     loop {
         let bodies: Vec<TaskBody> = EXEC_STATE
             .try_with(|s| {
@@ -1946,6 +1940,19 @@ pub fn shutdown_tasks(drain: std::time::Duration) {
         }
         drop(bodies);
     }
+}
+
+/// B-118: スレッドを終える前に、残っているタスクを破棄する（ワーカーの `block_on` の後に呼ぶ）。
+///
+/// graceful shutdown の待ちが切れて接続タスクが残ったままスレッドを終えると、スレッドローカルの
+/// 破棄（`EXEC_STATE` のデストラクタ）の中でタスクが drop され、タスク内の I/O Future の Drop
+/// （`detach_op`）が破棄済みの `OP_TABLE` に触れて panic し、プロセスが abort していた。
+/// スレッドローカルが生きているうちに drop し、detach（キャンセル要求）した op の完了を最大 `drain`
+/// だけ刈り取る（カーネルが参照し得るバッファを op テーブルに残したままリングより先に解放しない）。
+pub fn shutdown_tasks(drain: std::time::Duration) {
+    // B-729: `tokio` 互換の層はスレッドローカルの破棄の中（`DriverGuard`）から呼ぶ。そこで先に破棄されたものは
+    // 触らない（実行器の状態が無ければ落とすタスクも無い。リングか表が無ければ完了を待てない）
+    drop_tasks();
     // park 用にアームしたカーネルの TIMEOUT も取り消す（期限まで完了しないため）
     if let Some(old) = ARMED_TIMER
         .try_with(|a| a.borrow_mut().take())
@@ -1985,6 +1992,18 @@ where
     // Box 化（確保）はスレッドローカル borrow の外で行う。
     let boxed: Pin<Box<dyn Future<Output = ()> + 'static>> = Box::pin(future);
     EXEC_STATE.with(|s| s.borrow_mut().spawn_body(TaskBody::Boxed(boxed)));
+}
+
+/// [`spawn`] と同じだが、実行器の状態が破棄されていたら（スレッドの終わりの、スレッドローカルの破棄の中）、panic せずに
+/// `future` を落とす（B-1152）。Drop から渡すときに使う
+#[cfg(feature = "wasm")]
+pub(crate) fn spawn_or_drop<F>(future: F)
+where
+    F: Future<Output = ()> + 'static,
+{
+    let boxed: Pin<Box<dyn Future<Output = ()> + 'static>> = Box::pin(future);
+    // 渡せなければ、閉包ごと（借用の外で）落ちる
+    let _ = EXEC_STATE.try_with(move |s| s.borrow_mut().spawn_body(TaskBody::Boxed(boxed)));
 }
 
 /// 現在のスレッドのエグゼキュータハンドルを取得する。

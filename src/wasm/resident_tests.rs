@@ -264,6 +264,24 @@ fn with_busy(imports: &str, busy: &str) -> String {
     module.replacen("(module", &format!("(module\n  {imports}"), 1)
 }
 
+/// 17 が、`module` の印（[`mark`]）が立つまで回るモジュール: 機械の速さによらず、立てるまでは終わらず、立てればすぐに終わる
+fn busy_until_marked() -> String {
+    with_busy(
+        r#"(import "env" "proxy_get_shared_data"
+    (func $shared (param i32 i32 i32 i32 i32) (result i32)))"#,
+        r#"(func $busy
+    (loop $l
+      (if (call $shared (i32.const 64) (i32.const 8) (i32.const 160) (i32.const 164) (i32.const 168))
+        (then unreachable))
+      (br_if $l (i32.eqz (i32.load8_u (i32.load (i32.const 160)))))))"#,
+    )
+}
+
+/// [`busy_until_marked`] の印（shared data）
+fn mark(module: &str, on: bool) {
+    super::shared_data::for_module(module).set("requests", &[u8::from(on)], 0);
+}
+
 fn engine(
     path: &str,
     names: &[&str],
@@ -1610,20 +1628,8 @@ fn f425_an_abandoned_callback_finishes_with_the_clock_metering() {
         return;
     }
     const NAME: &str = "f425_clock";
-    // shared data の印が立つまで回る: 機械の速さによらず、落とすまでは終わらず、立てればすぐに終わる
-    let module = with_busy(
-        r#"(import "env" "proxy_get_shared_data"
-    (func $shared (param i32 i32 i32 i32 i32) (result i32)))"#,
-        r#"(func $busy
-    (loop $l
-      (if (call $shared (i32.const 64) (i32.const 8) (i32.const 160) (i32.const 164) (i32.const 168))
-        (then unreachable))
-      (br_if $l (i32.eqz (i32.load8_u (i32.load (i32.const 160)))))))"#,
-    );
-    let finish = |yes: bool| {
-        let shared = super::shared_data::for_module(NAME);
-        shared.set("requests", &[u8::from(yes)], 0);
-    };
+    let module = busy_until_marked();
+    let finish = |yes: bool| mark(NAME, yes);
     crate::runtime::block_on(async move {
         // 印が立つまでに CPU の上限に当たらない
         let defaults = WasmDefaults {
@@ -1728,6 +1734,123 @@ fn f425_a_worker_can_end_with_requests_in_flight() {
     })
     .join()
     .unwrap();
+}
+
+/// [`busy_until_marked`] のエンジン（`names` の印は下ろしてある）。印が立つまでに CPU の上限に当たらない
+fn busy_engine(names: &[&str]) -> Arc<FilterEngine> {
+    for name in names {
+        mark(name, false);
+    }
+    let defaults = WasmDefaults {
+        max_execution_time_ms: 10_000,
+        ..Default::default()
+    };
+    with_module(&busy_until_marked(), |path| {
+        let policy = FailurePolicy::FailClosed;
+        engine_metered(path, names, true, policy, defaults, Metering::Clock)
+    })
+}
+
+/// コールバックの途中の要求と、空いているインスタンスを残して主の Future が終わっても・panic しても、後片付けを呼ばない
+/// スレッドは普通に終わり、何も残らない（B-1152。以前の reactor は、スレッドローカルの破棄の中で要求が落ち、`Running` の
+/// Drop の `spawn` でプロセスごと abort した）
+#[test]
+fn b1152_a_thread_can_end_with_a_callback_in_flight() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    const NAME: &str = "b1152_in_flight";
+    const IDLE: &str = "b1152_idle";
+    let engine = busy_engine(&[NAME, IDLE]);
+    for panics in [false, true] {
+        let worker = Arc::clone(&engine);
+        std::thread::spawn(move || {
+            let main = async move {
+                counts(&worker, NAME).await;
+                counts(&worker, IDLE).await;
+                let r = Request::new(&worker, NAME);
+                let started = Rc::new(Cell::new(false));
+                let running = Rc::clone(&started);
+                crate::runtime::spawn(async move {
+                    let mut request = Box::pin(async move { r.request(17).await });
+                    advance(&mut request, 1).await;
+                    running.set(true);
+                    request.await;
+                });
+                while !started.get() {
+                    yield_now().await;
+                }
+                assert!(!panics, "the main future fails (expected by this test)");
+            };
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::runtime::block_on(main)
+            }));
+            assert_eq!(ended.is_err(), panics);
+        })
+        .join()
+        .expect("the thread ends normally");
+        assert_eq!(Arc::strong_count(&engine), 1, "panics: {panics}");
+    }
+}
+
+/// `make` が途中まで進めた要求を、スレッドローカルの破棄の中で落とす。実行器の状態はもう無く、ドライバはまだ在る（破棄は初めて使った順の
+/// 逆: 実行器 → 保持 → ドライバ）
+fn drop_after_the_executor<R, M>(name: &'static str, make: impl FnOnce() -> M + Send + 'static)
+where
+    R: Future + 'static,
+    M: Future<Output = Option<R>> + 'static,
+{
+    use crate::runtime::exit_order::{leave_at_thread_exit, touch_holder, Order};
+    leave_at_thread_exit(name, Order::InMake, move || {
+        #[cfg(veil_rt_uring)]
+        crate::runtime::executor::init_ring(8, 0).expect("io_uring");
+        #[cfg(veil_rt_reactor)]
+        crate::runtime::executor::init_reactor().expect("reactor");
+        touch_holder();
+        crate::runtime::block_on(make())
+    });
+}
+
+/// 実行器の状態が先に破棄された後で要求が落ちても、コールバックの続きを渡そうとして panic しない（B-1152）
+#[test]
+fn b1152_a_callback_can_be_dropped_after_the_executor() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    const NAME: &str = "b1152_after_the_executor";
+    let engine = busy_engine(&[NAME]);
+    let worker = Arc::clone(&engine);
+    drop_after_the_executor(NAME, move || async move {
+        counts(&worker, NAME).await;
+        let r = Request::new(&worker, NAME);
+        let mut request = Box::pin(async move { r.request(17).await });
+        advance(&mut request, 1).await;
+        Some(request)
+    });
+    assert_eq!(Arc::strong_count(&engine), 1);
+}
+
+/// 同じく、インスタンスを作っている途中の要求（[`super::resident`] の `WaitStart` の Drop。B-1152）
+#[test]
+fn b1152_a_start_can_be_dropped_after_the_executor() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    let engine = with_module(&slow_start(3000), |path| {
+        engine(path, &["m"], true, FailurePolicy::FailClosed, 1)
+    });
+    let worker = Arc::clone(&engine);
+    drop_after_the_executor("b1152_start_after_the_executor", move || async move {
+        let r = Request::new(&worker, "m");
+        let mut request = Box::pin(async move { r.request(2).await });
+        advance(&mut request, 3).await;
+        assert_eq!(worker.pooled_instances("m"), 0);
+        Some(request)
+    });
+    assert_eq!(Arc::strong_count(&engine), 1);
 }
 
 /// ほかの要求の片付けのトラップが続いて、作り直しの上限に達した要求（`fail_open`）の以後の段は、要求の段を見ていない
