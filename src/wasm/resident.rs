@@ -27,13 +27,12 @@
 //! しない（どれも、ここへ戻って来得る）。
 
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use wasmtime::{Instance, Store};
@@ -44,6 +43,7 @@ use super::metering::{Budget, Limits, Window};
 use super::resident_set::EngineResidents;
 use super::runner::{ChainJob, Guest, Job, JobOut, Runner};
 use super::types::PendingHttpCall;
+use super::wait_list::WaitList;
 
 /// 新しいインスタンスの最初の http context の ID（1 は root）
 const FIRST_CONTEXT_ID: i32 = 2;
@@ -102,19 +102,14 @@ impl PooledInstance {
     }
 }
 
-/// 塞がっているインスタンスを待つ 1 人
-struct Ticket {
-    waker: RefCell<Waker>,
-    /// 前の人が手渡したインスタンス
-    handed: RefCell<Option<PooledInstance>>,
-}
-
 /// 1 つのインスタンスと、そこに住む http context の管理
 pub(crate) struct InstanceSlot {
     /// 借りている間は `None`
     inst: RefCell<Option<PooledInstance>>,
     /// 塞がっている間に待つ人（先着順。返す人が先頭へ直に手渡すので、後から来た人は割り込めない）
-    waiters: RefCell<VecDeque<Rc<Ticket>>>,
+    waiters: WaitList,
+    /// 返した人が先頭の人（席の番号）へ手渡し、まだ受け取られていないインスタンス
+    handed: RefCell<Option<(usize, PooledInstance)>>,
     /// トラップ等で捨てた（生き返らない）
     dead: Cell<bool>,
     /// 終わった要求の context（次に使うときに `proxy_on_delete` する）
@@ -138,7 +133,8 @@ impl InstanceSlot {
     fn empty(configuration: Arc<[u8]>, reload: Option<Arc<AtomicU64>>) -> Rc<Self> {
         Rc::new(Self {
             inst: RefCell::new(None),
-            waiters: RefCell::new(VecDeque::new()),
+            waiters: WaitList::new(),
+            handed: RefCell::new(None),
             dead: Cell::new(false),
             pending_delete: RefCell::new(Vec::new()),
             already_deleted: RefCell::new(Vec::new()),
@@ -189,7 +185,7 @@ impl InstanceSlot {
     pub(crate) fn acquire(&self) -> Acquire<'_> {
         Acquire {
             slot: self,
-            ticket: None,
+            seat: None,
         }
     }
 
@@ -198,15 +194,19 @@ impl InstanceSlot {
         if self.dead.get() {
             return;
         }
-        let next = self.waiters.borrow_mut().pop_front();
-        match next {
+        match self.waiters.pop_front() {
             None => *self.inst.borrow_mut() = Some(inst),
-            Some(t) => {
-                *t.handed.borrow_mut() = Some(inst);
-                let waker = t.waker.borrow().clone();
+            Some((seat, waker)) => {
+                *self.handed.borrow_mut() = Some((seat, inst));
                 waker.wake();
             }
         }
+    }
+
+    /// `seat` の人に手渡されたインスタンス
+    fn take_handed(&self, seat: usize) -> Option<PooledInstance> {
+        let mut handed = self.handed.borrow_mut();
+        handed.take_if(|h| h.0 == seat).map(|h| h.1)
     }
 
     /// トラップ・エラーのインスタンスを捨てる（待っている人を全員起こす）
@@ -217,20 +217,11 @@ impl InstanceSlot {
         drop(inst);
         let spare = self.spare.borrow_mut().take();
         drop(spare);
-        let waiters = std::mem::take(&mut *self.waiters.borrow_mut());
-        for t in waiters {
-            let waker = t.waker.borrow().clone();
-            waker.wake();
-        }
+        self.waiters.wake_all();
     }
 
     pub(crate) fn is_dead(&self) -> bool {
         self.dead.get()
-    }
-
-    /// コールバックが走っている途中（借りられている）
-    fn is_running(&self) -> bool {
-        !self.dead.get() && self.inst.borrow().is_none()
     }
 
     /// 要求が `on_log` まで行かずに終わった: 次に使うときに `proxy_on_delete` する（もう済んでいれば何もしない）
@@ -285,13 +276,19 @@ impl InstanceSlot {
     pub(crate) fn pending_deletes(&self) -> usize {
         self.pending_delete.borrow().len()
     }
+
+    /// 待つ人の列の様子（試験用）
+    #[cfg(test)]
+    pub(super) fn queue(&self) -> super::wait_list::Stats {
+        self.waiters.stats()
+    }
 }
 
 /// [`InstanceSlot::acquire`]
 pub(crate) struct Acquire<'a> {
     slot: &'a InstanceSlot,
-    /// 列に並んでいる（借りるか、枠が死ぬまで）
-    ticket: Option<Rc<Ticket>>,
+    /// 列の席（並んでから、借りるか落ちるまで）
+    seat: Option<usize>,
 }
 
 impl Future for Acquire<'_> {
@@ -302,43 +299,34 @@ impl Future for Acquire<'_> {
         if slot.dead.get() {
             return Poll::Ready(None);
         }
-        if let Some(t) = &self.ticket {
-            let handed = t.handed.borrow_mut().take();
+        if let Some(seat) = self.seat {
+            let handed = slot.take_handed(seat);
             if handed.is_none() {
-                t.waker.borrow_mut().clone_from(cx.waker());
+                slot.waiters.refresh(seat, cx.waker());
                 return Poll::Pending;
             }
-            self.ticket = None;
+            self.seat = None;
+            slot.waiters.leave(seat);
             return Poll::Ready(handed);
         }
         let free = slot.inst.borrow_mut().take();
         if free.is_some() {
             return Poll::Ready(free);
         }
-        let t = Rc::new(Ticket {
-            waker: RefCell::new(cx.waker().clone()),
-            handed: RefCell::new(None),
-        });
-        slot.waiters.borrow_mut().push_back(Rc::clone(&t));
-        self.ticket = Some(t);
+        self.seat = Some(slot.waiters.join(cx.waker()));
         Poll::Pending
     }
 }
 
-/// 待っている要求が落ちた: 手渡された後なら次の人へ回し、まだなら列から抜ける
+/// 待っている要求が落ちた（切断・時間切れ）: 列から抜け、手渡された後なら次の人へ回す
 impl Drop for Acquire<'_> {
     fn drop(&mut self) {
-        let Some(t) = self.ticket.take() else {
+        let Some(seat) = self.seat.take() else {
             return;
         };
-        let handed = t.handed.borrow_mut().take();
-        match handed {
-            Some(inst) => self.slot.release(inst),
-            None => self
-                .slot
-                .waiters
-                .borrow_mut()
-                .retain(|w| !Rc::ptr_eq(w, &t)),
+        self.slot.waiters.leave(seat);
+        if let Some(inst) = self.slot.take_handed(seat) {
+            self.slot.release(inst);
         }
     }
 }
@@ -351,22 +339,17 @@ struct Attempt {
     /// 作るフューチャ（進めている間は取り出している）
     start: RefCell<Option<Start>>,
     result: RefCell<Option<Result<Rc<InstanceSlot>, Rc<anyhow::Error>>>>,
-    waiters: RefCell<Vec<Waker>>,
-}
-
-impl Attempt {
-    fn wake_all(&self) {
-        let waiters = std::mem::take(&mut *self.waiters.borrow_mut());
-        for w in waiters {
-            w.wake();
-        }
-    }
+    waiters: WaitList,
+    /// 最後にフューチャを進めた人の席（フューチャはこの人だけを起こす）
+    driver: Cell<Option<usize>>,
 }
 
 /// [`Attempt`] を待つ（待っている人は、自分が poll されるたびに作るフューチャを進める）
 struct WaitStart {
     resident: Rc<Resident>,
     attempt: Rc<Attempt>,
+    /// [`Attempt::waiters`] の席
+    seat: Option<usize>,
     /// 結果を受け取った・ワーカーのタスクとして最後まで回している（落ちても引き継がない）
     settled: bool,
 }
@@ -385,10 +368,11 @@ impl Future for WaitStart {
                     Poll::Ready(r) => r,
                     Poll::Pending => {
                         *attempt.start.borrow_mut() = Some(start);
-                        let mut waiters = attempt.waiters.borrow_mut();
-                        if !waiters.iter().any(|w| w.will_wake(cx.waker())) {
-                            waiters.push(cx.waker().clone());
+                        match self.seat {
+                            Some(seat) => attempt.waiters.refresh(seat, cx.waker()),
+                            None => self.seat = Some(attempt.waiters.join(cx.waker())),
                         }
+                        attempt.driver.set(self.seat);
                         return Poll::Pending;
                     }
                 },
@@ -396,7 +380,10 @@ impl Future for WaitStart {
             };
             let r = self.resident.started(&attempt, done);
             *attempt.result.borrow_mut() = Some(r);
-            attempt.wake_all();
+            if let Some(seat) = self.seat.take() {
+                attempt.waiters.leave(seat);
+            }
+            attempt.waiters.wake_all();
         }
         self.settled = true;
         let r = attempt.result.borrow().clone();
@@ -404,31 +391,44 @@ impl Future for WaitStart {
     }
 }
 
-/// 作っている途中で、待っている要求が落ちた: 作るフューチャは最後に進めた人を起こすので、ほかの人を起こして引き継ぐ。
+/// 作っている途中で、待っている要求が落ちた: 作るフューチャは最後に進めた人だけを起こすので、落ちたのがその人なら、先頭の
+/// 1 人を起こして引き継ぐ（全員を起こすと、切断のたびに待っている全員がフューチャを進め直す）。
 /// 誰もいなければ、ワーカーのタスクが終わりまで回す（切断の繰り返しで、作るのに時間のかかるモジュールがいつまでも
 /// 作り終わらないことを防ぐ）
 impl Drop for WaitStart {
     fn drop(&mut self) {
+        let attempt = &self.attempt;
+        if let Some(seat) = self.seat {
+            attempt.waiters.leave(seat);
+        }
         if self.settled {
             return;
         }
         if std::thread::panicking() {
             // 作るフューチャは失われた: ほかに待っている人が、次に見たときに失敗にする
-            self.attempt.wake_all();
+            attempt.waiters.wake_all();
             return;
         }
-        if self.attempt.result.borrow().is_some() {
+        if attempt.result.borrow().is_some() {
             return;
         }
         // この人のほかに待っている人がいる（表・この人・ほかの人が試みを持つ）
-        if Rc::strong_count(&self.attempt) > 2 {
-            self.attempt.wake_all();
+        if Rc::strong_count(attempt) > 2 {
+            if self.seat.is_some() && self.seat == attempt.driver.get() {
+                // 誰も並んでいないのは、終わりまで回すタスクがまだ 1 度も進めていないとき（これから進める）
+                if let Some((next, waker)) = attempt.waiters.front() {
+                    // 起こした人が、進める前に落ちたときは、その人がまた次の人へ引き継ぐ
+                    attempt.driver.set(Some(next));
+                    waker.wake();
+                }
+            }
             return;
         }
         if crate::runtime::has_driver() {
             let rest = WaitStart {
                 resident: Rc::clone(&self.resident),
-                attempt: Rc::clone(&self.attempt),
+                attempt: Rc::clone(attempt),
+                seat: None,
                 settled: true,
             };
             crate::runtime::spawn(async move {
@@ -513,7 +513,8 @@ impl Resident {
             let attempt = Rc::new(Attempt {
                 start: RefCell::new(Some(start())),
                 result: RefCell::new(None),
-                waiters: RefCell::new(Vec::new()),
+                waiters: WaitList::new(),
+                driver: Cell::new(None),
             });
             self.set_state(State::Building(Rc::clone(&attempt)));
             attempt
@@ -521,10 +522,20 @@ impl Resident {
         let wait = WaitStart {
             resident: Rc::clone(self),
             attempt,
+            seat: None,
             settled: false,
         };
         // 失敗は待っていた全員で共有するので、文と種類だけを写して返す
         wait.await.map_err(|e| super::engine::shared_error(&e))
+    }
+
+    /// インスタンスを作っている間に待つ人の列の様子（試験用）
+    #[cfg(test)]
+    pub(super) fn start_queue(&self) -> Option<super::wait_list::Stats> {
+        match &*self.state.borrow() {
+            State::Building(attempt) => Some(attempt.waiters.stats()),
+            _ => None,
+        }
     }
 
     /// 状態を替える（前のものは、借用の外で落とす）
@@ -601,8 +612,11 @@ impl Resident {
         }
     }
 
-    /// 作り直しの世代が進んでいたら、今のインスタンスを新しい要求には使わない。1 つ前のものがコールバックの途中なら次の要求で
-    /// 替える（途中のものは捨ててもすぐには枠が空かないので、枠を超える）。どのルートも使わなくなった組のものは替えない
+    /// 作り直しの世代が進んでいたら、今のインスタンスを新しい要求には使わない。
+    ///
+    /// 前に交代したものを処理中の要求がまだ使っていて、交代すると枠を超える間は、替えずに今のものを使い続ける（空いてから、
+    /// 次に来た要求で替える）。失敗したのは別のインスタンスで、今のものは壊れていない。前のものを捨てて替えると、1 つの
+    /// ワーカーの失敗 2 回で、ほかの全部のワーカーの処理中の要求が失敗する。どのルートも使わなくなった組のものは替えない
     /// （前の設定で始まった要求が終われば無くなる）
     fn follow_generation(&self, generation: u64) {
         let current = match &*self.state.borrow() {
@@ -611,7 +625,7 @@ impl Resident {
             _ => None,
         };
         if let Some(slot) = current {
-            if self.retired_is_running() {
+            if !self.can_retire() {
                 return;
             }
             self.retire(&slot);
@@ -644,17 +658,25 @@ impl Resident {
                 .is_some_and(|s| Arc::ptr_eq(&s.configuration, &self.configuration))
     }
 
-    /// この組の、交代したインスタンスがコールバックの途中か
-    fn retired_is_running(&self) -> bool {
+    /// `r` はこのエンジンの、交代したインスタンスか
+    fn same_engine(&self, r: &Retired) -> bool {
+        std::ptr::eq(r.engine.as_ptr(), Arc::as_ptr(&self.engine))
+    }
+
+    /// 前に交代した、まだ使われているインスタンスを 1 つも捨てずに、今のものを交代できるか（[`Self::note_retired`] の上限）
+    fn can_retire(&self) -> bool {
         RETIRED.with(|l| {
-            l.borrow()
+            let l = l.borrow();
+            let in_use = l
                 .iter()
-                .any(|r| self.owns(r) && r.slot().is_some_and(|s| s.is_running()))
+                .filter(|r| self.same_engine(r) && r.slot().is_some());
+            !in_use.clone().any(|r| self.owns(r)) && in_use.count() < self.engine.max_retired()
         })
     }
 
     /// `slot` を、交代したインスタンスとして数える。スレッドごとに、1 つの組に 1 つまで・エンジンで合わせて枠を足した組の数
     /// まで（枠の計算の前提。[`super::resident_set`]）。超えたら古い方から捨て、そこに context を持つ要求の以後の段を呼ばない
+    /// （組が替わるリロードと、context の ID の使い切りだけ。作り直しの世代を追うときは [`Self::can_retire`] で待つ）
     fn note_retired(&self, slot: &Rc<InstanceSlot>) {
         let over = RETIRED.with(|l| {
             let mut l = l.borrow_mut();
@@ -663,10 +685,8 @@ impl Resident {
             if let Some(i) = l.iter().position(|r| self.owns(r)) {
                 over.push(l.remove(i));
             }
-            let of_engine =
-                |r: &Retired| std::ptr::eq(r.engine.as_ptr(), Arc::as_ptr(&self.engine));
-            while l.iter().filter(|r| of_engine(r)).count() >= self.engine.max_retired() {
-                let Some(i) = l.iter().position(of_engine) else {
+            while l.iter().filter(|r| self.same_engine(r)).count() >= self.engine.max_retired() {
+                let Some(i) = l.iter().position(|r| self.same_engine(r)) else {
                     break;
                 };
                 over.push(l.remove(i));
@@ -797,7 +817,8 @@ impl ResidentPool {
     }
 
     /// 全スレッドの使い回しているインスタンスを作り直させる（F-293 の `fail_reload`）。各スレッドは、次に来た新しい
-    /// 要求から新しいインスタンスを使う。処理中の要求は、終わるまで前のインスタンスを使う（ほかのワーカーの要求を
+    /// 要求から新しいインスタンスを使う（その前の交代で残ったものを処理中の要求がまだ使っていれば、それが終わってから。
+    /// [`Resident::follow_generation`]）。処理中の要求は、終わるまで前のインスタンスを使う（ほかのワーカーの要求を
     /// 巻き添えにしない）
     pub(crate) fn reload(&self) {
         self.generation.fetch_add(1, Ordering::Relaxed);

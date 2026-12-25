@@ -44,6 +44,8 @@ mod source;
 pub(crate) mod shared_data;
 pub mod tick_manager;
 mod types;
+// F-425: 使い回すインスタンスを待つ人の列
+mod wait_list;
 
 #[cfg(test)]
 mod resident_tests;

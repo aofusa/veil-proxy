@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use super::resident::{InstanceSlot, NoInstance, PooledInstance, QueueWait, ResidentPool, Start};
@@ -850,6 +851,226 @@ fn f425_a_handed_instance_is_passed_on_when_the_waiter_is_dropped() {
         assert!(third.await.is_some());
         assert_eq!(starts.get(), 1);
     });
+}
+
+/// `n` 人が抜ける順: 古い方から・新しい方から・ばらばら・作るフューチャを進める人（最後に見た人 → 引き継いだ先頭）が続けて抜ける
+fn leaving_orders(n: usize) -> [(&'static str, Vec<usize>); 4] {
+    // 7,919 は素数なので、全員に 1 回ずつ当たる
+    let scattered = (0..n).map(|i| i * 7919 % n).collect();
+    let drivers = std::iter::once(n - 1).chain(0..n - 1).collect();
+    [
+        ("oldest first", (0..n).collect()),
+        ("newest first", (0..n).rev().collect()),
+        ("scattered", scattered),
+        ("drivers", drivers),
+    ]
+}
+
+/// `future` を 1 回見る
+fn poll_with<F: Future + ?Sized>(
+    future: &mut std::pin::Pin<Box<F>>,
+    waker: &Waker,
+) -> Poll<F::Output> {
+    future.as_mut().poll(&mut Context::from_waker(waker))
+}
+
+/// 過負荷のワーカーで並んだ全員が抜ける（切断）仕事は、どの順でも人数に比例し（列の長さの 2 乗にならない）、抜けた人の
+/// 席は残らない
+#[test]
+fn f425_leaving_the_queue_does_not_depend_on_its_length() {
+    const N: usize = 2_000;
+    for (order, leaving) in leaving_orders(N) {
+        let slot = InstanceSlot::for_test(Arc::from(&b""[..]));
+        for round in 1..=3 {
+            let mut waiting: Vec<_> = (0..N).map(|_| Some(Box::pin(slot.acquire()))).collect();
+            for w in waiting.iter_mut().flatten() {
+                assert!(poll_with(w, Waker::noop()).is_pending());
+            }
+            assert_eq!(slot.queue().queued, N);
+            for &i in &leaving {
+                waiting[i] = None;
+            }
+            let queue = slot.queue();
+            assert_eq!((queue.queued, queue.seats), (0, N), "{order}");
+            assert!(queue.visits <= 8 * N * round, "{order}: {queue:?}");
+        }
+    }
+}
+
+/// 並んだ全員がいっぺんに時間切れになる仕事も、人数に比例する
+#[test]
+fn f425_a_queue_that_times_out_at_once_is_linear() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        const N: usize = 2_000;
+        let slot = InstanceSlot::for_test(Arc::from(&b""[..]));
+        let expired = futures::future::join_all((0..N).map(|_| async {
+            let mut wait = QueueWait(Duration::from_millis(20));
+            slot.lend(&mut wait).await.err()
+        }))
+        .await;
+        assert_eq!(expired, vec![Some(NoInstance::Busy); N]);
+        let queue = slot.queue();
+        assert_eq!(queue.queued, 0);
+        assert!(queue.seats <= N && queue.visits <= 12 * N, "{queue:?}");
+    });
+}
+
+/// 先頭・途中・末尾の人が抜けても、インスタンスは残った人へ並んだ順に渡り、誰もいなくなれば空く
+#[test]
+fn f425_the_instance_skips_the_requests_that_left() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        let pool = ResidentPool::for_test(false);
+        let starts = Rc::new(Cell::new(0));
+        let resident = pool.resident(&Arc::from(&b""[..]));
+        let (slot, mut inst) = resident
+            .checkout(&mut QueueWait::new(), || start(&starts, 0))
+            .await
+            .unwrap();
+        let mut waiting: Vec<_> = (0..6).map(|_| Some(Box::pin(slot.acquire()))).collect();
+        let waker = Waker::noop();
+        for w in waiting.iter_mut().flatten() {
+            assert!(poll_with(w, waker).is_pending());
+        }
+        for i in [5, 0, 3] {
+            waiting[i] = None;
+        }
+        for i in [1, 2, 4] {
+            slot.release(inst);
+            for (j, w) in waiting.iter_mut().enumerate().skip(i + 1) {
+                if let Some(w) = w {
+                    assert!(poll_with(w, waker).is_pending(), "{j} is behind {i}");
+                }
+            }
+            let mut first = waiting[i].take().unwrap();
+            inst = match poll_with(&mut first, waker) {
+                Poll::Ready(Some(inst)) => inst,
+                _ => panic!("{i} must have the instance"),
+            };
+        }
+        slot.release(inst);
+        assert_eq!(slot.queue().queued, 0);
+        assert!(matches!(
+            poll_with(&mut Box::pin(slot.acquire()), waker),
+            Poll::Ready(Some(_))
+        ));
+        assert_eq!(starts.get(), 1);
+    });
+}
+
+/// 起こされたら、自分の番号を送る
+struct Woken(std::sync::mpsc::Sender<usize>, usize);
+
+impl std::task::Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        let _ = self.0.send(self.1);
+    }
+}
+
+/// `ready` が立つまで終わらない、インスタンスを作るフューチャ（最後に進めた人だけを起こす）。終わると失敗する
+#[derive(Clone, Default)]
+struct SlowStart {
+    ready: Rc<Cell<bool>>,
+    polls: Rc<Cell<usize>>,
+    waker: Rc<RefCell<Option<Waker>>>,
+}
+
+impl SlowStart {
+    fn start(&self) -> Start {
+        let s = self.clone();
+        Box::pin(std::future::poll_fn(move |cx| {
+            s.polls.set(s.polls.get() + 1);
+            if s.ready.get() {
+                return Poll::Ready(Err(anyhow::anyhow!("ready")));
+            }
+            *s.waker.borrow_mut() = Some(cx.waker().clone());
+            Poll::Pending
+        }))
+    }
+
+    fn finish(&self) {
+        self.ready.set(true);
+        self.waker.borrow_mut().take().unwrap().wake();
+    }
+}
+
+/// インスタンスを作っている間に待つ人が抜ける仕事も、人数に比例する: 抜ける人は、作るフューチャを進めている人のときだけ、
+/// 1 人だけを起こして引き継ぐ
+#[test]
+fn f425_leaving_a_start_wakes_at_most_one_request() {
+    const N: usize = 1_000;
+    let pool = ResidentPool::for_test(false);
+    for (order, leaving) in leaving_orders(N) {
+        // 順ごとに別の組
+        let resident = pool.resident(&Arc::from(order.as_bytes()));
+        let slow = SlowStart::default();
+        let (tx, woken) = std::sync::mpsc::channel();
+        let wakers: Vec<Waker> = (0..N)
+            .map(|i| Arc::new(Woken(tx.clone(), i)).into())
+            .collect();
+        let checkout = || async {
+            let mut wait = QueueWait::new();
+            resident.checkout(&mut wait, || slow.start()).await.is_ok()
+        };
+        let mut waiting: Vec<_> = (0..N).map(|_| Some(Box::pin(checkout()))).collect();
+        for (w, waker) in waiting.iter_mut().flatten().zip(&wakers) {
+            assert!(poll_with(w, waker).is_pending());
+        }
+        for &i in &leaving {
+            waiting[i] = None;
+            while let Ok(j) = woken.try_recv() {
+                if let Some(w) = &mut waiting[j] {
+                    assert!(poll_with(w, &wakers[j]).is_pending());
+                }
+            }
+        }
+        // 初めに 1 回ずつと、引き継ぎに 1 人 1 回まで
+        assert!(slow.polls.get() <= 2 * N, "{order}: {}", slow.polls.get());
+        let queue = resident.start_queue().expect("still starting");
+        assert_eq!((queue.queued, queue.seats), (0, N), "{order}");
+        assert!(queue.visits <= 12 * N, "{order}: {queue:?}");
+    }
+}
+
+/// 作るフューチャを引き継いだ人が、進める前に落ちても、次の人が引き継ぐ。終わったら残りの全員が結果を受け取る
+#[test]
+fn f425_a_start_is_handed_over_until_it_is_finished() {
+    let pool = ResidentPool::for_test(false);
+    let resident = pool.resident(&Arc::from(&b""[..]));
+    let slow = SlowStart::default();
+    let (tx, woken) = std::sync::mpsc::channel();
+    let wakers: Vec<Waker> = (0..4)
+        .map(|i| Arc::new(Woken(tx.clone(), i)).into())
+        .collect();
+    let checkout = || async {
+        let mut wait = QueueWait::new();
+        let r = resident.checkout(&mut wait, || slow.start()).await;
+        r.err().map(|e| e.root_cause().to_string())
+    };
+    let mut waiting: Vec<_> = (0..4).map(|_| Some(Box::pin(checkout()))).collect();
+    for (w, waker) in waiting.iter_mut().flatten().zip(&wakers) {
+        assert!(poll_with(w, waker).is_pending());
+    }
+    let next = || woken.try_iter().collect::<Vec<_>>();
+    waiting[3] = None;
+    assert_eq!(next(), [0]);
+    waiting[0] = None;
+    assert_eq!(next(), [1], "0 left before going on");
+    let mut poll = |i: usize| poll_with(waiting[i].as_mut().unwrap(), &wakers[i]);
+    assert!(poll(1).is_pending());
+    slow.finish();
+    assert_eq!(next(), [1]);
+    let failed = || Poll::Ready(Some("ready".to_string()));
+    assert_eq!(poll(1), failed());
+    assert_eq!(next(), [2]);
+    assert_eq!(poll(2), failed());
 }
 
 /// 1 つの空のモジュールのインスタンスを、`turns` 回譲ってから作る

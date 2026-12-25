@@ -97,6 +97,7 @@ impl Site {
 }
 
 const CLOSED: FailurePolicy = FailurePolicy::FailClosed;
+const RELOAD: FailurePolicy = FailurePolicy::FailReload;
 
 /// 全部の要求を 403 で断る
 const DENY: &str = r#"(module
@@ -522,8 +523,8 @@ fn f425_without_reserved_slots_total_tables_does_not_cap_instances() {
     });
 }
 
-/// 交代したインスタンスは組ごとに 1 つまで: 2 つ目が要るときは古い方を捨て、そこに context を持つ要求の以後の段を呼ばない。
-/// 新しい方の要求は進む
+/// 交代したインスタンスは組ごとに 1 つまで: 前に交代したものが残っている組が、リロードでどのルートからも使われなくなったら、
+/// 古い方を捨て、そこに context を持つ要求の以後の段を呼ばない。新しい方の要求は進む
 #[test]
 fn f425_a_second_retired_instance_ends_the_oldest() {
     if !runtime_available() {
@@ -531,16 +532,18 @@ fn f425_a_second_retired_instance_ends_the_oldest() {
         return;
     }
     crate::runtime::block_on(async {
-        let engine = build(&["m"], true, FailurePolicy::FailReload);
-        let a = Request::new(&engine, "m");
+        // 枠は 2 × 1 組 × 1 スレッド = 2 つだけ
+        let routes = [("m", None)];
+        let (site, old) = Site::start(MODULE, &[("m", true)], RELOAD, 0, 1, &routes);
+        let a = Request::on(&site.engine, &old[0]);
         assert_eq!(outcome(a.request(2).await), Ok(2));
-        engine.reload_instances("m");
-        let b = Request::new(&engine, "m");
+        site.engine.reload_instances("m");
+        let b = Request::on(&site.engine, &old[0]);
         assert_eq!(outcome(b.request(2).await), Ok(2));
-        assert_eq!(engine.retired_instances("m"), 1);
-        engine.reload_instances("m");
-        assert_eq!(counts(&engine, "m").await.created, 1);
-        assert_eq!(engine.retired_instances("m"), 1, "only one of the two");
+        assert_eq!(site.instances(), (1, 1));
+        let new = site.reload(&[("m", Some("next"))]);
+        assert_eq!(site.instances(), (0, 1), "only one of the two");
+        assert_eq!(counts_on(&site.engine, &new[0]).await.created, 1);
         assert_eq!(
             outcome(a.response().await),
             Err(503),
@@ -549,12 +552,13 @@ fn f425_a_second_retired_instance_ends_the_oldest() {
         assert_eq!(outcome(b.response().await), Ok(2));
         a.log().await;
         b.log().await;
-        assert_eq!(engine.retired_instances("m"), 0);
-        assert_eq!(counts(&engine, "m").await.created, 2);
+        assert_eq!(site.instances(), (1, 0));
+        assert_eq!(counts_on(&site.engine, &new[0]).await.created, 2);
     });
 }
 
-/// 交代したインスタンスがコールバックの途中なら、次の交代は終わるまで待つ（途中のものは捨てても枠がすぐには空かない）
+/// 前に交代したインスタンスを処理中の要求が使っている間は、次の作り直しを待つ（コールバックの途中でも、段の間でも）。その間の
+/// 新しい要求は今のインスタンスで進み、使う要求がいなくなったら替わる
 #[test]
 fn f425_a_running_retired_instance_delays_the_next_reload() {
     if !runtime_available() {
@@ -562,22 +566,166 @@ fn f425_a_running_retired_instance_delays_the_next_reload() {
         return;
     }
     crate::runtime::block_on(async {
-        let engine = build(&["m"], true, FailurePolicy::FailReload);
-        let a = Request::new(&engine, "m");
+        let routes = [("m", None)];
+        let (site, m) = Site::start(MODULE, &[("m", true)], RELOAD, 0, 1, &routes);
+        let counts = || counts_on(&site.engine, &m[0]);
+        let a = Request::on(&site.engine, &m[0]);
         assert_eq!(outcome(a.request(2).await), Ok(2));
-        engine.reload_instances("m");
-        assert_eq!(counts(&engine, "m").await.created, 1);
+        site.engine.reload_instances("m");
+        assert_eq!(counts().await.created, 1);
         let order = Rc::new(RefCell::new(Vec::new()));
         let slow = a.clone();
         run(&order, "a", async move {
             assert_eq!(outcome(slow.response_with(4).await), Ok(4));
         });
         turns(3).await;
-        engine.reload_instances("m");
-        assert_eq!(counts(&engine, "m").await.created, 2, "not replaced yet");
+        site.engine.reload_instances("m");
+        assert_eq!(counts().await.created, 2, "in a callback");
         assert!(order.borrow().is_empty());
         done(&order, 1).await;
-        assert_eq!(counts(&engine, "m").await.created, 1, "replaced");
+        assert_eq!(counts().await.created, 3, "between the phases");
+        assert_eq!(site.instances(), (1, 1));
+        a.log().await;
+        assert_eq!(counts().await.created, 1, "replaced");
+        assert_eq!(counts().await.created, 2, "only once");
+        assert_eq!(site.instances(), (1, 0));
+    });
+}
+
+/// 1 つのワーカーで続けて失敗しても（`fail_reload`）、ほかのワーカーの処理中の要求は、始まったインスタンスで最後まで進む。
+/// 失敗したワーカーはすぐに作り直し、ほかのワーカーは、前に交代したインスタンスが空いてから作り直す
+#[test]
+fn f425_repeated_failures_do_not_end_requests_of_other_workers() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    let (site, m) = Site::start(MODULE, &[("m", true)], RELOAD, 0, 2, &[("m", None)]);
+    let barrier = Arc::new(Barrier::new(2));
+    // 途中で落ちるとほかのスレッドが待ち続けるので、結果は最後に見る
+    let failing = {
+        let (engine, m, barrier) = (Arc::clone(&site.engine), m[0].clone(), Arc::clone(&barrier));
+        std::thread::spawn(move || {
+            crate::runtime::block_on(async move {
+                let mut seen = Vec::new();
+                for _ in 0..2 {
+                    barrier.wait();
+                    seen.push(outcome(Request::on(&engine, &m).request(3).await));
+                    barrier.wait();
+                }
+                let created = counts_on(&engine, &m).await.created;
+                super::super::resident::release_local();
+                (seen, created)
+            })
+        })
+    };
+    let (engine, m) = (Arc::clone(&site.engine), m[0].clone());
+    let serving = std::thread::spawn(move || {
+        crate::runtime::block_on(async move {
+            let request = || Request::on(&engine, &m);
+            let instances = || (engine.pooled_instances("m"), engine.retired_instances("m"));
+            let (a, b) = (request(), request());
+            let mut seen = vec![outcome(a.request(2).await)];
+            barrier.wait();
+            barrier.wait();
+            seen.push(outcome(b.request(2).await));
+            let mut held = vec![instances()];
+            barrier.wait();
+            barrier.wait();
+            // 今のインスタンス（`b` の）で進む
+            let mut created = vec![counts_on(&engine, &m).await.created];
+            seen.push(outcome(a.response().await));
+            held.push(instances());
+            a.log().await;
+            created.push(counts_on(&engine, &m).await.created);
+            seen.push(outcome(b.response().await));
+            held.push(instances());
+            b.log().await;
+            created.push(counts_on(&engine, &m).await.created);
+            held.push(instances());
+            super::super::resident::release_local();
+            (seen, created, held)
+        })
+    });
+    assert_eq!(failing.join().unwrap(), (vec![Err(503); 2], 1));
+    assert_eq!(site.engine.pool_generation("m"), 2);
+    let (seen, created, held) = serving.join().unwrap();
+    assert_eq!(seen, [Ok(2); 4]);
+    assert_eq!(created, [2, 1, 2]);
+    assert_eq!(held, [(1, 1), (1, 1), (1, 1), (1, 0)]);
+}
+
+/// 前に交代したインスタンスが使われている間に今のものがトラップしても、すぐに作り直して（枠を超えない）、後から来る要求は
+/// 進む。落ちたインスタンスの要求だけが失敗する
+#[test]
+fn f425_a_trap_with_a_retired_instance_in_use_recreates_at_once() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        POOL_EXHAUSTED.with(|n| n.set(0));
+        // 枠は 2 × 1 組 × 1 スレッド = 2 つだけ
+        let routes = [("m", None)];
+        let (site, m) = Site::start(MODULE, &[("m", true)], RELOAD, 0, 1, &routes);
+        let request = || Request::on(&site.engine, &m[0]);
+        let a = request();
+        assert_eq!(outcome(a.request(2).await), Ok(2));
+        site.engine.reload_instances("m");
+        for i in 0..3 {
+            let b = request();
+            assert_eq!(outcome(b.request(2).await), Ok(2), "{i}");
+            assert_eq!(outcome(request().request(3).await), Err(503), "{i}");
+            assert_eq!(site.instances(), (0, 1), "{i}");
+            assert_eq!(
+                outcome(b.response().await),
+                Err(503),
+                "{i}: its instance is gone"
+            );
+            let c = counts_on(&site.engine, &m[0]).await;
+            assert_eq!((c.created, c.configured), (1, 1), "{i}");
+            assert_eq!(site.instances(), (1, 1), "{i}");
+        }
+        assert_eq!(outcome(a.response().await), Ok(2));
+        a.log().await;
+        // 作り直したものは今の世代なので、もう 1 度は替わらない
+        assert_eq!(counts_on(&site.engine, &m[0]).await.created, 2);
+        assert_eq!(site.instances(), (1, 0));
+        assert_eq!(POOL_EXHAUSTED.with(Cell::get), 0);
+    });
+}
+
+/// 作り直しは、同じスレッドの別の組の交代したインスタンスも捨てない（スレッドの枠が埋まっている間は待つ）
+#[test]
+fn f425_a_reload_of_instances_waits_for_room() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        // 枠は 2 × 2 組 × 1 スレッド = 4 つだけ
+        let start = [("m", None), ("m", Some("r0"))];
+        let (site, mut routes) = Site::start(MODULE, &[("m", true)], RELOAD, 0, 1, &start);
+        let mut leaving = Vec::new();
+        for next in ["r1", "r2"] {
+            let r = Request::on(&site.engine, &routes[1]);
+            assert_eq!(outcome(r.request(2).await), Ok(2), "before {next}");
+            leaving.push(r);
+            routes = site.reload(&[("m", None), ("m", Some(next))]);
+        }
+        let x = Request::on(&site.engine, &routes[0]);
+        assert_eq!(outcome(x.request(2).await), Ok(2));
+        assert_eq!(site.instances(), (1, 2));
+        site.engine.reload_instances("m");
+        assert_eq!(counts_on(&site.engine, &routes[0]).await.created, 2);
+        for r in &leaving {
+            assert_eq!(outcome(r.response().await), Ok(2));
+        }
+        leaving.remove(0).log().await;
+        assert_eq!(counts_on(&site.engine, &routes[0]).await.created, 1);
+        assert_eq!(site.instances(), (1, 2));
+        assert_eq!(outcome(x.response().await), Ok(2));
+        assert_eq!(outcome(leaving[0].response().await), Ok(2));
     });
 }
 
