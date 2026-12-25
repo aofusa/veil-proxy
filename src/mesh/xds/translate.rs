@@ -1441,7 +1441,7 @@ fn require_tls(v: i32) -> R<bool> {
     match v {
         0 => Ok(false),
         1 => Err("require_tls EXTERNAL_ONLY is not supported".into()),
-        2 => Ok(true),
+        2 => Ok(false),
         v => Err(format!("unknown require_tls value {v}")),
     }
 }
