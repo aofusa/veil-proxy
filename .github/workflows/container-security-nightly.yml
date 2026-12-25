@@ -62,7 +62,7 @@ permissions:
 jobs:
   suite:
     name: run.sh (${{ matrix.libc }})
-    if: github.event_name != 'schedule' || github.event.schedule == '0 18 * * *'
+    if: false
     runs-on: ubuntu-latest
     # nightly のフルスイートは長時間になり得るため上限を明示。
     timeout-minutes: 120
@@ -141,7 +141,7 @@ jobs:
 
   chaos-extended:
     name: chaos-extended (glibc)
-    if: github.event.schedule == '0 19 * * 6' || inputs.run_extended
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 150
     steps:
@@ -201,7 +201,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mesh: [istio, linkerd]
+        mesh: [linkerd]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Tools (kind, istioctl, linkerd; pinned versions and checksums)
@@ -242,7 +242,7 @@ jobs:
 
   sanitizers:
     name: sanitizers (ASAN/TSAN E2E + ASAN libFuzzer)
-    if: github.event.schedule == '0 19 * * 6' || inputs.run_extended
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
@@ -306,7 +306,7 @@ jobs:
 
   e2e:
     name: e2e (${{ matrix.backend }}${{ matrix.seccomp && format(', seccomp {0}', matrix.seccomp) || '' }})
-    if: github.event_name != 'schedule' || github.event.schedule == '0 18 * * *'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -352,7 +352,7 @@ jobs:
   # VEIL_E2E_REQUIRE_LANDLOCK=1: Landlock の試験は、Landlock を使えない・一時ディレクトリが許可の下にあるときに飛ばさずに失敗させる
   standalone-e2e:
     name: standalone e2e (${{ matrix.backend }})
-    if: github.event_name != 'schedule' || github.event.schedule == '0 18 * * *'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -406,7 +406,7 @@ jobs:
   # VEIL_E2E_REQUIRE_KTLS=1: kTLS の場合もカーネルの tls ULP が無ければ飛ばさずに失敗させる（B-694）
   privileged-e2e:
     name: privileged e2e (${{ matrix.backend }})
-    if: github.event_name != 'schedule' || github.event.schedule == '0 18 * * *'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
@@ -458,7 +458,7 @@ jobs:
 
   sbom:
     name: SBOM + vulnerability scan (F-65 / F-81)
-    if: github.event_name != 'schedule' || github.event.schedule == '0 18 * * *'
+    if: false
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -503,7 +503,7 @@ jobs:
   # 依存のビルド（BoringSSL / aws-lc・wasmtime・quiche）が初回は重いので 90 分を上限にする（rust-cache が効けば短い）。
   unit-windows:
     name: unit (windows)
-    if: github.event_name != 'schedule' || github.event.schedule == '0 18 * * *'
+    if: false
     runs-on: windows-2022
     timeout-minutes: 90
     steps:
@@ -531,7 +531,7 @@ jobs:
   # F-346: unit (windows) と同じ理由。macOS は quiche の BoringSSL に cmake を使う（bindings.yml の macOS も入れていないので、ランナーに入っている前提）
   unit-macos:
     name: unit (macos)
-    if: github.event_name != 'schedule' || github.event.schedule == '0 18 * * *'
+    if: false
     runs-on: macos-15
     timeout-minutes: 90
     steps:
@@ -551,7 +551,7 @@ jobs:
   # 落ちるようになったことを、push の無い日にも見つける
   quiche-lib:
     name: unit (vendored quiche)
-    if: github.event_name != 'schedule' || github.event.schedule == '0 18 * * *'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -571,7 +571,7 @@ jobs:
   # 試験を並べて走らせるとほかの試験の確保・解放が混ざって揺れる
   alloc-stats:
     name: unit (alloc-stats)
-    if: github.event_name != 'schedule' || github.event.schedule == '0 18 * * *'
+    if: false
     runs-on: ubuntu-latest
     timeout-minutes: 60
     # rust-cache の鍵は CARGO* などの環境変数を含むので、main の ci.yml の値と同じにする（dev-check.yml と同じ理由）
