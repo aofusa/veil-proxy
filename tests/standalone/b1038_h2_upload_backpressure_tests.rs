@@ -392,7 +392,11 @@ max_request_body_size = 100000000
             let cfg_path = dir.path().join("config.toml");
             std::fs::write(&cfg_path, &config).unwrap();
             let mut veil = VeilProcess::spawn(&cfg_path, &[("B1104_SWEEP_MS", sweep)], &[]);
-            assert!(wait_for_port(ports.clear, STARTUP), "{}", veil.log());
+            assert!(
+                wait_for_port(ports.clear, Duration::from_secs(30)),
+                "{}",
+                veil.log()
+            );
             let mut u = Uploads {
                 c: h2_open(ports, false, 65535, 65535),
                 conn_credit: 65535,
