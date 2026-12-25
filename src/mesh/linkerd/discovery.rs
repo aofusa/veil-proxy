@@ -1532,6 +1532,10 @@ pub fn app_tcp(cfg: &Config) -> Arc<TcpProxyCfg> {
 }
 
 #[cfg(test)]
+#[path = "failure_tests.rs"]
+mod failure_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
