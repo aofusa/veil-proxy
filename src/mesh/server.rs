@@ -703,7 +703,7 @@ async fn serve_http(
         Codec::Http1 => false,
         Codec::Auto => h2,
     };
-    let tls = chain.tls.is_some() || inherited.as_ref().is_some_and(|i| i.tls);
+    let tls = chain.tls.is_some() || inherited.is_some();
     let (principal, hash, dns) = match inherited {
         Some(i) => (i.principal, i.cert_hash, i.dns),
         None => principal_of(&peer_cert),
