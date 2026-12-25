@@ -711,10 +711,12 @@ eg_grpc() {
     | tr -d '\r' | awk -F': *' 'tolower($1) == "grpc-status" { print $2 }' | tail -1
 }
 
-# eg_tcp <cexec|pexec> <token>: 外の TCP の echo へ、HTTP でも TLS でもないバイトを送る。返った物と、nc の終了コードを出す。
-# rc=143（timeout が止めた）は、接続が開いたまま。それ以外は、相手が閉じた
+# eg_tcp <cexec|pexec> <token>: 外の TCP の echo へ、HTTP でも TLS でもないバイトを送る。返った物と、curl の終了コードを出す。
+# rc=0・55・56 は相手が閉じた。rc=28 は期限（15 秒 = プロトコルの検出の期限 10 秒より長い）まで開いたまま。
+# 標準入力は送ったらすぐ閉じる: curl は -m があると標準入力を待つ間は相手の切断を見ない。busybox の nc は、相手が閉じても
+# 標準入力が終わるまで残る
 eg_tcp() {
-  "$1" sh -c "{ printf '\\001\\002$2\\n'; sleep 12; } | { timeout 8 nc $EG_FORTIO_IP 8078; echo \" rc=\$?\"; }" 2>/dev/null
+  "$1" sh -c "printf '\\001\\002$2\\n' | { curl -s -m 15 telnet://$EG_FORTIO_IP:8078; echo \" rc=\$?\"; }" 2>/dev/null
 }
 
 # 外の宛先が、mesh の外の Pod から直接は届く（拒否の確かめが、宛先や経路の不調で緑にならないように）
@@ -746,13 +748,20 @@ EOF
   if is_veil client; then want=7; else want=9; fi
   out="$(eg_grpc cexec)"
   if [ "$out" = "$want" ]; then ok "EgressNetwork Deny: gRPC -> grpc-status $want"; else bad "EgressNetwork Deny gRPC: grpc-status '$out' (want $want)"; fi
+  # 対照: 直接の接続は echo が返り、開いたまま（下の「閉じた」の測り方が、開いた接続を閉じたと読まない事）
+  out="$(eg_tcp pexec eg-tcp-open | tr -d '\0\001\002')"
+  if echo "$out" | grep -a eg-tcp-open >/dev/null && echo "$out" | grep -a 'rc=28$' >/dev/null; then
+    ok "TCP without the mesh: the data is echoed and the connection stays open"
+  else
+    bad "TCP without the mesh: want the echo and rc=28: $out"
+  fi
   out="$(eg_tcp cexec eg-tcp-deny | tr -d '\0\001\002')"
   if echo "$out" | grep -a eg-tcp-deny >/dev/null; then
     bad "EgressNetwork Deny TCP: the external server echoed the data: $out"
-  elif echo "$out" | grep -aE 'rc=(143|124)' >/dev/null || ! echo "$out" | grep -a 'rc=' >/dev/null; then
-    bad "EgressNetwork Deny TCP: the connection was not closed: $out"
-  else
+  elif echo "$out" | grep -aE 'rc=(0|55|56)$' >/dev/null; then
     ok "EgressNetwork Deny: TCP connection is closed and nothing is echoed"
+  else
+    bad "EgressNetwork Deny TCP: the connection was not closed: $out"
   fi
 }
 
