@@ -457,3 +457,19 @@ fn f425_a_reload_under_seccomp_keeps_the_instances() {
     assert_eq!(["a", "d"].map(seen), ["16", "13"].map(ok), "{}", log());
     assert_ne!(seen("e").0, 200, "{}", log());
 }
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn mutation_matrix_e2e() {
+    let mut out = String::new();
+    for m in ["0", "74", "75"] {
+        std::env::set_var("VEIL_MUT", m);
+        let r = std::panic::catch_unwind(f425_a_reload_under_seccomp_keeps_the_instances);
+        let why = r.err().map(|e| {
+            e.downcast_ref::<String>()
+                .map(|s| s.chars().take(200).collect::<String>().replace('\n', " "))
+        });
+        out.push_str(&format!("MATRIX {m}: {why:?}\n"));
+    }
+    panic!("{out}");
+}

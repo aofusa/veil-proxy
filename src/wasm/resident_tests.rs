@@ -12,7 +12,16 @@ use super::{
     FailurePolicy, FilterEngine, FilterResult, Metering, ModuleCapabilities, ModuleConfig,
     RequestSessions, WasmConfig, WasmDefaults,
 };
-use crate::runtime::yield_now;
+thread_local! { static DEADLINE: Cell<Option<std::time::Instant>> = const { Cell::new(None) }; }
+async fn yield_now() {
+    assert!(
+        DEADLINE
+            .with(Cell::get)
+            .is_none_or(|d| std::time::Instant::now() < d),
+        "HANG"
+    );
+    crate::runtime::yield_now().await;
+}
 use crate::wasm_plugin_config::ModuleRef;
 
 thread_local! {
@@ -1673,7 +1682,11 @@ fn f425_a_worker_can_end_with_requests_in_flight() {
         )
     });
     let shared = Arc::clone(&engine);
+    let mutant = super::resident::MUT.with(Cell::get);
+    let deadline = DEADLINE.with(Cell::get);
     std::thread::spawn(move || {
+        super::resident::MUT.with(|c| c.set(mutant));
+        DEADLINE.with(|d| d.set(deadline));
         let worker = Arc::clone(&shared);
         crate::runtime::block_on(async move {
             let request = |module, n| {
@@ -2230,6 +2243,222 @@ fn b1065_a_resident_callback_that_keeps_running_is_still_cut() {
             }
         }
     });
+}
+
+#[test]
+fn mutation_matrix() {
+    let tests: &[(&str, fn())] = &[
+        (
+            "chain_every_yield",
+            f425_a_chain_can_be_abandoned_at_every_yield,
+        ),
+        ("rust_sdk", f425_the_rust_sdk_survives_abandoned_callbacks),
+        (
+            "isolation_follows_instance_reuse",
+            f425_isolation_follows_instance_reuse,
+        ),
+        (
+            "only_requests_of_the_same_module_wait",
+            f425_only_requests_of_the_same_module_wait,
+        ),
+        (
+            "an_abandoned_callback_finishes_without_stalling_the_worker",
+            f425_an_abandoned_callback_finishes_without_stalling_the_worker,
+        ),
+        (
+            "a_context_deleted_by_an_abandoned_callback_is_not_deleted_twice",
+            f425_a_context_deleted_by_an_abandoned_callback_is_not_deleted_twice,
+        ),
+        (
+            "waiting_requests_can_be_abandoned",
+            f425_waiting_requests_can_be_abandoned,
+        ),
+        (
+            "a_handed_instance_is_passed_on_when_the_waiter_is_dropped",
+            f425_a_handed_instance_is_passed_on_when_the_waiter_is_dropped,
+        ),
+        (
+            "an_abandoned_start_is_finished_once",
+            f425_an_abandoned_start_is_finished_once,
+        ),
+        (
+            "a_failed_start_fails_every_waiter_and_is_retried",
+            f425_a_failed_start_fails_every_waiter_and_is_retried,
+        ),
+        (
+            "a_trap_reaches_only_requests_in_that_instance",
+            f425_a_trap_reaches_only_requests_in_that_instance,
+        ),
+        (
+            "the_cpu_budget_survives_an_http_call",
+            f425_the_cpu_budget_survives_an_http_call,
+        ),
+        (
+            "a_failed_cleanup_does_not_fail_a_new_request",
+            f425_a_failed_cleanup_does_not_fail_a_new_request,
+        ),
+        (
+            "a_retired_instance_serves_its_requests_to_the_end",
+            f425_a_retired_instance_serves_its_requests_to_the_end,
+        ),
+        (
+            "a_discarded_slot_wakes_every_waiter",
+            f425_a_discarded_slot_wakes_every_waiter,
+        ),
+        (
+            "a_trap_recreates_the_instance_once_for_the_waiting_requests",
+            f425_a_trap_recreates_the_instance_once_for_the_waiting_requests,
+        ),
+        (
+            "an_abandoned_callback_can_trap",
+            f425_an_abandoned_callback_can_trap,
+        ),
+        (
+            "requests_can_be_abandoned_after_the_http_call_response",
+            f425_requests_can_be_abandoned_after_the_http_call_response,
+        ),
+        (
+            "later_phases_can_be_abandoned",
+            f425_later_phases_can_be_abandoned,
+        ),
+        (
+            "a_one_shot_context_can_be_abandoned_at_every_yield",
+            f425_a_one_shot_context_can_be_abandoned_at_every_yield,
+        ),
+        (
+            "an_abandoned_callback_finishes_with_the_clock_metering",
+            f425_an_abandoned_callback_finishes_with_the_clock_metering,
+        ),
+        (
+            "context_ids_can_run_out_while_requests_wait",
+            f425_context_ids_can_run_out_while_requests_wait,
+        ),
+        (
+            "a_worker_can_end_with_requests_in_flight",
+            f425_a_worker_can_end_with_requests_in_flight,
+        ),
+        (
+            "a_request_out_of_cleanup_retries_is_marked_lost",
+            f425_a_request_out_of_cleanup_retries_is_marked_lost,
+        ),
+        (
+            "a_trap_while_logging_or_deleting_is_counted",
+            f425_a_trap_while_logging_or_deleting_is_counted,
+        ),
+        (
+            "a_trap_while_logging_is_counted_without_instance_reuse",
+            f425_a_trap_while_logging_is_counted_without_instance_reuse,
+        ),
+        (
+            "a_trap_after_a_local_response_is_counted_as_a_trap",
+            f425_a_trap_after_a_local_response_is_counted_as_a_trap,
+        ),
+("b1065_a_request_that_waits_too_long_is_rejected_whatever_the_policy", b1065_a_request_that_waits_too_long_is_rejected_whatever_the_policy),
+("b1065_a_handoff_wins_over_the_time_limit", b1065_a_handoff_wins_over_the_time_limit),
+("b1065_queueing_again_does_not_extend_the_limit", b1065_queueing_again_does_not_extend_the_limit),
+("b1065_waiting_for_the_startup_is_not_limited", b1065_waiting_for_the_startup_is_not_limited),
+("b1065_the_queue_wait_does_not_depend_on_the_coarse_clock", b1065_the_queue_wait_does_not_depend_on_the_coarse_clock),
+("b1065_time_spent_yielding_does_not_end_a_resident_callback", b1065_time_spent_yielding_does_not_end_a_resident_callback),
+("b1065_a_resident_callback_that_keeps_running_is_still_cut", b1065_a_resident_callback_that_keeps_running_is_still_cut),
+("the_wall_limit_includes_the_time_spent_yielding", super::metering::tests::the_wall_limit_includes_the_time_spent_yielding),
+("b1065_the_wall_limit_of_a_resident_excludes_the_time_spent_yielding", super::metering::tests::b1065_the_wall_limit_of_a_resident_excludes_the_time_spent_yielding),
+("b1065_a_stall_without_a_yield_still_ends_a_resident_callback", super::metering::tests::b1065_a_stall_without_a_yield_still_ends_a_resident_callback),
+("b1065_the_cpu_budget_of_a_resident_is_unchanged", super::metering::tests::b1065_the_cpu_budget_of_a_resident_is_unchanged),
+("b1065_the_fuel_deadline_is_extended_by_the_time_left", super::metering::tests::b1065_the_fuel_deadline_is_extended_by_the_time_left),
+("b1080_a_stale_start_does_not_end_a_callback", super::metering::tests::b1080_a_stale_start_does_not_end_a_callback),
+("sets_routes_sharing_a_configuration_do_not_exhaust_the_slots", sets::f425_routes_sharing_a_configuration_do_not_exhaust_the_slots),
+("sets_equal_configurations_share_one_instance", sets::f425_equal_configurations_share_one_instance),
+("sets_unchanged_reloads_keep_the_instance_and_its_state", sets::f425_unchanged_reloads_keep_the_instance_and_its_state),
+("sets_an_unused_configuration_leaves_with_its_last_request", sets::f425_an_unused_configuration_leaves_with_its_last_request),
+("sets_a_configuration_can_leave_while_its_instance_starts", sets::f425_a_configuration_can_leave_while_its_instance_starts),
+("sets_a_new_configuration_replaces_the_unused_one", sets::f425_a_new_configuration_replaces_the_unused_one),
+("sets_a_worker_releases_unused_configurations", sets::f425_a_worker_releases_unused_configurations),
+("sets_other_instances_cannot_take_the_slots_of_a_resident", sets::f425_other_instances_cannot_take_the_slots_of_a_resident),
+("sets_the_quota_is_never_exceeded", sets::f425_the_quota_is_never_exceeded),
+("sets_a_second_retired_instance_ends_the_oldest", sets::f425_a_second_retired_instance_ends_the_oldest),
+("sets_a_running_retired_instance_delays_the_next_reload", sets::f425_a_running_retired_instance_delays_the_next_reload),
+("sets_reloads_with_requests_in_flight_stay_within_the_slots", sets::f425_reloads_with_requests_in_flight_stay_within_the_slots),
+("sets_every_worker_has_slots_for_its_residents", sets::f425_every_worker_has_slots_for_its_residents),
+("sets_a_reload_cannot_add_configurations_to_a_running_engine", sets::f425_a_reload_cannot_add_configurations_to_a_running_engine),
+("sets_an_engine_without_reserved_slots_leaves_the_limit_to_the_pool", sets::f425_an_engine_without_reserved_slots_leaves_the_limit_to_the_pool),
+("sets_without_reserved_slots_total_tables_does_not_cap_instances", sets::f425_without_reserved_slots_total_tables_does_not_cap_instances),
+        ("b1065_the_fuel_run_time_starts_over_with_each_callback", super::metering::tests::b1065_the_fuel_run_time_starts_over_with_each_callback),
+("queue_leaving_the_queue_does_not_depend_on_its_length", f425_leaving_the_queue_does_not_depend_on_its_length),
+("queue_a_queue_that_times_out_at_once_is_linear", f425_a_queue_that_times_out_at_once_is_linear),
+("queue_the_instance_skips_the_requests_that_left", f425_the_instance_skips_the_requests_that_left),
+("queue_leaving_a_start_wakes_at_most_one_request", f425_leaving_a_start_wakes_at_most_one_request),
+("queue_a_start_is_handed_over_until_it_is_finished", f425_a_start_is_handed_over_until_it_is_finished),
+("sets_repeated_failures_do_not_end_requests_of_other_workers", sets::f425_repeated_failures_do_not_end_requests_of_other_workers),
+("sets_a_trap_with_a_retired_instance_in_use_recreates_at_once", sets::f425_a_trap_with_a_retired_instance_in_use_recreates_at_once),
+("sets_a_reload_of_instances_waits_for_room", sets::f425_a_reload_of_instances_waits_for_room),
+("queue_the_wait_list_is_a_queue", super::wait_list::tests::f425_the_wait_list_is_a_queue),
+("queue_a_waiter_can_change_its_waker", super::wait_list::tests::f425_a_waiter_can_change_its_waker),
+    ];
+    let mut out = String::new();
+    for m in [
+        0u32, 1, 7, 8, 10, 12, 13, 17, 29, 30, 35, 39, 40, 46, 47, 50, 55, 56, 58, 59, 60, 62, 63,
+        65, 67, 69, 70,
+    ]
+    .into_iter()
+    .chain(78..=88)
+    {
+        let mut red = Vec::new();
+        for (name, test) in tests {
+            if (52..78).contains(&m)
+                && !name.starts_with("sets_")
+                && !name.contains("retired")
+                && !name.contains("isolation")
+            {
+                continue;
+            }
+            if m >= 78
+                && !name.starts_with("sets_")
+                && !name.starts_with("queue_")
+                && !name.contains("retired")
+                && !name.contains("start")
+                && !name.contains("waiting")
+                && !name.contains("trap")
+                && !name.contains("discarded")
+            {
+                continue;
+            }
+            if (1..33).contains(&m)
+                && !name.contains("_f425")
+                && (name.starts_with("b10") || name.starts_with("the_wall"))
+            {
+                continue;
+            }
+            let test = *test;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                super::resident::MUT.with(|c| c.set(m));
+                DEADLINE.with(|d| {
+                    d.set(Some(
+                        std::time::Instant::now() + std::time::Duration::from_secs(40),
+                    ))
+                });
+                let r = std::panic::catch_unwind(test).map_err(|e| {
+                    e.downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| e.downcast_ref::<&str>().map(|s| s.to_string()))
+                        .unwrap_or_default()
+                });
+                let _ = tx.send(r);
+            });
+            match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => red.push(format!(
+                    "{name} [{}]",
+                    e.replace('\n', " ").chars().take(110).collect::<String>()
+                )),
+                Err(_) => red.push(format!("{name} [HANG]")),
+            }
+        }
+        let line = format!("MATRIX {m}: {} red: {}\n", red.len(), red.join(" | "));
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+        out.push_str(&line);
+    }
+    panic!("{out}");
 }
 
 /// 組の一覧と枠（[`super::resident_set`]）

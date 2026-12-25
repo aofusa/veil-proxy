@@ -99,7 +99,7 @@ pub use queue_notify::{
 };
 pub use registry::{uses_pulley, ModuleRegistry};
 // 使い回すインスタンスの組の一覧（設定の読み込みが作る。F-425）
-pub(crate) use resident::release_unused;
+pub(crate) use resident::{mutant, release_unused, MUT};
 pub(crate) use resident_set::{ResidentSet, ResidentSetBuilder};
 pub use tick_manager::{
     get_min_tick_period, get_tick_stats, process_ticks, register_tick, TickStats,

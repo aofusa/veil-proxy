@@ -32,7 +32,7 @@ struct ModuleSet {
 impl ModuleSet {
     /// 同じ中身の設定
     fn get(&self, configuration: &[u8]) -> Option<&Arc<[u8]>> {
-        if *self.base == *configuration {
+        if *self.base == *configuration && !crate::wasm::mutant(54) {
             return Some(&self.base);
         }
         self.used.get(configuration)
@@ -65,6 +65,9 @@ impl ResidentSet {
 
     /// ルートのどれかが、この `Arc` の設定で `module` を使うか（要求ごとには呼ばない）
     pub(crate) fn contains(&self, module: &str, configuration: &Arc<[u8]>) -> bool {
+        if crate::wasm::mutant(52) {
+            return true;
+        }
         self.modules
             .get(module)
             .and_then(|m| m.used.get(&**configuration))
@@ -107,6 +110,9 @@ impl ResidentSetBuilder {
 
     /// 今のエンジンの一覧の、同じ中身の `Arc`（無ければ `configuration` のまま）
     fn known(&self, module: &str, configuration: Arc<[u8]>) -> Arc<[u8]> {
+        if crate::wasm::mutant(53) {
+            return configuration;
+        }
         self.previous
             .as_ref()
             .and_then(|p| p.modules.get(module))
@@ -116,6 +122,9 @@ impl ResidentSetBuilder {
 
     /// ルートが `module` を `configuration` で使う。使い回すモジュールなら、同じ中身で 1 つの `Arc` を返す
     pub fn share(&mut self, module: &str, configuration: Arc<[u8]>) -> Arc<[u8]> {
+        if crate::wasm::mutant(52) {
+            return configuration;
+        }
         let shared = match self.modules.get(module) {
             // 使い回さないモジュールは `Arc` で見分けない
             None => return configuration,
@@ -178,9 +187,17 @@ impl InstanceQuota {
     /// 枠を 1 つ取る（尽きていれば `None`）。上限を超えて渡すことは無い: 足した後の数を見るので、同時に最後の 1 つを取り合った
     /// 後の方は、先の方の分も見える。取り合いになったら返してやり直す（空いているのに `None` を返さない）
     pub(crate) fn take(&self) -> Option<InstancePermit> {
-        while self.used() < self.limit {
+        while self.used() < self.limit || crate::wasm::mutant(57) {
+            if crate::wasm::mutant(57) {
+                return Some(InstancePermit {
+                    _slot: Arc::new(()),
+                });
+            }
             let slot = Arc::clone(&self.slots);
-            if self.used() <= self.limit {
+            if self.used() <= self.limit || crate::wasm::mutant(68) {
+                if crate::wasm::mutant(64) {
+                    std::mem::forget(Arc::clone(&slot));
+                }
                 return Some(InstancePermit { _slot: slot });
             }
             drop(slot);
@@ -212,14 +229,20 @@ impl EngineResidents {
     ) -> Self {
         let extra = set.as_ref().map_or(0, |s| s.reserve(threads));
         // 数えは全ワーカーが同じ番地を書くので、要るときだけ持つ。OpenBSD はプールを使わず、枠も上限も無い
-        let counted = cfg!(not(target_os = "openbsd")) && extra > 0;
+        // 変異 76 = いつも数える・77 = いつも数えない
+        let counted = (cfg!(not(target_os = "openbsd")) && extra > 0 || crate::wasm::mutant(76))
+            && !crate::wasm::mutant(77);
         Self {
             reserved: set.as_ref().map(|s| s.len()),
             extra,
             set: arc_swap::ArcSwapOption::from(set),
             // Rust 等のモジュールはメモリと表を 1 つずつ使う。少ない方で止めないと、使い回すインスタンスの分の枠を使う
             quota: counted.then(|| {
-                InstanceQuota::new(pooling.total_memories.min(pooling.total_tables) as usize)
+                InstanceQuota::new(if crate::wasm::mutant(66) {
+                    pooling.total_memories
+                } else {
+                    pooling.total_memories.min(pooling.total_tables)
+                } as usize)
             }),
         }
     }
@@ -227,6 +250,9 @@ impl EngineResidents {
     /// `configured`（`[wasm.defaults.pooling]` の値）に、使い回すインスタンスの分を足した枠の数
     #[cfg_attr(target_os = "openbsd", allow(dead_code))]
     pub(crate) fn with_reserve(&self, configured: u32) -> u32 {
+        if crate::wasm::mutant(60) {
+            return configured;
+        }
         configured.saturating_add(u32::try_from(self.extra).unwrap_or(u32::MAX))
     }
 
@@ -243,7 +269,7 @@ impl EngineResidents {
     /// `set` の組を、足してある枠で持てるか。持てなければ理由
     pub(crate) fn fits(&self, set: &ResidentSet) -> Result<(), String> {
         match self.reserved {
-            Some(reserved) if set.len() > reserved => Err(format!(
+            Some(reserved) if set.len() > reserved && !crate::wasm::mutant(61) => Err(format!(
                 "the routes use {} configurations of instance_reuse modules, and the running \
                  WASM engine has room for {reserved}",
                 set.len()

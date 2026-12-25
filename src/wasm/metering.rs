@@ -289,7 +289,7 @@ impl Meter {
     /// 実時間の上限だけを測り直す（[`rearm_wall`]）
     fn rearm_wall(&mut self, now: Instant, window: Window) {
         self.armed_at = now;
-        self.unchecked = true;
+        self.unchecked = !super::resident::mutant(45);
         self.counted_to = now;
         self.cpu_mark = None;
         self.wall = window.wall();
@@ -377,7 +377,9 @@ pub(crate) fn arm(
         Metering::Fuel => {
             ctx.set_fuel(limits.fuel.saturating_mul(u64::from(window.budget_scale())))?;
             ctx.fuel_async_yield_interval(Some(limits.fuel_yield))?;
-            SEGMENT.with(|c| c.set(None));
+            if !super::resident::mutant(51) {
+                SEGMENT.with(|c| c.set(None));
+            }
             ctx.set_epoch_deadline(window.fuel_ticks());
         }
         Metering::Clock => {
@@ -487,6 +489,8 @@ pub(crate) fn install(store: &mut Store<HostState>, limits: &Limits, ticker: &Ar
 /// `super::resident::QueueWait` で抜ける。CPU の上限と、譲らずに止まった時間の上限は変わらない
 pub(crate) fn exclude_yields(store: &mut Store<HostState>, limits: &Limits) {
     match limits.metering {
+        _ if super::resident::mutant(42)
+            || (limits.metering == Metering::Fuel && super::resident::mutant(43)) => {}
         Metering::Clock => store.data_mut().meter.excludes_yields = true,
         // エポックは譲っている間も進む: 締切に届いたら、譲っていた間を除いた時間（[`YieldClock`]）で決め直す
         Metering::Fuel => store.epoch_deadline_callback(|_| {
@@ -507,7 +511,10 @@ fn fuel_ticks_left(ran: Option<Duration>) -> u64 {
     let left = ran.map_or(Duration::ZERO, |ran| {
         Window::Callback.wall().saturating_sub(ran)
     });
-    let ticks = left.as_nanos().div_ceil(FUEL_EPOCH_TICK.as_nanos());
+    let ticks = left
+        .as_nanos()
+        .div_ceil(FUEL_EPOCH_TICK.as_nanos())
+        .max(u128::from(super::resident::mutant(49)));
     u64::try_from(ticks).unwrap_or(0)
 }
 
@@ -596,10 +603,13 @@ fn decide(
     // 検査が来るまでの本当の時間も `slow_tick` を超えた分は除かれるので、実時間の上限はその分（最初の検査が来るまでの時間 −
     // `slow_tick`）だけ延びる。起点を入れ直すたびに 1 度だけで、普通は 0〜数ミリ秒（長くなるのは、スレッドが CPU を
     // もらえないときと、長いホスト呼び出しのとき）
-    if std::mem::take(&mut m.unchecked) && resumed.is_none() {
+    if std::mem::take(&mut m.unchecked) && resumed.is_none() && !super::resident::mutant(44) {
         if let Some(oldest) = now.checked_sub(limits.slow_tick) {
             m.armed_at = m.armed_at.max(oldest);
         }
+    }
+    if super::resident::mutant(48) && m.excludes_yields {
+        m.armed_at = now;
     }
     // 今の区間の始まり: 譲ったあとなら再開した時刻、まだ譲っていなければ呼び出しを始めた時刻
     let segment_start = resumed.map_or(m.armed_at, |r| r.at);
@@ -607,7 +617,7 @@ fn decide(
     let (from, from_cpu) = match resumed {
         Some(r) if r.at > m.counted_to => {
             // 譲ってから再開するまで（最後の検査が譲ると決めた）
-            if m.excludes_yields {
+            if m.excludes_yields && !super::resident::mutant(48) {
                 m.armed_at += r.at - m.counted_to;
             }
             (r.at, r.cpu)
@@ -845,7 +855,7 @@ pub(crate) fn spawn_ticker(engine: &Engine, limits: &Limits) -> anyhow::Result<A
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// 上限（`max_execution_time_ms`・`yield_interval_us`）と計り方（`None` はこの OS の既定）の設定
@@ -983,7 +993,7 @@ mod tests {
 
     // 譲っていた時間も含めて実時間の上限を超えたら時間切れ
     #[test]
-    fn the_wall_limit_includes_the_time_spent_yielding() {
+    pub(crate) fn the_wall_limit_includes_the_time_spent_yielding() {
         let l = limits(100, 1_000);
         let t0 = Instant::now();
         let mut m = meter(t0, &l);
@@ -1002,7 +1012,7 @@ mod tests {
 
     // 使い回すインスタンスでは、譲っていた間を実時間の上限に数えない（合計が 1 秒を超えても、走った分だけで決める）
     #[test]
-    fn b1065_the_wall_limit_of_a_resident_excludes_the_time_spent_yielding() {
+    pub(crate) fn b1065_the_wall_limit_of_a_resident_excludes_the_time_spent_yielding() {
         let l = limits(100, 1_000);
         for resident in [true, false] {
             let mut now = Instant::now();
@@ -1030,7 +1040,7 @@ mod tests {
 
     // 区間の中の遅れ（譲らずに止まっていた時間）は、使い回すインスタンスでも実時間の上限に数える
     #[test]
-    fn b1065_a_stall_without_a_yield_still_ends_a_resident_callback() {
+    pub(crate) fn b1065_a_stall_without_a_yield_still_ends_a_resident_callback() {
         let l = limits(100, 1_000);
         for resident in [true, false] {
             let t0 = Instant::now();
@@ -1047,7 +1057,7 @@ mod tests {
 
     // CPU の上限は、使い回すインスタンスでも同じところで効く
     #[test]
-    fn b1065_the_cpu_budget_of_a_resident_is_unchanged() {
+    pub(crate) fn b1065_the_cpu_budget_of_a_resident_is_unchanged() {
         let l = limits(10, 1_000);
         let rounds = [true, false].map(|resident| {
             let mut now = Instant::now();
@@ -1073,7 +1083,7 @@ mod tests {
 
     // `fuel`: 最初に譲った後に走った時間が上限に届くまで、締切を延ばす。譲っていなければ延ばさない
     #[test]
-    fn b1065_the_fuel_deadline_is_extended_by_the_time_left() {
+    pub(crate) fn b1065_the_fuel_deadline_is_extended_by_the_time_left() {
         assert_eq!(fuel_ticks_left(None), 0);
         assert_eq!(fuel_ticks_left(Some(Duration::ZERO)), 10);
         assert_eq!(fuel_ticks_left(Some(901 * MS)), 1);
@@ -1083,7 +1093,7 @@ mod tests {
 
     // `fuel`: 1 つの仕事で続けて呼ぶ次のコールバックに、前のコールバックが走った時間を持ち越さない
     #[test]
-    fn b1065_the_fuel_run_time_starts_over_with_each_callback() {
+    pub(crate) fn b1065_the_fuel_run_time_starts_over_with_each_callback() {
         use crate::wasm::capabilities::ModuleCapabilities;
         use crate::wasm::context::HttpContext;
 
@@ -1107,7 +1117,7 @@ mod tests {
     // 実時間の上限の起点は実行器の粗い時計: 2 秒古くても、始めたばかりのコールバックは時間切れにならない（始めたときも、
     // 外部 I/O の後に測り直したときも）。実際に 1 秒走り続ければ時間切れになる（上限は残る）
     #[test]
-    fn b1080_a_stale_start_does_not_end_a_callback() {
+    pub(crate) fn b1080_a_stale_start_does_not_end_a_callback() {
         let l = limits(100, 1_000);
         for resident in [true, false] {
             for rearmed in [true, false] {

@@ -51,6 +51,11 @@ const FIRST_CONTEXT_ID: i32 = 2;
 /// http context の ID をここまで使ったインスタンスは、新しい要求には使わない（次の要求から新しいインスタンスに替える）
 const LAST_CONTEXT_ID: i32 = i32::MAX - 1;
 
+thread_local! { pub(crate) static MUT: Cell<u32> = const { Cell::new(0) }; }
+pub(crate) fn mutant(n: u32) -> bool {
+    MUT.with(Cell::get) == n
+}
+
 /// 1 つの段が、塞がっているインスタンスを待つ時間の上限（1 回のコールバックの実時間の上限〈`Window::Callback`〉と同じ
 /// 約 1 秒。B-1065）。
 ///
@@ -68,6 +73,9 @@ impl QueueWait {
         #[cfg(test)]
         if let Some(limit) = super::resident_tests::queue_wait() {
             return Self(limit);
+        }
+        if mutant(39) {
+            return Self(Duration::from_secs(1));
         }
         Self(MAX_QUEUE_WAIT)
     }
@@ -170,11 +178,20 @@ impl InstanceSlot {
         if self.dead.get() {
             return Err(NoInstance::Lost);
         }
+        if mutant(35) {
+            return self.acquire().await.ok_or(NoInstance::Lost);
+        }
         let since = Instant::now();
         match crate::runtime::time::timeout(wait.0, self.acquire()).await {
+            Ok(Some(inst)) if mutant(46) && since.elapsed() > wait.0 => {
+                self.release(inst);
+                Err(NoInstance::Busy)
+            }
             Ok(Some(inst)) => Ok(inst),
             Ok(None) => {
-                wait.0 = wait.0.saturating_sub(since.elapsed());
+                if !mutant(40) {
+                    wait.0 = wait.0.saturating_sub(since.elapsed());
+                }
                 Err(NoInstance::Lost)
             }
             Err(_) => Err(NoInstance::Busy),
@@ -194,7 +211,12 @@ impl InstanceSlot {
         if self.dead.get() {
             return;
         }
-        match self.waiters.pop_front() {
+        let next = if mutant(7) {
+            self.waiters.pop_back()
+        } else {
+            self.waiters.pop_front()
+        };
+        match next {
             None => *self.inst.borrow_mut() = Some(inst),
             Some((seat, waker)) => {
                 *self.handed.borrow_mut() = Some((seat, inst));
@@ -217,6 +239,9 @@ impl InstanceSlot {
         drop(inst);
         let spare = self.spare.borrow_mut().take();
         drop(spare);
+        if mutant(12) {
+            while self.waiters.pop_front().is_some() {}
+        }
         self.waiters.wake_all();
     }
 
@@ -252,6 +277,9 @@ impl InstanceSlot {
     /// ワーカーのタスクが、落ちた要求の context を消し終えた。要求の並びが先に終わっていれば消す予定から外し、まだなら
     /// 印を残す
     fn note_deleted(&self, context_id: i32) {
+        if mutant(9) {
+            return;
+        }
         let mut pending = self.pending_delete.borrow_mut();
         match pending.iter().position(|&d| d == context_id) {
             Some(i) => {
@@ -324,8 +352,11 @@ impl Drop for Acquire<'_> {
         let Some(seat) = self.seat.take() else {
             return;
         };
-        self.slot.waiters.leave(seat);
-        if let Some(inst) = self.slot.take_handed(seat) {
+        let handed = self.slot.take_handed(seat);
+        if handed.is_some() || !mutant(50) {
+            self.slot.waiters.leave(seat);
+        }
+        if let Some(inst) = handed.filter(|_| !mutant(8)) {
             self.slot.release(inst);
         }
     }
@@ -412,13 +443,27 @@ impl Drop for WaitStart {
         if attempt.result.borrow().is_some() {
             return;
         }
+        if mutant(10) {
+            self.resident.set_state(State::Empty);
+            attempt.waiters.wake_all();
+            return;
+        }
         // この人のほかに待っている人がいる（表・この人・ほかの人が試みを持つ）
         if Rc::strong_count(attempt) > 2 {
+            if mutant(79) {
+                attempt.waiters.wake_all();
+                return;
+            }
+            if mutant(80) {
+                return;
+            }
             if self.seat.is_some() && self.seat == attempt.driver.get() {
                 // 誰も並んでいないのは、終わりまで回すタスクがまだ 1 度も進めていないとき（これから進める）
                 if let Some((next, waker)) = attempt.waiters.front() {
                     // 起こした人が、進める前に落ちたときは、その人がまた次の人へ引き継ぐ
-                    attempt.driver.set(Some(next));
+                    if !mutant(83) {
+                        attempt.driver.set(Some(next));
+                    }
                     waker.wake();
                 }
             }
@@ -507,7 +552,7 @@ impl Resident {
         let attempt = building.unwrap_or_else(|| {
             // これから作るものは今の世代のもの（進めておかないと、トラップで捨てられた枠を待っていた要求が作り直した
             // インスタンスを、次の要求が世代の遅れと見てもう 1 度作り直す）
-            if let Some(generation) = &self.reload {
+            if let (false, Some(generation)) = (mutant(17), &self.reload) {
                 self.generation.set(generation.load(Ordering::Relaxed));
             }
             let attempt = Rc::new(Attempt {
@@ -556,7 +601,7 @@ impl Resident {
                 let slot =
                     InstanceSlot::empty(Arc::clone(&self.configuration), self.reload.clone());
                 slot.release(inst);
-                if current && self.leaving.get() {
+                if current && self.leaving.get() && !mutant(65) {
                     self.hand_over(&slot);
                     self.note_retired(&slot);
                 } else if current {
@@ -581,13 +626,24 @@ impl Resident {
         start: impl Fn() -> Start,
     ) -> anyhow::Result<(Rc<InstanceSlot>, PooledInstance)> {
         loop {
-            let slot = self.live(&start).await?;
+            let slot = if mutant(47) {
+                match crate::runtime::time::timeout(wait.0, self.live(&start)).await {
+                    Ok(slot) => slot?,
+                    Err(_) => return Err(super::engine::no_instance(NoInstance::Busy)),
+                }
+            } else {
+                self.live(&start).await?
+            };
+            if mutant(1) && slot.inst.borrow().is_none() {
+                self.retire(&slot);
+                continue;
+            }
             let inst = match slot.lend(wait).await {
                 Ok(inst) => inst,
                 Err(NoInstance::Lost) => continue,
                 Err(why @ NoInstance::Busy) => return Err(super::engine::no_instance(why)),
             };
-            if inst.next_context_id < LAST_CONTEXT_ID {
+            if inst.next_context_id < LAST_CONTEXT_ID || mutant(30) {
                 return Ok((slot, inst));
             }
             // context の ID を使い切った: 静かに新しいものへ替える（処理中の要求は、終わるまで前のものを使う）
@@ -604,6 +660,9 @@ impl Resident {
             .slot()
             .is_some_and(|s| Rc::ptr_eq(&s, slot));
         if current {
+            if mutant(13) {
+                slot.discard();
+            }
             self.set_state(State::Empty);
             // 呼び出し元のほかに誰も使っていなければ、このまま無くなる
             if Rc::strong_count(slot) > 1 {
@@ -625,7 +684,10 @@ impl Resident {
             _ => None,
         };
         if let Some(slot) = current {
-            if !self.can_retire() {
+            if !self.can_retire() && !mutant(29) {
+                if mutant(87) {
+                    self.generation.set(generation);
+                }
                 return;
             }
             self.retire(&slot);
@@ -638,6 +700,10 @@ impl Resident {
         self.leaving.set(true);
         let slot = self.state.borrow().slot();
         if let Some(slot) = slot {
+            if mutant(56) {
+                slot.discard();
+                return;
+            }
             self.hand_over(&slot);
             if Rc::strong_count(&slot) > 1 {
                 self.note_retired(&slot);
@@ -670,7 +736,13 @@ impl Resident {
             let in_use = l
                 .iter()
                 .filter(|r| self.same_engine(r) && r.slot().is_some());
-            !in_use.clone().any(|r| self.owns(r)) && in_use.count() < self.engine.max_retired()
+            if mutant(82) {
+                return !in_use
+                    .clone()
+                    .any(|r| self.owns(r) && r.slot().is_some_and(|s| s.inst.borrow().is_none()));
+            }
+            (mutant(88) || !in_use.clone().any(|r| self.owns(r)))
+                && (mutant(81) || in_use.count() < self.engine.max_retired())
         })
     }
 
@@ -682,10 +754,12 @@ impl Resident {
             let mut l = l.borrow_mut();
             l.retain(|r| r.slot().is_some_and(|s| !Rc::ptr_eq(&s, slot)));
             let mut over = Vec::new();
-            if let Some(i) = l.iter().position(|r| self.owns(r)) {
+            if let Some(i) = l.iter().position(|r| self.owns(r) && !mutant(58)) {
                 over.push(l.remove(i));
             }
-            while l.iter().filter(|r| self.same_engine(r)).count() >= self.engine.max_retired() {
+            while l.iter().filter(|r| self.same_engine(r)).count() >= self.engine.max_retired()
+                && !mutant(59)
+            {
                 let Some(i) = l.iter().position(|r| self.same_engine(r)) else {
                     break;
                 };
@@ -699,7 +773,11 @@ impl Resident {
             over
         });
         for old in over.iter().filter_map(Retired::slot) {
-            old.discard();
+            if mutant(67) {
+                slot.discard();
+            } else {
+                old.discard();
+            }
         }
     }
 }
@@ -735,6 +813,9 @@ struct LocalEntry {
 impl LocalEntry {
     /// 組の一覧が替わっていたら、どのルートも使わなくなった組を表から外す
     fn take_unused(&mut self, unused: &mut Vec<Rc<Resident>>) {
+        if mutant(55) {
+            return;
+        }
         let set = self.engine.set();
         let Some(set) = set.filter(|s| s.id() != self.seen) else {
             return;
@@ -798,6 +879,9 @@ pub(crate) fn release_unloaded() {
 /// このスレッドのインスタンスを全部手放す（ワーカーのスレッドの終わりで、ランタイムが生きているうちに呼ぶ。
 /// スレッドローカルの破棄の中で Store を落とさない。B-118 と同じ）
 pub(crate) fn release_local() {
+    if mutant(31) {
+        return;
+    }
     let old = LOCAL
         .try_with(|l| std::mem::take(&mut *l.borrow_mut()))
         .unwrap_or_default();
@@ -848,11 +932,14 @@ impl ResidentPool {
     /// 後で初めて段を呼んだ）は表に載せず、使う要求だけに持たせる
     #[cold]
     fn new_resident(&self, configuration: &Arc<[u8]>, generation: u64) -> Rc<Resident> {
-        release_unused();
+        if !mutant(70) {
+            release_unused();
+        }
         let leaving = self
             .engine
             .set()
-            .is_some_and(|s| !s.contains(&self.module, configuration));
+            .is_some_and(|s| !s.contains(&self.module, configuration))
+            && !mutant(62);
         LOCAL.with(|l| {
             let mut l = l.borrow_mut();
             let i = match l.iter().position(|e| e.id == self.id) {
@@ -1020,6 +1107,15 @@ impl Drop for Running {
         if std::thread::panicking() || !crate::runtime::has_driver() {
             return;
         }
+        if mutant(2) {
+            return;
+        }
+        if mutant(3) {
+            let mut f = Box::pin(job.finish());
+            let mut cx = Context::from_waker(Waker::noop());
+            while f.as_mut().poll(&mut cx).is_pending() {}
+            return;
+        }
         crate::runtime::spawn(job.finish());
     }
 }
@@ -1038,7 +1134,9 @@ impl Abandoned {
         if let Some(e) = done.out.error() {
             let name = &guest.store.data().http_ctx.plugin_name;
             let reason = super::engine::failure_reason(e);
-            crate::metrics::inc_wasm_failure(name, "abandoned", reason, "continued");
+            if !mutant(25) {
+                crate::metrics::inc_wasm_failure(name, "abandoned", reason, "continued");
+            }
             crate::logging::log_throttled!(
                 warn,
                 "[wasm:{}] a callback of an abandoned request failed ({}): {:#}",
@@ -1047,7 +1145,7 @@ impl Abandoned {
                 e
             );
             if let Some(generation) = slot.0.as_ref().and_then(|s| s.reload.as_ref()) {
-                generation.fetch_add(1, Ordering::Relaxed);
+                generation.fetch_add(u64::from(!mutant(26)), Ordering::Relaxed);
             }
             return;
         }
@@ -1058,7 +1156,7 @@ impl Abandoned {
             return;
         };
         match (self.one_shot, done.deleted) {
-            (Some(id), None) => slot.end_context(id),
+            (Some(id), None) if !mutant(28) => slot.end_context(id),
             (None, Some(id)) => slot.note_deleted(id),
             _ => {}
         }
@@ -1255,6 +1353,9 @@ impl Lease {
             return;
         };
         self.ctx_mut().recycle();
+        if mutant(11) {
+            self.store_mut().data_mut().metrics = Default::default();
+        }
         if let Some(slot) = slot.0.take() {
             slot.release(PooledInstance {
                 guest: self.guest,
@@ -1292,11 +1393,17 @@ impl Lease {
         let spare = slot.spare.borrow_mut().take();
         let mut ctx = spare.unwrap_or_else(|| Box::new(self.ctx().empty_like()));
         self.ctx_mut().swap_request(&mut ctx);
-        slot.release(PooledInstance {
+        let back = PooledInstance {
             guest: self.guest,
             runner,
             next_context_id,
-        });
+        };
+        let held = if mutant(5) {
+            Some(back)
+        } else {
+            slot.release(back);
+            None
+        };
         let one_shot = OneShot((!self.request_scoped).then(|| (Rc::clone(&slot), self.context_id)));
         let waiting = Waiting::Returned {
             slot,
@@ -1304,6 +1411,7 @@ impl Lease {
             one_shot,
             budget,
             context_id: self.context_id,
+            held,
         };
         Ok((Parked(waiting), call))
     }
@@ -1323,6 +1431,7 @@ enum Waiting {
         one_shot: OneShot,
         budget: Budget,
         context_id: i32,
+        held: Option<PooledInstance>,
     },
 }
 
@@ -1331,7 +1440,7 @@ struct OneShot(Option<(Rc<InstanceSlot>, i32)>);
 
 impl Drop for OneShot {
     fn drop(&mut self) {
-        if let Some((slot, id)) = self.0.take() {
+        if let (false, Some((slot, id))) = (mutant(27), self.0.take()) {
             slot.end_context(id);
         }
     }
@@ -1355,7 +1464,11 @@ impl Parked {
                 mut one_shot,
                 budget,
                 context_id,
+                held,
             } => {
+                if let Some(h) = held {
+                    slot.release(h);
+                }
                 let inst = match slot.lend(&mut QueueWait::new()).await {
                     Ok(inst) => inst,
                     Err(why) => return Err((ctx, why)),
@@ -1363,12 +1476,16 @@ impl Parked {
                 let request_scoped = one_shot.0.take().is_none();
                 let mut lease =
                     Lease::pooled(Rc::clone(&slot), inst, context_id, request_scoped, true);
-                if let Err(e) = budget.restore(lease.store_mut(), limits) {
+                if mutant(6) {
+                    let _ = super::metering::arm(lease.store_mut(), limits, Window::Callback);
+                } else if let Err(e) = budget.restore(lease.store_mut(), limits) {
                     ftlog::debug!("[wasm] could not restore the CPU budget: {:#}", e);
                     lease.fail();
                     return Err((ctx, NoInstance::Lost));
                 }
-                lease.ctx_mut().swap_request(&mut ctx);
+                if !mutant(15) {
+                    lease.ctx_mut().swap_request(&mut ctx);
+                }
                 // 入れ替えて出てきた空の context は、次に待つ要求が使う
                 ctx.http_calls_held = false;
                 let old = slot.spare.borrow_mut().replace(ctx);

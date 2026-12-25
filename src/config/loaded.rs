@@ -415,7 +415,9 @@ pub(crate) fn reload_config_locked(path: &Path, _held: &ConfigInstallGuard) -> i
     // インスタンスを手放す）。設定を入れ替える前に置く: 新しい設定の要求が、一覧に無い組を使うことは無い
     #[cfg(feature = "wasm")]
     if let Some(engine) = &runtime_config.wasm_filter_engine {
-        engine.residents().adopt(loaded.wasm_residents);
+        if !std::env::var("VEIL_MUT").is_ok_and(|m| m == "75") {
+            engine.residents().adopt(loaded.wasm_residents);
+        }
     }
     CURRENT_CONFIG.store(Arc::new(runtime_config));
     // B-621: この読み込みで使わなくなった静的配信のルートのハンドルを退かせ、その id と落ちたハンドルの id のエントリを
@@ -876,6 +878,7 @@ fn compiled_wasm_engine(
     let wasm = wasm.filter(|w| w.enabled && !crate::wasm::uses_pulley(w))?;
     Some(match current {
         Some(engine) => match engine.source_change(wasm) {
+            None if crate::wasm::mutant(73) => Ok(engine.clone()),
             None => engine.residents().fits(residents).map(|()| engine.clone()),
             Some(why) => Err(why),
         },
@@ -1080,6 +1083,7 @@ pub(super) fn resolve_routes(
     #[cfg(feature = "wasm")]
     let mut residents = {
         let previous = match stage {
+            LoadStage::Reload if std::env::var("VEIL_MUT").is_ok_and(|m| m == "74") => None,
             LoadStage::Reload => CURRENT_CONFIG
                 .load()
                 .wasm_filter_engine
@@ -3476,7 +3480,7 @@ mod b383_wasm_section_tests {
     #[test]
     // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
     #[allow(clippy::disallowed_methods)]
-    fn b404_compiled_engine_is_reused_only_without_changes() {
+    pub(super) fn b404_compiled_engine_is_reused_only_without_changes() {
         let fixture = "tests/fixtures/wasm/header_filter.wasm";
         if !Path::new(fixture).exists() {
             eprintln!("wasm fixture missing; skipping");
@@ -4091,7 +4095,7 @@ mod f425_resident_set_tests {
     use super::*;
 
     #[test]
-    fn f425_routes_share_equal_module_configurations() {
+    pub(super) fn f425_routes_share_equal_module_configurations() {
         let mut text = String::from(
             "[server]\nlisten_cleartext = \"127.0.0.1:18080\"\nenable_secure_redirect = false\n\
              [wasm]\nenabled = true\n\
@@ -4128,4 +4132,34 @@ mod f425_resident_set_tests {
             &configurations[0]
         ));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mutation_matrix_config() {
+    let tests: &[(&str, fn())] = &[
+        (
+            "share",
+            f425_resident_set_tests::f425_routes_share_equal_module_configurations,
+        ),
+        (
+            "threads",
+            super::listeners::tests::explicit_listeners_with_defaults,
+        ),
+        (
+            "fits",
+            b383_wasm_section_tests::b404_compiled_engine_is_reused_only_without_changes,
+        ),
+    ];
+    let mut out = String::new();
+    for m in [0u32, 71, 72, 73] {
+        crate::wasm::MUT.with(|c| c.set(m));
+        let red: Vec<_> = tests
+            .iter()
+            .filter(|(_, t)| std::panic::catch_unwind(*t).is_err())
+            .map(|(n, _)| *n)
+            .collect();
+        out.push_str(&format!("MATRIX {m}: {} red: {red:?}\n", red.len()));
+    }
+    panic!("{out}");
 }

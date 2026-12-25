@@ -114,6 +114,9 @@ impl WaitList {
 
     /// 起こす先を替える。並んだままなら順番は変わらず、列から外れていれば末尾に並び直す
     pub(super) fn refresh(&self, key: usize, waker: &Waker) {
+        if super::resident::mutant(86) {
+            return;
+        }
         let queued = match self.0.borrow_mut().seat(key).waker.as_ref() {
             Some(w) if w.will_wake(waker) => return,
             w => w.is_some(),
@@ -125,16 +128,35 @@ impl WaitList {
             drop(l);
             drop(old);
         } else {
-            l.link(key, waker);
+            if !super::resident::mutant(85) {
+                l.link(key, waker);
+            }
         }
+    }
+
+    pub(super) fn pop_back(&self) -> Option<(usize, Waker)> {
+        let mut l = self.0.borrow_mut();
+        let key = l.last;
+        if key == NONE {
+            return None;
+        }
+        l.unlink(key).map(|waker| (key, waker))
     }
 
     /// 列から抜けて、席を返す
     pub(super) fn leave(&self, key: usize) {
         let mut l = self.0.borrow_mut();
+        if super::resident::mutant(78) {
+            let mut k = l.first;
+            while k != NONE {
+                k = l.seat(k).next;
+            }
+        }
         let waker = l.unlink(key);
-        let free = std::mem::replace(&mut l.free, key);
-        l.seat(key).next = free;
+        if !super::resident::mutant(84) {
+            let free = std::mem::replace(&mut l.free, key);
+            l.seat(key).next = free;
+        }
         drop(l);
         drop(waker);
     }
@@ -189,7 +211,7 @@ impl WaitList {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -206,7 +228,7 @@ mod tests {
 
     /// 並ぶ・抜ける・取り出す・並び直すをどう混ぜても、先着順の列と同じで、席は同時に持った数より増えない
     #[test]
-    fn f425_the_wait_list_is_a_queue() {
+    pub(crate) fn f425_the_wait_list_is_a_queue() {
         let list = WaitList::new();
         let waker = Waker::noop();
         let mut queue: VecDeque<usize> = VecDeque::new();
@@ -252,7 +274,7 @@ mod tests {
 
     /// 並んだまま起こす先を替えても順番は変わらず、新しい方だけが起こされる
     #[test]
-    fn f425_a_waiter_can_change_its_waker() {
+    pub(crate) fn f425_a_waiter_can_change_its_waker() {
         let counts: Vec<_> = (0..3).map(|_| Arc::new(Count(0.into()))).collect();
         let wakers: Vec<_> = counts.iter().cloned().map(Waker::from).collect();
         let list = WaitList::new();

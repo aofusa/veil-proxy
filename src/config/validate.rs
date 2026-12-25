@@ -1034,9 +1034,14 @@ pub(super) fn resolve_route_modules(
                 .and_then(|mc| mc.get(name));
             match PluginConfiguration::merge_over(base, over) {
                 // F-425: `instance_reuse` のモジュールは、同じ中身の設定を 1 つの `Arc` に揃える
-                Some(cfg) => {
-                    ModuleRef::new(name.clone(), Some(residents.share(name, cfg.to_bytes())))
-                }
+                Some(cfg) => ModuleRef::new(
+                    name.clone(),
+                    Some(if crate::wasm::mutant(71) {
+                        cfg.to_bytes()
+                    } else {
+                        residents.share(name, cfg.to_bytes())
+                    }),
+                ),
                 None => ModuleRef::from_name(name),
             }
         })

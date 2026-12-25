@@ -339,7 +339,9 @@ impl RequestSessions {
         let slot = std::mem::replace(&mut e.slot, lost);
         let context_id = std::mem::replace(&mut e.context_id, 0);
         drop(entries);
-        slot.end_context(context_id);
+        if !super::resident::mutant(37) {
+            slot.end_context(context_id);
+        }
     }
 
     /// `module` のインスタンスが捨てられていて、その失敗をもう数えたか。捨てられていれば数えた印を付ける（F-425）。

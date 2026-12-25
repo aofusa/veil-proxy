@@ -112,7 +112,7 @@ const DENY: &str = r#"(module
 
 /// 同じ設定を使うルートが枠の数より多くても、断るフィルタは素通りせず、使い回さないモジュールも動く
 #[test]
-fn f425_routes_sharing_a_configuration_do_not_exhaust_the_slots() {
+pub(super) fn f425_routes_sharing_a_configuration_do_not_exhaust_the_slots() {
     if !runtime_available() {
         eprintln!("io_uring unavailable; skipping");
         return;
@@ -133,7 +133,7 @@ fn f425_routes_sharing_a_configuration_do_not_exhaust_the_slots() {
 /// 同じ中身の設定のルートは 1 つのインスタンスを使い（基本の設定と同じ中身の上書き・設定を持たない参照も）、違う中身は別の
 /// インスタンスを使う
 #[test]
-fn f425_equal_configurations_share_one_instance() {
+pub(super) fn f425_equal_configurations_share_one_instance() {
     if !runtime_available() {
         eprintln!("io_uring unavailable; skipping");
         return;
@@ -161,7 +161,7 @@ fn f425_equal_configurations_share_one_instance() {
 
 /// 中身の変わらない、エンジンを引き継ぐリロードでは、インスタンスも root の数えも残る（ルートの並びが変わっても）
 #[test]
-fn f425_unchanged_reloads_keep_the_instance_and_its_state() {
+pub(super) fn f425_unchanged_reloads_keep_the_instance_and_its_state() {
     if !runtime_available() {
         eprintln!("io_uring unavailable; skipping");
         return;
@@ -186,7 +186,7 @@ fn f425_unchanged_reloads_keep_the_instance_and_its_state() {
 /// どのルートも使わなくなった組のインスタンスは、使っている要求が終わると消える。処理中の要求（まだ段を呼んでいないものも）は
 /// 最後まで古いインスタンスで進む
 #[test]
-fn f425_an_unused_configuration_leaves_with_its_last_request() {
+pub(super) fn f425_an_unused_configuration_leaves_with_its_last_request() {
     if !runtime_available() {
         eprintln!("io_uring unavailable; skipping");
         return;
@@ -233,7 +233,7 @@ fn f425_an_unused_configuration_leaves_with_its_last_request() {
 
 /// 作っている途中で、どのルートも使わなくなった組も、使う要求と一緒に消える
 #[test]
-fn f425_a_configuration_can_leave_while_its_instance_starts() {
+pub(super) fn f425_a_configuration_can_leave_while_its_instance_starts() {
     if !runtime_available() {
         eprintln!("io_uring unavailable; skipping");
         return;
@@ -266,7 +266,7 @@ fn f425_a_configuration_can_leave_while_its_instance_starts() {
 
 /// ワーカーのルートの表が替わる前でも、新しい組のインスタンスを作る前に古い組を手放す
 #[test]
-fn f425_a_new_configuration_replaces_the_unused_one() {
+pub(super) fn f425_a_new_configuration_replaces_the_unused_one() {
     if !runtime_available() {
         eprintln!("io_uring unavailable; skipping");
         return;
@@ -285,7 +285,7 @@ fn f425_a_new_configuration_replaces_the_unused_one() {
 /// どのルートも使わなくなった組は、新しい組を作らないワーカーでも、ルートの表が替わった最初の要求か、要求の来ない
 /// ワーカーのアイドル点で手放す
 #[test]
-fn f425_a_worker_releases_unused_configurations() {
+pub(super) fn f425_a_worker_releases_unused_configurations() {
     if !runtime_available() {
         eprintln!("io_uring unavailable; skipping");
         return;
@@ -331,7 +331,7 @@ fn f425_a_worker_releases_unused_configurations() {
 #[test]
 // OpenBSD はプールを使わず、枠も数えも無い
 #[cfg(not(target_os = "openbsd"))]
-fn f425_other_instances_cannot_take_the_slots_of_a_resident() {
+pub(super) fn f425_other_instances_cannot_take_the_slots_of_a_resident() {
     if !runtime_available() {
         eprintln!("io_uring unavailable; skipping");
         return;
@@ -386,7 +386,7 @@ fn f425_other_instances_cannot_take_the_slots_of_a_resident() {
 /// 枠は、同時に取り合っても上限を超えて渡らず、空いていれば取れる
 #[test]
 #[cfg(not(target_os = "openbsd"))]
-fn f425_the_quota_is_never_exceeded() {
+pub(super) fn f425_the_quota_is_never_exceeded() {
     use super::super::resident_set::{EngineResidents, InstanceQuota};
     use super::super::types::PoolingConfig;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -414,9 +414,11 @@ fn f425_the_quota_is_never_exceeded() {
     let residents = reserved(3, 3);
     let quota: &InstanceQuota = residents.quota.as_ref().expect("quota");
     let (held, taken) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let mutant = crate::wasm::MUT.with(|c| c.get());
     std::thread::scope(|s| {
         for _ in 0..8 {
             s.spawn(|| {
+                crate::wasm::MUT.with(|c| c.set(mutant));
                 for _ in 0..20_000 {
                     if let Some(permit) = quota.take() {
                         assert!(held.fetch_add(1, Ordering::SeqCst) < 3);
@@ -473,7 +475,7 @@ async fn release(
 /// ときは wasmtime の誤りを待ってやり直してから失敗する
 #[test]
 #[cfg(not(target_os = "openbsd"))]
-fn f425_an_engine_without_reserved_slots_leaves_the_limit_to_the_pool() {
+pub(super) fn f425_an_engine_without_reserved_slots_leaves_the_limit_to_the_pool() {
     if !runtime_available() {
         eprintln!("io_uring unavailable; skipping");
         return;
@@ -501,7 +503,7 @@ fn f425_an_engine_without_reserved_slots_leaves_the_limit_to_the_pool() {
 /// 枠を足していないエンジンでは、`total_tables` が少なくても、表を使わないモジュールは `total_memories` まで作れる
 #[test]
 #[cfg(not(target_os = "openbsd"))]
-fn f425_without_reserved_slots_total_tables_does_not_cap_instances() {
+pub(super) fn f425_without_reserved_slots_total_tables_does_not_cap_instances() {
     if !runtime_available() {
         eprintln!("io_uring unavailable; skipping");
         return;
@@ -526,7 +528,7 @@ fn f425_without_reserved_slots_total_tables_does_not_cap_instances() {
 /// 交代したインスタンスは組ごとに 1 つまで: 前に交代したものが残っている組が、リロードでどのルートからも使われなくなったら、
 /// 古い方を捨て、そこに context を持つ要求の以後の段を呼ばない。新しい方の要求は進む
 #[test]
-fn f425_a_second_retired_instance_ends_the_oldest() {
+pub(super) fn f425_a_second_retired_instance_ends_the_oldest() {
     if !runtime_available() {
         eprintln!("io_uring unavailable; skipping");
         return;
@@ -560,7 +562,7 @@ fn f425_a_second_retired_instance_ends_the_oldest() {
 /// 前に交代したインスタンスを処理中の要求が使っている間は、次の作り直しを待つ（コールバックの途中でも、段の間でも）。その間の
 /// 新しい要求は今のインスタンスで進み、使う要求がいなくなったら替わる
 #[test]
-fn f425_a_running_retired_instance_delays_the_next_reload() {
+pub(super) fn f425_a_running_retired_instance_delays_the_next_reload() {
     if !runtime_available() {
         eprintln!("io_uring unavailable; skipping");
         return;
@@ -595,17 +597,19 @@ fn f425_a_running_retired_instance_delays_the_next_reload() {
 /// 1 つのワーカーで続けて失敗しても（`fail_reload`）、ほかのワーカーの処理中の要求は、始まったインスタンスで最後まで進む。
 /// 失敗したワーカーはすぐに作り直し、ほかのワーカーは、前に交代したインスタンスが空いてから作り直す
 #[test]
-fn f425_repeated_failures_do_not_end_requests_of_other_workers() {
+pub(super) fn f425_repeated_failures_do_not_end_requests_of_other_workers() {
     if !runtime_available() {
         eprintln!("io_uring unavailable; skipping");
         return;
     }
     let (site, m) = Site::start(MODULE, &[("m", true)], RELOAD, 0, 2, &[("m", None)]);
     let barrier = Arc::new(Barrier::new(2));
+    let mutant = crate::wasm::MUT.with(|c| c.get());
     // 途中で落ちるとほかのスレッドが待ち続けるので、結果は最後に見る
     let failing = {
         let (engine, m, barrier) = (Arc::clone(&site.engine), m[0].clone(), Arc::clone(&barrier));
         std::thread::spawn(move || {
+            crate::wasm::MUT.with(|c| c.set(mutant));
             crate::runtime::block_on(async move {
                 let mut seen = Vec::new();
                 for _ in 0..2 {
@@ -621,6 +625,7 @@ fn f425_repeated_failures_do_not_end_requests_of_other_workers() {
     };
     let (engine, m) = (Arc::clone(&site.engine), m[0].clone());
     let serving = std::thread::spawn(move || {
+        crate::wasm::MUT.with(|c| c.set(mutant));
         crate::runtime::block_on(async move {
             let request = || Request::on(&engine, &m);
             let instances = || (engine.pooled_instances("m"), engine.retired_instances("m"));
@@ -658,7 +663,7 @@ fn f425_repeated_failures_do_not_end_requests_of_other_workers() {
 /// 前に交代したインスタンスが使われている間に今のものがトラップしても、すぐに作り直して（枠を超えない）、後から来る要求は
 /// 進む。落ちたインスタンスの要求だけが失敗する
 #[test]
-fn f425_a_trap_with_a_retired_instance_in_use_recreates_at_once() {
+pub(super) fn f425_a_trap_with_a_retired_instance_in_use_recreates_at_once() {
     if !runtime_available() {
         eprintln!("io_uring unavailable; skipping");
         return;
@@ -697,7 +702,7 @@ fn f425_a_trap_with_a_retired_instance_in_use_recreates_at_once() {
 
 /// 作り直しは、同じスレッドの別の組の交代したインスタンスも捨てない（スレッドの枠が埋まっている間は待つ）
 #[test]
-fn f425_a_reload_of_instances_waits_for_room() {
+pub(super) fn f425_a_reload_of_instances_waits_for_room() {
     if !runtime_available() {
         eprintln!("io_uring unavailable; skipping");
         return;
@@ -732,7 +737,7 @@ fn f425_a_reload_of_instances_waits_for_room() {
 /// 組の替わる、引き継ぐリロードが続いても、交代したインスタンスは起動時の組の数まで（足した枠を超えない）。古い方の要求から
 /// 終わり、新しい要求はいつも進む
 #[test]
-fn f425_reloads_with_requests_in_flight_stay_within_the_slots() {
+pub(super) fn f425_reloads_with_requests_in_flight_stay_within_the_slots() {
     if !runtime_available() {
         eprintln!("io_uring unavailable; skipping");
         return;
@@ -763,7 +768,7 @@ fn f425_reloads_with_requests_in_flight_stay_within_the_slots() {
 /// 使い回すインスタンスの枠は `total_memories` のほかに在る: 4 つのワーカーが 3 つのモジュールを同時に、交代したものと
 /// 合わせて 2 つずつ持てる
 #[test]
-fn f425_every_worker_has_slots_for_its_residents() {
+pub(super) fn f425_every_worker_has_slots_for_its_residents() {
     if !runtime_available() {
         eprintln!("io_uring unavailable; skipping");
         return;
@@ -774,6 +779,7 @@ fn f425_every_worker_has_slots_for_its_residents() {
     let routes = names.map(|n| (n, None));
     let policy = FailurePolicy::FailReload;
     let (site, resolved) = Site::start(MODULE, &modules, policy, 2, WORKERS, &routes);
+    let mutant = crate::wasm::MUT.with(|c| c.get());
     let barrier = Arc::new(Barrier::new(WORKERS));
     // 途中で落ちるとほかのスレッドが待ち続けるので、結果は最後に見る
     let workers: Vec<_> = (0..WORKERS)
@@ -781,6 +787,7 @@ fn f425_every_worker_has_slots_for_its_residents() {
             let (engine, barrier) = (Arc::clone(&site.engine), Arc::clone(&barrier));
             let resolved = resolved.clone();
             std::thread::spawn(move || {
+                crate::wasm::MUT.with(|c| c.set(mutant));
                 crate::runtime::block_on(async move {
                     let mut seen = Vec::new();
                     let request = |m| Request::on(&engine, m);
@@ -814,7 +821,7 @@ fn f425_every_worker_has_slots_for_its_residents() {
 
 /// 起動時より組が増えるリロードは、引き継ぐエンジンの枠に入らない
 #[test]
-fn f425_a_reload_cannot_add_configurations_to_a_running_engine() {
+pub(super) fn f425_a_reload_cannot_add_configurations_to_a_running_engine() {
     let (site, _) = Site::start(MODULE, &[("m", true)], CLOSED, 2, 1, &[("m", None)]);
     let residents = site.engine.residents();
     let fits = |routes: &[Route]| {

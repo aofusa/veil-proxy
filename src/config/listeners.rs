@@ -89,7 +89,10 @@ impl ListenerSpec {
     pub(super) fn request_threads(listeners: &[Self], default: usize) -> usize {
         listeners
             .iter()
-            .map(|l| l.worker_count(default) * (1 + usize::from(l.http3.is_some())))
+            .map(|l| {
+                l.worker_count(default)
+                    * (1 + usize::from(l.http3.is_some() && !crate::wasm::mutant(72)))
+            })
             .sum()
     }
 
@@ -519,7 +522,7 @@ pub(super) fn cleartext_table(specs: &[ListenerSpec]) -> Arc<[CleartextPolicy]> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::config) mod tests {
     use super::*;
 
     const TLS: &str = "[tls]\ncert_path = \"/c.pem\"\nkey_path = \"/k.pem\"\n";
@@ -601,7 +604,7 @@ threads = 4
     // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
     #[cfg(feature = "http2")]
     #[test]
-    fn explicit_listeners_with_defaults() {
+    pub(in crate::config) fn explicit_listeners_with_defaults() {
         let s = specs(&format!("{}{}", ARENA, TLS)).unwrap();
         assert_eq!(s.len(), 4);
         let by = |n: &str| s.iter().find(|x| x.name == n).unwrap().clone();
