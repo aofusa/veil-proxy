@@ -1021,6 +1021,7 @@ struct ChunkedBody {
 impl ChunkedBody {
     /// `data`（本文の始まりから、今までに届いた全部）の続きを解く。終端まで揃えば真（`at` が消費したバイト数）
     fn advance(&mut self, data: &[u8]) -> bool {
+        *self = Self::default();
         while let Some(size) = self.next_chunk(data) {
             if size == 0 {
                 return true;
