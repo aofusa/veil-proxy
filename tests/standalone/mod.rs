@@ -236,9 +236,15 @@ fn b626_refusing_port_is_refused_in_both_shapes() {
 /// `bind(0)` で選んだ番号を閉じて返す方式は、閉じてから試験対象のプロセスが bind するまでの間に、同じ番号がカーネルの
 /// エフェメラルポートの範囲にあるせいで、並列の試験が張る外向きの接続や `bind(0)` に割り当てられることがあった
 /// （接続のローカルポートになった番号へは listen できず、veil が `Address already in use` で起動に失敗する。B-545）。
-/// そこで、エフェメラルの範囲（Linux の既定は 32768-60999、BSD・macOS・Windows は 49152-65535）より下の
-/// 20000 以上から順に探す。範囲の下限は Linux では `/proc/sys/net/ipv4/ip_local_port_range` から実行時に読み、
-/// 32000 と小さい方を上限にする（候補が 2000 に満たなければ従来の `bind(0)` に戻る）。
+/// そこで、エフェメラルの範囲の外から順に探す。範囲は OS ごとに違うので実行時に読む（B-1105）。
+///
+/// - Linux（既定 32768-60999）: `/proc/sys/net/ipv4/ip_local_port_range`。20000 から、32000 とこの下限の小さい方まで
+/// - FreeBSD（既定 10000-65535。release/14.3.0 の `sys/netinet/in.h` の `IPPORT_EPHEMERALFIRST`・`LAST`）・OpenBSD（既定
+///   1024-49151。`sys/netinet/in_pcb.c` の `ipport_firstauto`・`ipport_lastauto`。無作為に配る）・NetBSD・macOS: sysctl。
+///   範囲の外で 1024 以上の、いちばん広い区間（[`pool_for`]）
+/// - Windows（既定 49152-65535）と、読めないとき: 20000-31999
+///
+/// 候補が 2000 に満たなければ `bind(0)` に戻る（[`free_port_ephemeral`]）。
 ///
 /// 探す起点はプロセス番号から決めるので、同じ機械で複数の試験プロセスが走っても別の場所から始まる。各候補は
 /// 127.0.0.1 の TCP と UDP の両方で bind できたものだけを採る（HTTP/3 は TLS と同じ番号の UDP で待ち受ける。Windows では
@@ -251,8 +257,6 @@ pub fn free_port() -> u16 {
         return free_port_ephemeral();
     }
     static CURSOR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
-    static GIVEN: std::sync::Mutex<std::collections::BTreeSet<u16>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
     let size = hi - lo;
     // 最初の呼び出しだけ、プロセス番号から起点を決める
     let _ = CURSOR.compare_exchange(
@@ -266,7 +270,7 @@ pub fn free_port() -> u16 {
         let port = (lo + n) as u16;
         if TcpListener::bind(("127.0.0.1", port)).is_ok()
             && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
-            && GIVEN.lock().unwrap_or_else(|e| e.into_inner()).insert(port)
+            && take_port(port)
         {
             return port;
         }
@@ -274,42 +278,229 @@ pub fn free_port() -> u16 {
     panic!("no port in {lo}..{hi} is free for both TCP and UDP");
 }
 
+/// このプロセスで払い出した番号と、払い出した時刻
+static GIVEN: std::sync::Mutex<std::collections::BTreeMap<u16, Instant>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn given_ports() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<u16, Instant>> {
+    GIVEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// まだ払い出していない番号なら、覚えて true を返す
+fn take_port(port: u16) -> bool {
+    match given_ports().entry(port) {
+        std::collections::btree_map::Entry::Vacant(v) => {
+            v.insert(Instant::now());
+            true
+        }
+        std::collections::btree_map::Entry::Occupied(_) => false,
+    }
+}
+
 /// 候補の範囲の最小の大きさ
 const MIN_POOL: u32 = 2000;
 
-/// 候補のポートの範囲 `[lo, hi)`。エフェメラルの範囲の下限より下に取る。
-fn port_pool_range() -> (u32, u32) {
-    let mut hi = 32000;
-    if let Ok(s) = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range") {
-        if let Some(low) = s
-            .split_whitespace()
-            .next()
-            .and_then(|v| v.parse::<u32>().ok())
-        {
-            hi = hi.min(low);
+/// カーネルが番号を選ぶ範囲（`connect`・`bind(0)`）。各組は両端を含む。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ephemeral {
+    /// Linux の `ip_local_port_range`
+    Linux { first: u32, last: u32 },
+    /// BSD・macOS の sysctl。`high` は `IP_PORTRANGE_HIGH` を指定したソケットだけが使う範囲
+    Sysctl {
+        default: (u32, u32),
+        high: Option<(u32, u32)>,
+    },
+    /// 読めない・読まない（Windows）
+    Unknown,
+}
+
+impl std::fmt::Display for Ephemeral {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Linux { first, last } => write!(f, "{first}..={last}"),
+            Self::Sysctl {
+                default: (first, last),
+                high,
+            } => {
+                write!(f, "{first}..={last}")?;
+                match high {
+                    Some((first, last)) => write!(f, ", high {first}..={last}"),
+                    None => Ok(()),
+                }
+            }
+            Self::Unknown => f.write_str("unknown"),
         }
     }
-    (20000, hi)
+}
+
+/// `/proc/sys/net/ipv4/ip_local_port_range` の中身を読む
+fn ephemeral_from_proc(text: &str) -> Ephemeral {
+    let mut words = text.split_whitespace().map(|v| v.parse::<u32>());
+    match (words.next(), words.next()) {
+        (Some(Ok(first)), Some(Ok(last))) => Ephemeral::Linux { first, last },
+        _ => Ephemeral::Unknown,
+    }
+}
+
+/// `os`（`std::env::consts::OS`）の sysctl の名前で範囲を読む。`get` は 1 つの値を返す。
+fn ephemeral_from_sysctl(os: &str, get: impl Fn(&str) -> Option<u32>) -> Ephemeral {
+    type Names = (&'static str, &'static str);
+    let (default, high): (Names, Option<Names>) = match os {
+        "freebsd" | "macos" => (
+            ("net.inet.ip.portrange.first", "net.inet.ip.portrange.last"),
+            Some((
+                "net.inet.ip.portrange.hifirst",
+                "net.inet.ip.portrange.hilast",
+            )),
+        ),
+        "openbsd" => (
+            ("net.inet.ip.portfirst", "net.inet.ip.portlast"),
+            Some(("net.inet.ip.porthifirst", "net.inet.ip.porthilast")),
+        ),
+        "netbsd" => (("net.inet.ip.anonportmin", "net.inet.ip.anonportmax"), None),
+        _ => return Ephemeral::Unknown,
+    };
+    let pair = |(first, last): Names| Some((get(first)?, get(last)?));
+    match pair(default) {
+        Some(default) => Ephemeral::Sysctl {
+            default,
+            high: high.and_then(pair),
+        },
+        None => Ephemeral::Unknown,
+    }
+}
+
+/// この機械のエフェメラルの範囲
+fn running_ephemeral() -> Ephemeral {
+    if cfg!(target_os = "linux") {
+        return std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+            .map_or(Ephemeral::Unknown, |s| ephemeral_from_proc(&s));
+    }
+    // OpenBSD には `sysctlbyname` が無いので、どの OS も `sysctl -n` で読む
+    let sysctl = if cfg!(target_os = "macos") {
+        "/usr/sbin/sysctl"
+    } else {
+        "/sbin/sysctl"
+    };
+    ephemeral_from_sysctl(std::env::consts::OS, |name| {
+        let out = Command::new(sysctl).args(["-n", name]).output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()
+    })
+}
+
+/// エフェメラルの範囲から、候補のポートの範囲 `[lo, hi)` を決める（`lo <= hi`）
+fn pool_for(ephemeral: Ephemeral) -> (u32, u32) {
+    match ephemeral {
+        Ephemeral::Unknown => (20000, 32000),
+        Ephemeral::Linux { first, .. } => (20000, first.clamp(20000, 32000)),
+        Ephemeral::Sysctl { default, high } => {
+            if let Some(high) = high {
+                let pool = widest_outside(&[default, high]);
+                if pool.1 - pool.0 >= MIN_POOL {
+                    return pool;
+                }
+            }
+            // `high` を避けると残らない（OpenBSD の既定は 1024 以上の全部が 2 つの範囲に入る）。試験も veil も
+            // `IP_PORTRANGE_HIGH` を指定しないので、既定の範囲だけを避ける
+            widest_outside(&[default])
+        }
+    }
+}
+
+/// `[1024, 65536)` から `excluded`（各組は両端を含む）を除いた、いちばん広い区間 `[lo, hi)`。同じ広さなら下の方。
+/// 残らなければ大きさ 0 の区間。
+fn widest_outside(excluded: &[(u32, u32)]) -> (u32, u32) {
+    const FIRST_UNPRIVILEGED: u32 = 1024;
+    const PORT_END: u32 = 65536;
+    let mut excluded: Vec<(u32, u32)> = excluded
+        .iter()
+        .map(|&(a, b)| (a.min(b), a.max(b).saturating_add(1)))
+        .collect();
+    excluded.sort_unstable();
+    let mut best = (FIRST_UNPRIVILEGED, FIRST_UNPRIVILEGED);
+    let mut cursor = FIRST_UNPRIVILEGED;
+    for (start, end) in excluded.into_iter().chain([(PORT_END, PORT_END)]) {
+        let start = start.min(PORT_END);
+        if start > cursor && start - cursor > best.1 - best.0 {
+            best = (cursor, start);
+        }
+        cursor = cursor.max(end);
+    }
+    best
+}
+
+/// この機械の候補のポートの範囲 `[lo, hi)`。最初の 1 回だけ読んで、1 行出す。
+fn port_pool_range() -> (u32, u32) {
+    static POOL: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    *POOL.get_or_init(|| {
+        let ephemeral = running_ephemeral();
+        let (lo, hi) = pool_for(ephemeral);
+        let note = if hi - lo < MIN_POOL {
+            " (too narrow, using bind(0))"
+        } else {
+            ""
+        };
+        // 成功した試験の行も実行のログに残るように、標準エラーへ直接書く
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "B1105 port pool: {lo}..{hi} (ephemeral {ephemeral}){note}"
+        );
+        (lo, hi)
+    })
+}
+
+/// veil の起動がアドレスの使用中で落ちたときに、その番号を今誰が持っているかの手がかりを 1 行で返す（B-1105）。
+/// ログに使用中の行が無ければ `None`。`spawned` は veil を起動した時刻。
+fn address_in_use_hint(log: &str, spawned: Instant) -> Option<String> {
+    let line = log
+        .lines()
+        // Windows の文言は言語で変わるので、番号（`WSAEADDRINUSE`）でも見る
+        .find(|l| l.contains("Address already in use") || l.contains("os error 10048"))?;
+    let (_, rest) = ["127.0.0.1:", "0.0.0.0:"]
+        .iter()
+        .find_map(|host| line.split_once(host))?;
+    let port: u16 = rest
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    let outcome =
+        |r: std::io::Result<()>| r.map_or_else(|e| format!("failed ({e})"), |()| "ok".into());
+    let connect = outcome(connect_once(port, Duration::from_millis(500)).map(drop));
+    let tcp = outcome(TcpListener::bind(("127.0.0.1", port)).map(drop));
+    let udp = outcome(std::net::UdpSocket::bind(("127.0.0.1", port)).map(drop));
+    let given = given_ports().get(&port).map_or_else(
+        || "not given by free_port".to_string(),
+        |at| {
+            format!(
+                "given by free_port {} ms before the spawn",
+                spawned.saturating_duration_since(*at).as_millis()
+            )
+        },
+    );
+    Some(format!(
+        "B1105 address in use: port {port}: connect {connect}, tcp bind {tcp}, udp bind {udp}, {given}"
+    ))
 }
 
 /// 候補の範囲が使えないとき（エフェメラルの範囲が極端に低い環境）の従来の方式（`bind(0)` で選ばせる）。TCP で取った番号が
 /// UDP で使えなければ、逆に UDP で取った番号を TCP でも試す（B-537。Windows の `bind(0)` はプロトコルごとに番号を順に配り、
 /// ほかのプロトコルの除外の範囲は飛ばさない）。
 fn free_port_ephemeral() -> u16 {
-    static GIVEN: std::sync::Mutex<std::collections::BTreeSet<u16>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
-    let take = |port: u16| GIVEN.lock().unwrap_or_else(|e| e.into_inner()).insert(port);
     // 同じ番号を次の周回で引かないように、失敗したものは持ったままにする
     let mut rejected = Vec::new();
     for _ in 0..64 {
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = tcp.local_addr().unwrap().port();
-        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() && take(port) {
+        if std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok() && take_port(port) {
             return port;
         }
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let port = udp.local_addr().unwrap().port();
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() && take(port) {
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() && take_port(port) {
             return port;
         }
         rejected.push((tcp, udp));
@@ -329,6 +520,159 @@ fn b545_free_port_is_distinct_and_outside_ephemeral_range() {
             "ports must lie in {lo}..{hi}"
         );
     }
+}
+
+/// B-1105: 各 OS の既定のエフェメラルの範囲と、そこから決まる候補の範囲 `[lo, hi)`
+#[test]
+fn b1105_pool_is_outside_each_default_ephemeral_range() {
+    let sysctl = |os: &str, values: &[(&str, u32)]| {
+        ephemeral_from_sysctl(os, |name| {
+            values
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|&(_, value)| value)
+        })
+    };
+    let portrange = [
+        ("net.inet.ip.portrange.first", 10000),
+        ("net.inet.ip.portrange.last", 65535),
+        ("net.inet.ip.portrange.hifirst", 49152),
+        ("net.inet.ip.portrange.hilast", 65535),
+    ];
+    let mut macos = portrange;
+    macos[0].1 = 49152;
+    let openbsd = [
+        ("net.inet.ip.portfirst", 1024),
+        ("net.inet.ip.portlast", 49151),
+        ("net.inet.ip.porthifirst", 49152),
+        ("net.inet.ip.porthilast", 65535),
+    ];
+    let netbsd = [
+        ("net.inet.ip.anonportmin", 49152),
+        ("net.inet.ip.anonportmax", 65535),
+    ];
+    for (os, ephemeral, pool) in [
+        ("freebsd", sysctl("freebsd", &portrange), (1024, 10000)),
+        ("openbsd", sysctl("openbsd", &openbsd), (49152, 65536)),
+        ("netbsd", sysctl("netbsd", &netbsd), (1024, 49152)),
+        ("macos", sysctl("macos", &macos), (1024, 49152)),
+        (
+            "linux",
+            ephemeral_from_proc("32768\t60999\n"),
+            (20000, 32000),
+        ),
+        (
+            "linux, low range",
+            ephemeral_from_proc("25000\t60999\n"),
+            (20000, 25000),
+        ),
+        // Windows は読まない
+        ("windows", sysctl("windows", &portrange), (20000, 32000)),
+    ] {
+        assert_eq!(pool_for(ephemeral), pool, "{os}: {ephemeral}");
+    }
+}
+
+/// B-1105: 範囲が読めないときは 20000..32000、高い方の範囲だけ読めないときは既定の範囲だけを避ける
+#[test]
+fn b1105_pool_when_the_range_cannot_be_read() {
+    for os in ["freebsd", "openbsd", "netbsd", "macos"] {
+        let ephemeral = ephemeral_from_sysctl(os, |_| None);
+        assert_eq!(ephemeral, Ephemeral::Unknown, "{os}");
+        assert_eq!(pool_for(ephemeral), (20000, 32000), "{os}");
+    }
+    for text in ["", "32768", "a b"] {
+        assert_eq!(ephemeral_from_proc(text), Ephemeral::Unknown, "{text:?}");
+    }
+    let no_high = ephemeral_from_sysctl("freebsd", |name| match name {
+        "net.inet.ip.portrange.first" => Some(10000),
+        "net.inet.ip.portrange.last" => Some(65535),
+        _ => None,
+    });
+    assert_eq!(pool_for(no_high), (1024, 10000));
+}
+
+/// B-1105: 範囲の外がほとんど残らなければ、[`MIN_POOL`] に満たない区間になる（`free_port` は `bind(0)` に戻る）
+#[test]
+fn b1105_pool_too_narrow() {
+    for ephemeral in [
+        Ephemeral::Linux {
+            first: 1024,
+            last: 65535,
+        },
+        Ephemeral::Sysctl {
+            default: (1024, 65535),
+            high: Some((49152, 65535)),
+        },
+        Ephemeral::Sysctl {
+            default: (2000, 65000),
+            high: None,
+        },
+    ] {
+        let (lo, hi) = pool_for(ephemeral);
+        assert!(lo <= hi && hi - lo < MIN_POOL, "{ephemeral}: {lo}..{hi}");
+    }
+}
+
+/// B-1105: この OS のカーネルが実際に選ぶ番号（`bind(0)`）は、候補の範囲に入らない（範囲の読み方が実機で合っている）
+#[test]
+fn b1105_kernel_assigned_ports_are_outside_the_pool() {
+    let (lo, hi) = port_pool_range();
+    if hi - lo < MIN_POOL {
+        eprintln!("skipped: the pool {lo}..{hi} is too narrow and free_port uses bind(0)");
+        return;
+    }
+    // 同じ番号を引き直さないように、持ったままにする
+    let mut held = Vec::new();
+    for _ in 0..64 {
+        let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for port in [
+            tcp.local_addr().unwrap().port(),
+            udp.local_addr().unwrap().port(),
+        ] {
+            assert!(
+                !(lo..hi).contains(&u32::from(port)),
+                "the kernel assigned port {port} inside the pool {lo}..{hi}"
+            );
+        }
+        held.push((tcp, udp));
+    }
+}
+
+/// B-1105: 使用中の番号を持たれたまま veil を起動すると、台は veil のログから番号を読んで手がかりを出せる
+/// （製品の起動の失敗の行と合っている）。Windows は持たれた番号にも bind できることがあるので回さない
+#[cfg(unix)]
+#[test]
+fn b1105_address_in_use_hint_names_the_port_holder() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let _holder = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let config = dir.path().join("config.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[server]\nlisten_cleartext = \"127.0.0.1:{port}\"\nenable_secure_redirect = false\nthreads = 1\n"
+        ),
+    )
+    .unwrap();
+    let mut veil = VeilProcess::spawn(&config, &[], &[]);
+    let status = veil.wait_exit(Duration::from_secs(60));
+    let log = veil.log();
+    assert!(
+        status.is_some_and(|st| !st.success()),
+        "veil did not fail to start: {status:?}\n{log}"
+    );
+    let hint = address_in_use_hint(&log, veil.spawned).unwrap_or_else(|| panic!("no hint\n{log}"));
+    for part in [
+        format!("port {port}:"),
+        "connect ok".to_string(),
+        "tcp bind failed".to_string(),
+        "given by free_port".to_string(),
+    ] {
+        assert!(hint.contains(&part), "{part:?} is not in {hint:?}");
+    }
+    assert_eq!(address_in_use_hint("listening\n", veil.spawned), None);
 }
 
 /// 自己署名証明書（localhost / 127.0.0.1）を書き出す。
@@ -359,6 +703,8 @@ pub fn write_self_signed_named(
 /// テスト用に起動した veil プロセス。Drop で SIGTERM → 待機（猶予後 SIGKILL）。
 pub struct VeilProcess {
     child: Option<Child>,
+    /// 起動した時刻（起動の失敗の手がかりに使う）
+    spawned: Instant,
     log_path: PathBuf,
     _log_dir: tempfile::TempDir,
 }
@@ -385,9 +731,11 @@ impl VeilProcess {
         for (k, v) in env {
             cmd.env(k, v);
         }
+        let spawned = Instant::now();
         let child = cmd.spawn().expect("failed to spawn veil");
         VeilProcess {
             child: Some(child),
+            spawned,
             log_path,
             _log_dir: log_dir,
         }
@@ -454,6 +802,12 @@ impl VeilProcess {
 
 impl Drop for VeilProcess {
     fn drop(&mut self) {
+        // 試験が落ちて片付けるときだけ、起動がアドレスの使用中で失敗していないかを見る（B-1105）
+        if std::thread::panicking() {
+            if let Some(hint) = address_in_use_hint(&self.log(), self.spawned) {
+                eprintln!("{hint}");
+            }
+        }
         let _ = self.terminate(Duration::from_secs(10));
     }
 }
