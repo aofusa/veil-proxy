@@ -139,7 +139,7 @@ fn start_with(
     let ports = Ports::alloc();
     let mut config = listeners_toml(ports, &cert, &key);
     // `h` の要求が CPU の上限に当たらない
-    config.push_str("\n[wasm]\nenabled = true\n[wasm.defaults]\nmax_execution_time_ms = 10000\n");
+    config.push_str("\n[wasm]\nenabled = true\ninterpreter = true\nmetering = \"fuel\"\n[wasm.defaults]\nmax_execution_time_ms = 10000\n");
     config.push_str(defaults);
     let mut rest = String::new();
     let mut gates = Vec::new();
