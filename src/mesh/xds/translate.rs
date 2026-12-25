@@ -287,26 +287,50 @@ fn inner_type(any: &p::Any) -> String {
 // TLS
 // ---------------------------------------------------------------------------
 
-/// SAN の条件（`match_subject_alt_names` と `match_typed_subject_alt_names`）。
-fn san_matchers(v: Option<&p::CertificateValidationContext>) -> R<Vec<StringMatcher>> {
-    let mut out = Vec::new();
-    if let Some(v) = v {
-        reject_unsupported_validation(v)?;
-        for m in &v.match_subject_alt_names {
-            out.push(string_matcher(m)?);
-        }
-        for m in &v.match_typed_subject_alt_names {
-            if let Some(sm) = &m.matcher {
-                out.push(string_matcher(sm)?);
-            }
-        }
+/// SAN の条件（`match_typed_subject_alt_names`。無ければ廃止された `match_subject_alt_names`。両方在れば後者は
+/// 見ない〈欄の意味。足し合わせると、指定より広く通す〉）。照合できない条件は拒否する（捨てると、条件の無い検証か、
+/// 何にでも一致する条件になる。B-1025）。
+fn san_matchers(v: Option<&p::CertificateValidationContext>) -> R<Vec<SanMatcher>> {
+    let Some(v) = v else {
+        return Ok(Vec::new());
+    };
+    reject_unsupported_validation(v)?;
+    let one = |kind: Option<SanKind>, m: Option<&p::StringMatcher>| -> R<SanMatcher> {
+        let m = m
+            .filter(|m| m.pattern.is_some())
+            .ok_or("unsupported subject alt name matcher (no known pattern)")?;
+        let matcher = string_matcher(m)?;
+        Ok(SanMatcher { kind, matcher })
+    };
+    if v.match_typed_subject_alt_names.is_empty() {
+        let old = v.match_subject_alt_names.iter();
+        return old.map(|m| one(None, Some(m))).collect();
     }
-    Ok(out)
+    let typed = v.match_typed_subject_alt_names.iter();
+    typed
+        .map(|m| {
+            let kind = match m.san_type {
+                2 => SanKind::Dns,
+                3 => SanKind::Uri,
+                t => {
+                    return Err(format!(
+                        "unsupported subject alt name type {t} (only DNS and URI are supported)"
+                    ))
+                }
+            };
+            one(Some(kind), m.matcher.as_ref())
+        })
+        .collect()
 }
+
+/// webpki が受ける連鎖の長さ（葉を除き、信頼アンカーを含む。中間は 6 枚まで）。`max_verify_depth` がこれ以上なら、
+/// webpki の上限の方が厳しい。rustls-webpki を上げたら `MAX_SUB_CA_COUNT` と比べる（B-1025）。
+const WEBPKI_MAX_DEPTH: u32 = 7;
 
 /// 検査を実装していない検証の設定を拒否する（黙って捨てると、設定した検証が外れたまま接続を通す）。
 /// 証明書のハッシュ・SPKI のピン留め・SCT の要求・インラインでない信頼アンカー（ファイル・環境変数・
-/// ディレクトリの監視・証明書の提供者・システムのルート）・独自の検証器（B-442）。失効リスト（`crl`）は
+/// ディレクトリの監視・証明書の提供者・システムのルート）・独自の検証器（B-442）・webpki の上限より短い連鎖の
+/// 上限・`trusted_ca` の中の失効リスト（B-1025）。失効リスト（`crl`）は
 /// 拒否しない（F-377。読むのは [`revocation_lists`]。B-323 から B-704 までは、空のものも含めて拒否していた）。
 pub(crate) fn reject_unsupported_validation(v: &p::CertificateValidationContext) -> R<()> {
     if !v.verify_certificate_hash.is_empty() || !v.verify_certificate_spki.is_empty() {
@@ -323,6 +347,24 @@ pub(crate) fn reject_unsupported_validation(v: &p::CertificateValidationContext)
             "trusted_ca must be inline (file and environment variable sources are not supported)"
                 .into(),
         );
+    }
+    if let Some(d) = &v.max_verify_depth {
+        if d.value < WEBPKI_MAX_DEPTH {
+            return Err(format!(
+                "max_verify_depth {} is not supported (veil accepts chains up to depth {WEBPKI_MAX_DEPTH})",
+                d.value
+            ));
+        }
+    }
+    // `trusted_ca` は失効リストも持てる（`common.proto`）。読むのは証明書だけなので、黙って捨てない
+    if let Some(pem) = v.trusted_ca.as_ref().and_then(|d| d.inline()) {
+        use rustls::pki_types::{pem::PemObject as _, CertificateRevocationListDer as Crl};
+        if matches!(Crl::pem_slice_iter(pem).next(), Some(Ok(_))) {
+            return Err(
+                "certificate revocation lists inside trusted_ca are not supported; put them in crl"
+                    .into(),
+            );
+        }
     }
     if v.watched_directory.is_some()
         || v.ca_certificate_provider_instance.is_some()
@@ -462,9 +504,12 @@ fn read_crl_file(path: &str) -> R<(Vec<u8>, CrlFileId)> {
 type CommonTls = (
     Option<String>,
     Option<String>,
-    Vec<StringMatcher>,
+    Vec<SanMatcher>,
     Option<Arc<crate::mesh::identity::InlineRootsLease>>,
 );
+
+const CERT_PROVIDER: &str =
+    "certificate providers are not supported as a validation context (use SDS or an inline trusted_ca)";
 
 /// 共通の TLS 設定から（自分の証明書の名前・信頼アンカーの名前・SAN の条件・貸し出し）。
 fn common_tls(c: &p::CommonTlsContext) -> R<CommonTls> {
@@ -487,10 +532,29 @@ fn common_tls(c: &p::CommonTlsContext) -> R<CommonTls> {
         .tls_certificate_sds_secret_configs
         .first()
         .map(|s| s.name.clone());
+    if c.custom_handshaker.is_some() {
+        return Err("custom_handshaker is not supported".into());
+    }
     use p::common_tls_context::ValidationContextType as V;
     let mut lease = None;
     let (roots, sans) = match &c.validation_context_type {
+        // B-1025: 検証の指定は在るが信頼アンカーを読めない形を、指定の無い形（`None`・空の検証コンテキスト = 検証
+        // しない）と分けて拒否する。以前はどちらも信頼アンカー無しになり、上流のどの証明書も通した
+        Some(
+            V::ValidationContextCertificateProvider(_)
+            | V::ValidationContextCertificateProviderInstance(_),
+        ) => return Err(CERT_PROVIDER.into()),
         Some(V::CombinedValidationContext(cv)) => {
+            if cv.validation_context_certificate_provider.is_some()
+                || cv
+                    .validation_context_certificate_provider_instance
+                    .is_some()
+            {
+                return Err(CERT_PROVIDER.into());
+            }
+            let Some(sds) = &cv.validation_context_sds_secret_config else {
+                return Err("combined_validation_context without validation_context_sds_secret_config is not supported".into());
+            };
             let sans = san_matchers(cv.default_validation_context.as_ref())?;
             // F-377: 既定の側の失効リストは SDS の信頼アンカーと合わせて検査する形を持たない（Envoy は 2 つを
             // 合わせる）。中身のある失効リストと葉だけの指定は、黙って捨てずに拒否する。空の失効リストは無いのと同じ
@@ -502,12 +566,7 @@ fn common_tls(c: &p::CommonTlsContext) -> R<CommonTls> {
                     return Err("only_verify_leaf_cert_crl in default_validation_context is not supported; put it in the SDS validation context secret".into());
                 }
             }
-            (
-                cv.validation_context_sds_secret_config
-                    .as_ref()
-                    .map(|s| s.name.clone()),
-                sans,
-            )
+            (Some(sds.name.clone()), sans)
         }
         Some(V::ValidationContextSdsSecretConfig(s)) => (Some(s.name.clone()), Vec::new()),
         Some(V::ValidationContext(v)) => {
@@ -558,7 +617,10 @@ fn downstream_tls(ctx: &p::DownstreamTlsContext) -> R<Arc<DownstreamTls>> {
         .require_client_certificate
         .as_ref()
         .map(|b| b.value)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        // SAN の条件は、クライアント証明書を必須にする（`common.proto` の `trusted_ca` の説明）。任意のままだと、証明書を
+        // 出さない相手が条件を素通りする（B-1025）
+        || !sans.is_empty();
     // B-442: クライアント証明書を必須にするのに信頼アンカーが無ければ拒否する（以前は証明書を求めずに受けていた）
     if require && roots.is_none() {
         return Err("require_client_certificate needs a trusted CA (validation context)".into());
@@ -601,6 +663,12 @@ fn downstream_tls(ctx: &p::DownstreamTlsContext) -> R<Arc<DownstreamTls>> {
 pub fn upstream_tls(ctx: &p::UpstreamTlsContext, auto_sni: bool) -> R<Arc<UpstreamTls>> {
     let common = ctx.common_tls_context.clone().unwrap_or_default();
     let (cert, roots, sans, _lease) = common_tls(&common)?;
+    // B-1025: SNI の名前での SAN の検査。SAN の条件の無い検証は SNI の名前を検査するので、信頼アンカーと SNI が在れば
+    // そのまま効く（IP の名前も検査する）。効かない形は拒否する（以前は読まなかった）
+    let by_sni = ctx.auto_sni_san_validation;
+    if by_sni && (roots.is_none() || !sans.is_empty() || (ctx.sni.is_empty() && !auto_sni)) {
+        return Err("auto_sni_san_validation needs a trusted CA and an SNI, and cannot be combined with subject alt name matchers".into());
+    }
     let xds_alpn: Vec<&[u8]> = common.alpn_protocols.iter().map(|a| a.as_bytes()).collect();
     let mesh_mtls = common
         .alpn_protocols
@@ -635,13 +703,13 @@ pub fn upstream_tls(ctx: &p::UpstreamTlsContext, auto_sni: bool) -> R<Arc<Upstre
     Ok(Arc::new(UpstreamTls {
         sni: ctx.sni.clone(),
         san_matchers: sans.clone(),
-        tcp: mk(&tcp_alpn, false)?,
-        h1: mk(&h1, auto_sni)?,
-        h2: mk(&h2, auto_sni)?,
+        tcp: mk(&tcp_alpn, by_sni)?,
+        h1: mk(&h1, auto_sni || by_sni)?,
+        h2: mk(&h2, auto_sni || by_sni)?,
         mesh_mtls,
         transport: None,
         principal: match sans.as_slice() {
-            [m] => match &m.pattern {
+            [m] => match &m.matcher.pattern {
                 StrMatch::Exact(id) if id.starts_with("spiffe://") => Some(Arc::from(id.as_str())),
                 _ => None,
             },
@@ -652,12 +720,24 @@ pub fn upstream_tls(ctx: &p::UpstreamTlsContext, auto_sni: bool) -> R<Arc<Upstre
     }))
 }
 
+/// 中身（`typed_config`）の無い transport socket。平文でよいのは `raw_buffer` だけ（TLS の指定を平文として受けない。
+/// B-1025）。
+fn unconfigured_socket(ts: &p::TransportSocket) -> R<()> {
+    match ts.name.as_str() {
+        "envoy.transport_sockets.raw_buffer" | "raw_buffer" => Ok(()),
+        n => Err(format!(
+            "transport socket '{}' without typed_config",
+            crate::config::shown(n)
+        )),
+    }
+}
+
 fn transport_socket_upstream(
     ts: &p::TransportSocket,
     auto_sni: bool,
 ) -> R<Option<Arc<UpstreamTls>>> {
     let Some(any) = &ts.typed_config else {
-        return Ok(None);
+        return unconfigured_socket(ts).map(|()| None);
     };
     if any.type_url == p::T_UPSTREAM_TLS {
         let ctx: p::UpstreamTlsContext =
@@ -673,7 +753,7 @@ fn transport_socket_upstream(
             decode_any(any, p::T_INTERNAL_UPSTREAM).ok_or("invalid InternalUpstreamTransport")?;
         return match &iu.transport_socket {
             Some(ts) => transport_socket_upstream(ts, auto_sni),
-            None => Ok(None),
+            None => Err("InternalUpstreamTransport without transport_socket".into()),
         };
     }
     Err(format!(
@@ -912,7 +992,10 @@ fn filter_chain(fc: &p::FilterChain, reg: &mut Registry, direction: Direction) -
                 Some(downstream_tls(&ctx)?)
             }
             Some(any) if any.type_url.ends_with("RawBuffer") => None,
-            None => None,
+            None => {
+                unconfigured_socket(ts)?;
+                None
+            }
             Some(any) => return Err(format!("unsupported transport socket {}", any.type_url)),
         },
         None => None,
@@ -1620,7 +1703,12 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
     let hpo = c
         .typed_extension_protocol_options
         .get("envoy.extensions.upstreams.http.v3.HttpProtocolOptions")
-        .and_then(|any| decode_any::<p::HttpProtocolOptions>(any, p::T_HTTP_PROTOCOL_OPTIONS));
+        .map(|any| {
+            // 読めなければ拒否する（捨てると `auto_san_validation` も消える。B-1025）
+            decode_any::<p::HttpProtocolOptions>(any, p::T_HTTP_PROTOCOL_OPTIONS)
+                .ok_or_else(|| format!("cluster {}: invalid HttpProtocolOptions", c.name))
+        })
+        .transpose()?;
     // B-375: Istio は DestinationRule の TLS（SIMPLE・MUTUAL）に `sni`・`subjectAltNames` を書かないとき、
     // auto_sni・auto_san_validation を付ける（要求の Host を SNI にして、その名前で証明書を検査する）。読まずに
     // 宛先の IP を名前にして繋ぎ、信頼アンカーにつながる証明書なら宛先を問わず通していた
@@ -2151,6 +2239,7 @@ mod tests {
                         name: "ROOTCA".into(),
                         ..Default::default()
                     }),
+                    ..Default::default()
                 },
             )),
             ..Default::default()
@@ -2779,8 +2868,8 @@ mod tests {
             ..Default::default()
         }))
         .unwrap();
-        assert_eq!(san[0].matches(b"spiffe://td/ab"), Ok(true));
-        assert_eq!(san[0].matches(b"spiffe://td/abc"), Ok(false));
+        assert_eq!(san[0].matcher.matches(b"spiffe://td/ab"), Ok(true));
+        assert_eq!(san[0].matcher.matches(b"spiffe://td/abc"), Ok(false));
     }
 
     /// `regex_rewrite` の在るルートで書き換えたパス（作れなければ `Err`）

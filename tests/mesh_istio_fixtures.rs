@@ -579,7 +579,7 @@ mod agent_secrets {
         let upstream_uri = utls
             .san_matchers
             .iter()
-            .find_map(|m| match &m.pattern {
+            .find_map(|m| match &m.matcher.pattern {
                 StrMatch::Exact(s) => Some(s.clone()),
                 _ => None,
             })

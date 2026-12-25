@@ -822,6 +822,7 @@ mod tests {
                 ..Default::default()
             }),
             sni: "srv.test".into(),
+            ..Default::default()
         };
         let c = p::Cluster {
             name: cluster.into(),
@@ -963,6 +964,41 @@ mod tests {
         );
     }
 
+    /// B-1025: 検証の指定を読めない版のクラスタは拒否し、前の版（検証する）を使い続ける。前の版が無ければクラスタを
+    /// 作らない（どちらも、検証なしの接続にしない）
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1025_rejected_cluster_keeps_the_verifying_version() {
+        let ca = root("b1025-ads-ca");
+        let uri = "spiffe://cluster.local/ns/d/sa/s";
+        let srv = leaf(&ca, 1, "srv.test", uri);
+        let stranger = leaf(&root("b1025-ads-stranger"), 1, "srv.test", uri);
+        // 同じクラスタの、SDS の名前の無い結合した検証コンテキスト（`common_tls_context` = 1 の
+        // `combined_validation_context` = 8 の `default_validation_context` = 1 が空）
+        let unreadable = |cluster: &str| {
+            let mut resp = cds(cluster, &ca.pem, "");
+            let any = resp.resources[0].resource.as_mut().unwrap();
+            let mut c = p::Cluster::decode(&any.value[..]).unwrap();
+            let ts = c.transport_socket.as_mut().unwrap();
+            ts.typed_config.as_mut().unwrap().value = vec![0x0a, 4, 0x42, 2, 0x0a, 0];
+            any.value = c.encode_to_vec();
+            resp
+        };
+        let mut subs = Subs::default();
+        handle(cds("b1025-ads", &ca.pem, ""), &mut subs);
+        let out = handle(unreadable("b1025-ads"), &mut subs);
+        assert!(out[0].error_detail.is_some(), "not rejected");
+        handshake(cluster_tls("b1025-ads"), &srv).unwrap();
+        assert!(handshake(cluster_tls("b1025-ads"), &stranger).is_err());
+        let out = handle(unreadable("b1025-ads-new"), &mut subs);
+        assert!(out[0].error_detail.is_some(), "not rejected");
+        let reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(reg
+            .clusters
+            .get("b1025-ads-new")
+            .is_none_or(|s| s.cfg.load().is_none()));
+    }
+
     /// 受け入れたクラスタ・受け口の SDS の参照だけを準備の判定へ渡し（拒否した版は前の参照のまま）、消えた資源の
     /// 参照を外す（B-706）
     #[test]
@@ -988,7 +1024,7 @@ mod tests {
                     }),
                     ..Default::default()
                 }),
-                sni: String::new(),
+                ..Default::default()
             };
             let c = p::Cluster {
                 name: name.into(),

@@ -7,7 +7,7 @@
 //! - 相手の ID はクライアント証明書・サーバ証明書の SAN（Istio は SPIFFE の URI、Linkerd は DNS）。
 //!   ホスト名（SNI）ではなく SAN の条件で検証する（Istio の `match_subject_alt_names`）。
 
-use super::model::StringMatcher;
+use super::model::{SanKind, SanMatcher};
 use arc_swap::ArcSwap;
 use once_cell::sync::Lazy;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -640,18 +640,20 @@ pub fn summary() -> Vec<(String, String, i64)> {
 
 pub use crate::x509_san::{parse_not_after, parse_sans, San};
 
-fn san_matches(sans: &[San], matchers: &[StringMatcher]) -> bool {
+fn san_matches(sans: &[San], matchers: &[SanMatcher]) -> bool {
     if matchers.is_empty() {
         return true;
     }
     sans.iter().any(|s| {
-        let v: &[u8] = match s {
-            San::Uri(u) => u.as_bytes(),
-            San::Dns(d) => d.as_bytes(),
+        let (kind, v) = match s {
+            San::Uri(u) => (SanKind::Uri, u.as_bytes()),
+            San::Dns(d) => (SanKind::Dns, d.as_bytes()),
             San::Ip(_) => return false,
         };
         // SAN は文字列なので、評価できない値は無い
-        matchers.iter().any(|m| m.matches(v) == Ok(true))
+        matchers
+            .iter()
+            .any(|m| m.kind.is_none_or(|k| k == kind) && m.matcher.matches(v) == Ok(true))
     })
 }
 
@@ -702,7 +704,7 @@ impl rustls::client::ResolvesClientCert for NamedClientCert {
 #[derive(Debug)]
 pub struct MeshClientVerifier {
     pub roots_name: String,
-    pub san: Vec<StringMatcher>,
+    pub san: Vec<SanMatcher>,
     pub mandatory: bool,
     /// `inline:` の名前の貸し出し（[`prune_inline_roots`] に消させない）
     pub lease: Option<Arc<InlineRootsLease>>,
@@ -781,7 +783,7 @@ impl ClientCertVerifier for MeshClientVerifier {
 pub struct MeshServerVerifier {
     /// 信頼アンカーの名前。`None` は検証しない（`insecure_skip_verify`）
     pub roots_name: Option<String>,
-    pub san: Vec<StringMatcher>,
+    pub san: Vec<SanMatcher>,
     /// SAN の条件が無いとき、IP の名前でも証明書を検査する（要求の Host を名前にするクラスタの HTTP の接続。B-375）
     pub verify_ip_name: bool,
     /// `inline:` の名前の貸し出し（[`prune_inline_roots`] に消させない）
@@ -912,7 +914,7 @@ impl ServerCertVerifier for MeshServerVerifier {
 pub fn server_config(
     cert_name: &str,
     roots_name: Option<&str>,
-    san: Vec<StringMatcher>,
+    san: Vec<SanMatcher>,
     require_client_cert: bool,
     alpn: &[Vec<u8>],
 ) -> Result<Arc<rustls::ServerConfig>, String> {
@@ -947,7 +949,7 @@ pub fn server_config(
 pub fn client_config(
     cert_name: Option<&str>,
     roots_name: Option<&str>,
-    san: Vec<StringMatcher>,
+    san: Vec<SanMatcher>,
     alpn: &[&[u8]],
     verify_ip_name: bool,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
@@ -1593,9 +1595,7 @@ mod tests {
         // SAN の条件があれば名前でなく条件で決める（Istio の mTLS の SNI は証明書に無い）
         let v = MeshServerVerifier {
             roots_name: Some("test-root-b323".into()),
-            san: vec![StringMatcher::exact(
-                "spiffe://cluster.local/ns/demo/sa/srv",
-            )],
+            san: vec![SanMatcher::exact("spiffe://cluster.local/ns/demo/sa/srv")],
             verify_ip_name: false,
             lease: None,
         };
@@ -1637,7 +1637,7 @@ mod tests {
     }
 
     /// veil の送り側（クライアント証明書を出さない）
-    fn veil_client(roots_name: &str, san: Vec<StringMatcher>) -> Arc<rustls::ClientConfig> {
+    fn veil_client(roots_name: &str, san: Vec<SanMatcher>) -> Arc<rustls::ClientConfig> {
         client_config(None, Some(roots_name), san, &[], false).unwrap()
     }
 
@@ -1677,7 +1677,7 @@ mod tests {
         let r = roots(n).unwrap();
         let v = MeshServerVerifier {
             roots_name: Some(n.into()),
-            san: vec![StringMatcher::exact(URI_S)],
+            san: vec![SanMatcher::exact(URI_S)],
             verify_ip_name: false,
             lease: None,
         };
@@ -1734,7 +1734,7 @@ mod tests {
         )
         .handshake(false);
         let outbound = Pair::new(
-            veil_client(n, vec![StringMatcher::exact(URI_S)]),
+            veil_client(n, vec![SanMatcher::exact(URI_S)]),
             stock_server(peer, &[]),
             ISTIO_SNI,
         )
@@ -1921,7 +1921,7 @@ mod tests {
             let inbound =
                 Pair::new(stock_client(&ca, Some(&cl), &[]), scfg, "srv.test").handshake(false);
             let outbound = Pair::new(
-                veil_client(&n, vec![StringMatcher::exact(URI_S)]),
+                veil_client(&n, vec![SanMatcher::exact(URI_S)]),
                 stock_server(&srv, &[]),
                 ISTIO_SNI,
             )
@@ -2847,13 +2847,9 @@ mod tests {
             Some(&lists(&[&crl_pem(&ca, &[0x2000_0002], false)], false)),
         )
         .unwrap();
-        let san_ok = || vec![StringMatcher::exact(URI_S)];
-        let san_bad = || {
-            vec![StringMatcher::exact(
-                "spiffe://cluster.local/ns/demo/sa/other",
-            )]
-        };
-        let go = |san: Vec<StringMatcher>, who: &Leaf, sni: &str| {
+        let san_ok = || vec![SanMatcher::exact(URI_S)];
+        let san_bad = || vec![SanMatcher::exact("spiffe://cluster.local/ns/demo/sa/other")];
+        let go = |san: Vec<SanMatcher>, who: &Leaf, sni: &str| {
             let mut p = Pair::new(veil_client("crl-out1", san), stock_server(who, &[]), sni);
             p.handshake(false).map(|_| p)
         };
@@ -2885,7 +2881,7 @@ mod tests {
         let run = |roots_name: &str, l: RevocationLists, who: &Leaf| {
             set_roots(roots_name, ca.pem.as_bytes(), Some(&l)).unwrap();
             let mut p = Pair::new(
-                veil_client(roots_name, vec![StringMatcher::exact(URI_S)]),
+                veil_client(roots_name, vec![SanMatcher::exact(URI_S)]),
                 stock_server(who, &chain),
                 ISTIO_SNI,
             );
@@ -2915,7 +2911,7 @@ mod tests {
         )
         .unwrap();
         let mut p = Pair::new(
-            veil_client("crl-out3", vec![StringMatcher::exact(URI_S)]),
+            veil_client("crl-out3", vec![SanMatcher::exact(URI_S)]),
             stock_server(&good, &[]),
             ISTIO_SNI,
         );
@@ -2944,7 +2940,7 @@ mod tests {
         inb.handshake(false).unwrap();
         // 送り側
         let mut outb = Pair::new(
-            veil_client("crl-up", vec![StringMatcher::exact(URI_S)]),
+            veil_client("crl-up", vec![SanMatcher::exact(URI_S)]),
             stock_server(&peer_s, &[]),
             ISTIO_SNI,
         );
@@ -2960,7 +2956,7 @@ mod tests {
         let mut p = Pair::new(stock_client(&ca, Some(&peer_c), &[]), scfg, "srv.test");
         assert!(is_revoked(&p.handshake(false).unwrap_err()));
         let mut p = Pair::new(
-            veil_client("crl-up", vec![StringMatcher::exact(URI_S)]),
+            veil_client("crl-up", vec![SanMatcher::exact(URI_S)]),
             stock_server(&peer_s, &[]),
             ISTIO_SNI,
         );
@@ -3152,10 +3148,10 @@ mod tests {
 
     fn upstream_tls(roots_name: &str) -> crate::mesh::model::UpstreamTls {
         let gen = trust_generation();
-        let c = veil_client(roots_name, vec![StringMatcher::exact(URI_S)]);
+        let c = veil_client(roots_name, vec![SanMatcher::exact(URI_S)]);
         crate::mesh::model::UpstreamTls {
             sni: ISTIO_SNI.into(),
-            san_matchers: vec![StringMatcher::exact(URI_S)],
+            san_matchers: vec![SanMatcher::exact(URI_S)],
             tcp: c.clone(),
             h1: c.clone(),
             h2: c,
@@ -3294,7 +3290,7 @@ mod tests {
             let inbound = t.elapsed() / iters;
             let v = MeshServerVerifier {
                 roots_name: Some(name.clone()),
-                san: vec![StringMatcher::exact(URI_S)],
+                san: vec![SanMatcher::exact(URI_S)],
                 verify_ip_name: false,
                 lease: None,
             };

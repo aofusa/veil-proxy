@@ -1507,16 +1507,27 @@ pub struct UpstreamTlsContext {
     pub common_tls_context: Option<CommonTlsContext>,
     #[prost(string, tag = "2")]
     pub sni: String,
+    /// SNI の名前で証明書の SAN を検査する。効かせられない形では拒否する（B-1025）
+    #[prost(bool, tag = "7")]
+    pub auto_sni_san_validation: bool,
 }
 
+/// 検証の指定（`validation_context_type`）の種類を足した Envoy の版に上げるときは、`tls.proto` の oneof の番号と
+/// 下の `tags` を比べる。無い番号は prost が捨てるので、「指定が無い」= 検証なしに見える（B-1025）。
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct CommonTlsContext {
     #[prost(message, repeated, tag = "6")]
     pub tls_certificate_sds_secret_configs: Vec<SdsSecretConfig>,
     #[prost(string, repeated, tag = "4")]
     pub alpn_protocols: Vec<String>,
-    #[prost(oneof = "common_tls_context::ValidationContextType", tags = "3, 7, 8")]
+    #[prost(
+        oneof = "common_tls_context::ValidationContextType",
+        tags = "3, 7, 8, 10, 12"
+    )]
     pub validation_context_type: Option<common_tls_context::ValidationContextType>,
+    /// ハンドシェイクの処理を差し替える拡張。扱わないので、あれば拒否する（B-1025）
+    #[prost(message, optional, tag = "13")]
+    pub custom_handshaker: Option<Empty>,
 }
 
 pub mod common_tls_context {
@@ -1528,6 +1539,11 @@ pub mod common_tls_context {
         ValidationContextSdsSecretConfig(super::SdsSecretConfig),
         #[prost(message, tag = "8")]
         CombinedValidationContext(super::CombinedCertificateValidationContext),
+        /// 証明書の提供者（10・12。廃止された形）。扱わないので拒否する（中身は見ない。B-1025）
+        #[prost(message, tag = "10")]
+        ValidationContextCertificateProvider(super::Empty),
+        #[prost(message, tag = "12")]
+        ValidationContextCertificateProviderInstance(super::Empty),
     }
 }
 
@@ -1537,6 +1553,11 @@ pub struct CombinedCertificateValidationContext {
     pub default_validation_context: Option<CertificateValidationContext>,
     #[prost(message, optional, tag = "2")]
     pub validation_context_sds_secret_config: Option<SdsSecretConfig>,
+    /// 証明書の提供者（廃止された形）。扱わないので、あれば拒否する（B-1025）
+    #[prost(message, optional, tag = "3")]
+    pub validation_context_certificate_provider: Option<Empty>,
+    #[prost(message, optional, tag = "4")]
+    pub validation_context_certificate_provider_instance: Option<Empty>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -1556,6 +1577,8 @@ pub struct ConfigSource {
     pub initial_fetch_timeout: Option<Duration>,
 }
 
+/// 検証を緩める欄（`allow_expired_certificate` = 8・`trust_chain_verification` = 10）は読まない: 期限と連鎖を検査し
+/// 続けるだけで、緩くはならない（B-1025）。
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct CertificateValidationContext {
     #[prost(message, optional, tag = "1")]
@@ -1585,6 +1608,9 @@ pub struct CertificateValidationContext {
     /// 失効リストで葉の証明書だけを検査する（偽なら連鎖の全部。F-377）
     #[prost(bool, tag = "14")]
     pub only_verify_leaf_cert_crl: bool,
+    /// 連鎖の長さの上限（葉を除き、信頼アンカーを含む）。webpki の上限より厳しい値は拒否する（B-1025）
+    #[prost(message, optional, tag = "16")]
+    pub max_verify_depth: Option<UInt32Value>,
     #[prost(message, repeated, tag = "9")]
     pub match_subject_alt_names: Vec<StringMatcher>,
     #[prost(message, repeated, tag = "15")]
@@ -1593,7 +1619,7 @@ pub struct CertificateValidationContext {
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct SubjectAltNameMatcher {
-    /// 1 = EMAIL, 2 = DNS, 3 = URI, 4 = IP_ADDRESS
+    /// 1 = EMAIL, 2 = DNS, 3 = URI, 4 = IP_ADDRESS, 5 = OTHER_NAME（照合できるのは 2 と 3 だけ）
     #[prost(int32, tag = "1")]
     pub san_type: i32,
     #[prost(message, optional, tag = "2")]
