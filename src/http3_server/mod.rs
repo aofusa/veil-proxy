@@ -2357,10 +2357,10 @@ impl Http3Handler {
                         ps.upstream = true;
                         self.arm_body_check();
                         (self.backend_spawner)(params, req_rx, resp_tx, self.notify.clone());
-                    } else if let Some(group) = &params.resilience {
+                    } else {
                         // 上流へ送らずに断った（大きすぎる・長さの合わない本文。クライアントの側の終わり）: `classify` で
                         // 使った HalfOpen のプローブを返す（B-651）
-                        group.record_unfinished(&params.server);
+                        params.upstream.record_unfinished(params.server());
                     }
                     self.insert_proxy_stream(stream_id, ps);
                 }
@@ -3243,19 +3243,19 @@ impl Http3Handler {
         };
 
         // サーバ選択（F-97: Consistent Hash header/cookie キー対応）。
-        let server = match upstream_group.select_with_header_fn(self.client_ip.as_str(), |name| {
-            headers
-                .iter()
-                .find(|h| h.name().eq_ignore_ascii_case(name))
-                .map(|h| h.value())
-        }) {
-            Some(s) => s.clone(),
-            None => {
-                // handle_request -> 502
-                let cache = cache_ctx.map(crate::proxy::cache_lookup::CacheLookup::Miss);
-                return self.classify_buffer(&config, route, Some(cache));
-            }
+        let Some(server_index) =
+            upstream_group.select_index_with_header_fn(self.client_ip.as_str(), |name| {
+                headers
+                    .iter()
+                    .find(|h| h.name().eq_ignore_ascii_case(name))
+                    .map(|h| h.value())
+            })
+        else {
+            // handle_request -> 502
+            let cache = cache_ctx.map(crate::proxy::cache_lookup::CacheLookup::Miss);
+            return self.classify_buffer(&config, route, Some(cache));
         };
+        let server = &upstream_group.servers[server_index];
 
         // F-171: h2c 上流は多重化接続（F-174）のストリームで全二重に中継する（gRPC を含む。
         // トレーラーは RespMsg::Trailers）。http2 feature が無ければ従来どおりバッファ経路。
@@ -3347,15 +3347,11 @@ impl Http3Handler {
         let sni = server.target.sni().to_string();
         let tls_profile = upstream_group.tls_profile();
 
-        // 結果を記録するグループだけ: HalfOpen のサーキットブレーカーのプローブを使う（要求のタスクが記録するか、クライアントが
-        // 去ったら返す。B-651）
-        let resilience = upstream_group.records_outcomes(&server).then(|| {
-            server.admit();
-            upstream_group.clone()
-        });
+        // HalfOpen のサーキットブレーカーのプローブを使う（要求のタスクが記録するか、クライアントが去ったら返す。B-651）
+        server.admit();
         Decision::Stream(crate::http3_stream::BackendTaskParams {
-            server,
-            resilience,
+            upstream: upstream_group,
+            server_index,
             resp_status: std::cell::Cell::new(0),
             request_head,
             has_request_body: more_frames,

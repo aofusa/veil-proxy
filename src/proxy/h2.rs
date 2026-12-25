@@ -3181,46 +3181,19 @@ pub(super) async fn h2_proxy(
         }
     };
 
-    // Consistent Hash キー解決。
-    let hash_key_owned: Option<String> = match &upstream_group.algorithm {
-        crate::config::LoadBalanceAlgorithm::ConsistentHash {
-            hash_key: crate::config::HashKey::Header(name),
-        } => ctx
-            .headers
+    // F-97: Consistent Hash の header/cookie キーに対応（ストリーミング経路と同じ選び方。B-1129: 値を写さない）
+    let server = match upstream_group.select_with_header_fn(ctx.client.ip(), |name| {
+        ctx.headers
             .iter()
-            .find(|h| h.name.eq_ignore_ascii_case(name.as_bytes()))
-            .and_then(|h| std::str::from_utf8(&h.value).ok())
-            .map(|s| s.to_string()),
-        crate::config::LoadBalanceAlgorithm::ConsistentHash {
-            hash_key: crate::config::HashKey::Cookie(name),
-        } => ctx
-            .headers
-            .iter()
-            .find(|h| h.name.eq_ignore_ascii_case(b"cookie"))
-            .and_then(|h| std::str::from_utf8(&h.value).ok())
-            .and_then(|c| {
-                c.split(';').find_map(|part| {
-                    let part = part.trim();
-                    part.split_once('=').and_then(|(k, v)| {
-                        if k.trim().eq_ignore_ascii_case(name) {
-                            Some(v.trim().to_string())
-                        } else {
-                            None
-                        }
-                    })
-                })
-            }),
-        _ => None,
+            .find(|h| h.name.eq_ignore_ascii_case(name))
+            .map(|h| h.value.as_ref())
+    }) {
+        Some(s) => s,
+        None => {
+            return h2_emit_gateway_error(resp_tx, notify, 502, cache_ctx.as_deref(), security)
+                .await
+        }
     };
-
-    let server =
-        match upstream_group.select_with_key(ctx.client.ip(), hash_key_owned.as_deref(), None) {
-            Some(s) => s,
-            None => {
-                return h2_emit_gateway_error(resp_tx, notify, 502, cache_ctx.as_deref(), security)
-                    .await
-            }
-        };
     server.acquire();
     // HalfOpen のサーキットブレーカーのプローブを使う（結果を記録するか、記録しないなら返す。B-651）
     server.admit();

@@ -1930,6 +1930,44 @@ mod tests {
         assert!(series("b289-nocb").is_empty());
     }
 
+    /// B-1129: 排除の期限が過ぎた後の最初の結果で、排除のゲージが 0 に戻る（以前は選ぶ道が期限の過ぎた排除を黙って消し、
+    /// ゲージは 1 のまま残った）
+    #[test]
+    #[cfg(feature = "metrics")]
+    // 理由付き allow: テストコードは sleep を使用してよい（データプレーン非経由）。
+    #[allow(clippy::disallowed_methods)]
+    fn b1129_outlier_gauge_returns_to_zero_after_the_ejection() {
+        use crate::config::{CircuitBreakerConfig, ProxyTarget, UpstreamGroup};
+        let _guard = metrics_test_lock();
+        set_metrics_runtime_enabled(true);
+        let mut group = UpstreamGroup::single(ProxyTarget::parse("http://10.0.0.1:80").unwrap())
+            .with_resilience(
+                &CircuitBreakerConfig::default(),
+                &toml::from_str("enabled = true\ninterval_secs = 1\nbase_ejection_time_secs = 1")
+                    .unwrap(),
+            );
+        group.name = "b1129-gauge".into();
+        let gauge = || {
+            OUTLIER_EJECTED
+                .with_label_values(&["b1129-gauge", "10.0.0.1:80"])
+                .get()
+        };
+        let server = &group.servers[0];
+        let now = std::time::Instant::now();
+        for _ in 0..5 {
+            group.record_request(server, now, false);
+        }
+        assert_eq!(gauge(), 1);
+        // エラー率の窓（1 秒）も過ぎるまで待つ（残っていると、次の結果ですぐ排除し直す）
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        while server.is_ejected() {
+            std::thread::yield_now();
+        }
+        assert!(group.select("c").is_some());
+        group.record_request(server, now, true);
+        assert_eq!(gauge(), 0);
+    }
+
     /// B-158: host のラベルは設定の host 条件（パターン）か `other` だけ。でたらめな Host で系列が増えない
     #[test]
     #[cfg(feature = "metrics")]

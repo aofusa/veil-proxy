@@ -148,27 +148,66 @@ pub fn resolve_algorithm(
     }
 }
 
+/// 128 バイトにそろえた 1 区画（隣のラインまで取りにくるプリフェッチでも、隣の区画と混ざらない）
+#[repr(align(128))]
+struct Line<T>(T);
+
+/// 選ぶ道が読む欄。書くのは状態が変わった時だけ（B-1129: 要求ごとに書く欄をここへ足さない）
+struct ReadMostly {
+    /// 利用可能か（ヘルスチェック用）
+    healthy: AtomicBool,
+    /// 排除の期限（[`eject_clock_ms`] のミリ秒。0 = 排除していない）。過ぎた値は残っていてよい（読む側が時計と比べる）
+    ejected_until_ms: AtomicU64,
+}
+
+/// ヘルスチェックの連続の回数
+struct HealthCounts {
+    successes: AtomicUsize,
+    failures: AtomicUsize,
+}
+
+/// サーバ 1 つの、全ワーカーとグループの写しが共有する状態（B-1129）。
+///
+/// 選ぶ道が読むのは `read` の 1 区画だけ。要求ごと・検査ごとに書く欄は別の区画に置く（同じラインに置くと、書くたびに全コアの
+/// `read` の写しが無効になる）。`Arc` の参照の数も、128 バイトの整列で別のラインになる
+struct ServerState {
+    read: Line<ReadMostly>,
+    /// アクティブな接続の数（`LeastConnections` のグループだけが書く）
+    connections: Line<AtomicUsize>,
+    health: Line<HealthCounts>,
+}
+
+/// 排除の期限の時計の起点（最初の排除で決まる）
+static EJECT_ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// `now` の、排除の期限の時計のミリ秒（切り捨て）
+fn eject_clock_ms(now: std::time::Instant) -> u64 {
+    let origin = *EJECT_ORIGIN.get_or_init(|| now);
+    u64::try_from(now.saturating_duration_since(origin).as_millis()).unwrap_or(u64::MAX)
+}
+
+/// 期限 `until`（0 でない）の前か。`now` は 1 回の選びの中で 1 度だけ読む粗い時計（システムコールを足さない）
+#[cold]
+#[inline(never)]
+fn before_ejection_end(until: u64, now: &mut Option<u64>) -> bool {
+    *now.get_or_insert_with(|| eject_clock_ms(crate::runtime::time::coarse_now())) < until
+}
+
 /// Upstream サーバーの状態
+///
+/// 写し（`clone`）は状態（健全・排除・接続の数・ブレーカー・エラー率の窓）を共有する
 #[derive(Clone)]
 pub struct UpstreamServer {
     /// バックエンドターゲット
     pub target: ProxyTarget,
-    /// 現在のアクティブ接続数（Least Connections用）
-    pub active_connections: Arc<AtomicUsize>,
-    /// サーバーが利用可能かどうか（ヘルスチェック用）
-    pub healthy: Arc<AtomicBool>,
-    /// 連続成功回数（健康チェック用）
-    pub consecutive_successes: Arc<AtomicUsize>,
-    /// 連続失敗回数（健康チェック用）
-    pub consecutive_failures: Arc<AtomicUsize>,
+    /// 共有の状態（選ぶ道が読む欄・接続の数・ヘルスチェックの連続の回数）
+    state: Arc<ServerState>,
+    /// 接続の数を数えるか（`LeastConnections` 以外のグループのサーバは数えない。B-1129）
+    counts_connections: bool,
     /// サーキットブレーカー（F-06、有効時のみ Some）
     pub circuit_breaker: Option<crate::resilience::CircuitBreaker>,
     /// 異常検知用エラー率ウィンドウ（F-06）
     pub error_rate_window: Arc<std::sync::Mutex<crate::resilience::SlidingWindow>>,
-    /// EWMA レイテンシ（ミリ秒、F-06）
-    pub avg_latency_ms: Arc<AtomicU64>,
-    /// 排除期限（F-06、Some の間は select 対象外）
-    pub ejected_until: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
 }
 
 /// ヘルスチェックの状態の変化のログの 1 行（B-806: URL の利用者名はホスト名の一部になり、改行も `ProxyTarget::parse` を通る）
@@ -184,16 +223,22 @@ impl UpstreamServer {
     pub fn new(target: ProxyTarget) -> Self {
         Self {
             target,
-            active_connections: Arc::new(AtomicUsize::new(0)),
-            healthy: Arc::new(AtomicBool::new(true)),
-            consecutive_successes: Arc::new(AtomicUsize::new(0)),
-            consecutive_failures: Arc::new(AtomicUsize::new(0)),
+            state: Arc::new(ServerState {
+                read: Line(ReadMostly {
+                    healthy: AtomicBool::new(true),
+                    ejected_until_ms: AtomicU64::new(0),
+                }),
+                connections: Line(AtomicUsize::new(0)),
+                health: Line(HealthCounts {
+                    successes: AtomicUsize::new(0),
+                    failures: AtomicUsize::new(0),
+                }),
+            }),
+            counts_connections: true,
             circuit_breaker: None,
             error_rate_window: Arc::new(std::sync::Mutex::new(
                 crate::resilience::SlidingWindow::new(std::time::Duration::from_secs(10)),
             )),
-            avg_latency_ms: Arc::new(AtomicU64::new(0)),
-            ejected_until: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -203,45 +248,72 @@ impl UpstreamServer {
         self
     }
 
-    /// このサーバーが排除中かどうか（排除期限を過ぎていれば自動復帰）
+    /// 振り分けの方式に合わせて、接続の数を数えるかを決めたコピーを返す（数を読むのは `LeastConnections` だけ。B-1129）
+    fn counting_for(mut self, algorithm: &LoadBalanceAlgorithm) -> Self {
+        self.counts_connections = matches!(algorithm, LoadBalanceAlgorithm::LeastConnections);
+        self
+    }
+
+    /// このサーバーが排除中かどうか（期限を過ぎていれば排除中でない）
+    #[inline]
     pub fn is_ejected(&self) -> bool {
-        let mut guard = match self.ejected_until.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        match *guard {
-            Some(until) => {
-                if std::time::Instant::now() >= until {
-                    *guard = None;
-                    false
-                } else {
-                    true
-                }
+        self.is_ejected_at(&mut None)
+    }
+
+    /// [`Self::is_ejected`] の中身。`now` は 1 回の選びで使い回す時計（排除の期限が在るときだけ読む）
+    #[inline]
+    fn is_ejected_at(&self, now: &mut Option<u64>) -> bool {
+        let until = self.state.read.0.ejected_until_ms.load(Ordering::Relaxed);
+        until != 0 && before_ejection_end(until, now)
+    }
+
+    /// 要求を割り当ててよいか（健全 かつ 排除していない かつ ブレーカーが許す）。`healthy` は読み終えた健全の印
+    #[inline]
+    fn is_usable(&self, healthy: bool, now: &mut Option<u64>) -> bool {
+        healthy
+            && !self.is_ejected_at(now)
+            && match &self.circuit_breaker {
+                Some(cb) => cb.would_allow(),
+                None => true,
             }
-            None => false,
-        }
     }
 
     /// 指定時間だけサーバーを排除する
     pub fn eject_for(&self, dur: std::time::Duration) {
-        if let Ok(mut guard) = self.ejected_until.lock() {
-            *guard = Some(std::time::Instant::now() + dur);
-        }
+        let until = if dur.is_zero() {
+            0
+        } else {
+            // 期限はミリ秒へ切り上げ、読む側の時計は切り捨てる（指定より早く戻さない）。長すぎる値は「戻さない」に丸める
+            let now = std::time::Instant::now();
+            let origin = *EJECT_ORIGIN.get_or_init(|| now);
+            let nanos = now
+                .saturating_duration_since(origin)
+                .saturating_add(dur)
+                .as_nanos();
+            u64::try_from(nanos.div_ceil(1_000_000)).unwrap_or(u64::MAX)
+        };
+        self.state
+            .read
+            .0
+            .ejected_until_ms
+            .store(until, Ordering::Relaxed);
+    }
+
+    /// 期限の過ぎた排除を片付ける。片付けたら `true`（同時に呼んでも 1 つだけ。排除の終わりをメトリクスへ 1 度だけ出す）
+    fn clear_expired_ejection(&self) -> bool {
+        let word = &self.state.read.0.ejected_until_ms;
+        let until = word.load(Ordering::Relaxed);
+        until != 0
+            && !before_ejection_end(until, &mut None)
+            && word
+                .compare_exchange(until, 0, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
     }
 
     /// リクエスト結果を記録し、必要なら排除判定を行う（パッシブ Outlier Detection）
     ///
-    /// `outlier` が None または無効の場合は EWMA レイテンシのみ更新する。
-    pub fn record_outcome(&self, success: bool, latency_ms: u64, outlier: Option<&OutlierConfig>) {
-        // EWMA レイテンシ更新（係数 0.2）
-        let prev = self.avg_latency_ms.load(Ordering::Relaxed);
-        let next = if prev == 0 {
-            latency_ms
-        } else {
-            ((prev as f64) * 0.8 + (latency_ms as f64) * 0.2) as u64
-        };
-        self.avg_latency_ms.store(next, Ordering::Relaxed);
-
+    /// `outlier` が None または無効の場合はサーキットブレーカーへだけ反映する。遅延は使わない（引数は互換のため）。
+    pub fn record_outcome(&self, success: bool, _latency_ms: u64, outlier: Option<&OutlierConfig>) {
         // サーキットブレーカーへ反映
         if let Some(cb) = &self.circuit_breaker {
             if success {
@@ -287,34 +359,42 @@ impl UpstreamServer {
         }
     }
 
-    /// 接続カウンターを増加
+    /// 接続カウンターを増加（`LeastConnections` 以外のグループのサーバでは何もしない）
+    #[inline]
     pub fn acquire(&self) {
-        self.active_connections.fetch_add(1, Ordering::Relaxed);
+        if self.counts_connections {
+            self.state.connections.0.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
-    /// 接続カウンターを減少
+    /// 接続カウンターを減少（`LeastConnections` 以外のグループのサーバでは何もしない）
+    #[inline]
     pub fn release(&self) {
-        self.active_connections.fetch_sub(1, Ordering::Relaxed);
+        if self.counts_connections {
+            self.state.connections.0.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 
-    /// 現在の接続数を取得
+    /// 現在の接続数を取得（`LeastConnections` 以外のグループのサーバでは常に 0）
     pub fn connections(&self) -> usize {
-        self.active_connections.load(Ordering::Relaxed)
+        self.state.connections.0.load(Ordering::Relaxed)
     }
 
     /// サーバーが健全かどうか
+    #[inline]
     pub fn is_healthy(&self) -> bool {
-        self.healthy.load(Ordering::Relaxed)
+        self.state.read.0.healthy.load(Ordering::Relaxed)
     }
 
     /// 健康チェック成功を記録
     pub fn record_success(&self, healthy_threshold: u32) {
-        self.consecutive_failures.store(0, Ordering::Relaxed);
-        let successes = self.consecutive_successes.fetch_add(1, Ordering::Relaxed) + 1;
+        let counts = &self.state.health.0;
+        counts.failures.store(0, Ordering::Relaxed);
+        let successes = counts.successes.fetch_add(1, Ordering::Relaxed) + 1;
 
         // 閾値に達したら healthy に設定
         if successes >= healthy_threshold as usize && !self.is_healthy() {
-            self.healthy.store(true, Ordering::SeqCst);
+            self.state.read.0.healthy.store(true, Ordering::SeqCst);
             info!(
                 "{}",
                 health_change_text(&self.target.host, self.target.port, true)
@@ -324,12 +404,13 @@ impl UpstreamServer {
 
     /// 健康チェック失敗を記録
     pub fn record_failure(&self, unhealthy_threshold: u32) {
-        self.consecutive_successes.store(0, Ordering::Relaxed);
-        let failures = self.consecutive_failures.fetch_add(1, Ordering::Relaxed) + 1;
+        let counts = &self.state.health.0;
+        counts.successes.store(0, Ordering::Relaxed);
+        let failures = counts.failures.fetch_add(1, Ordering::Relaxed) + 1;
 
         // 閾値に達したら unhealthy に設定
         if failures >= unhealthy_threshold as usize && self.is_healthy() {
-            self.healthy.store(false, Ordering::SeqCst);
+            self.state.read.0.healthy.store(false, Ordering::SeqCst);
             warn!(
                 "{}",
                 health_change_text(&self.target.host, self.target.port, false)
@@ -358,7 +439,151 @@ pub(super) const CONSISTENT_HASH_VNODES: usize = 150;
 /// Consistent Hash 用のシード（固定）
 pub(super) const CONSISTENT_HASH_SEED: u64 = 0x9E3779B97F4A7C15;
 
+/// 1 ワーカー・1 グループの回す数え
+#[derive(Clone, Copy)]
+struct RrEntry {
+    /// この数えを始めた [`RrSlot`] の番号（0 = 空き。枠の番号を使い回した別のグループの数えを見分ける）
+    id: u64,
+    next: usize,
+}
+
+/// 数え 8 つ（128 バイト）。どのアロケータでも、ほかのスレッドのデータと同じラインに乗らない
+#[derive(Clone, Copy)]
+#[repr(align(128))]
+struct RrLine([RrEntry; RR_LINE]);
+
+const RR_LINE: usize = 8;
+
+thread_local! {
+    /// このスレッドの回す数えの表（枠の番号で引く。使った時に伸ばす。B-1129）
+    static RR_TABLE: std::cell::RefCell<Vec<RrLine>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// サーバが 64 を超えるグループの、使えるサーバの印の置き場（選ぶたびに使い回す）
+    static MASK_SCRATCH: std::cell::Cell<Vec<u64>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+/// 枠の番号の割り当て（グループの組み立てと破棄〈起動・リロード〉だけが触る）
+struct RrSlots {
+    free: Vec<usize>,
+    next: usize,
+}
+
+static RR_SLOTS: std::sync::Mutex<RrSlots> = std::sync::Mutex::new(RrSlots {
+    free: Vec::new(),
+    next: 0,
+});
+static RR_NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// 組み立てた時に数えの要らなかったグループ（サーバが 1 つ等）へ、後からサーバや方式を足して使う時の数え
+static RR_SHARED: Lazy<RrCounter> = Lazy::new(RrCounter::new);
+
+/// グループの枠。グループの写しが全部落ちたら番号を返す
+struct RrSlot {
+    index: usize,
+    /// この枠で数え始めたスレッドの数（始める位置をずらす。スレッドごとに 1 回だけ書く）
+    started: AtomicUsize,
+}
+
+impl Drop for RrSlot {
+    fn drop(&mut self) {
+        let mut slots = RR_SLOTS.lock().unwrap_or_else(|p| p.into_inner());
+        slots.free.push(self.index);
+    }
+}
+
+/// `RoundRobin`・`Weighted` の回す数え（B-1129）。数えはスレッドごとに独立で、選ぶ道はほかのスレッドと共有する所へ書かない。
+///
+/// 数えの実体は [`RR_TABLE`]（ワーカー 1 つ・グループ 1 つに 16 バイト）。グループの写しは同じ数えを使う。最初のスレッドは 0 から
+/// 始め、後のスレッドは始める位置をずらす（起動の直後に、全ワーカーが 1 つ目のサーバへ揃わない）
+#[derive(Clone)]
+struct RrCounter {
+    /// [`RrSlot::index`] の写し（選ぶ道で `slot` を辿らない）
+    index: usize,
+    id: u64,
+    slot: Arc<RrSlot>,
+}
+
+impl RrCounter {
+    fn new() -> Self {
+        let mut slots = RR_SLOTS.lock().unwrap_or_else(|p| p.into_inner());
+        let index = slots.free.pop().unwrap_or_else(|| {
+            slots.next += 1;
+            slots.next - 1
+        });
+        drop(slots);
+        Self {
+            index,
+            id: RR_NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            slot: Arc::new(RrSlot {
+                index,
+                started: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    /// 今の数えを返して 1 進める。`cycle` は重みの合計（`Weighted` の始める位置を、周の中へ散らす）
+    #[inline]
+    fn next(&self, cycle: Option<u32>) -> usize {
+        RR_TABLE
+            .try_with(|t| {
+                let mut t = t.borrow_mut();
+                match t.get_mut(self.index / RR_LINE) {
+                    Some(line) if line.0[self.index % RR_LINE].id == self.id => {
+                        let e = &mut line.0[self.index % RR_LINE];
+                        let n = e.next;
+                        e.next = n.wrapping_add(1);
+                        n
+                    }
+                    _ => self.start(&mut t, cycle),
+                }
+            })
+            // スレッドの終わりの破棄の中（表がもう無い）
+            .unwrap_or(0)
+    }
+
+    /// このスレッドで初めて使う
+    #[cold]
+    #[inline(never)]
+    fn start(&self, table: &mut Vec<RrLine>, cycle: Option<u32>) -> usize {
+        let nth = self.slot.started.fetch_add(1, Ordering::Relaxed);
+        let first = match cycle {
+            // 順に回す方式は 1 つずつずらせば均等
+            None => nth,
+            // 重み付きの周は同じサーバが重みの数だけ続くので、1 つずつでは揃ったまま。周を 1/2・1/4・3/4…に割った所から始める
+            Some(total) => {
+                ((u64::from((nth as u32).reverse_bits()) * u64::from(total)) >> 32) as usize
+            }
+        };
+        let line = self.index / RR_LINE;
+        if table.len() <= line {
+            table.resize(line + 1, RrLine([RrEntry { id: 0, next: 0 }; RR_LINE]));
+        }
+        table[line].0[self.index % RR_LINE] = RrEntry {
+            id: self.id,
+            next: first.wrapping_add(1),
+        };
+        first
+    }
+}
+
+/// `mask` の立っているビットの番号を、小さい順に返す
+#[inline]
+fn set_bits(mask: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    mask.iter().enumerate().flat_map(|(i, &w)| {
+        let mut w = w;
+        std::iter::from_fn(move || {
+            if w == 0 {
+                return None;
+            }
+            let bit = w.trailing_zeros() as usize;
+            w &= w - 1;
+            Some(i * 64 + bit)
+        })
+    })
+}
+
 /// Upstream グループ（複数バックエンドのロードバランシング）
+///
+/// 写し（`clone`・`with_h2c` など）は、サーバの状態と回す数えを共有する
 #[derive(Clone)]
 pub struct UpstreamGroup {
     /// グループ名（ログ出力用）
@@ -367,8 +592,8 @@ pub struct UpstreamGroup {
     pub servers: Vec<UpstreamServer>,
     /// ロードバランシングアルゴリズム
     pub algorithm: LoadBalanceAlgorithm,
-    /// ラウンドロビン用カウンター
-    pub rr_counter: Arc<AtomicUsize>,
+    /// 回す数え（`RoundRobin`・`Weighted` で、サーバが 2 つ以上のときだけ持つ）
+    rr: Option<RrCounter>,
     /// 健康チェック設定（オプション）
     pub health_check: Option<HealthCheckConfig>,
     /// 上流の TLS の種類（検証する・しない・上流の mTLS の設定。F-217）
@@ -403,7 +628,10 @@ impl UpstreamGroup {
                     .map(|target| target.with_sni_name(entry.sni_name.clone()))
                     .map(|target| target.with_h2c(entry.use_h2c))
                     .map(|target| target.with_http2(entry.http2.unwrap_or_default()))
-                    .map(|target| (entry.clone(), UpstreamServer::new(target)))
+                    .map(|target| {
+                        let server = UpstreamServer::new(target).counting_for(&algorithm);
+                        (entry.clone(), server)
+                    })
             })
             .collect();
 
@@ -425,11 +653,17 @@ impl UpstreamGroup {
         // Consistent Hash 用の仮想ノードリングを構築
         let consistent_ring = Self::build_ring(&pairs);
 
+        let rotates = matches!(
+            algorithm,
+            LoadBalanceAlgorithm::RoundRobin | LoadBalanceAlgorithm::Weighted
+        );
+        let rr = (rotates && servers.len() > 1).then(RrCounter::new);
+
         Some(Self {
             name,
             servers,
             algorithm,
-            rr_counter: Arc::new(AtomicUsize::new(0)),
+            rr,
             health_check,
             tls_profile: crate::upstream_tls::TlsProfile::from_insecure(tls_insecure),
             use_h2c: false, // デフォルトでは各サーバーの設定に従う
@@ -486,12 +720,13 @@ impl UpstreamGroup {
 
     /// 単一サーバーからグループを作成
     pub fn single(target: ProxyTarget) -> Self {
-        let server = UpstreamServer::new(target);
+        let algorithm = LoadBalanceAlgorithm::RoundRobin;
+        let server = UpstreamServer::new(target).counting_for(&algorithm);
         Self {
             name: String::new(),
             servers: vec![server],
-            algorithm: LoadBalanceAlgorithm::RoundRobin,
-            rr_counter: Arc::new(AtomicUsize::new(0)),
+            algorithm,
+            rr: None,
             health_check: None, // 単一サーバーでは健康チェックなし
             // 単一サーバーではデフォルトで証明書検証を有効
             tls_profile: crate::upstream_tls::TlsProfile::Verify,
@@ -517,33 +752,6 @@ impl UpstreamGroup {
         new_group
     }
 
-    /// 選択候補となるサーバーを抽出（healthy かつ排除されていないもの）
-    ///
-    /// サーキットブレーカーが許さないサーバーも除外する。許すかは HalfOpen のプローブを使わずに見る（`would_allow`。使うのは
-    /// 選んだサーバへ送ると決めた経路の [`UpstreamServer::admit`] だけ。B-651: 以前はここで全部のサーバの `allow_request` を
-    /// 呼び、選ばれなかったサーバのプローブも使って、記録されないまま HalfOpen から出られなくした）
-    fn candidates(&self) -> Vec<(usize, &UpstreamServer)> {
-        let avail: Vec<(usize, &UpstreamServer)> = self
-            .servers
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.is_healthy() && !s.is_ejected())
-            .filter(|(_, s)| match &s.circuit_breaker {
-                Some(cb) => cb.would_allow(),
-                None => true,
-            })
-            .collect();
-        if !avail.is_empty() {
-            return avail;
-        }
-        // 全て利用不可なら healthy なものへフォールバック（全滅回避）
-        self.servers
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.is_healthy())
-            .collect()
-    }
-
     /// 次のバックエンドサーバーを選択
     ///
     /// # Arguments
@@ -566,26 +774,40 @@ impl UpstreamGroup {
     pub fn select_with_header_fn<'a, F>(
         &'a self,
         client_ip: &str,
-        mut get_header: F,
+        get_header: F,
     ) -> Option<&'a UpstreamServer>
     where
         F: FnMut(&[u8]) -> Option<&'a [u8]>,
+    {
+        let index = self.select_index_with_header_fn(client_ip, get_header)?;
+        self.servers.get(index)
+    }
+
+    /// [`Self::select_with_header_fn`] の、サーバの番号（`servers` の添字）を返す形。`Arc<UpstreamGroup>` と番号を持てば、
+    /// 要求のタスクへサーバを写さずに渡せる（HTTP/3）
+    pub(crate) fn select_index_with_header_fn<'h, F>(
+        &self,
+        client_ip: &str,
+        mut get_header: F,
+    ) -> Option<usize>
+    where
+        F: FnMut(&[u8]) -> Option<&'h [u8]>,
     {
         match &self.algorithm {
             LoadBalanceAlgorithm::ConsistentHash {
                 hash_key: HashKey::Header(name),
             } => {
                 let val = get_header(name.as_bytes()).and_then(|v| std::str::from_utf8(v).ok());
-                self.select_with_key(client_ip, val, None)
+                self.select_index(client_ip, val)
             }
             LoadBalanceAlgorithm::ConsistentHash {
                 hash_key: HashKey::Cookie(name),
             } => {
                 let cookie_hdr = get_header(b"cookie").and_then(|v| std::str::from_utf8(v).ok());
                 let val = cookie_hdr.and_then(|c| extract_cookie_value(c, name));
-                self.select_with_key(client_ip, val, None)
+                self.select_index(client_ip, val)
             }
-            _ => self.select(client_ip),
+            _ => self.select_index(client_ip, None),
         }
     }
 
@@ -600,42 +822,139 @@ impl UpstreamGroup {
         hash_value: Option<&str>,
         _unused: Option<()>,
     ) -> Option<&UpstreamServer> {
-        let candidates = self.candidates();
-        if candidates.is_empty() {
+        let index = self.select_index(client_ip, hash_value)?;
+        self.servers.get(index)
+    }
+
+    /// 選ぶサーバの番号（B-1129: 確保・ロック・ワーカー間で共有する書き込みをしない。例外は、`LeastConnections` の接続の数〈書くのは
+    /// `acquire`・`release`〉と、Closed でないブレーカーのロックだけ）
+    #[inline]
+    fn select_index(&self, client_ip: &str, hash_value: Option<&str>) -> Option<usize> {
+        match self.servers.as_slice() {
+            [] => None,
+            // 1 つだけなら、排除・ブレーカーが外しても、健全なら逃げ道で同じサーバになる
+            [only] => only.is_healthy().then_some(0),
+            servers if servers.len() <= 64 => {
+                self.select_in(&mut [0u64; 1], &mut [0u64; 1], client_ip, hash_value)
+            }
+            _ => self.select_among_many(client_ip, hash_value),
+        }
+    }
+
+    /// サーバが 64 を超えるグループの選び（印の置き場をスレッドで使い回す）
+    #[inline(never)]
+    fn select_among_many(&self, client_ip: &str, hash_value: Option<&str>) -> Option<usize> {
+        let words = self.servers.len().div_ceil(64);
+        let mut buf = MASK_SCRATCH
+            .try_with(std::cell::Cell::take)
+            .unwrap_or_default();
+        buf.clear();
+        buf.resize(words * 2, 0);
+        let (usable, healthy) = buf.split_at_mut(words);
+        let index = self.select_in(usable, healthy, client_ip, hash_value);
+        let _ = MASK_SCRATCH.try_with(|c| c.set(buf));
+        index
+    }
+
+    /// 全部のサーバの状態を 1 回ずつ読み、その写し（1 サーバ 1 ビット。`usable`・`healthy` は 0 で渡す）から選ぶ。
+    ///
+    /// 使えるサーバ（健全 かつ 排除していない かつ サーキットブレーカーが許す）から選び、1 つも無ければ健全なサーバから選ぶ
+    /// （全滅回避）。数えてから読み直すと、間に状態が変わって範囲の外を引くので、数えと選びは同じ写しを使う。ブレーカーが
+    /// 許すかは HalfOpen のプローブを使わずに見る（`would_allow`。使うのは選んだサーバへ送ると決めた経路の
+    /// [`UpstreamServer::admit`] だけ。B-651: 以前はここで全部のサーバの `allow_request` を呼び、選ばれなかったサーバの
+    /// プローブも使って、記録されないまま HalfOpen から出られなくした）
+    #[inline(always)]
+    fn select_in(
+        &self,
+        usable: &mut [u64],
+        healthy: &mut [u64],
+        client_ip: &str,
+        hash_value: Option<&str>,
+    ) -> Option<usize> {
+        let mut now = None;
+        let mut count = 0;
+        for ((servers, usable), healthy) in self
+            .servers
+            .chunks(64)
+            .zip(usable.iter_mut())
+            .zip(healthy.iter_mut())
+        {
+            for (bit, s) in servers.iter().enumerate() {
+                let up = s.is_healthy();
+                let ok = s.is_usable(up, &mut now);
+                *healthy |= u64::from(up) << bit;
+                *usable |= u64::from(ok) << bit;
+                count += usize::from(ok);
+            }
+        }
+        let mask: &[u64] = if count > 0 {
+            usable
+        } else {
+            count = self.healthy_count(healthy);
+            healthy
+        };
+        if count == 0 {
             return None;
         }
-
-        let selected_idx = match &self.algorithm {
-            LoadBalanceAlgorithm::RoundRobin => {
-                let counter = self.rr_counter.fetch_add(1, Ordering::Relaxed);
-                counter % candidates.len()
+        let nth = |k: usize| {
+            if count == self.servers.len() {
+                Some(k)
+            } else {
+                set_bits(mask).nth(k)
             }
-            LoadBalanceAlgorithm::LeastConnections => candidates
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, (_, s))| s.connections())
-                .map(|(i, _)| i)
-                .unwrap_or(0),
+        };
+        match &self.algorithm {
+            LoadBalanceAlgorithm::RoundRobin => nth(self.rr().next(None) % count),
+            // 同じ数なら番号の小さい方
+            LoadBalanceAlgorithm::LeastConnections => {
+                set_bits(mask).min_by_key(|&i| self.servers[i].connections())
+            }
             LoadBalanceAlgorithm::IpHash => {
-                let hash = Self::fnv1a(client_ip.as_bytes());
-                (hash as usize) % candidates.len()
+                nth((Self::fnv1a(client_ip.as_bytes()) as usize) % count)
             }
             LoadBalanceAlgorithm::Weighted => {
-                // 健全なサーバー集合に対する重み合計を計算し、
-                // rr_counter を total で割った余りで二分探索する。
-                return self.select_weighted(&candidates);
+                self.weighted_index(mask, count == self.servers.len())
             }
             LoadBalanceAlgorithm::ConsistentHash { hash_key } => {
+                use xxhash_rust::xxh3::xxh3_64_with_seed;
                 // ハッシュ対象の値を決定
                 let key: &str = match hash_key {
                     HashKey::Ip => client_ip,
                     HashKey::Header(_) | HashKey::Cookie(_) => hash_value.unwrap_or(client_ip),
                 };
-                return self.select_consistent(key, &candidates);
+                let h = xxh3_64_with_seed(key.as_bytes(), CONSISTENT_HASH_SEED);
+                if self.consistent_ring.is_empty() {
+                    // リング未構築（単一サーバー等）の場合はハッシュで按分
+                    nth((h as usize) % count)
+                } else {
+                    self.consistent_index(h, mask)
+                }
             }
-        };
+        }
+    }
 
-        candidates.get(selected_idx).map(|(_, s)| *s)
+    /// 使えるサーバが 1 つも無い時の、健全なサーバの数。写しにも 1 つも無ければ、もう 1 度だけ読み直す（読む間に、読み終えた
+    /// サーバが健全に、まだのサーバが不健全に変わると、いつも 1 つは健全でも全部を不健全と読む）
+    #[cold]
+    #[inline(never)]
+    fn healthy_count(&self, healthy: &mut [u64]) -> usize {
+        let count = set_bits(healthy).count();
+        if count > 0 {
+            return count;
+        }
+        for (i, s) in self.servers.iter().enumerate() {
+            healthy[i / 64] |= u64::from(s.is_healthy()) << (i % 64);
+        }
+        set_bits(healthy).count()
+    }
+
+    /// 回す数え
+    #[inline]
+    fn rr(&self) -> &RrCounter {
+        match &self.rr {
+            Some(rr) => rr,
+            None => &RR_SHARED,
+        }
     }
 
     /// FNV-1a ハッシュ（IpHash 用）
@@ -648,37 +967,23 @@ impl UpstreamGroup {
         hash
     }
 
-    /// Weighted Round Robin 選択（候補内の重みで按分）
-    fn select_weighted<'a>(
-        &'a self,
-        candidates: &[(usize, &'a UpstreamServer)],
-    ) -> Option<&'a UpstreamServer> {
-        // 候補（healthy）の重みを weighted_offsets から逆算して累積を作る
-        let mut cum: Vec<(u32, usize)> = Vec::with_capacity(candidates.len());
-        let mut acc: u32 = 0;
-        for (ci, (orig_idx, _)) in candidates.iter().enumerate() {
-            let w = self.weight_of(*orig_idx);
-            acc = acc.saturating_add(w);
-            cum.push((acc, ci));
+    /// Weighted Round Robin 選択（`mask` のサーバの重みで按分。`all` = 全部のサーバが候補）
+    #[inline]
+    fn weighted_index(&self, mask: &[u64], all: bool) -> Option<usize> {
+        let count = self.rr().next(Some(self.total_weight)) as u32;
+        if all && self.weighted_offsets.len() == self.servers.len() {
+            // 構築時の累積和がそのまま使える
+            let pos = count % self.weighted_offsets.last().copied()?.max(1);
+            return Some(self.weighted_offsets.partition_point(|&end| end <= pos));
         }
-        let total = acc;
-        if total == 0 {
-            return candidates.first().map(|(_, s)| *s);
-        }
-        let pos = (self.rr_counter.fetch_add(1, Ordering::Relaxed) as u32) % total;
-        // pos < offset となる最初の要素を二分探索
-        let idx = match cum.binary_search_by(|(off, _)| {
-            if *off <= pos {
-                std::cmp::Ordering::Less
-            } else {
-                std::cmp::Ordering::Greater
-            }
-        }) {
-            Ok(i) => i,
-            Err(i) => i,
-        };
-        let ci = cum.get(idx).map(|(_, ci)| *ci).unwrap_or(0);
-        candidates.get(ci).map(|(_, s)| *s)
+        // 重みは 1 以上なので、候補が 1 つでも在れば合計は 0 にならない
+        let total = set_bits(mask).fold(0u32, |sum, i| sum.saturating_add(self.weight_of(i)));
+        let pos = count % total.max(1);
+        let mut end = 0u32;
+        set_bits(mask).find(|&i| {
+            end = end.saturating_add(self.weight_of(i));
+            end > pos
+        })
     }
 
     /// 元インデックスのサーバーの重みを取得
@@ -699,31 +1004,17 @@ impl UpstreamGroup {
         cur.saturating_sub(prev).max(1)
     }
 
-    /// Consistent Hash 選択（リング上の二分探索）
-    fn select_consistent<'a>(
-        &'a self,
-        key: &str,
-        candidates: &[(usize, &'a UpstreamServer)],
-    ) -> Option<&'a UpstreamServer> {
-        use xxhash_rust::xxh3::xxh3_64_with_seed;
-        if self.consistent_ring.is_empty() {
-            // リング未構築（単一サーバー等）の場合はハッシュで按分
-            let h = xxh3_64_with_seed(key.as_bytes(), CONSISTENT_HASH_SEED);
-            let idx = (h as usize) % candidates.len();
-            return candidates.get(idx).map(|(_, s)| *s);
-        }
-        let h = xxh3_64_with_seed(key.as_bytes(), CONSISTENT_HASH_SEED);
-        // h 以上の最初の vnode を探す（なければ先頭へラップ）
+    /// Consistent Hash 選択（リング上の二分探索）: ハッシュ `h` 以上の最初の仮想ノードから一周し、`mask` に在る最初のサーバ
+    #[inline]
+    fn consistent_index(&self, h: u64, mask: &[u64]) -> Option<usize> {
         let start = self.consistent_ring.partition_point(|(vh, _)| *vh < h);
-        let ring_len = self.consistent_ring.len();
-        // リングを start から一周し、候補に含まれる最初のサーバーを選ぶ
-        for offset in 0..ring_len {
-            let (_, server_idx) = self.consistent_ring[(start + offset) % ring_len];
-            if let Some((_, s)) = candidates.iter().find(|(oi, _)| *oi == server_idx) {
-                return Some(*s);
-            }
-        }
-        candidates.first().map(|(_, s)| *s)
+        let (before, after) = self.consistent_ring.split_at(start);
+        after
+            .iter()
+            .chain(before)
+            .map(|&(_, i)| i)
+            .find(|&i| mask.get(i / 64).is_some_and(|w| (w >> (i % 64)) & 1 == 1))
+            .or_else(|| set_bits(mask).next())
     }
 
     /// 指定インデックスのサーバーのリクエスト結果を記録（F-06）
@@ -741,21 +1032,22 @@ impl UpstreamGroup {
 
     /// 上流の 1 要求の結果をサーキットブレーカー・外れ値の排除へ記録する（HTTP/1.1・HTTP/2・HTTP/3 で共有。B-272）。
     ///
-    /// `server` は `select*` が返したこのグループのサーバ（またはそのクローン）、`start` は要求を始めた粗い時計（`coarse_now`）。
+    /// `server` は `select*` が返したこのグループのサーバ（またはそのクローン）、`start` は要求を始めた粗い時計（`coarse_now`。
+    /// 今は使わない）。
     /// どちらも設定していないグループは分岐だけで抜ける（要求ごとの経路に費用を足さない）。
     pub fn record_request(
         &self,
         server: &UpstreamServer,
-        start: std::time::Instant,
+        _start: std::time::Instant,
         success: bool,
     ) {
         if !self.records_outcomes(server) {
             return;
         }
-        let latency_ms = crate::runtime::time::coarse_now()
-            .saturating_duration_since(start)
-            .as_millis() as u64;
         // メトリクスは状態が変わったときだけ更新する（ラベルの引き当てを要求ごとにしない）
+        // B-1129: 期限の過ぎた排除は、選ぶ道では書き戻さない。ここで片付けて、ゲージを 0 に戻す（以前は選ぶ道が黙って消し、
+        // 排除が解けてもゲージが 1 のまま残った）
+        let _ejection_ended = server.clear_expired_ejection();
         #[cfg(feature = "metrics")]
         let before = (
             server.circuit_breaker.as_ref().map(|cb| {
@@ -769,7 +1061,7 @@ impl UpstreamGroup {
             server.is_ejected(),
         );
         // 状態は Arc で共有しているので、`select*` の返したサーバのクローン（HTTP/3 のタスク）でもよい
-        server.record_outcome(success, latency_ms, Some(&self.outlier_detection));
+        server.record_outcome(success, 0, Some(&self.outlier_detection));
         #[cfg(feature = "metrics")]
         {
             if let (Some(cb), Some((state_before, opened_before))) =
@@ -794,7 +1086,7 @@ impl UpstreamGroup {
                 }
             }
             let ejected = server.is_ejected();
-            if ejected != before.1 {
+            if _ejection_ended || ejected != before.1 {
                 // F-170: 接続先表記（conn_addr）で識別する。TCP は従来と不変。
                 // B-278: 排除が解けたら 0 に戻す（以前は 1 のまま残った）
                 let addr = server.target.conn_addr();
@@ -882,6 +1174,9 @@ impl UpstreamGroup {
 }
 
 #[cfg(test)]
+mod selection_tests;
+
+#[cfg(test)]
 mod b806_tests {
     /// B-806: ヘルスチェックの状態の変化のログは、ホスト名の利用者名を伏せて 1 行
     #[test]
@@ -946,6 +1241,6 @@ mod h2c_tests {
         // 混在（平文の HTTP/1.1 と HTTPS）は HTTP/2 と言えない
         let mixed = g(&["http://a.example:80", "https://b.example:443"]);
         assert!(!mixed.all_servers_h2());
-        assert_eq!(mixed.rr_counter.load(Ordering::Relaxed), 0);
+        assert_eq!(mixed.select("x").unwrap().host(), "a.example");
     }
 }

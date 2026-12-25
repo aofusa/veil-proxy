@@ -1012,11 +1012,12 @@ pub(crate) enum RespMsg {
 
 /// バックエンドタスクの起動パラメータ（メインループの `classify` で構築）。
 pub(crate) struct BackendTaskParams {
-    /// 選択済みアップストリームサーバ（`acquire`/`release` のためクローンを保持）。
-    pub server: UpstreamServer,
-    /// サーキットブレーカー・外れ値の排除へ結果を記録するグループ（どちらかが有効なときだけ Some。B-272）。
-    pub resilience: Option<std::sync::Arc<crate::config::UpstreamGroup>>,
-    /// 上流の応答のステータス（head を受けたら設定。0 = 未受信）。`resilience` の成否の判定に使う。
+    /// 上流のグループ（結果の記録にも使う。B-272）。
+    pub upstream: std::sync::Arc<crate::config::UpstreamGroup>,
+    /// 選んだサーバの番号（`upstream.servers` の添字。引くのは [`Self::server`]）。
+    // B-1129: 以前はサーバの写し（接続先の文字列と共有の参照の数）を要求ごとに作った
+    pub server_index: usize,
+    /// 上流の応答のステータス（head を受けたら設定。0 = 未受信）。結果の記録の成否の判定に使う。
     pub resp_status: Cell<u16>,
     /// 完成済み HTTP/1.1 リクエスト head（リクエストライン + ヘッダ + 空行）。ボディは含まない。
     pub request_head: Vec<u8>,
@@ -1058,6 +1059,13 @@ pub(crate) struct BackendTaskParams {
     /// 応答の head（上流から中継する非圧縮の応答の見出し）をメインループへ送った。送る前の 502・504 だけを
     /// stale-if-error の保存した応答に替える（B-492）
     pub head_sent: Cell<bool>,
+}
+
+impl BackendTaskParams {
+    /// 選んだアップストリームサーバ
+    pub(crate) fn server(&self) -> &UpstreamServer {
+        &self.upstream.servers[self.server_index]
+    }
 }
 
 /// stale-if-error の保存した応答を head と本文で送る（送ったら `true`。B-492）。ルートの応答ヘッダの方針・CORS・
@@ -1260,7 +1268,7 @@ async fn backend_task(
     resp_tx: RespSender,
     notify: ConnWaker,
 ) {
-    params.server.acquire();
+    params.server().acquire();
     let resilience_start = crate::runtime::time::coarse_now();
     let head = ReqHead::Raw(std::mem::take(&mut params.request_head));
     let watch = resp_tx.side();
@@ -1281,19 +1289,19 @@ async fn backend_task(
             Err(WaitEnd::ClientGone) => Err(0),
         }
     };
-    params.server.release();
-    if let Some(group) = &params.resilience {
-        // head 送出後のエラー（Err）も上流の失敗として数える
-        // Err(0) はクライアントが去った（B-277。上流の成否ではない。HalfOpen のプローブは返す。B-651）
-        match outcome {
-            Ok(()) => group.record_request(
-                &params.server,
-                resilience_start,
-                (1..500).contains(&params.resp_status.get()),
-            ),
-            Err(0) => group.record_unfinished(&params.server),
-            Err(_) => group.record_request(&params.server, resilience_start, false),
-        }
+    params.server().release();
+    // head 送出後のエラー（Err）も上流の失敗として数える
+    // Err(0) はクライアントが去った（B-277。上流の成否ではない。HalfOpen のプローブは返す。B-651）
+    // サーキットブレーカーも外れ値の排除も無いグループは、どれも分岐だけで抜ける
+    let group = &params.upstream;
+    match outcome {
+        Ok(()) => group.record_request(
+            params.server(),
+            resilience_start,
+            (1..500).contains(&params.resp_status.get()),
+        ),
+        Err(0) => group.record_unfinished(params.server()),
+        Err(_) => group.record_request(params.server(), resilience_start, false),
     }
 
     if let Err(status) = outcome {
@@ -1351,7 +1359,7 @@ async fn run_h2_task(
 ) -> Result<(), u16> {
     use crate::http2::upstream_mux::open_h2c;
     let h2 = params.h2.as_ref().ok_or(502u16)?;
-    let target = &params.server.target;
+    let target = &params.server().target;
     let addr = target.conn_addr();
     let key = crate::http_utils::PoolKeyStr::plain_addr(addr.as_str());
     let stream = open_h2c(
@@ -1377,7 +1385,7 @@ async fn open_h2_tls(
 ) -> Result<Option<crate::http2::upstream_mux::UpStream>, u16> {
     use crate::http2::upstream_mux::{open_https, HttpsOpen};
     let h2 = params.h2.as_ref().ok_or(502u16)?;
-    let target = &params.server.target;
+    let target = &params.server().target;
     let addr = target.conn_addr();
     let key =
         crate::http_utils::PoolKeyStr::tls_addr(addr.as_str(), &params.sni, params.tls_profile);
@@ -1563,7 +1571,7 @@ async fn relay_h2_stream(
                             crate::metrics::record_grpc_completion(
                                 std::str::from_utf8(path).unwrap_or(""),
                                 std::str::from_utf8(code).unwrap_or("").trim(),
-                                &params.server.target.host,
+                                &params.server().target.host,
                                 started,
                             );
                         }
@@ -1731,7 +1739,7 @@ async fn run_backend_task(
     resp_tx: &RespSender,
     notify: &ConnWaker,
 ) -> Result<(), u16> {
-    let target = &params.server.target;
+    let target = &params.server().target;
     let addr = target.conn_addr(); // F-41/F-170: スタック上に構築（UDS 対応、TCP は不変）
     let addr = addr.as_str();
     let pool_key = if params.use_tls {
@@ -1801,7 +1809,7 @@ async fn run_backend_task(
                     status
                 );
                 crate::metrics::record_retry(
-                    params.server.target.conn_addr().as_str(),
+                    params.server().target.conn_addr().as_str(),
                     "stale_connection",
                 );
                 continue;
