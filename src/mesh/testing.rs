@@ -548,7 +548,7 @@ fn rt(s: std::net::TcpStream) -> crate::runtime::tcp::TcpStream {
 
 /// 接続のタスク（`done` を立てて終わる）が終わるのを待つ。残したまま試験のスレッドが終わると、epoll のビルドではスレッド
 /// ローカルのエグゼキュータの破棄の中で接続を捨て、先に破棄されたスレッドローカルを触って落ちる
-async fn wait_done(done: &std::cell::Cell<bool>) {
+pub(crate) async fn wait_done(done: &std::cell::Cell<bool>) {
     for _ in 0..2000 {
         if done.get() {
             return;
@@ -781,7 +781,7 @@ pub(crate) fn access_log_lines(path: &std::path::Path, n: usize) -> Vec<String> 
 
 /// 接続から読んで `buf` に足す。相手が閉じた（読めない）なら `true`。10 秒届かなければ落ちる（応答の区切りを誤った
 /// メッシュの、来ない本文を待つ・次の要求を待つ接続で試験が止まらない）
-async fn read_more(c: &mut crate::runtime::tcp::TcpStream, buf: &mut Vec<u8>) -> bool {
+pub(crate) async fn read_more(c: &mut crate::runtime::tcp::TcpStream, buf: &mut Vec<u8>) -> bool {
     let read =
         crate::runtime::time::timeout(Duration::from_secs(10), c.read(Vec::with_capacity(4096)))
             .await;

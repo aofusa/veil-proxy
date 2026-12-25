@@ -12,7 +12,7 @@ use prost::Message as _;
 use std::sync::Arc;
 
 /// io_uring を作れない環境（ビルドのサンドボックス）では飛ばす
-fn no_runtime() -> bool {
+pub(super) fn no_runtime() -> bool {
     #[cfg(veil_rt_uring)]
     let missing = crate::runtime::IoUring::new(8, 0).is_err();
     #[cfg(not(veil_rt_uring))]
@@ -28,7 +28,7 @@ fn no_runtime() -> bool {
 // ---------------------------------------------------------------------------
 
 /// 長さの付いた欄（メッセージ・文字列）
-fn f(tag: u32, body: impl AsRef<[u8]>) -> Vec<u8> {
+pub(super) fn f(tag: u32, body: impl AsRef<[u8]>) -> Vec<u8> {
     let body = body.as_ref();
     let mut out = Vec::new();
     prost::encoding::encode_varint(u64::from(tag << 3 | 2), &mut out);
@@ -38,19 +38,19 @@ fn f(tag: u32, body: impl AsRef<[u8]>) -> Vec<u8> {
 }
 
 /// 数の欄（負の数は 2 の補数の 64 ビット）
-fn n(tag: u32, v: i64) -> Vec<u8> {
+pub(super) fn n(tag: u32, v: i64) -> Vec<u8> {
     let mut out = Vec::new();
     prost::encoding::encode_varint(u64::from(tag << 3), &mut out);
     prost::encoding::encode_varint(v as u64, &mut out);
     out
 }
 
-fn cat(parts: &[Vec<u8>]) -> Vec<u8> {
+pub(super) fn cat(parts: &[Vec<u8>]) -> Vec<u8> {
     parts.concat()
 }
 
 /// `RouteMatch.prefix`
-fn prefix(s: &str) -> Vec<u8> {
+pub(super) fn prefix(s: &str) -> Vec<u8> {
     f(1, s)
 }
 
@@ -214,7 +214,7 @@ fn optional_jwt(jwks: &str) -> HttpFilterCfg {
 // ---------------------------------------------------------------------------
 
 /// `GET <path>`（`headers` は行ごとに CRLF で終える）
-fn get(path: &str, headers: &str) -> Vec<u8> {
+pub(super) fn get(path: &str, headers: &str) -> Vec<u8> {
     format!("GET {path} HTTP/1.1\r\nhost: svc\r\n{headers}\r\n").into_bytes()
 }
 
@@ -1006,6 +1006,29 @@ fn b1116_empty_authorization_sets_are_rejected() {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
+
+/// istiod が送る「誰も通さない ALLOW」（規則の無い AuthorizationPolicy。`not_rule`・`not_id` の中が `any`）と「誰にでも当たる規則」
+/// （`rules: [{}]`。両方 `any`）は、中身の無い集まりではないので受け、そのとおりに働く
+#[test]
+fn b1116_allow_nothing_and_match_everyone_are_accepted() {
+    if no_runtime() {
+        return;
+    }
+    let nobody = cat(&[f(1, f(8, anyone())), f(2, f(8, anyone()))]);
+    let everyone = cat(&[f(1, anyone()), f(2, anyone())]);
+    crate::runtime::block_on(async move {
+        let mut got = Vec::new();
+        for (action, policy) in [(0, &nobody), (0, &everyone), (1, &everyone), (1, &nobody)] {
+            let filter = rbac_filter(action, policy).unwrap();
+            got.extend(statuses(vec![filter], open_table(), vec![get("/", "")]).await);
+        }
+        assert_eq!(
+            got,
+            [403, 200, 403, 200],
+            "[ALLOW nobody, ALLOW everyone, DENY everyone, DENY nobody]"
+        );
     });
 }
 
