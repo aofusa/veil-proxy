@@ -396,7 +396,9 @@ fn pool_for(ephemeral: Ephemeral) -> (u32, u32) {
     match ephemeral {
         Ephemeral::Unknown => (20000, 32000),
         Ephemeral::Linux { first, .. } => (20000, first.clamp(20000, 32000)),
-        Ephemeral::Sysctl { default, high } => {
+        // 変異: BSD・macOS でも今までの決め打ちに戻す
+        Ephemeral::Sysctl { .. } => (20000, 32000),
+        Ephemeral::Sysctl { default, high } if false => {
             if let Some(high) = high {
                 let pool = widest_outside(&[default, high]);
                 if pool.1 - pool.0 >= MIN_POOL {
