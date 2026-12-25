@@ -19,6 +19,8 @@ thread_local! {
     static HOLD_HTTP_CALLS: Cell<bool> = const { Cell::new(false) };
     /// 最後に `failure_policy` を当てた失敗の、元のトラップ
     static LAST_TRAP: Cell<Option<wasmtime::Trap>> = const { Cell::new(None) };
+    /// wasmtime のプールの枠切れで `failure_policy` を当てた回数
+    static POOL_EXHAUSTED: Cell<usize> = const { Cell::new(0) };
     /// インスタンスの列で待つ時間の上限（`None` は製品の値）
     static QUEUE_WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
 }
@@ -47,9 +49,24 @@ impl Drop for ShortQueueWait {
     }
 }
 
-/// 失敗の元のトラップを [`LAST_TRAP`] に残す（メトリクスの理由は、燃料切れと時間切れを分けないことがある）
+/// 失敗の元のトラップを [`LAST_TRAP`] に残し（メトリクスの理由は、燃料切れと時間切れを分けないことがある）、プールの枠切れを
+/// [`POOL_EXHAUSTED`] に数える
 pub(super) fn note_failure(e: Option<&anyhow::Error>) {
     LAST_TRAP.with(|t| t.set(e.and_then(|e| e.downcast_ref().copied())));
+    if e.is_some_and(|e| e.is::<wasmtime::PoolConcurrencyLimitError>()) {
+        POOL_EXHAUSTED.with(|n| n.set(n.get() + 1));
+    }
+}
+
+/// 非同期のランタイムを起こせるか（io_uring がサンドボックスで拒まれる環境では飛ばす）
+#[cfg(all(veil_rt_uring, target_os = "linux"))]
+fn runtime_available() -> bool {
+    crate::runtime::ring::IoUring::new(8, 0).is_ok()
+}
+
+#[cfg(not(all(veil_rt_uring, target_os = "linux")))]
+fn runtime_available() -> bool {
+    true
 }
 
 /// [`HOLD_HTTP_CALLS`] が下りるまで待つ（エンジンが応答を受け取る前に呼ぶ）
