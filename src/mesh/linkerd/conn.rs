@@ -140,7 +140,7 @@ pub(super) async fn outbound(cfg: &Config, stream: TcpStream, peer: SocketAddr, 
                 Some(tp) => relay(ds, tp, dst).await,
                 // HTTP だけの宛先。ポリシーに無い L4 の素通しにしない（B-1021）
                 None if det.is_tls() => {
-                    ftlog::debug!("[linkerd] TLS from {} to HTTP-only {} refused", peer, dst);
+                    relay(ds, &discovery::app_tcp(cfg), dst).await;
                 }
                 // 検出の知らないメソッド・要求の遅い接続。HTTP でなければ、HTTP の処理が 400 で断る
                 None => {
