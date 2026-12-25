@@ -111,9 +111,7 @@ impl HostRoutes {
     ) -> Result<Option<usize>, Unevaluable> {
         let lower = || name.iter().map(|b| b.to_ascii_lowercase());
         if let Ok(i) = self.exact.binary_search_by(|(n, _)| n.bytes().cmp(lower())) {
-            if let Some(r) = self.strongest(&self.exact[i].1, routes, &matches)? {
-                return Ok(Some(r));
-            }
+            return self.strongest(&self.exact[i].1, routes, &matches);
         }
         for (suffix, ids) in &self.suffix {
             let hit = name.len() > suffix.len()
