@@ -1004,7 +1004,7 @@ fn precedence(r: &MeshRoute) -> Precedence {
 fn grpc_precedence(r: &MeshRoute) -> Precedence {
     let (kind, len, headers, query) = precedence(r);
     let method = r.headers.first().is_some_and(|h| h.name == ":method");
-    (kind, len, headers - usize::from(method), query)
+    (kind, len, headers.max(usize::from(method)), query)
 }
 
 fn base_route(name: &str, action: RouteAction) -> MeshRoute {
