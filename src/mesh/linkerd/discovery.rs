@@ -692,7 +692,7 @@ fn grpc_failure_code(code: u32) -> (u16, u32) {
     match code {
         7 => (403, 7),
         1..=16 => (500, code),
-        _ => (500, 2),
+        _ => (500, code),
     }
 }
 
