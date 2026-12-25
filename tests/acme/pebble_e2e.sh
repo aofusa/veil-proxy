@@ -36,8 +36,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-curl -sfo "$WORK/pebble.minica.pem" \
-  https://raw.githubusercontent.com/letsencrypt/pebble/main/test/certs/pebble.minica.pem
+# B-1098: 外からの取得は一時的に失敗するので、やり直す
+CA_URL=https://raw.githubusercontent.com/letsencrypt/pebble/main/test/certs/pebble.minica.pem
+if ! curl -sfo "$WORK/pebble.minica.pem" --retry 5 --retry-delay 3 "$CA_URL"; then
+  echo "failed to download the Pebble test CA certificate: $CA_URL" >&2
+  exit 1
+fi
 cat > "$WORK/pebble.json" <<'JSON'
 {"pebble": {"listenAddress": "0.0.0.0:14000", "managementListenAddress": "0.0.0.0:15000",
   "certificate": "test/certs/localhost/cert.pem", "privateKey": "test/certs/localhost/key.pem",

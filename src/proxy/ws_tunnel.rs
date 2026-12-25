@@ -1131,6 +1131,9 @@ async fn relay<B: RelayIo>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // ランタイムを起こせない環境（io_uring を拒むビルドのサンドボックス）では飛ばす（B-1097）
+    #[cfg(all(feature = "http2", unix))]
+    use crate::pool::idle_tls_test_util::runtime_available;
 
     /// [`relay`] か [`forward_body`] が応答の送り先へ送ったもの（本文と、リセットしたか）
     #[cfg(all(feature = "http2", unix))]
@@ -1246,6 +1249,10 @@ mod tests {
     #[cfg(all(feature = "http2", unix))]
     #[test]
     fn b1050_tunnel_ends_cleanly_only_after_close_notify() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
         let frame = || b"frame".to_vec();
         assert_eq!(
             pumped(Pump::Tunnel, plain_closed()),
@@ -1268,6 +1275,10 @@ mod tests {
     #[cfg(all(feature = "http2", unix))]
     #[test]
     fn b1070_close_delimited_body_ends_cleanly_only_after_close_notify() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
         let frame = || b"frame".to_vec();
         let pump = Pump::Body(UNTIL_CLOSE);
         assert_eq!(pumped(pump, plain_closed()), (frame(), false), "plain");
@@ -1287,6 +1298,10 @@ mod tests {
     #[cfg(all(feature = "http2", unix))]
     #[test]
     fn b1070_length_and_chunked_bodies_cut_short_are_reset() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
         let frame = || b"frame".to_vec();
         for (head, wire) in [(LENGTH_10, &b"frame"[..]), (CHUNKED, HALF_CHUNK)] {
             let pump = Pump::Body(head);
@@ -1307,6 +1322,10 @@ mod tests {
     #[cfg(all(feature = "http2", unix))]
     #[test]
     fn b1070_surplus_after_the_body_is_not_sent() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
         let run = |head: &'static [u8], rest: &'static [u8]| {
             crate::runtime::block_on(async move {
                 let (mut up, _peer) = crate::pool::idle_tls_test_util::plain_pair();
@@ -1344,6 +1363,10 @@ mod tests {
     #[cfg(all(feature = "http2", unix))]
     #[test]
     fn b1076_non101_reply_with_conflicting_lengths_is_502() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
         use std::io::Write;
         let (mut up, mut peer) = crate::pool::idle_tls_test_util::plain_pair();
         peer.write_all(
@@ -1395,6 +1418,10 @@ mod tests {
     #[cfg(all(feature = "http2", unix))]
     #[test]
     fn b1070_empty_body_with_length_zero_ends_without_reading() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
         let (ours, _peer) = crate::pool::idle_tls_test_util::plain_pair();
         let pump = Pump::Body(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\n\r\n");
         assert_eq!(pumped(pump, ours), (Vec::new(), false));
@@ -1405,6 +1432,10 @@ mod tests {
     #[cfg(all(feature = "http2", feature = "ktls", target_os = "linux"))]
     #[test]
     fn b1050_b1070_ktls_and_plain_reset_after_data_is_a_reset() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
         use crate::ktls_rustls::b1050_reset_tests::{
             closed_with_unread, plain_reset_with_unread, Closing, Sent,
         };

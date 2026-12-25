@@ -3211,6 +3211,10 @@ pub(crate) mod b1050_reset_tests {
 
     #[test]
     fn b1050_reply_before_the_reset_is_read() {
+        if !util::runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
         let (head, body) = REPLY.split_at(REPLY.len() - 5);
         for tickets in [0, 2] {
             for records in [&[REPLY][..], &[head, body][..]] {
@@ -3239,6 +3243,10 @@ pub(crate) mod b1050_reset_tests {
     /// （`raw_os_error`・`kind`）が元と同じ
     #[test]
     fn b1050_reset_without_a_reply_stays_an_error() {
+        if !util::runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
         for (closing, errno, kind) in [
             (
                 Closing::Reset,
@@ -3269,6 +3277,10 @@ pub(crate) mod b1050_reset_tests {
     /// RST の前に close_notify が届いていれば、終わりは EOF（ユーザー空間の TLS と同じ）
     #[test]
     fn b1050_close_notify_before_the_reset_is_a_clean_end() {
+        if !util::runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
         let sent = Sent {
             tickets: 0,
             records: &[REPLY],
