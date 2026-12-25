@@ -1112,7 +1112,7 @@ impl Drop for Running {
         }
         if mutant(3) {
             let mut f = Box::pin(job.finish());
-            let mut cx = Context::from_waker(Waker::noop());
+            let mut cx = Context::from_waker(std::task::Waker::noop());
             while f.as_mut().poll(&mut cx).is_pending() {}
             return;
         }
