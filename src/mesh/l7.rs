@@ -420,9 +420,6 @@ fn replace_forwarding_headers(headers: &mut Vec<(Bytes, Bytes)>, tls: bool) {
 /// 要求が TLS で届いたか（`require_tls` の判定）。クライアントの接続を直に受ける受け口は veil が受けた接続だけで決め、ほかは手前の
 /// プロキシの `x-forwarded-proto` が在ればそれで決める（複数在れば、全部が `https` の時だけ TLS）
 fn arrived_over_tls(ctx: &ConnCtx, headers: &[(Bytes, Bytes)]) -> bool {
-    if ctx.hcm.is_edge() {
-        return ctx.tls;
-    }
     let mut declared = headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case(XFP))
@@ -607,7 +604,7 @@ async fn filter_chain(
     rq: &mut ReqParts<'_>,
     #[cfg_attr(not(feature = "wasm"), allow(unused_variables))] ran: &mut WasmRan,
 ) -> Result<super::jwt::JwtOutcome, LocalReply> {
-    if ctx.hcm.is_edge() {
+    if ctx.hcm.is_edge() && rq.headers.is_empty() {
         replace_forwarding_headers(rq.headers, ctx.tls);
     }
     // パスの正規化はルート・RBAC・JWT の照合より前に 1 回だけ。正規化したパスを上流へも送る（F-236 の F5）
