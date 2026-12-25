@@ -217,7 +217,7 @@ impl HeaderMatch {
             (HeaderMatchKind::Present(p), v) => Ok(v.is_some() == *p),
             // 値の照合は、ヘッダが無ければ `invert` でも一致しない（反転の前に決まる）。`treat_missing_header_as_empty` の時だけ、
             // 空の値として照合して反転する（`route_components.proto` の定義。`Present` は別: 無いヘッダの `invert` は一致）
-            (_, None) if !self.treat_missing_as_empty => return Ok(false),
+            (HeaderMatchKind::Str(_) | HeaderMatchKind::Range(_), None) => return Ok(false),
             (HeaderMatchKind::Str(m), v) => m.matches(v.unwrap_or_default()),
             // 数字と符号でないバイトの在る値（UTF-8 でない物も）と i64 に入らない値は、範囲の整数でないと決まる
             (HeaderMatchKind::Range(r), v) => Ok(v
