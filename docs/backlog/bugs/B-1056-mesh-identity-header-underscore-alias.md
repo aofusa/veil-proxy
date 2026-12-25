@@ -7,3 +7,5 @@
 ## 事実
 
 メッシュ: veil が消して付け直す身元のヘッダ（`x-forwarded-client-cert`・`l5d-client-id`。`src/mesh/l7.rs:1087`・`1099`）の `_` の別名（`x_forwarded_client_cert` など）は、消されずに上流へ届く。`-` を `_` に直して変数にするアプリ（CGI・WSGI の形）では、偽の身元が、本物と同じ変数で読まれ得る（mTLS でない要求では、偽の値だけが在る）。直し = B-1051 の比較を使って消す（身元のヘッダを扱う道だけの費用）。各アプリのサーバの `_` の扱いは未確認。出どころ = B-1020 の見直しの直す 1 の末尾
+
+- 2026-12-25: （B-1022 の見直しの起票の案 1）段 0 のゲートウェイで捨てる・置き換える転送ヘッダ（`x-forwarded-proto`・`x-real-ip`・`forwarded`・`x-envoy-external-address`・`x-envoy-internal`）も、名前を `==` で比べる = `x_forwarded_proto: https`・`x_real_ip` は消えずに届く。B-1051 の `same_variable` で比べる

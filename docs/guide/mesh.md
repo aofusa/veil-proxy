@@ -118,6 +118,10 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   - A gateway that uses the peer address (`use_remote_address`) sends one `X-Forwarded-For` line upstream (unless a
     configured header operation adds another): several received lines are joined in the order received, and the peer
     address is appended.
+  - A gateway with no trusted proxy in front (`use_remote_address` with `numTrustedProxies` 0, Istio's default) does
+    not trust forwarding headers written by the client: before the filters run it replaces `x-forwarded-proto` with
+    the scheme of the actual connection and drops `x-real-ip`, `Forwarded`, `x-envoy-external-address` and
+    `x-envoy-internal`. With `numTrustedProxies` 1 or more they are passed on as received.
   - veil does not guess when it cannot evaluate a value (a regular expression on a header that is not valid UTF-8, or
     an unreadable `X-Forwarded-For` entry). For authorization, if the other conditions already decide the result, the
     request is handled accordingly; only a request whose result would depend on that value is refused with 403, and
@@ -173,6 +177,13 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   bodies, do not work there yet.
 - Gateways: HTTP, HTTPS `SIMPLE` / `MUTUAL` with `credentialName`, TLS `PASSTHROUGH` (SNI), egress gateway,
   Gateway API `HTTPRoute`.
+  `httpsRedirect: true` answers plaintext requests with a 301 to the same URL under `https://`, before routing (400
+  if the request has no usable host). A `:80` port in the request's host is dropped; any other port is kept in
+  `Location` as is. Whether a request arrived over TLS is decided by the connection veil accepted; the client's
+  `x-forwarded-proto` is used only when `numTrustedProxies` is 1 or more. If a load balancer in front terminates
+  TLS, set `numTrustedProxies` and make the load balancer send `x-forwarded-proto: https`, otherwise the redirect
+  loops. If it cannot add the header (a layer-4 load balancer that only terminates TLS), do not terminate TLS there,
+  or remove `httpsRedirect`.
 - Ambient: veil as the **waypoint** (HBONE: HTTP/2 CONNECT over mTLS on 15008, Envoy's internal listeners,
   `filter_chain_matcher`), L7 `AuthorizationPolicy` and `HTTPRoute` traffic routing at the waypoint. ztunnel stays
   stock. Only a well-formed HTTP/2 `CONNECT` (`:method` and `:authority` only) is accepted; a `CONNECT` with `:scheme` or
@@ -338,6 +349,7 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   than the verified JWT payload, string matchers of type `custom`, metadata value matchers of type `null_match` and
   `double_match`, empty lists of rules, principals or JWT requirements, and any condition other than the path in a JWT
   rule.
+- `require_tls: EXTERNAL_ONLY` (only possible with an EnvoyFilter) is rejected (NACK).
 - Validation settings that veil cannot read or does not check are rejected (NACK), and the previous configuration stays
   in effect; veil never falls back to an unverified connection:
   - trust anchors: a `trusted_ca` that is not inline (a file or an environment variable; SDS secrets are fine),

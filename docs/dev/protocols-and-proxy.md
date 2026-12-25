@@ -728,6 +728,13 @@
   読まない欄は `Empty` で「在る事」だけを読んで、理由に欄の名前を書く。同じ型を読むほかの所（JWT の規則の `RouteMatch`）でも、読まない条件を断る（B-1023・B-1103）。
 - 少ないルートだけが持つ条件は `MeshRoute::rare`（`Option<Box<RareMatch>>`）へ足す。条件の無いルートは `None` の比べ 1 つで済む（欄を増やすと、全部のルートの照合に分岐が増える）。
 - JWT の claim を見る所は、ルートも認可も `jwt::lookup` と `MetaMatch` を通す（型・配列・空白区切りの扱いを分けない）。
+- 「TLS で届いたか」は `ConnCtx::tls`（veil が受けた接続）で決め、要求のヘッダ・`:scheme` では決めない。`x-forwarded-proto` を見てよいのは `HttpCm::is_edge` でない受け口だけ
+  （`l7::arrived_over_tls`）。内部リスナーへ接続を渡す経路を足す時は、`Inherited::tls` に外側の接続の値を入れる（分からなければ既定の `false`。B-1022）。
+- 直に受けるゲートウェイの転送系のヘッダの置き換え（`l7::replace_forwarding_headers`）は、フィルタの前に 1 回だけ行う。上流へ送る段（`upstream_request_headers`）へ移すと、フィルタ・JWT が付けた値を
+  消し、認可・ルートの条件が偽の値を見る（B-1086）。
+- 上流へ送る `connection`・`upgrade` は、クライアントの値を写さない（`connection: upgrade` と `upgrade: websocket` の固定の形。クライアントの `Connection` に並んだ名前を次の段に読ませると、
+  veil の付けたヘッダを捨てさせられる。B-1137）。仮想ホストの照合は、長さ・UTF-8 かどうかで結果を変えない（`*` は `require_tls` の無いことがある。B-1136）。
+- `Location` に要求の値を入れる時は、`https_url` のように authority を `host[:port]`・パスを `/` で始まる物に限る（`/` の無いパスは `https://svc@evil.example` のように別のホストを指せる。B-1022）。
 - 繰り返しの欄の集まり（規則・主体・要件・照合の OR）は、空を断る（`non_empty`）。空の AND は「真」、空の OR は「偽」で、どちらかの向き（ALLOW・DENY・否定）で開く（B-1116）。
 - ヘッダの値・範囲の照合は、ヘッダが無ければ `invert` の前に「一致しない」と決める（`treat_missing_header_as_empty` の時だけ空の値で照合する）。`present_match` は別（B-1103）。
 - Proxy-Wasm の応答ヘッダの段に `end_of_stream = false` を渡すのは、その後に応答本文の段を**必ず**呼ぶ所だけ（B-758。偽を渡して

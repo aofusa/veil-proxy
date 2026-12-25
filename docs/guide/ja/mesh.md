@@ -107,6 +107,11 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
     `remoteIpBlocks` に判定が依る要求は 403 です。
   - 接続の相手のアドレスを使うゲートウェイ（`use_remote_address`）が上流へ送る `X-Forwarded-For` は 1 行です（設定した
     ヘッダの操作で足さない限り）。2 行以上で届いた時は、届いた順に 1 行へまとめてから、相手のアドレスを足します。
+  - 手前に信頼するプロキシの無いゲートウェイ（`use_remote_address` で `numTrustedProxies` が 0。
+    Istio の既定）は、クライアントの書いた転送系のヘッダを信頼しません。フィルタの前に、
+    `x-forwarded-proto` を実際の接続の方式で置き換え、
+    `x-real-ip`・`Forwarded`・`x-envoy-external-address`・`x-envoy-internal` を捨てます。
+    `numTrustedProxies` が 1 以上なら、受けたまま渡します。
   - 評価できない値（UTF-8 でないヘッダと正規表現、読めない `X-Forwarded-For` の項目）は、一致とも不一致とも決めません。
     認可では、ほかの条件だけで結果が決まる要求は、そのとおりに扱います。結果がその値に依って変わる要求だけを 403 で
     断り、規則を書いた順やポリシーの名前には依りません。ルートは上から順に見て、一致するかを決められないルートに
@@ -154,6 +159,15 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
   アクセスログやメトリクスを `proxy_on_log` で書くフィルタや、本文を読むフィルタはまだ動きません。
 - ゲートウェイ: HTTP、`credentialName` の HTTPS `SIMPLE` / `MUTUAL`、TLS の `PASSTHROUGH`（SNI）、egress ゲートウェイ、
   Gateway API の `HTTPRoute`。
+  `httpsRedirect: true` は、平文の要求に、ルートを選ぶ前に、
+  同じ URL の `https://` への 301 を返します（使えるホストの無い要求は 400）。
+  要求のホストの `:80` は落とし、`:80` 以外のポートは `Location` にそのまま残ります。
+  TLS で届いたかは veil が受けた接続で決め、
+  `x-forwarded-proto` を見るのは `numTrustedProxies` が 1 以上の時だけです。
+  手前のロードバランサが TLS を終端する構成では、`numTrustedProxies` を設定し、
+  かつロードバランサに `x-forwarded-proto: https` を付けさせてください（どちらかが欠けると回し続けます）。
+  ヘッダを付けられない（TLS を終端するだけの L4 のロードバランサ）なら、そこで TLS を終端しないか、
+  `httpsRedirect` を外してください。
 - ambient: veil を **waypoint** にします（HBONE: 15008 の mTLS の上の HTTP/2 CONNECT、Envoy の内部リスナー、
   `filter_chain_matcher`）。waypoint での L7 の `AuthorizationPolicy` と `HTTPRoute` の振り分けを行います。ztunnel は本家のままです。
   受けるのは正しい形の HTTP/2 の `CONNECT`（`:method` と `:authority` だけ）で、`:scheme` か `:path` の在る `CONNECT` と、HTTP/1.1 の
@@ -277,6 +291,7 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
   検証済みの JWT の payload でない `dynamic_metadata`・文字列の照合の `custom`・
   メタデータの値の `null_match`・`double_match`・中身の無い規則／主体／JWT の要件の並び・
   JWT の規則のパスのほかの条件。
+- `require_tls: EXTERNAL_ONLY`（EnvoyFilter でだけ書けます）は拒否（NACK）します。
 - veil が読めない・検査しない検証の設定は拒否（NACK）し、前の設定のまま動きます（検証なしの接続にはしません）:
   - 信頼アンカーの与え方: インラインでない `trusted_ca`（ファイル・環境変数。SDS の秘密は可）、`system_root_certs`、
     `ca_certificate_provider_instance`、`watched_directory`、証明書の提供者（`validation_context_certificate_provider`・

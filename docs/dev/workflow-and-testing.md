@@ -348,6 +348,8 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   書くので、ログの行を確かめるときは `wait_until` で待つ（ポートが開いた直後に 1 度だけ読まない。B-638）。
 - E2E の生のクライアントは `standalone::connect(port)`（期限を指定するなら `connect_local`）を使う。期限なしのブロッキングの
   `TcpStream::connect` を足さない。起動・停止の待ちと、拒まれる・つながらないことを確かめる所は `connect_once`（やり直さない）。
+- 試験のポートは、その OS のエフェメラルの範囲の外に取る。範囲は実行時に読む（FreeBSD の既定は 10000-65535、OpenBSD は 1024-49151 で、
+  「20000 台なら下」は成り立たない。`tests/standalone/mod.rs` の `free_port`。B-1105）。
 - クライアントが閉じた HTTP/3 接続の後始末（アクセスログの行・メトリクス）を待つ試験は、veil が接続を片付ける時刻で上限を決める。
   CONNECTION_CLOSE を受けたら draining（3×PTO。混んだ機械では RTT の標本で数秒）の後、取りこぼしたらアイドルの期限（既定 30 秒）の
   後なので、その試験だけ `[http3] max_idle_timeout` を短くして待ちをそれより長く取り、要求の間はクライアントの PING で保つ（B-678）。
