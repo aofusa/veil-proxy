@@ -1039,3 +1039,12 @@ tonic = { version = "0.14.2", features = ["tls-ring", "channel"] }
 # F-176 / B-62: テスト用 HTTP/3 クライアント（quinn）の UDP 層。NetBSD/aarch64 の libc の
 # `_ALIGNBYTES` 誤りを避ける CMSG 実装だけを足した vendoring 版（veil 本体は使わない）。
 quinn-udp = { path = "third_party/quinn-udp" }
+
+[profile.test]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+incremental = false
+lto = "fat"
+codegen-units = 1
