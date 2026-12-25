@@ -474,8 +474,7 @@ fn princ(x: &Principal, cx: &mut Cx) -> R<RbacPrincipal> {
 const JWT_AUTHN: &str = "envoy.filters.http.jwt_authn";
 
 fn metadata_value(m: &MetadataMatcher) -> R<MetaMatch> {
-    let v = m.value.as_ref().ok_or("metadata matcher without a value")?;
-    meta_match(v)
+    m.value.as_ref().map_or(Ok(MetaMatch::Present(true)), meta_match)
 }
 
 /// ルートの条件 `dynamic_metadata`。評価できるのは、検証済みの JWT の payload への条件だけ（istiod は
@@ -483,8 +482,6 @@ fn metadata_value(m: &MetadataMatcher) -> R<MetaMatch> {
 pub(super) fn claim_match(m: &MetadataMatcher) -> R<ClaimMatch> {
     let path: Vec<String> = m.path.iter().map(|s| s.key.clone()).collect();
     if m.filter != JWT_AUTHN
-        || path.first().is_none_or(|k| k != "payload")
-        || path.iter().any(String::is_empty)
     {
         return Err(format!(
             "unsupported match condition: dynamic_metadata {}{path:?} (only the verified JWT payload can be \
