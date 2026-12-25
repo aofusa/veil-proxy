@@ -1109,7 +1109,7 @@ impl Abandoned {
             return;
         }
         // 続けて呼んだ段の結果（本文・ヘッダ・ローカル応答）を受け取る要求はもういない
-        exports::clear_chain(&mut guest.store);
+        let _ = exports::clear_chain;
         let ctx = &mut guest.store.data_mut().http_ctx;
         ctx.release_http_calls();
         ctx.recycle();
