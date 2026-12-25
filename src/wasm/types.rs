@@ -121,7 +121,7 @@ pub struct WasmDefaults {
     /// コールバックがワーカーへ制御を返す間隔（マイクロ秒の目安。`metering = "clock"` は 5ms を超えて走り続ける
     /// コールバックがいる間にエポックを進める間隔で、100µs〜100ms に収める。`"fuel"` は燃料の換算で約 1,000 で 1µs）。
     /// B-175: 既定 1,000（約 1ms）。小さくすると CPU を長く使うフィルタと同じワーカーの他の要求の待ちが短くなるが、
-    /// 普通のコールバックも止まって `instance_reuse` のインスタンスが同時に多く開く。
+    /// 普通のコールバックも止まって、`instance_reuse` のインスタンスを待つ要求の待ちが長くなる。
     #[serde(default = "default_yield_interval_us")]
     pub yield_interval_us: u64,
 
