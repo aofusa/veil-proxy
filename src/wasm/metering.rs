@@ -592,7 +592,10 @@ fn decide(
     resumed: Option<Resumed>,
 ) -> Decision {
     // 起点は実行器の粗い時計で、走れるタスクが尽きないワーカーでは 1 秒ほど古いことがある（B-1080）。始めたばかりの
-    // コールバックを時間切れにしないように、最初の検査で、検査の間隔（長くても `slow_tick`）を超える遅れを除く
+    // コールバックを時間切れにしないように、最初の検査で、起点を長くても `slow_tick` 前までに引き直す。起点を入れてから最初の
+    // 検査が来るまでの本当の時間も `slow_tick` を超えた分は除かれるので、実時間の上限はその分（最初の検査が来るまでの時間 −
+    // `slow_tick`）だけ延びる。起点を入れ直すたびに 1 度だけで、普通は 0〜数ミリ秒（長くなるのは、スレッドが CPU を
+    // もらえないときと、長いホスト呼び出しのとき）
     if std::mem::take(&mut m.unchecked) && resumed.is_none() {
         if let Some(oldest) = now.checked_sub(limits.slow_tick) {
             m.armed_at = m.armed_at.max(oldest);

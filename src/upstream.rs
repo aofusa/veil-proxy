@@ -1062,15 +1062,19 @@ fn route_match(
         }
     }
     let gen = optimized_router.generation();
-    WORKER_ROUTES.with(|w| {
-        let mut w = w.borrow_mut();
+    WORKER_ROUTES.with(|routes| {
+        let mut w = routes.borrow_mut();
         if w.gen != gen {
             w.targets.clear();
             w.gen = gen;
             // F-425: 新しい設定のどのルートも使わないモジュールの組のインスタンスを手放す（ワーカーごとに、表が替わるとき
-            // だけ）
+            // だけ）。インスタンスの破棄は待っている要求を起こし得るので、表を借りたまま呼ばない
             #[cfg(feature = "wasm")]
-            crate::wasm::release_unused();
+            {
+                drop(w);
+                crate::wasm::release_unused();
+                w = routes.borrow_mut();
+            }
         }
         if let Some(Some(t)) = w.targets.get(route_idx) {
             return RouteMatch::Worker(std::rc::Rc::clone(t));
