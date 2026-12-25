@@ -118,6 +118,9 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
         "env",
         "proxy_get_current_time_nanoseconds",
         |mut caller: Caller<'_, HostState>, return_time_ptr: i32| -> i32 {
+            // probe: 時計の読みの遅い機械
+            let slow = std::time::Instant::now();
+            while slow.elapsed() < std::time::Duration::from_micros(20) {}
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as i64)
