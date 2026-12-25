@@ -104,8 +104,9 @@ pub(super) fn spawn_upstream(serve: impl Fn(TcpStream, &str) + Send + Sync + 'st
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let serve = std::sync::Arc::new(serve);
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(mut s) = s else { continue };
             let serve = serve.clone();
             std::thread::spawn(move || {

@@ -20,8 +20,9 @@ use std::time::{Duration, Instant};
 fn spawn_trickle_backend(chunks: usize, gap: Duration) -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(listener);
     std::thread::spawn(move || {
-        for conn in listener.incoming() {
+        for conn in incoming {
             let Ok(mut s) = conn else { continue };
             std::thread::spawn(move || {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(10)));

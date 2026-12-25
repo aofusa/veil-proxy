@@ -135,8 +135,9 @@ fn serve_silent<S: Read + Write>(mut s: S, seen: Shared) {
 fn spawn_silent_upstream(tls: Option<Arc<rustls::ServerConfig>>, seen: Shared) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(s) = s else { continue };
             // 黙る上流の意味には要らない期限（スレッドを残さないためだけ）。500 ms は、8 本を同時に始める試験で、
             // 重いゲストの上で要求の見出し・握手が間に合わず、台が接続を閉じて veil が 502 を返した（B-1007）。
@@ -542,11 +543,15 @@ fn spawn_silent_h2c_upstream(seen: H2Seen) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     l.set_nonblocking(true).unwrap();
     let port = l.local_addr().unwrap().port();
+    let ended = stop_at_test_end(&l);
     std::thread::spawn(move || {
         runtime().block_on(async move {
             let l = tokio::net::TcpListener::from_std(l).unwrap();
             let mut n = 0;
             while let Ok((tcp, _)) = l.accept().await {
+                if ended.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 n += 1;
                 let (seen, conn_no) = (seen.clone(), n);
                 tokio::spawn(async move {

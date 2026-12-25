@@ -411,8 +411,9 @@ client_body_timeout_secs = 600
 fn discard_upstream(total: usize) -> u16 {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(listener);
     std::thread::spawn(move || {
-        for sock in listener.incoming() {
+        for sock in incoming {
             let Ok(mut sock) = sock else { continue };
             std::thread::spawn(move || {
                 let mut buf = vec![0u8; 65536];
@@ -675,8 +676,9 @@ fn flooding_upstream(config: Arc<rustls::ServerConfig>, tx: mpsc::Sender<Window>
     }
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(listener);
     std::thread::spawn(move || {
-        for sock in listener.incoming() {
+        for sock in incoming {
             let Ok(sock) = sock else { continue };
             let (config, tx) = (config.clone(), tx.clone());
             std::thread::spawn(move || -> std::io::Result<()> {
@@ -955,8 +957,9 @@ mod h2_upload {
         let tls = Arc::new(tls);
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let upstream = listener.local_addr().unwrap().port();
+        let incoming = incoming_until_test_end(listener);
         std::thread::spawn(move || {
-            for sock in listener.incoming().flatten() {
+            for sock in incoming.flatten() {
                 let tls = tls.clone();
                 std::thread::spawn(move || serve(sock, tls));
             }
@@ -1092,8 +1095,9 @@ mod l4_relay {
     fn upstream() -> u16 {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let incoming = incoming_until_test_end(listener);
         std::thread::spawn(move || {
-            for mut sock in listener.incoming().flatten() {
+            for mut sock in incoming.flatten() {
                 std::thread::spawn(move || -> std::io::Result<()> {
                     let mut mode = [0u8; 1];
                     sock.read_exact(&mut mode)?;

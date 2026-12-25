@@ -1022,8 +1022,9 @@ fn b691_tls_upstream_close_notify_without_fin_completes_the_response() {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let up = l.local_addr().unwrap().port();
     let up_body = body.clone();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(s) = s else { continue };
             let (config, body) = (server_config.clone(), up_body.clone());
             std::thread::spawn(move || {
@@ -1527,8 +1528,9 @@ fn spawn_scripted_upstream() -> u16 {
     use std::io::{Read, Write};
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(mut s) = s else { continue };
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
@@ -1936,8 +1938,9 @@ fn b293_truncated_request_body_is_not_resent_upstream() {
     let up = l.local_addr().unwrap().port();
     let raw = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
     let raw2 = raw.clone();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for c in l.incoming() {
+        for c in incoming {
             let Ok(mut c) = c else { continue };
             let raw = raw2.clone();
             std::thread::spawn(move || {

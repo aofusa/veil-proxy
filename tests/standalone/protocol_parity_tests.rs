@@ -1013,8 +1013,9 @@ fn spawn_endless_upstream() -> (u16, Arc<Mutex<Vec<(String, std::time::Instant)>
     let port = l.local_addr().unwrap().port();
     let closed = Arc::new(Mutex::new(Vec::new()));
     let closed2 = closed.clone();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(mut s) = s else { continue };
             let closed = closed2.clone();
             std::thread::spawn(move || {
@@ -1396,6 +1397,7 @@ fn spawn_grpc_trailers_upstream() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     l.set_nonblocking(true).unwrap();
     let port = l.local_addr().unwrap().port();
+    let ended = stop_at_test_end(&l);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1407,6 +1409,9 @@ fn spawn_grpc_trailers_upstream() -> u16 {
                 let Ok((tcp, _)) = l.accept().await else {
                     continue;
                 };
+                if ended.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 tokio::spawn(async move {
                     let Ok(mut conn) = h2::server::handshake(tcp).await else {
                         return;
@@ -2396,9 +2401,10 @@ fn spawn_cache_upstream(state: Arc<CacheUpstream>) -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     l.set_nonblocking(true).unwrap();
     let port = l.local_addr().unwrap().port();
+    let ended = stop_at_test_end(&l);
     std::thread::spawn(move || {
         loop {
-            if state.down.load(Ordering::SeqCst) {
+            if state.down.load(Ordering::SeqCst) || ended.load(Ordering::SeqCst) {
                 // リスナーを閉じる
                 return;
             }
@@ -2470,6 +2476,7 @@ fn spawn_counting_h2c_upstream() -> (u16, Arc<Mutex<Vec<String>>>) {
     let port = l.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen2 = seen.clone();
+    let ended = stop_at_test_end(&l);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -2481,6 +2488,9 @@ fn spawn_counting_h2c_upstream() -> (u16, Arc<Mutex<Vec<String>>>) {
                 let Ok((tcp, _)) = l.accept().await else {
                     continue;
                 };
+                if ended.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 let seen = seen2.clone();
                 tokio::spawn(async move {
                     let Ok(mut conn) = h2::server::handshake(tcp).await else {
@@ -2949,8 +2959,9 @@ fn b771_spawn_upstream(
     let port = l.local_addr().unwrap().port();
     let state = Arc::new(B771Upstream::default());
     let shared = state.clone();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(mut s) = s else { continue };
             let (tls, state) = (tls.clone(), shared.clone());
             std::thread::spawn(move || {
@@ -3232,8 +3243,9 @@ fn b793_h2c_upstream_closing_after_a_large_response_delivers_all_of_it() {
     }
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let up = l.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(mut s) = s else { continue };
             std::thread::spawn(move || {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(20)));

@@ -165,10 +165,11 @@ fn serve(mut up: Box<dyn ReadWrite>, conn: usize, hits: Hits) {
 fn spawn_upstream(tls: Option<Arc<rustls::ServerConfig>>, hits: Hits) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
         // 平文と TLS の上流で接続の番号が重ならないように、ポートを上の桁にする
         let mut conn = usize::from(port) << 32;
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(s) = s else { continue };
             let _ = s.set_nodelay(true);
             let _ = s.set_read_timeout(Some(Duration::from_secs(60)));

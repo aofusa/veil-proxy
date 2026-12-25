@@ -1136,8 +1136,9 @@ fn blocked_ips_apply_to_http3_and_l4() {
     // L4 の上流: 受けたものをそのまま返す
     let echo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let echo_port = echo.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(echo);
     std::thread::spawn(move || {
-        for mut s in echo.incoming().flatten() {
+        for mut s in incoming.flatten() {
             std::thread::spawn(move || {
                 let mut buf = [0u8; 64];
                 while let Ok(n) = s.read(&mut buf) {
@@ -4305,8 +4306,9 @@ fn spawn_body_echo() -> u16 {
     use std::io::{Read, Write};
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(mut s) = s else { continue };
             std::thread::spawn(move || {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
@@ -5219,8 +5221,9 @@ fn spawn_head_echo() -> u16 {
     use std::io::{Read, Write};
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(mut s) = s else { continue };
             std::thread::spawn(move || {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(10)));

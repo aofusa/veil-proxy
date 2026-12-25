@@ -722,8 +722,9 @@ pub(super) fn endless_upstream() -> u16 {
     use std::io::{Read, Write};
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(mut s) = s else { continue };
             std::thread::spawn(move || {
                 let _ = s.read(&mut [0u8; 4096]);
