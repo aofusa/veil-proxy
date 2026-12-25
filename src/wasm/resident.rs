@@ -1294,6 +1294,8 @@ impl Lease {
 
     /// 段が済んだインスタンスを返す。要求の中身（ヘッダ・本文）は消し、モジュールのものは残す（F-318）
     pub(crate) fn release(mut self) {
+        // B-1153: 段の結果はストアに在る。返す前に取り出す（残すと、次の要求の段が置き直すときに失われる）
+        debug_assert!(!self.store().data().exports.chain_io.holds_results());
         self.ctx_mut().release_http_calls();
         let Some(Home {
             runner,
@@ -1337,6 +1339,8 @@ impl Lease {
         let Some(slot) = guard.0.take() else {
             return Ok((Parked(Waiting::Fresh(self)), call));
         };
+        // B-1153: 待つ間はほかの要求が使う（[`Self::release`] と同じ）
+        debug_assert!(!self.store().data().exports.chain_io.holds_results());
         let budget = Budget::save(&self.guest.store, limits);
         let spare = slot.spare.borrow_mut().take();
         let mut ctx = spare.unwrap_or_else(|| Box::new(self.ctx().empty_like()));

@@ -94,6 +94,15 @@ impl ChainIo {
         self.done > i && self.skipped & (1 << i) == 0
     }
 
+    /// 要求へ渡す物（本文・上流へ送るヘッダ・ローカル応答・ログ用のヘッダ）が残っているか。インスタンスを返す前には
+    /// 取り出してある（`debug_assert!`。B-1153）
+    pub(crate) fn holds_results(&self) -> bool {
+        self.body.is_some()
+            || self.upstream_headers.is_some()
+            || self.local.is_some()
+            || !self.log.headers.is_empty()
+    }
+
     /// 終えた削除の段の context の ID
     pub(crate) fn deleted(&self) -> Option<i32> {
         self.steps.iter().enumerate().find_map(|(i, s)| match s {
@@ -387,21 +396,35 @@ pub(crate) fn set_chain(
     body: Option<bytes::Bytes>,
     log: LogView,
 ) {
-    let io = &mut store.data_mut().exports.chain_io;
-    io.steps = [None; MAX_STEPS];
-    for (slot, step) in io.steps.iter_mut().zip(steps) {
+    // B-1153: 前の段の物はストアに残るので、全部の欄を置き直す。全部の欄を分解する（欄を足して置き忘れたら
+    // コンパイルで分かる。`..` を使わない）
+    let ChainIo {
+        steps: next_steps,
+        arm: next_arm,
+        done,
+        values,
+        fuel,
+        skipped,
+        failed,
+        body: next_body,
+        upstream_headers,
+        local,
+        log: next_log,
+    } = &mut store.data_mut().exports.chain_io;
+    *next_steps = [None; MAX_STEPS];
+    for (slot, step) in next_steps.iter_mut().zip(steps) {
         *slot = Some(*step);
     }
-    io.arm = Some(arm);
-    io.done = 0;
-    io.values = [None; MAX_STEPS];
-    io.fuel = [None; MAX_STEPS];
-    io.skipped = 0;
-    io.failed = false;
-    io.body = body;
-    io.upstream_headers = None;
-    io.local = None;
-    io.log = log;
+    *next_arm = Some(arm);
+    *done = 0;
+    *values = [None; MAX_STEPS];
+    *fuel = [None; MAX_STEPS];
+    *skipped = 0;
+    *failed = false;
+    *next_body = body;
+    *upstream_headers = None;
+    *local = None;
+    *next_log = log;
 }
 
 /// 続けて呼ぶ段の結果が持っているもの（本文・ヘッダ・ローカル応答）を捨てる（受け取る要求が落ちた）
@@ -791,6 +814,74 @@ mod tests {
             .get_typed_func::<(), i32>(&mut *store, "count")
             .unwrap();
         futures::executor::block_on(f.call_async(&mut *store, ())).unwrap()
+    }
+
+    /// B-1153: ストアに残った前の段の物は、次の段を置くと全部の欄で置き直される（取り出さずに残したままでも）。欄を
+    /// 足したら、ここの組み立てと分解がコンパイルの誤りになる
+    #[test]
+    fn b1153_set_chain_leaves_nothing_of_the_previous_chain() {
+        let engine = engine(crate::wasm::Metering::Clock);
+        let mut store = store(&engine);
+        let limits = Limits::new(&crate::wasm::WasmConfig::default());
+        let headers = |name: &str| vec![(name.as_bytes().to_vec(), b"1".to_vec())];
+        store.data_mut().exports.chain_io = ChainIo {
+            steps: [Some(Step::Delete(9)); MAX_STEPS],
+            arm: Some((limits, Window::Lifecycle)),
+            done: MAX_STEPS,
+            values: [Some(9); MAX_STEPS],
+            fuel: [Some(9); MAX_STEPS],
+            skipped: u8::MAX,
+            failed: true,
+            body: Some(bytes::Bytes::from_static(b"old")),
+            upstream_headers: Some(headers("x-old-upstream")),
+            local: Some(LocalResponse {
+                status_code: 599,
+                headers: headers("x-old-local"),
+                body: b"old".to_vec(),
+                close: true,
+            }),
+            log: LogView {
+                status: 599,
+                headers: headers("x-old-log"),
+            },
+        };
+        let next = LogView {
+            status: 200,
+            headers: headers("x-new-log"),
+        };
+        set_chain(
+            &mut store,
+            &[Step::Log(3)],
+            (limits, Window::Callback),
+            Some(bytes::Bytes::from_static(b"new")),
+            next,
+        );
+        let ChainIo {
+            steps,
+            arm,
+            done,
+            values,
+            fuel,
+            skipped,
+            failed,
+            body,
+            upstream_headers,
+            local,
+            log,
+        } = std::mem::take(&mut store.data_mut().exports.chain_io);
+        assert_eq!(steps[0], Some(Step::Log(3)));
+        assert_eq!(steps[1..], [None; MAX_STEPS - 1]);
+        assert_eq!(arm.map(|(_, window)| window), Some(Window::Callback));
+        assert_eq!(done, 0);
+        assert_eq!(values, [None; MAX_STEPS]);
+        assert_eq!(fuel, [None; MAX_STEPS]);
+        assert_eq!(skipped, 0);
+        assert!(!failed);
+        assert_eq!(body.as_deref(), Some(&b"new"[..]));
+        assert_eq!(upstream_headers, None);
+        assert!(local.is_none(), "{local:?}");
+        assert_eq!(log.status, 200);
+        assert_eq!(log.headers, headers("x-new-log"));
     }
 
     // F-318: 一度引いたエクスポートはストアに残り、次の呼び出しで引き直さない
