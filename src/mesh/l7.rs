@@ -422,9 +422,6 @@ fn replace_forwarding_headers(headers: &mut Vec<(Bytes, Bytes)>, tls: bool) {
 /// 要求が TLS で届いたか（`require_tls` の判定）。クライアントの接続を直に受ける受け口は veil が受けた接続だけで決め、ほかは手前の
 /// プロキシの `x-forwarded-proto` が在ればそれで決める（複数在れば、全部が `https` の時だけ TLS）
 fn arrived_over_tls(ctx: &ConnCtx, headers: &[(Bytes, Bytes)]) -> bool {
-    if ctx.hcm.is_edge() {
-        return ctx.tls;
-    }
     let mut declared = headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case(XFP))
