@@ -263,10 +263,24 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
   60 MB 使います。再開したハンドシェイクは証明書を検査しません。
   信頼アンカーか失効リストが変わった後は、変わる前のセッションを再開せず、変わってから 20 秒は受け側が新しいセッションを
   保存しません。
-- veil が検査しない検証の設定は拒否（NACK）します: インラインでない `trusted_ca`（ファイル・環境変数。SDS の秘密は可）、
-  証明書のピン留め（`verify_certificate_hash`・`verify_certificate_spki`）、`require_signed_certificate_timestamp`、
-  `system_root_certs`、`ca_certificate_provider_instance`、`watched_directory`、`custom_validator_config`。信頼アンカーの
-  無い下流の TLS コンテキストの `require_client_certificate` も拒否します。
+- veil が読めない・検査しない検証の設定は拒否（NACK）し、前の設定のまま動きます（検証なしの接続にはしません）:
+  - 信頼アンカーの与え方: インラインでない `trusted_ca`（ファイル・環境変数。SDS の秘密は可）、`system_root_certs`、
+    `ca_certificate_provider_instance`、`watched_directory`、証明書の提供者（`validation_context_certificate_provider`・
+    `validation_context_certificate_provider_instance`）、SDS の名前の無い `combined_validation_context`
+  - 検査の条件: 証明書のピン留め（`verify_certificate_hash`・`verify_certificate_spki`）、
+    `require_signed_certificate_timestamp`、`custom_validator_config`、`custom_handshaker`、6 以下の `max_verify_depth`、
+    照合の指定を読めない SAN の条件（`custom` など）、種類が DNS・URI でない SAN の条件、`trusted_ca` の中の失効リスト
+    （`crl` に置いてください）、SDS の秘密の中の SAN の条件（`default_validation_context` に置いてください）
+  - `auto_sni_san_validation` は、信頼アンカーと SNI があり、SAN の条件がないときだけ使えます
+  - 信頼アンカーのない下流の TLS コンテキストの `require_client_certificate`
+  - `typed_config` のない TLS の `transport_socket`
+- 失効リストは SDS の検証コンテキストの秘密の `crl`（`credentialName` の秘密の `ca.crl` など）に置いてください。ファイルで
+  与える CA（DestinationRule・Gateway の `caCertificates`）の失効リスト（`caCrl`）には対応していません（拒否します）。
+- 下流の TLS コンテキストに SAN の条件があるときは、`require_client_certificate` がなくてもクライアント証明書は必須です
+  （Gateway の `OPTIONAL_MUTUAL` に `subjectAltNames` を書いた場合も同じです。任意のままにするには `subjectAltNames` を外し、
+  名前は AuthorizationPolicy で絞ってください）。
+- 検証を緩める設定（`allow_expired_certificate`、`trust_chain_verification: ACCEPT_UNTRUSTED`）は効きません。期限の切れた
+  証明書と、信頼しない証明書は断ります。
 - 受けた `x-forwarded-client-cert` ヘッダは、相手が TLS でクライアント証明書を出したときだけ残します（`ALWAYS_FORWARD_ONLY` は
   常に残します。Envoy と同じです）。
 - Linkerd: inbound のポートのポリシーが 3 秒で届かないときは、既定のポリシー（`LINKERD2_PROXY_INBOUND_DEFAULT_POLICY`）で

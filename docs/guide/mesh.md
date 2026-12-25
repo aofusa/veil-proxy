@@ -325,11 +325,28 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   a list of 100,000 entries can use up to about 60 MB of memory. Resumed handshakes do not check certificates: after
   the trust anchors or lists change, sessions from before the change are not resumed, and for 20 seconds after a
   change the inbound side does not store new sessions.
-- Validation settings that veil does not check are rejected (NACK): a `trusted_ca` that is not inline (a file or an
-  environment variable; SDS secrets are fine), certificate pinning (`verify_certificate_hash` /
-  `verify_certificate_spki`), `require_signed_certificate_timestamp`, `system_root_certs`,
-  `ca_certificate_provider_instance`, `watched_directory` and `custom_validator_config`. A downstream TLS context with
-  `require_client_certificate` and no trust anchor is rejected too.
+- Validation settings that veil cannot read or does not check are rejected (NACK), and the previous configuration stays
+  in effect; veil never falls back to an unverified connection:
+  - trust anchors: a `trusted_ca` that is not inline (a file or an environment variable; SDS secrets are fine),
+    `system_root_certs`, `ca_certificate_provider_instance`, `watched_directory`, certificate providers
+    (`validation_context_certificate_provider`, `validation_context_certificate_provider_instance`), and a
+    `combined_validation_context` without an SDS secret name
+  - conditions: certificate pinning (`verify_certificate_hash` / `verify_certificate_spki`),
+    `require_signed_certificate_timestamp`, `custom_validator_config`, `custom_handshaker`, a `max_verify_depth` of 6 or
+    less, subject alt name matchers that veil cannot read (such as `custom`), subject alt name matchers of a type other
+    than DNS or URI, revocation lists inside `trusted_ca` (put them in `crl`), and subject alt name matchers inside an
+    SDS secret (put them in `default_validation_context`)
+  - `auto_sni_san_validation` is accepted only with a trust anchor and an SNI, and without subject alt name matchers
+  - `require_client_certificate` in a downstream TLS context without a trust anchor
+  - a TLS `transport_socket` without `typed_config`
+- Put revocation lists in the `crl` of an SDS validation context secret (for example `ca.crl` in a `credentialName`
+  secret). A revocation list for a CA given as a file (`caCrl` next to `caCertificates` in a DestinationRule or
+  Gateway) is not supported and is rejected.
+- When a downstream TLS context has subject alt name matchers, a client certificate is required even without
+  `require_client_certificate` (this includes a Gateway in `OPTIONAL_MUTUAL` mode with `subjectAltNames`; to keep the
+  certificate optional, remove `subjectAltNames` and restrict names with an AuthorizationPolicy).
+- Settings that relax validation (`allow_expired_certificate`, `trust_chain_verification: ACCEPT_UNTRUSTED`) have no
+  effect: expired and untrusted certificates are refused.
 - An inbound `x-forwarded-client-cert` header is kept only when the client presented a certificate over TLS
   (`ALWAYS_FORWARD_ONLY` keeps it regardless), as with Envoy.
 - Linkerd: when the inbound port policy has not arrived within 3 seconds, the connection is authorized with the
