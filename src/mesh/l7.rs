@@ -849,6 +849,12 @@ pub fn decide(
             return Decision::Local(rbac_denied(ctx, req, allowed));
         }
     }
+    // B-1021: Linkerd のルートの失敗（ほかのルートは空）
+    if !route.failures.is_empty() {
+        if let Some(lr) = injected_failure(&route.failures, is_grpc) {
+            return Decision::Local(lr);
+        }
+    }
     // CORS（プリフライト）
     let cors = if ctx
         .hcm
@@ -984,6 +990,12 @@ pub fn decide(
                     }
                     (clusters[idx].cluster.clone(), Some(idx))
                 }
+                ClusterTarget::WithFailures { targets, total } => {
+                    match pick_failable(targets, *total, is_grpc) {
+                        Ok(c) => (c, None),
+                        Err(lr) => return Decision::Local(lr),
+                    }
+                }
                 ClusterTarget::Header(h) => {
                     let Some(name) = req.header(h) else {
                         return Decision::Local(LocalReply::new(
@@ -1039,7 +1051,49 @@ pub fn decide(
     }
 }
 
-fn httpcore_grpc_from_http(status: u16) -> u32 {
+/// 決まった失敗の応答（どれにも当たらなければ `None`）。
+#[cold]
+fn injected_failure(failures: &[InjectedFailure], is_grpc: bool) -> Option<LocalReply> {
+    let f = failures.iter().find(|f| chance(f.per_million))?;
+    let mut lr = LocalReply::new(f.status, ResponseFlag::FaultInjected);
+    if is_grpc {
+        lr.grpc_status = Some(f.grpc);
+    }
+    Some(lr)
+}
+
+/// 失敗を返す項目の在る分配から、重みで 1 つ選ぶ。失敗の項目に当たった要求を、ほかの行き先へ振り直さない。送り先の無い項目と、
+/// 重みが全部 0 の分配は失敗。
+#[cold]
+fn pick_failable(
+    targets: &[FailableTarget],
+    total: u32,
+    is_grpc: bool,
+) -> Result<Arc<ClusterSlot>, LocalReply> {
+    let mut r = httpcore::rand_u32() % total.max(1);
+    for t in targets {
+        if r >= t.weight {
+            r -= t.weight;
+            continue;
+        }
+        if let Some(lr) = injected_failure(&t.failures, is_grpc) {
+            return Err(lr);
+        }
+        if let Some(c) = &t.cluster {
+            return Ok(c.clone());
+        }
+        break;
+    }
+    let f = InjectedFailure::UNREADABLE;
+    let mut lr = LocalReply::new(f.status, ResponseFlag::NoCluster);
+    if is_grpc {
+        lr.grpc_status = Some(f.grpc);
+    }
+    Err(lr)
+}
+
+/// HTTP のステータスに対応する gRPC の状態（gRPC の「HTTP to gRPC Status Code Mapping」）。
+pub(crate) fn httpcore_grpc_from_http(status: u16) -> u32 {
     match status {
         400 => 13,
         401 => 16,
@@ -1702,6 +1756,36 @@ pub fn finish_span(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-1021: Istio のルートの fault は、今までどおり、HCM に fault のフィルタが在る時だけ効く
+    #[test]
+    fn b1021_route_fault_needs_the_filter_outside_linkerd() {
+        use crate::mesh::testing;
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        let m = |with_filter: bool| {
+            let mut m = testing::mesh(testing::Opts {
+                direct: Some((200, b"ok")),
+                abort: Some(403),
+                ..Default::default()
+            });
+            if !with_filter {
+                let hcm = &mut Arc::get_mut(&mut m.ctx).unwrap().hcm;
+                Arc::get_mut(hcm).unwrap().filters.clear();
+            }
+            m
+        };
+        crate::runtime::block_on(async move {
+            for (with_filter, want) in [(true, 403), (false, 200)] {
+                let m = m(with_filter);
+                let r = testing::h2_request(&m.ctx, b"GET", false).await;
+                assert_eq!(r.status, want, "filter: {with_filter}");
+            }
+        });
+    }
 
     /// B-1022: 直に受けるゲートウェイの回しの判定は、`x-forwarded-proto` を見ない。上流へ送るヘッダの置き換えを通さずに
     /// 確かめる（置き換えはフィルタの前なので、JWT の出力ヘッダや Wasm のフィルタが後で値を付け替えても、回しは外せない）

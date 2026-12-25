@@ -951,7 +951,7 @@ pub struct TlsRoute {
     pub rules: Vec<OpaqueRule>,
 }
 
-/// ルートのバックエンドの分配（HTTP・gRPC・opaque・TLS で同じ形。RouteBackend の filters は使わない）。
+/// ルートのバックエンドの分配（HTTP・gRPC・opaque・TLS で同じ形）。
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct Distribution {
     #[prost(oneof = "distribution::Kind", tags = "1, 2, 3")]
@@ -986,6 +986,9 @@ pub struct RandomAvailable {
 pub struct RouteBackend {
     #[prost(message, optional, tag = "1")]
     pub backend: Option<Backend>,
+    /// ルートの種類ごとに型の違うフィルタ（[`HttpFilter`]・[`GrpcFilter`]・[`OpaqueFilter`]）。使う所で、その型として読む
+    #[prost(bytes = "bytes", repeated, tag = "3")]
+    pub filters: Vec<bytes::Bytes>,
     #[prost(message, optional, tag = "4")]
     pub request_timeout: Option<Duration>,
 }

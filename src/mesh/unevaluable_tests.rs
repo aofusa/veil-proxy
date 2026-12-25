@@ -380,6 +380,7 @@ fn strict_route(strict: impl FnOnce(&mut MeshRoute)) -> Mesh {
         fault: None,
         cors: None,
         rbac: None,
+        failures: Vec::new(),
     };
     strict(&mut r);
     Arc::get_mut(t).unwrap().vhosts[0].routes.insert(0, r);

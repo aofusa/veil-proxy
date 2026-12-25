@@ -840,6 +840,28 @@ pub struct MeshRoute {
     pub cors: Option<Arc<CorsCfg>>,
     /// ルート単位の認可（Linkerd の HTTPRoute を対象にした AuthorizationPolicy。F-223）
     pub rbac: Option<Arc<RbacCfg>>,
+    /// 上流へ送らずに返す失敗（Linkerd のルートのフィルタ。HCM の fault のフィルタに依らず、いつも効く）
+    pub failures: Vec<InjectedFailure>,
+}
+
+/// 上流へ送らずに返す、決まった失敗（Linkerd の `FailureInjector`）。並びは順に見て、最初に当たった物を返す。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InjectedFailure {
+    /// gRPC でない要求への HTTP のステータス
+    pub status: u16,
+    /// gRPC の要求への `grpc-status`（成功に見える 0 にしない）
+    pub grpc: u32,
+    /// 当たる割合（百万分率）
+    pub per_million: u32,
+}
+
+impl InjectedFailure {
+    /// 送り先・フィルタを読めない所へ来た要求への失敗（いつも 500。gRPC は UNKNOWN）
+    pub const UNREADABLE: InjectedFailure = InjectedFailure {
+        status: 500,
+        grpc: 2,
+        per_million: 1_000_000,
+    };
 }
 
 /// 少ないルートだけが持つ条件（全部の AND）。
@@ -999,6 +1021,12 @@ pub enum ClusterTarget {
         clusters: Vec<WeightedTarget>,
         total: u32,
     },
+    /// 失敗を返す項目の在る分配（Linkerd の無効なバックエンド）。失敗の項目も重みの分だけ選ばれる
+    // B-1021: 失敗の無い分配の道に分岐を足さないように、`Weighted` と分ける
+    WithFailures {
+        targets: Vec<FailableTarget>,
+        total: u32,
+    },
     /// 要求ヘッダの値をクラスタ名とする
     Header(String),
 }
@@ -1009,6 +1037,15 @@ pub struct WeightedTarget {
     pub weight: u32,
     pub request_ops: HeaderOps,
     pub response_ops: HeaderOps,
+}
+
+/// 失敗を返すことの在る行き先。
+#[derive(Debug)]
+pub struct FailableTarget {
+    /// `None` は送り先が無い（`failures` のどれにも当たらない要求も失敗にする）
+    pub cluster: Option<Arc<ClusterSlot>>,
+    pub weight: u32,
+    pub failures: Vec<InjectedFailure>,
 }
 
 #[derive(Debug, Clone)]

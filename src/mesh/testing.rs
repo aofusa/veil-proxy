@@ -183,6 +183,7 @@ pub(crate) fn mesh(o: Opts) -> Mesh {
             fault,
             cors: None,
             rbac: None,
+            failures: Vec::new(),
         }],
         request_ops: HeaderOps::default(),
         response_ops: HeaderOps::default(),

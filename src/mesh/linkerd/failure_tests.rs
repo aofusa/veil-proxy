@@ -1,0 +1,397 @@
+//! B-1021: Linkerd の outbound の HTTP・gRPC のルートの失敗の注入（`EgressNetwork` の `Deny`）と、無効なバックエンド。制御プレーンが
+//! 送る形のポリシーを [`translate_outbound`] に通し、できた設定へ要求を送って、応答と、上流に届いた接続の数を見る。
+
+// 理由付き allow: 試験の上流は、別のスレッドの同期のソケット（データプレーンの外）
+#![allow(clippy::disallowed_methods)]
+
+use super::*;
+use crate::mesh::l7::ConnCtx;
+use crate::mesh::testing;
+use prost::Message;
+use std::io::{Read, Write};
+use std::sync::atomic::AtomicUsize;
+
+const GET: &[u8] = b"GET / HTTP/1.1\r\nhost: svc\r\n\r\n";
+const GRPC: &[(&[u8], &[u8])] = &[(b"content-type", b"application/grpc")];
+
+/// io_uring のビルドで io_uring が使えない所（イメージのビルド等）では飛ばす
+fn no_runtime() -> bool {
+    #[cfg(veil_rt_uring)]
+    if crate::runtime::IoUring::new(8, 0).is_err() {
+        eprintln!("io_uring unavailable; skipping");
+        return true;
+    }
+    false
+}
+
+/// HTTP/1.1 の上流（いつも 200）と、受けた接続の数
+fn upstream() -> (SocketAddr, Arc<AtomicUsize>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let n = hits.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut s, _)) = l.accept() {
+            n.fetch_add(1, Ordering::SeqCst);
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            let _ = s.read(&mut [0u8; 4096]);
+            let _ =
+                s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
+        }
+    });
+    (addr, hits)
+}
+
+/// 長さ付きの欄（番号 `tag`）1 つのバイト列。番号と形は linkerd2-proxy-api の proto から直に書く（veil の型に欄が無くても、
+/// 制御プレーンが送るバイト列になる）
+fn field(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut b = vec![(tag << 3) | 2];
+    prost::encoding::encode_varint(body.len() as u64, &mut b);
+    b.extend_from_slice(body);
+    b
+}
+
+/// `FailureInjector` のフィルタ（HTTP の `status` と gRPC の `code` は同じ番号・同じ型）。`ratio` は（分子, 分母）
+fn injector(code: u32, ratio: Option<(u32, u32)>) -> Vec<u8> {
+    let f = p::HttpFailureInjector {
+        status: code,
+        message: "injected".into(),
+        ratio: ratio.map(|(numerator, denominator)| p::Ratio {
+            numerator,
+            denominator,
+        }),
+    };
+    field(1, &f.encode_to_vec())
+}
+
+/// veil の知らない種類のフィルタ（oneof の番号 15）
+fn unknown_filter() -> Vec<u8> {
+    field(15, b"")
+}
+
+/// 要求のヘッダを足すフィルタ（失敗でない種類）
+fn header_filter() -> Vec<u8> {
+    field(2, b"")
+}
+
+fn forward(addr: SocketAddr) -> Option<p::backend::Kind> {
+    Some(p::backend::Kind::Forward(p::WeightedAddr {
+        addr: Some(p::TcpAddress {
+            ip: Some(p::IpAddress::from_ip(addr.ip())),
+            port: addr.port() as u32,
+        }),
+        weight: 1,
+        ..Default::default()
+    }))
+}
+
+/// `RouteBackend`（`backend` = 1、`filters` = 3）
+fn backend(kind: Option<p::backend::Kind>, filters: &[Vec<u8>]) -> p::RouteBackend {
+    let b = p::Backend {
+        kind,
+        ..Default::default()
+    };
+    let mut wire = field(1, &b.encode_to_vec());
+    for f in filters {
+        wire.extend(field(3, f));
+    }
+    p::RouteBackend::decode(&wire[..]).unwrap()
+}
+
+fn random(backends: Vec<(p::RouteBackend, u32)>) -> Option<p::Distribution> {
+    Some(p::Distribution {
+        kind: Some(p::distribution::Kind::RandomAvailable(p::RandomAvailable {
+            backends: backends
+                .into_iter()
+                .map(|(b, weight)| p::WeightedRouteBackend {
+                    backend: Some(b),
+                    weight,
+                })
+                .collect(),
+        })),
+    })
+}
+
+fn first(backends: Vec<p::RouteBackend>) -> Option<p::Distribution> {
+    Some(p::Distribution {
+        kind: Some(p::distribution::Kind::FirstAvailable(p::FirstAvailable {
+            backends,
+        })),
+    })
+}
+
+/// 1 つの規則だけのポリシー
+fn http(filters: &[Vec<u8>], backends: Option<p::Distribution>) -> p::outbound_protocol::Kind {
+    p::outbound_protocol::Kind::Http1(p::OutboundHttp {
+        routes: vec![p::OutboundHttpRoute {
+            rules: vec![p::OutboundHttpRule {
+                filters: filters
+                    .iter()
+                    .map(|f| p::HttpFilter::decode(&f[..]).unwrap())
+                    .collect(),
+                backends,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        failure_accrual: None,
+    })
+}
+
+fn grpc(filters: &[Vec<u8>], backends: Option<p::Distribution>) -> p::outbound_protocol::Kind {
+    p::outbound_protocol::Kind::Grpc(p::OutboundGrpc {
+        routes: vec![p::OutboundGrpcRoute {
+            rules: vec![p::OutboundGrpcRule {
+                filters: filters
+                    .iter()
+                    .map(|f| p::GrpcFilter::decode(&f[..]).unwrap())
+                    .collect(),
+                backends,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        failure_accrual: None,
+    })
+}
+
+/// ポリシーを設定にして、outbound の接続の文脈を作る。HCM のフィルタは空のまま
+fn ctx(kind: p::outbound_protocol::Kind) -> Arc<ConnCtx> {
+    let dst: SocketAddr = "192.0.2.1:80".parse().unwrap();
+    let pol = p::OutboundPolicy {
+        protocol: Some(p::OutboundProtocol { kind: Some(kind) }),
+        metadata: None,
+    };
+    let cfg = Arc::new(Config::for_test("all-unauthenticated"));
+    let hcm = match translate_outbound(&cfg, dst, &pol).unwrap() {
+        OutCfg::Http { hcm, .. } => hcm,
+        OutCfg::Opaque(_) => panic!("an HTTP policy became opaque"),
+    };
+    assert!(hcm.filters.is_empty());
+    super::super::conn::ctx(
+        hcm,
+        Direction::Outbound,
+        dst,
+        "127.0.0.1:1".parse().unwrap(),
+        None,
+    )
+}
+
+/// HTTP/1.1 の `GET` を `n` 回送ったステータス
+async fn get(kind: p::outbound_protocol::Kind, n: usize) -> Vec<u16> {
+    let resps = testing::h1_exchange(&ctx(kind), &vec![GET; n]).await;
+    resps.iter().map(|r| r.status).collect()
+}
+
+/// gRPC の要求の（HTTP のステータス, `grpc-status`, DATA の数）
+async fn call(c: &Arc<ConnCtx>) -> (u16, Option<String>, usize) {
+    let r = testing::h2_request_to(c, b"POST", b"/s/M", GRPC).await;
+    let st = testing::values(&r.headers, "grpc-status");
+    assert!(st.len() <= 1);
+    let st = st.first().map(|v| String::from_utf8_lossy(v).into_owned());
+    (r.status, st, r.data)
+}
+
+fn grpc_failure(code: u32) -> (u16, Option<String>, usize) {
+    (200, Some(code.to_string()), 0)
+}
+
+/// 決め 1: `EgressNetwork` の `Deny` の既定のルート（規則の 403 と、有効なバックエンド）は、上流へ送らずに 403
+#[test]
+fn b1021_denied_http_route_does_not_reach_the_upstream() {
+    if no_runtime() {
+        return;
+    }
+    let (up, hits) = upstream();
+    let to_up = move || first(vec![backend(forward(up), &[])]);
+    crate::runtime::block_on(async move {
+        assert_eq!(
+            get(http(&[injector(403, None)], to_up()), 2).await,
+            [403, 403]
+        );
+        let c = ctx(http(&[injector(403, None)], to_up()));
+        // HTTP/2・HTTP のルートに来た gRPC の要求（403 は PERMISSION_DENIED）
+        assert_eq!(testing::h2_request(&c, b"GET", false).await.status, 403);
+        assert_eq!(call(&c).await, grpc_failure(7));
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "reached the upstream");
+        // 拒否の無い同じルートは届く
+        assert_eq!(get(http(&[], to_up()), 1).await, [200]);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// 決め 1: `ratio` は当たる割合。0 は当たらず、1 はいつも当たる。先のフィルタが外れても、後のフィルタを見る
+#[test]
+fn b1021_failure_ratio_decides_how_often_it_fails() {
+    if no_runtime() {
+        return;
+    }
+    assert_eq!(
+        ratio_per_million(&Some(p::Ratio {
+            numerator: 1,
+            denominator: 4
+        })),
+        250_000
+    );
+    let (up, _) = upstream();
+    crate::runtime::block_on(async move {
+        for (filters, want) in [
+            (vec![injector(403, Some((0, 1)))], 200),
+            (vec![injector(403, Some((3, 3)))], 403),
+            (vec![injector(503, Some((0, 1))), injector(403, None)], 403),
+            (vec![injector(403, None), injector(503, Some((0, 1)))], 403),
+            (vec![header_filter(), injector(403, None)], 403),
+        ] {
+            let kind = http(&filters, first(vec![backend(forward(up), &[])]));
+            assert_eq!(get(kind, 3).await, [want; 3], "{filters:?}");
+        }
+    });
+}
+
+/// 決め 2・3: 無効なバックエンドは、重みの割合で失敗を返す（有効なバックエンドへ振り直さない）。`FailureInjector` の付いた物も、
+/// 種類もフィルタも無い物も同じ
+#[test]
+fn b1021_invalid_backend_keeps_its_share_of_the_requests() {
+    if no_runtime() {
+        return;
+    }
+    let (up, hits) = upstream();
+    crate::runtime::block_on(async move {
+        for filters in [vec![injector(500, None)], vec![]] {
+            let split = |good: u32, bad: u32, bad_first: bool| {
+                let mut v = vec![
+                    (backend(forward(up), &[]), good),
+                    (backend(None, &filters), bad),
+                ];
+                if bad_first {
+                    v.reverse();
+                }
+                http(&[], random(v))
+            };
+            for bad_first in [false, true] {
+                let before = hits.load(Ordering::SeqCst);
+                assert_eq!(
+                    get(split(0, 100, bad_first), 4).await,
+                    [500; 4],
+                    "{filters:?}"
+                );
+                assert_eq!(hits.load(Ordering::SeqCst), before, "rebalanced");
+                assert_eq!(get(split(100, 0, bad_first), 4).await, [200; 4]);
+                // 半分ずつなら両方が出る（片方だけになる確率は 2^-39）
+                let half = get(split(50, 50, bad_first), 40).await;
+                assert!(half.contains(&200) && half.contains(&500), "{half:?}");
+            }
+            // 重みが全部 0 の分配は、どこへも送らない
+            assert_eq!(get(split(0, 0, false), 2).await, [500; 2]);
+        }
+    });
+}
+
+/// 決め 2・3: 全部が無効・先頭が無効・読めないフィルタ・バックエンドの無い項目も失敗。失敗でない種類のフィルタは今までどおり届く
+#[test]
+fn b1021_backends_that_cannot_be_used_fail_closed() {
+    if no_runtime() {
+        return;
+    }
+    let (up, hits) = upstream();
+    let good = move |f: &[Vec<u8>]| backend(forward(up), f);
+    let bad = || backend(None, &[injector(500, None)]);
+    crate::runtime::block_on(async move {
+        for (name, d, want) in [
+            ("all", random(vec![(bad(), 1), (bad(), 9)]), 500),
+            ("one", random(vec![(bad(), 1)]), 500),
+            ("first", first(vec![bad(), good(&[])]), 500),
+            ("no kind", first(vec![backend(None, &[]), good(&[])]), 500),
+            ("empty", first(vec![Default::default()]), 500),
+            ("unknown", first(vec![good(&[unknown_filter()])]), 500),
+            ("malformed", first(vec![good(&[vec![0xff]])]), 500),
+            ("status", first(vec![good(&[injector(403, None)])]), 403),
+        ] {
+            assert_eq!(get(http(&[], d), 2).await, [want; 2], "{name}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "reached the upstream");
+        let known = first(vec![good(&[header_filter(), injector(500, Some((0, 1)))])]);
+        assert_eq!(get(http(&[header_filter()], known), 1).await, [200]);
+    });
+}
+
+/// 決め 5: 規則の段の、種類の読めないフィルタは、ルートを失敗にする
+#[test]
+fn b1021_unknown_rule_filter_fails_the_route() {
+    if no_runtime() {
+        return;
+    }
+    let (up, hits) = upstream();
+    let to_up = move || first(vec![backend(forward(up), &[])]);
+    crate::runtime::block_on(async move {
+        assert_eq!(get(http(&[unknown_filter()], to_up()), 2).await, [500; 2]);
+        let c = ctx(grpc(&[unknown_filter()], to_up()));
+        assert_eq!(call(&c).await, grpc_failure(2));
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "reached the upstream");
+    });
+}
+
+/// 決め 4: gRPC の失敗は、規則でもバックエンドでも、必ず失敗の `grpc-status`（Trailers-Only）になる。gRPC の状態に無い値と 0 は
+/// UNKNOWN。gRPC でない要求には、200 でない HTTP のステータスを返す
+#[test]
+fn b1021_grpc_failure_never_looks_like_a_success() {
+    if no_runtime() {
+        return;
+    }
+    let (up, seen) = testing::recording_h2_upstream(1);
+    let good = move || backend(forward(up), &[]);
+    crate::runtime::block_on(async move {
+        for (code, status, plain) in [
+            (7, 7, 403),
+            (500, 2, 500),
+            (0, 2, 500),
+            (17, 2, 500),
+            (16, 16, 500),
+            (u32::MAX, 2, 500),
+        ] {
+            let f = || vec![injector(code, None)];
+            let rule = ctx(grpc(&f(), first(vec![good()])));
+            let split = random(vec![(good(), 0), (backend(None, &f()), 100)]);
+            let share = ctx(grpc(&[], split));
+            for c in [&rule, &share] {
+                assert_eq!(call(c).await, grpc_failure(status), "{code}");
+                let r = testing::h2_request(c, b"POST", false).await;
+                assert_eq!(r.status, plain, "{code}");
+            }
+        }
+        // 種類の無いバックエンド
+        let c = ctx(grpc(&[], first(vec![backend(None, &[]), good()])));
+        assert_eq!(call(&c).await, grpc_failure(2));
+        assert!(seen.try_recv().is_err(), "reached the upstream");
+        // 失敗の無いルート・外れた割合は届く（上流の応答は `grpc-status` を持たない 200）
+        let c = ctx(grpc(&[injector(7, Some((0, 1)))], first(vec![good()])));
+        assert_eq!(call(&c).await, (200, None, 1));
+        assert!(seen.recv().unwrap().contains(&":path: /s/M".to_string()));
+    });
+}
+
+/// 失敗の無いルートの行き先の形は変わらない（要求の道に、失敗のための分岐を足さない）
+#[test]
+fn b1021_routes_without_failures_keep_their_targets() {
+    let good = |port: u16| backend(forward(([127, 0, 0, 1], port).into()), &[]);
+    let target = |d| {
+        let c = ctx(http(&[], d));
+        let RouteRef::Inline(t) = &c.hcm.routes else {
+            panic!("not an inline route table")
+        };
+        match &t.vhosts[0].routes[0].action {
+            RouteAction::Forward(f) => match &f.target {
+                ClusterTarget::Single(_) => "single".to_string(),
+                ClusterTarget::Weighted { clusters, total } => {
+                    format!("weighted {}/{total}", clusters[0].weight)
+                }
+                t => format!("{t:?}"),
+            },
+            a => format!("{a:?}"),
+        }
+    };
+    assert_eq!(target(first(vec![good(1), good(2)])), "single");
+    assert_eq!(target(random(vec![(good(1), 5)])), "single");
+    let two = random(vec![(good(1), 5), (good(2), 3)]);
+    assert_eq!(target(two), "weighted 5/8");
+}

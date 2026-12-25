@@ -125,6 +125,9 @@ fn backends_of(oc: &OutCfg) -> Vec<Arc<ClusterSlot>> {
                         ClusterTarget::Weighted { clusters, .. } => {
                             v.extend(clusters.iter().map(|w| w.cluster.clone()))
                         }
+                        ClusterTarget::WithFailures { targets, .. } => {
+                            v.extend(targets.iter().filter_map(|t| t.cluster.clone()))
+                        }
                         ClusterTarget::Header(_) => {}
                     }
                 }
@@ -641,7 +644,120 @@ fn outlier(fa: Option<&p::FailureAccrual>) -> Option<OutlierCfg> {
     })
 }
 
-/// ルートのバックエンドの分配をクラスタの選び方にする。
+/// 失敗の注入（`FailureInjector`）を読むフィルタ（HTTP と gRPC）。
+// B-1021: 拒否（`EgressNetwork` の `Deny`）と、無効なバックエンドは、制御プレーンからこの形で来る
+trait FailureFilter: prost::Message + Default {
+    /// このフィルタが返す失敗。知らない種類は、拒否かもしれないので、いつも失敗にする。失敗でない種類は `None`
+    fn failure(&self) -> Option<InjectedFailure>;
+}
+
+impl FailureFilter for p::HttpFilter {
+    fn failure(&self) -> Option<InjectedFailure> {
+        match &self.kind {
+            Some(p::http_filter::Kind::FailureInjector(f)) => {
+                let status = failure_status(f.status);
+                Some(InjectedFailure {
+                    status,
+                    grpc: crate::mesh::l7::httpcore_grpc_from_http(status),
+                    per_million: ratio_per_million(&f.ratio),
+                })
+            }
+            Some(_) => None,
+            None => Some(InjectedFailure::UNREADABLE),
+        }
+    }
+}
+
+impl FailureFilter for p::GrpcFilter {
+    fn failure(&self) -> Option<InjectedFailure> {
+        match &self.kind {
+            Some(p::grpc_filter::Kind::FailureInjector(f)) => {
+                let (status, grpc) = grpc_failure_code(f.code);
+                Some(InjectedFailure {
+                    status,
+                    grpc,
+                    per_million: ratio_per_million(&f.ratio),
+                })
+            }
+            Some(_) => None,
+            None => Some(InjectedFailure::UNREADABLE),
+        }
+    }
+}
+
+/// gRPC の `FailureInjector` の `code` → gRPC でない要求への HTTP のステータスと、gRPC の要求への `grpc-status`。
+/// gRPC の状態に無い値（制御プレーンは無効なバックエンドに 500 を入れる）は、Linkerd のアプリから見える値と同じ UNKNOWN。
+/// 0 は成功に見えるので、これも UNKNOWN にする。gRPC でない要求には、200 でなく失敗のステータスを返す
+fn grpc_failure_code(code: u32) -> (u16, u32) {
+    match code {
+        7 => (403, 7),
+        1..=16 => (500, code),
+        _ => (500, 2),
+    }
+}
+
+/// ルートの段のフィルタの失敗（要求ごとに順に見る）。
+fn rule_failures<F: FailureFilter>(route: &str, filters: &[F]) -> Vec<InjectedFailure> {
+    let failures: Vec<_> = filters.iter().filter_map(F::failure).collect();
+    if failures.contains(&InjectedFailure::UNREADABLE) {
+        ftlog::warn!(
+            "[linkerd] outbound route {:?}: every request is answered with 500 (the control plane sent a \
+             failure filter, or a filter this proxy cannot read)",
+            route
+        );
+    }
+    failures
+}
+
+/// HTTP・gRPC のルートのバックエンドの分配。失敗を返すバックエンドと、送り先を読めないバックエンドも、重みの分だけ残す
+/// （黙って消すと、その割合がほかのバックエンドへ振り直される）。
+fn route_targets<F: FailureFilter>(
+    cfg: &Arc<Config>,
+    route: &str,
+    d: Option<&p::Distribution>,
+    out: Option<OutlierCfg>,
+) -> Vec<FailableTarget> {
+    let target = |rb: Option<&p::RouteBackend>, weight: u32| {
+        let cluster = rb
+            .and_then(|rb| rb.backend.as_ref())
+            .and_then(|b| backend_slot(cfg, b, out.clone()));
+        // 読めないバイト列は、既定値 = 種類の無いフィルタ = 失敗
+        let failures: Vec<_> = rb
+            .iter()
+            .flat_map(|rb| rb.filters.iter())
+            .filter_map(|f| F::decode(f.clone()).unwrap_or_default().failure())
+            .collect();
+        if cluster.is_none() || !failures.is_empty() {
+            ftlog::warn!(
+                "[linkerd] outbound route {:?}: a backend with weight {} is invalid or cannot be read; its \
+                 share of the requests fails",
+                route,
+                weight
+            );
+        }
+        FailableTarget {
+            cluster,
+            weight,
+            failures,
+        }
+    };
+    match d.and_then(|d| d.kind.as_ref()) {
+        Some(p::distribution::Kind::FirstAvailable(f)) => f
+            .backends
+            .iter()
+            .take(1)
+            .map(|rb| target(Some(rb), 1))
+            .collect(),
+        Some(p::distribution::Kind::RandomAvailable(r)) => r
+            .backends
+            .iter()
+            .map(|wb| target(wb.backend.as_ref(), wb.weight))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// opaque・TLS のルートのバックエンドの分配をクラスタの選び方にする。
 fn distribution(
     cfg: &Arc<Config>,
     d: Option<&p::Distribution>,
@@ -788,34 +904,67 @@ fn base_route(name: &str, action: RouteAction) -> MeshRoute {
         fault: None,
         cors: None,
         rbac: None,
+        failures: Vec::new(),
+    }
+}
+
+/// 分配からクラスタの選び方を作る（行き先が 1 つも無ければ `None`）。
+fn cluster_target(targets: Vec<FailableTarget>) -> Option<ClusterTarget> {
+    let total = targets
+        .iter()
+        .fold(0u32, |n, t| n.saturating_add(t.weight))
+        .max(1);
+    if targets
+        .iter()
+        .any(|t| t.cluster.is_none() || !t.failures.is_empty())
+    {
+        return Some(ClusterTarget::WithFailures { targets, total });
+    }
+    let mut clusters: Vec<WeightedTarget> = targets
+        .into_iter()
+        .filter_map(|t| {
+            Some(WeightedTarget {
+                cluster: t.cluster?,
+                weight: t.weight,
+                request_ops: HeaderOps::default(),
+                response_ops: HeaderOps::default(),
+            })
+        })
+        .collect();
+    match clusters.len() {
+        0 => None,
+        1 => clusters.pop().map(|t| ClusterTarget::Single(t.cluster)),
+        _ => Some(ClusterTarget::Weighted { clusters, total }),
+    }
+}
+
+/// 分配をルートの動作にする（行き先の無い分配は 500）。
+fn route_action(
+    targets: Vec<FailableTarget>,
+    timeouts: Option<&p::Timeouts>,
+    request_timeout: &Option<p::Duration>,
+    retry: Option<Arc<RetryPolicy>>,
+) -> RouteAction {
+    match cluster_target(targets) {
+        Some(t) => RouteAction::Forward(Arc::new(forward_action(
+            t,
+            timeouts,
+            request_timeout,
+            retry,
+        ))),
+        None => RouteAction::Direct {
+            status: 500,
+            body: Bytes::from_static(b"no backends"),
+        },
     }
 }
 
 fn forward_action(
-    clusters: Vec<(Arc<ClusterSlot>, u32)>,
+    target: ClusterTarget,
     timeouts: Option<&p::Timeouts>,
     request_timeout: &Option<p::Duration>,
     retry: Option<Arc<RetryPolicy>>,
-) -> Option<ForwardAction> {
-    let target = match clusters.len() {
-        0 => return None,
-        1 => ClusterTarget::Single(clusters[0].0.clone()),
-        _ => {
-            let total = clusters.iter().map(|(_, w)| *w).sum::<u32>().max(1);
-            ClusterTarget::Weighted {
-                clusters: clusters
-                    .into_iter()
-                    .map(|(cluster, weight)| WeightedTarget {
-                        cluster,
-                        weight,
-                        request_ops: HeaderOps::default(),
-                        response_ops: HeaderOps::default(),
-                    })
-                    .collect(),
-                total,
-            }
-        }
-    };
+) -> ForwardAction {
     // `response` は要求を送り終えてから、`request`（と古い `request_timeout`）は要求の始まりから数える。両方在れば両方効く
     let timeout = RouteTimeout::new(
         timeouts.and_then(|t| dur(&t.response)),
@@ -823,7 +972,7 @@ fn forward_action(
             .and_then(|t| dur(&t.request))
             .or_else(|| dur(request_timeout)),
     );
-    Some(ForwardAction {
+    ForwardAction {
         cluster_not_found: 503,
         target,
         timeout,
@@ -837,7 +986,7 @@ fn forward_action(
         hash: Vec::new(),
         websocket: Some(true),
         connect_terminate: false,
-    })
+    }
 }
 
 fn http_retry(r: &p::HttpRetry) -> Option<Arc<RetryPolicy>> {
@@ -904,7 +1053,8 @@ fn grpc_retry(r: &p::GrpcRetry) -> Option<Arc<RetryPolicy>> {
     }))
 }
 
-/// HTTP のフィルタをルートに入れる（失敗の注入・ヘッダ・リダイレクト）。
+/// HTTP のフィルタのうち、ヘッダ・リダイレクトをルートに入れる（失敗の注入は [`rule_failures`]。制御プレーンは outbound にだけ
+/// 出すので、inbound では読まない）。
 fn apply_http_filters(r: &mut MeshRoute, filters: &[p::HttpFilter]) {
     for f in filters {
         match &f.kind {
@@ -917,14 +1067,6 @@ fn apply_http_filters(r: &mut MeshRoute, filters: &[p::HttpFilter]) {
                 let ops = header_ops(m);
                 r.response_ops.remove.extend(ops.remove);
                 r.response_ops.add.extend(ops.add);
-            }
-            Some(p::http_filter::Kind::FailureInjector(fi)) => {
-                r.fault = Some(Arc::new(FaultCfg {
-                    delay: None,
-                    abort_http: Some((failure_status(fi.status), ratio_per_million(&fi.ratio))),
-                    abort_grpc: None,
-                    headers: Vec::new(),
-                }));
             }
             Some(p::http_filter::Kind::Redirect(rd)) => {
                 r.action = RouteAction::Redirect(Arc::new(RedirectCfg {
@@ -952,7 +1094,7 @@ fn apply_http_filters(r: &mut MeshRoute, filters: &[p::HttpFilter]) {
                     },
                 }));
             }
-            None => {}
+            Some(p::http_filter::Kind::FailureInjector(_)) | None => {}
         }
     }
 }
@@ -1028,20 +1170,13 @@ fn outbound_http(
     for r in &h.routes {
         let rname = r.metadata.as_ref().map(|m| m.name()).unwrap_or_default();
         for rule in &r.rules {
-            let clusters = distribution(cfg, rule.backends.as_ref(), out.clone());
-            let retry = rule.retry.as_ref().and_then(http_retry);
-            let action = match forward_action(
-                clusters,
+            let failures = rule_failures(&rname, &rule.filters);
+            let action = route_action(
+                route_targets::<p::HttpFilter>(cfg, &rname, rule.backends.as_ref(), out.clone()),
                 rule.timeouts.as_ref(),
                 &rule.request_timeout,
-                retry,
-            ) {
-                Some(fa) => RouteAction::Forward(Arc::new(fa)),
-                None => RouteAction::Direct {
-                    status: 500,
-                    body: Bytes::from_static(b"no backends"),
-                },
-            };
+                rule.retry.as_ref().and_then(http_retry),
+            );
             let matches: Vec<Option<&p::HttpRouteMatch>> = if rule.matches.is_empty() {
                 vec![None]
             } else {
@@ -1054,6 +1189,7 @@ fn outbound_http(
                 mr.headers = headers;
                 mr.query = query;
                 apply_http_filters(&mut mr, &rule.filters);
+                mr.failures = failures.clone();
                 routes.push(mr);
             }
         }
@@ -1076,20 +1212,13 @@ fn outbound_grpc(
     for r in &g.routes {
         let rname = r.metadata.as_ref().map(|m| m.name()).unwrap_or_default();
         for rule in &r.rules {
-            let clusters = distribution(cfg, rule.backends.as_ref(), out.clone());
-            let retry = rule.retry.as_ref().and_then(grpc_retry);
-            let action = match forward_action(
-                clusters,
+            let failures = rule_failures(&rname, &rule.filters);
+            let action = route_action(
+                route_targets::<p::GrpcFilter>(cfg, &rname, rule.backends.as_ref(), out.clone()),
                 rule.timeouts.as_ref(),
                 &rule.request_timeout,
-                retry,
-            ) {
-                Some(fa) => RouteAction::Forward(Arc::new(fa)),
-                None => RouteAction::Direct {
-                    status: 500,
-                    body: Bytes::from_static(b"no backends"),
-                },
-            };
+                rule.retry.as_ref().and_then(grpc_retry),
+            );
             let matches: Vec<Option<&p::GrpcRouteMatch>> = if rule.matches.is_empty() {
                 vec![None]
             } else {
@@ -1100,6 +1229,7 @@ fn outbound_grpc(
                 if let Some(m) = m {
                     grpc_match(&mut mr, m)?;
                 }
+                mr.failures = failures.clone();
                 routes.push(mr);
             }
         }
@@ -1531,6 +1661,11 @@ pub fn app_tcp(cfg: &Config) -> Arc<TcpProxyCfg> {
     .clone()
 }
 
+// 失敗の注入と無効なバックエンド（制御プレーンが送る形から要求まで）
+#[cfg(test)]
+#[path = "failure_tests.rs"]
+mod failure_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1568,8 +1703,7 @@ mod tests {
                 idle: None,
             };
             let slot = Arc::new(ClusterSlot::new("c"));
-            forward_action(vec![(slot, 1)], Some(&t), &old.map(d), None)
-                .unwrap()
+            forward_action(ClusterTarget::Single(slot), Some(&t), &old.map(d), None)
                 .timeout
                 .map(|t| {
                     (
@@ -1651,7 +1785,7 @@ mod tests {
             }))
         };
         let slot = Arc::new(ClusterSlot::new("c"));
-        let action = forward_action(vec![(slot, 1)], None, &None, None).unwrap();
+        let action = forward_action(ClusterTarget::Single(slot), None, &None, None);
         let mut r = base_route("r", RouteAction::Forward(Arc::new(action)));
         (r.path, r.headers, r.query) = read("/a|/a/x|(?m)^/m$").unwrap();
         for (v, want) in [

@@ -319,6 +319,7 @@ fn static_listener(l: &Value) -> Result<Option<MeshListener>, String> {
                 fault: None,
                 cors: None,
                 rbac: None,
+                failures: Vec::new(),
             });
         }
         table.vhosts.push(VirtualHost {
