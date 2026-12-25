@@ -1223,7 +1223,7 @@ fn host_patterns(route: &str, hosts: &[p::HostMatch]) -> Result<Vec<HostPattern>
         HostPattern::read(m)
             .ok_or_else(|| format!("a hostname match of route {:?} cannot be read", route))
     };
-    hosts.iter().map(read).collect()
+    Ok(hosts.iter().filter_map(|m| read(m).ok()).collect())
 }
 
 /// ルートの表。ホスト名の条件が 1 つも無ければ、全部のルートを `*` で引く。在れば、名前で選ぶ表を付ける
