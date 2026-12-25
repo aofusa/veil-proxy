@@ -172,8 +172,8 @@ pub(super) async fn read_classify(
     mut acc: Vec<u8>,
     timeout: Duration,
 ) -> (Detected, Vec<u8>) {
-    let deadline = Instant::now() + timeout;
     loop {
+        let deadline = Instant::now() + timeout;
         if let Some(d) = detect::classify(&acc) {
             return (d, acc);
         }

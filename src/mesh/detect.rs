@@ -290,7 +290,7 @@ pub async fn sniff(stream: &TcpStream, timeout: Option<Duration>) -> (Detected, 
             Err(_) if first && timeout.is_none() => return (Detected::Closed, acc),
             Err(_) => return (undecided(&acc), acc),
         };
-        if first && timeout.is_none() {
+        if first || !acc.is_empty() {
             deadline = Instant::now() + PARTIAL_TIMEOUT;
         }
         match res {
