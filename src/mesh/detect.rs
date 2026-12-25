@@ -123,7 +123,7 @@ fn classify_http1(buf: &[u8]) -> Option<Detected> {
         let partial = n > 0 && METHODS.iter().any(|m| m.starts_with(method));
         return if partial { None } else { Some(Detected::Other) };
     }
-    if n == 0 || line[n] != b' ' {
+    if n == 0 || line[n] != b' ' || !METHODS[..9].contains(&method) {
         return Some(Detected::Other);
     }
     if let Some(eol) = memchr::memchr(b'\n', line) {
