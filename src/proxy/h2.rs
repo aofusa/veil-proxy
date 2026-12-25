@@ -238,6 +238,8 @@ where
     // ストリームがあって待つときだけ 1 秒のタイマーを 1 本張って使い回す（I/O・要求ごとにタイマーを張らない）。
     let mut recv_sweep = std::pin::pin!(None::<crate::runtime::time::Sleep>);
     let mut stalled: Vec<u32> = Vec::new();
+    let mut b1104_swept = false;
+    let mut b1104_n = (0u64, 0u64);
     // 平文の出なかった読み取りの数（下の 4。ユーザー空間の TLS だけが数える。B-769）
     let mut quiet_reads = 0u8;
     // 周回をまたいで持つ可読の待ち（本文を引き取るストリームがある間だけ。[`pull::select_keeping_readable`]）
@@ -245,7 +247,27 @@ where
 
     'lap: loop {
         // 1. 各ストリームのレスポンスを送出（HPACK エンコードは送信順にここでのみ行う）。
+        drive_scratch.b1104_items = 0;
+        drive_scratch.b1104_bytes = 0;
         drive_h2_streams(conn, &mut streams, &mut drive_scratch).await?;
+        if std::mem::take(&mut b1104_swept) {
+            let mut state = String::new();
+            for (id, st) in streams.iter() {
+                use std::fmt::Write;
+                let _ = write!(
+                    state,
+                    " [{id} held={} pending={} full={}]",
+                    st.req_held,
+                    st.req_pending.len(),
+                    st.req_tx.as_ref().is_some_and(|t| t.is_full())
+                );
+            }
+            eprintln!(
+                "B1104 sweep: released items={} bytes={} | since last: readable={} notify={} |{state}",
+                drive_scratch.b1104_items, drive_scratch.b1104_bytes, b1104_n.0, b1104_n.1
+            );
+            b1104_n = (0, 0);
+        }
         // 2. 1 イテレーション 1 回のフラッシュ（複数ストリームの write_buf 合流を 1 回で送出）。
         conn.flush_write_buf().await?;
 
@@ -495,9 +517,7 @@ where
                 if recv_sweep.is_none()
                     && (drive_scratch.send_blocked || conn.has_receiving_streams())
                 {
-                    recv_sweep.set(Some(crate::runtime::time::Sleep::tick(
-                        H2_RECV_SWEEP_INTERVAL,
-                    )));
+                    recv_sweep.set(Some(crate::runtime::time::Sleep::tick(b1104_sweep())));
                 }
                 let sweep = recv_sweep.as_mut().as_pin_mut();
                 let wake = if drive_scratch.pulls.is_empty() {
@@ -511,9 +531,16 @@ where
                     pull::select_keeping_readable(conn.raw_fd(), &notify, sweep, kept).await
                 };
                 match wake {
-                    H2Wake::Readable => true,
-                    H2Wake::Notify => false,
+                    H2Wake::Readable => {
+                        b1104_n.0 += 1;
+                        true
+                    }
+                    H2Wake::Notify => {
+                        b1104_n.1 += 1;
+                        false
+                    }
                     H2Wake::Sweep => {
+                        b1104_swept = true;
                         recv_sweep.set(None);
                         h2_reset_stalled_streams(
                             conn,
@@ -958,6 +985,18 @@ pub(super) async fn h2_select_readable_or_notify(
 #[cfg(feature = "http2")]
 const H2_RECV_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// probe
+#[cfg(feature = "http2")]
+fn b1104_sweep() -> std::time::Duration {
+    static MS: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("B1104_SWEEP_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(H2_RECV_SWEEP_INTERVAL, std::time::Duration::from_millis)
+    })
+}
+
 /// [`h2_select_readable_notify_or_sweep`] の起床理由。
 #[cfg(feature = "http2")]
 pub(super) enum H2Wake {
@@ -1122,6 +1161,8 @@ pub(super) struct H2DriveScratch {
     done: Vec<u32>,
     /// 応答をフロー制御で送れないストリームがある（送信の止まりの見回りを張る。B-487）
     send_blocked: bool,
+    b1104_items: u64,
+    b1104_bytes: u64,
     /// 接続で送った DATA のバイト数と、前回の送信の止まりの見回りで見た値（B-487）
     conn_sent: u64,
     conn_sent_mark: u64,
@@ -1197,6 +1238,8 @@ where
         send_blocked,
         conn_sent,
         pulls,
+        b1104_items,
+        b1104_bytes,
         ..
     } = scratch;
     done.clear();
@@ -1220,7 +1263,11 @@ where
                 };
                 let len = item.len();
                 match st.req_tx.as_ref().unwrap().try_send(item) {
-                    Ok(()) => released += len,
+                    Ok(()) => {
+                        released += len;
+                        *b1104_items += 1;
+                        *b1104_bytes += len as u64;
+                    }
                     Err(TrySendError::Full(it)) => {
                         st.req_pending.push_front(it);
                         break;

@@ -301,3 +301,169 @@ max_request_body_size = 100000000
         );
     }
 }
+
+/// probe: 受けた分だけを読み進める上流（溜めない・解き直さない）。`size` バイト読むごとに `pause` 休む
+fn b1104_linear_upstream(size: usize, pause: Duration, shrink: bool) -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    if shrink {
+        shrink_buffers(&l);
+    }
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let (s, _) = l.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+        let mut r = BufReader::with_capacity(size.min(4096), s);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            if line.trim_end().is_empty() {
+                break;
+            }
+        }
+        let mut buf = vec![0u8; size];
+        loop {
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            let mut left = usize::from_str_radix(line.trim_end(), 16).unwrap();
+            let last = left == 0;
+            while left > 0 {
+                let n = left.min(size);
+                r.read_exact(&mut buf[..n]).unwrap();
+                left -= n;
+                if !pause.is_zero() {
+                    std::thread::sleep(pause);
+                }
+            }
+            line.clear();
+            r.read_line(&mut line).unwrap();
+            if last {
+                break;
+            }
+        }
+        r.get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+        std::thread::sleep(Duration::from_secs(30));
+    });
+    port
+}
+
+#[test]
+fn b1104_probe_sections() {
+    let _serial = serial();
+    let ms = Duration::from_millis;
+    for sweep in ["1000", "5000"] {
+        for kind in ["rec16k", "rec2k", "lin16k", "lin2k", "lin16k-2ms-small"] {
+            let start = Instant::now();
+            let dir = tempfile::tempdir().unwrap();
+            let (cert, key) = write_self_signed(dir.path());
+            let ports = Ports::alloc();
+            let (open_gate, gate) = mpsc::channel();
+            let read = Arc::new(AtomicUsize::new(0));
+            let (slow, slow_seen) = spawn_gated_upstream(gate, read.clone());
+            B1104_READ.store(
+                if kind == "rec2k" { 2048 } else { 16384 },
+                Ordering::Relaxed,
+            );
+            B1104_READS.store(0, Ordering::Relaxed);
+            B1104_DECODE_US.store(0, Ordering::Relaxed);
+            let fast = match kind {
+                "lin16k" => b1104_linear_upstream(16384, ms(0), false),
+                "lin2k" => b1104_linear_upstream(2048, ms(0), false),
+                "lin16k-2ms-small" => b1104_linear_upstream(16384, ms(2), true),
+                _ => spawn_recording_upstream(|_| (200, String::new(), b"ok".to_vec())).0,
+            };
+            let mut config = listeners_toml(ports, &cert, &key);
+            for (path, port) in [("/slow", slow), ("/fast", fast)] {
+                config.push_str(&format!(
+                    r#"
+[[route]]
+[route.conditions]
+path = "{path}"
+[route.action]
+type = "Proxy"
+url = "http://127.0.0.1:{port}/"
+[route.security]
+max_request_body_size = 100000000
+"#
+                ));
+            }
+            let cfg_path = dir.path().join("config.toml");
+            std::fs::write(&cfg_path, &config).unwrap();
+            let mut veil = VeilProcess::spawn(&cfg_path, &[("B1104_SWEEP_MS", sweep)], &[]);
+            assert!(wait_for_port(ports.clear, STARTUP), "{}", veil.log());
+            let mut u = Uploads {
+                c: h2_open(ports, false, 65535, 65535),
+                conn_credit: 65535,
+                credit: HashMap::new(),
+                sent: HashMap::new(),
+                status: HashMap::new(),
+                updates: HashMap::new(),
+            };
+            while !u.updates.contains_key(&0) {
+                u.step(&veil);
+            }
+            u.updates.clear();
+            let up = start.elapsed();
+            u.open(1, "/slow", SLOW_BODY);
+            let mut quiet = 0;
+            while quiet < 5 || read.load(Ordering::Relaxed) < TRICKLE {
+                u.send_window(1, SLOW_BODY);
+                quiet = if u.step(&veil) { 0 } else { quiet + 1 };
+                assert!(start.elapsed() < Duration::from_secs(60));
+            }
+            let stopped = start.elapsed();
+            u.open(3, "/fast", FAST_BODY);
+            let gap = u.b1104_finish(3, FAST_BODY, &veil);
+            let fast_done = start.elapsed();
+            open_gate.send(()).unwrap();
+            let gap1 = u.b1104_finish(1, SLOW_BODY, &veil);
+            assert_eq!(
+                slow_seen.recv_timeout(Duration::from_secs(10)).unwrap(),
+                (SLOW_BODY, true)
+            );
+            let rest = start.elapsed();
+            drop(u.c);
+            std::thread::sleep(ms(100));
+            let log = veil.log();
+            let stop = Instant::now();
+            let _ = veil.terminate(Duration::from_secs(10));
+            note(format!(
+                "B1104 sweep={sweep} {kind}: up {:.2} stop {:.2} FAST {:.3} rest {:.3} term {:.2} | gap fast {gap:?} slow {gap1:?} | reads {} decode {} ms | updates {:?}",
+                up.as_secs_f64(),
+                (stopped - up).as_secs_f64(),
+                (fast_done - stopped).as_secs_f64(),
+                (rest - fast_done).as_secs_f64(),
+                stop.elapsed().as_secs_f64(),
+                B1104_READS.load(Ordering::Relaxed),
+                B1104_DECODE_US.load(Ordering::Relaxed) / 1000,
+                u.updates
+            ));
+            for l in log.lines().filter(|l| l.contains("B1104")) {
+                note(format!("  {l}"));
+            }
+        }
+    }
+}
+
+impl<S: Read + Write> Uploads<S> {
+    /// probe: 最後まで送り、フレームの届かなかった最大の間隔を返す
+    fn b1104_finish(&mut self, stream: u32, body: usize, veil: &VeilProcess) -> Duration {
+        let (start, mut last, mut gap) = (Instant::now(), Instant::now(), Duration::ZERO);
+        while !self.status.contains_key(&stream) {
+            assert!(
+                start.elapsed() < Duration::from_secs(100),
+                "stream {stream} stopped at {}\n{}",
+                self.sent[&stream],
+                veil.log()
+            );
+            self.send_window(stream, body);
+            if self.step(veil) {
+                gap = gap.max(last.elapsed());
+                last = Instant::now();
+            }
+        }
+        gap
+    }
+}

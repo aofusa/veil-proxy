@@ -937,6 +937,11 @@ pub fn upstream_tls_server_config(dir: &Path) -> (Arc<rustls::ServerConfig>, Pat
 
 /// 1 つの接続（受け付けた順番 `conn`）で要求を読んで記録し、本文の終わりまで届いた要求に `respond` の応答を返す
 /// （途中で切れたら記録して終える。見出しが揃う前に閉じた接続は何も記録しない）。見出しが届いた時点で `on_head` を呼ぶ
+/// probe: 1 回の読みの大きさ・読みの数・全部を解き直すのに使った時間
+pub static B1104_READ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(16384);
+pub static B1104_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static B1104_DECODE_US: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn serve_recorded<S: Read + Write>(
     s: &mut S,
     conn: usize,
@@ -971,7 +976,13 @@ fn serve_recorded<S: Read + Write>(
         let mut body = Vec::new();
         let complete = loop {
             if chunked {
-                if let Some(decoded) = decode_chunked_complete(&buf) {
+                let t = Instant::now();
+                let decoded = decode_chunked_complete(&buf);
+                B1104_DECODE_US.fetch_add(
+                    t.elapsed().as_micros() as usize,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                if let Some(decoded) = decoded {
                     body = decoded.0;
                     buf.drain(..decoded.1);
                     break true;
@@ -980,7 +991,9 @@ fn serve_recorded<S: Read + Write>(
                 body = buf.drain(..cl).collect();
                 break true;
             }
-            match s.read(&mut tmp) {
+            B1104_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let max = B1104_READ.load(std::sync::atomic::Ordering::Relaxed);
+            match s.read(&mut tmp[..max]) {
                 Ok(n) if n > 0 => buf.extend_from_slice(&tmp[..n]),
                 _ => break false,
             }
