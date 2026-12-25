@@ -38,10 +38,10 @@ use std::time::{Duration, Instant};
 use wasmtime::{Instance, Store};
 
 use super::context::{HostState, HttpContext};
-use super::exports::{Callback, Chain, Step};
+use super::exports::{self, Callback, ChainIo, LogView, Step};
 use super::metering::{Budget, Limits, Window};
 use super::resident_set::EngineResidents;
-use super::runner::{ChainJob, Guest, Job, JobOut, Runner};
+use super::runner::{Guest, Job, Runner};
 use super::types::PendingHttpCall;
 use super::wait_list::WaitList;
 
@@ -158,13 +158,17 @@ impl InstanceSlot {
         Self::empty(configuration, None)
     }
 
+    /// 空いているインスタンスを借りる（塞がっている・捨てられていれば `None`）
+    pub(crate) fn take_free(&self) -> Option<PooledInstance> {
+        self.inst.borrow_mut().take()
+    }
+
     /// インスタンスを借りる（塞がっていれば、先着順で `wait` まで待つ）。空いていれば、時計もタイマーも使わない。
     ///
     /// 時間切れと手渡しが重なったら手渡しが勝つ（`timeout` は内側を先に見る）。時間切れになったら列から抜ける（[`Acquire`] の
     /// `Drop`）ので、後ろの人は起こし忘れなく進む
     pub(crate) async fn lend(&self, wait: &mut QueueWait) -> Result<PooledInstance, NoInstance> {
-        let free = self.inst.borrow_mut().take();
-        if let Some(inst) = free {
+        if let Some(inst) = self.take_free() {
             return Ok(inst);
         }
         if self.dead.get() {
@@ -259,6 +263,11 @@ impl InstanceSlot {
             }
             None => self.already_deleted.borrow_mut().push(context_id),
         }
+    }
+
+    /// 消す予定の context があるか
+    pub(crate) fn has_pending_deletes(&self) -> bool {
+        !self.pending_delete.borrow().is_empty()
     }
 
     /// 消す予定の context を `max` 個まで取り出す
@@ -576,6 +585,22 @@ impl Resident {
         }
     }
 
+    /// [`Self::checkout`] の普通の道: 今のインスタンスが空いていて、すぐに新しい context を作れるなら借りる。先にすることが
+    /// ある（作る・待つ・替える・終わった要求の context を消す）なら、何もせずに `None`
+    pub(crate) fn checkout_free(&self) -> Option<(Rc<InstanceSlot>, PooledInstance)> {
+        let state = self.state.borrow();
+        let State::Live(slot) = &*state else {
+            return None;
+        };
+        if slot.has_pending_deletes() {
+            return None;
+        }
+        let mut free = slot.inst.borrow_mut();
+        let inst = free.take_if(|i| i.next_context_id < LAST_CONTEXT_ID)?;
+        drop(free);
+        Some((Rc::clone(slot), inst))
+    }
+
     /// 新しい要求の context を作るために借りる。まだ 1 つも段を呼んでいない要求なので、並んでいる間にインスタンスが
     /// 捨てられたら、作り直しを待って進む。列で待つ時間は合わせて `wait` まで
     pub(crate) async fn checkout(
@@ -784,6 +809,7 @@ pub(crate) fn release_unused() {
 }
 
 /// 捨てられたモジュール（リロード前のエンジンのもの）の持ち分を捨てる
+#[cold]
 pub(crate) fn release_unloaded() {
     let old: Vec<LocalEntry> = LOCAL
         .try_with(|l| {
@@ -833,17 +859,26 @@ impl ResidentPool {
 
     /// このスレッドの、`configuration` のインスタンスの持ち主（無ければ作る）
     pub(crate) fn resident(&self, configuration: &Arc<[u8]>) -> Rc<Resident> {
-        release_unloaded();
         let generation = self.generation.load(Ordering::Relaxed);
+        let mut unloaded = false;
         let known = LOCAL.with(|l| {
-            let l = l.borrow();
-            let entry = l.iter().find(|e| e.id == self.id)?;
-            entry
-                .residents
-                .iter()
-                .find(|r| Arc::ptr_eq(&r.configuration, configuration))
-                .map(Rc::clone)
+            let mut known = None;
+            for e in l.borrow().iter() {
+                if e.id == self.id {
+                    known = e
+                        .residents
+                        .iter()
+                        .find(|r| Arc::ptr_eq(&r.configuration, configuration))
+                        .map(Rc::clone);
+                } else {
+                    unloaded |= e.alive.strong_count() == 0;
+                }
+            }
+            known
         });
+        if unloaded {
+            release_unloaded();
+        }
         let resident = known.unwrap_or_else(|| self.new_resident(configuration, generation));
         if resident.generation.get() != generation {
             resident.follow_generation(generation);
@@ -996,30 +1031,43 @@ struct Abandoned {
     one_shot: Option<i32>,
 }
 
-/// 要求の側の持ち手: 箱（[`Runner`]）の中のコールバックを進める。途中で落ちたら、箱ごとワーカーのタスクへ渡して、
-/// 譲りながら終わりまで回す
-struct Running(Option<Abandoned>);
+/// 要求の側の持ち手: 箱（[`Runner`]）の中のコールバックを進め、終わったら借りている形（[`Lease`]）に戻す。途中で落ちたら、
+/// 箱ごとワーカーのタスクへ渡して、譲りながら終わりまで回す
+struct Running {
+    job: Option<Abandoned>,
+    context_id: i32,
+    request_scoped: bool,
+    created: bool,
+}
 
 impl Future for Running {
-    type Output = (Guest, JobOut, Home);
+    type Output = (Lease, Option<anyhow::Result<i32>>);
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let Some(job) = self.0.as_mut() else {
+        let Some(job) = self.job.as_mut() else {
             return Poll::Pending;
         };
         let Poll::Ready(done) = job.home.runner.poll(cx) else {
             return Poll::Pending;
         };
-        match self.0.take() {
-            Some(job) => Poll::Ready((done.guest, done.out, job.home)),
-            None => Poll::Pending,
-        }
+        let Some(job) = self.job.take() else {
+            return Poll::Pending;
+        };
+        let lease = Lease {
+            guest: done.guest,
+            context_id: self.context_id,
+            request_scoped: self.request_scoped,
+            create_pending: None,
+            created: self.created,
+            home: Some(job.home),
+        };
+        Poll::Ready((lease, done.out))
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let Some(job) = self.0.take() else {
+        let Some(job) = self.job.take() else {
             return;
         };
         // panic の巻き戻しの途中と、ランタイムの無いスレッド（単体試験・スレッドの終わり）は、続きを回す者がいないので
@@ -1042,8 +1090,9 @@ impl Abandoned {
             mut slot,
             next_context_id,
         } = self.home;
+        let deleted = done.deleted();
         let mut guest = done.guest;
-        if let Some(e) = done.out.error() {
+        if let Some(Err(e)) = &done.out {
             let name = &guest.store.data().http_ctx.plugin_name;
             let reason = super::engine::failure_reason(e);
             crate::metrics::inc_wasm_failure(name, "abandoned", reason, "continued");
@@ -1059,13 +1108,15 @@ impl Abandoned {
             }
             return;
         }
+        // 続けて呼んだ段の結果（本文・ヘッダ・ローカル応答）を受け取る要求はもういない
+        exports::clear_chain(&mut guest.store);
         let ctx = &mut guest.store.data_mut().http_ctx;
         ctx.release_http_calls();
         ctx.recycle();
         let Some(slot) = slot.0.take() else {
             return;
         };
-        match (self.one_shot, done.deleted) {
+        match (self.one_shot, deleted) {
             (Some(id), None) => slot.end_context(id),
             (None, Some(id)) => slot.note_deleted(id),
             _ => {}
@@ -1180,79 +1231,71 @@ impl Lease {
     }
 
     /// エクスポートを 1 つ呼ぶ（無ければ `None`。戻り値の無いコールバックは 0）
-    pub(crate) async fn call(mut self, callback: Callback) -> (Self, Option<anyhow::Result<i32>>) {
+    pub(crate) fn call(
+        mut self,
+        callback: Callback,
+    ) -> impl Future<Output = (Self, Option<anyhow::Result<i32>>)> {
         self.created |= matches!(callback, Callback::ContextCreate(..));
-        let (lease, out) = self.run(Job::Call(callback)).await;
-        match out {
-            JobOut::Call(r) => (lease, r),
-            JobOut::Chain(c) => (lease, c.error.map(Err)),
-        }
+        self.run(Job::Call(callback))
     }
 
-    /// 段を続けて呼ぶ（1 回のファイバーの出入り。[`super::exports::call_chain_with`]）
-    pub(crate) async fn call_chain(mut self, job: ChainJob) -> (Self, Chain) {
-        self.created |= matches!(job.steps.first(), Some(Step::ContextCreate(..)));
-        let (lease, out) = self.run(Job::Chain(job)).await;
-        match out {
-            JobOut::Chain(c) => (lease, c),
-            JobOut::Call(r) => (
-                lease,
-                Chain::failed(match r {
-                    Some(Err(e)) => e,
-                    _ => anyhow::anyhow!("the callbacks did not run"),
-                }),
-            ),
-        }
+    /// 段を続けて呼ぶ（1 回のファイバーの出入り。引数は [`exports::set_chain`]）。結果は [`Self::chain`] に残る
+    pub(crate) fn call_chain(
+        mut self,
+        steps: &[Step],
+        limits: &Limits,
+        body: Option<bytes::Bytes>,
+        log: LogView,
+    ) -> impl Future<Output = (Self, Option<anyhow::Result<i32>>)> {
+        self.created |= matches!(steps.first(), Some(Step::ContextCreate(..)));
+        let arm = (*limits, Window::Callback);
+        exports::set_chain(&mut self.guest.store, steps, arm, body, log);
+        self.run(Job::Chain)
+    }
+
+    /// [`Self::call_chain`] の結果
+    pub(crate) fn chain(&mut self) -> &mut ChainIo {
+        &mut self.guest.store.data_mut().exports.chain_io
     }
 
     /// 終わった要求の context を消す
-    pub(crate) async fn delete_contexts(self, ids: Vec<i32>) -> (Self, anyhow::Result<()>) {
-        let (lease, out) = self.run(Job::Deletes(ids)).await;
-        match out {
-            JobOut::Call(Some(Err(e))) => (lease, Err(e)),
-            _ => (lease, Ok(())),
-        }
+    pub(crate) fn delete_contexts(
+        self,
+        ids: Vec<i32>,
+    ) -> impl Future<Output = (Self, Option<anyhow::Result<i32>>)> {
+        self.run(Job::Deletes(ids))
     }
 
-    async fn run(self, job: Job) -> (Self, JobOut) {
-        let Lease {
-            guest,
-            context_id,
-            request_scoped,
-            create_pending,
-            created,
-            home,
-        } = self;
-        let (guest, out, home) = match home {
+    async fn run(mut self, job: Job) -> (Self, Option<anyhow::Result<i32>>) {
+        debug_assert!(self.create_pending.is_none());
+        let Some(mut home) = self.home.take() else {
             // 使い回さないモジュールのインスタンスは要求が持ち、落ちたら捨てる。箱に入れない（コールバックごとの確保を
             // 足さない。段の入口のフューチャは、もう箱の中に在る。B-240）
-            None => {
-                let done = super::runner::run_job(guest, job).await;
-                (done.guest, done.out, None)
-            }
-            Some(mut home) => {
-                home.runner.start(guest, job);
-                let (guest, out, home) = Running(Some(Abandoned {
-                    home,
-                    one_shot: (!request_scoped && created).then_some(context_id),
-                }))
-                .await;
-                (guest, out, Some(home))
-            }
+            let (store, instance) = (&mut self.guest.store, self.guest.instance);
+            let out = match job {
+                Job::Deletes(ids) => super::runner::delete_all(store, instance, ids).await,
+                Job::Call(callback) => exports::call_one(store, instance, callback).await,
+                Job::Chain => Some(exports::run_set_chain(store, instance).await.map(|()| 0)),
+            };
+            return (self, out);
         };
-        let lease = Lease {
-            guest,
-            context_id,
-            request_scoped,
-            create_pending,
-            created,
-            home,
-        };
-        (lease, out)
+        home.runner.start(self.guest, job);
+        Running {
+            job: Some(Abandoned {
+                home,
+                one_shot: (!self.request_scoped && self.created).then_some(self.context_id),
+            }),
+            context_id: self.context_id,
+            request_scoped: self.request_scoped,
+            created: self.created,
+        }
+        .await
     }
 
     /// 段が済んだインスタンスを返す。要求の中身（ヘッダ・本文）は消し、モジュールのものは残す（F-318）
     pub(crate) fn release(mut self) {
+        // B-1153: 段の結果はストアに在る。返す前に取り出す（残すと、次の要求の段が置き直すときに失われる）
+        debug_assert!(!self.store().data().exports.chain_io.holds_results());
         self.ctx_mut().release_http_calls();
         let Some(Home {
             runner,
@@ -1296,6 +1339,8 @@ impl Lease {
         let Some(slot) = guard.0.take() else {
             return Ok((Parked(Waiting::Fresh(self)), call));
         };
+        // B-1153: 待つ間はほかの要求が使う（[`Self::release`] と同じ）
+        debug_assert!(!self.store().data().exports.chain_io.holds_results());
         let budget = Budget::save(&self.guest.store, limits);
         let spare = slot.spare.borrow_mut().take();
         let mut ctx = spare.unwrap_or_else(|| Box::new(self.ctx().empty_like()));
