@@ -29,6 +29,10 @@
 試験: `src/config/upstream_group/selection_tests.rs` の `b1129_*`（以前の選び方の写しとの一致・期限・逃げ道・数え・並行・確保 0）、
 `src/metrics.rs` の `b1129_outlier_gauge_returns_to_zero_after_the_ejection`。
 
+独立の見直しの後の直し（2026-12-25）: 片付けの CAS の試験（新しい排除を消さない・同時でも 1 つだけ）、使わない開始時刻の読みを
+中継の道から消した（公開の `record_request` の形は同じ）、ゲージへ 0 を書いた後の読み直し、reactor の `block_on` も抜ける時に
+粗い時計を捨てる（`src/runtime/mod.rs` の `b1129_coarse_clock_advances_after_block_on`）。
+
 ## 出どころ
 
 点検 A1（2026-12-25。433b29cc のコードの読み。動かして確かめていない）。
