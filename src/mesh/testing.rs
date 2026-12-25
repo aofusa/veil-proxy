@@ -828,6 +828,17 @@ pub(crate) async fn h2_request_to(
     path: &'static [u8],
     headers: &[(&[u8], &[u8])],
 ) -> H2Resp {
+    h2_request_as(ctx, method, path, b"svc", headers).await
+}
+
+/// [`h2_request_to`] の、`:authority` も選べる版
+pub(crate) async fn h2_request_as(
+    ctx: &Arc<ConnCtx>,
+    method: &'static [u8],
+    path: &'static [u8],
+    authority: &[u8],
+    headers: &[(&[u8], &[u8])],
+) -> H2Resp {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
     let (s, _) = l.accept().unwrap();
@@ -840,7 +851,7 @@ pub(crate) async fn h2_request_to(
     });
     let mux = H2Mux::start(rt(c), false, Duration::from_secs(60));
     let st = mux
-        .open(method, path, b"svc", headers.iter().copied(), true)
+        .open(method, path, authority, headers.iter().copied(), true)
         .expect("a stream");
     let mut head = None;
     let mut body = Vec::new();

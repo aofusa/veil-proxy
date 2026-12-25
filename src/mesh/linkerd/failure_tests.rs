@@ -16,7 +16,7 @@ const GET: &[u8] = b"GET / HTTP/1.1\r\nhost: svc\r\n\r\n";
 const GRPC: &[(&[u8], &[u8])] = &[(b"content-type", b"application/grpc")];
 
 /// io_uring のビルドで io_uring が使えない所（イメージのビルド等）では飛ばす
-fn no_runtime() -> bool {
+pub(super) fn no_runtime() -> bool {
     #[cfg(veil_rt_uring)]
     if crate::runtime::IoUring::new(8, 0).is_err() {
         eprintln!("io_uring unavailable; skipping");
@@ -26,7 +26,7 @@ fn no_runtime() -> bool {
 }
 
 /// HTTP/1.1 の上流（いつも 200）と、受けた接続の数
-fn upstream() -> (SocketAddr, Arc<AtomicUsize>) {
+pub(super) fn upstream() -> (SocketAddr, Arc<AtomicUsize>) {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -45,7 +45,7 @@ fn upstream() -> (SocketAddr, Arc<AtomicUsize>) {
 
 /// 長さ付きの欄（番号 `tag`）1 つのバイト列。番号と形は linkerd2-proxy-api の proto から直に書く（veil の型に欄が無くても、
 /// 制御プレーンが送るバイト列になる）
-fn field(tag: u8, body: &[u8]) -> Vec<u8> {
+pub(super) fn field(tag: u8, body: &[u8]) -> Vec<u8> {
     let mut b = vec![(tag << 3) | 2];
     prost::encoding::encode_varint(body.len() as u64, &mut b);
     b.extend_from_slice(body);
@@ -53,7 +53,7 @@ fn field(tag: u8, body: &[u8]) -> Vec<u8> {
 }
 
 /// `FailureInjector` のフィルタ（HTTP の `status` と gRPC の `code` は同じ番号・同じ型）。`ratio` は（分子, 分母）
-fn injector(code: u32, ratio: Option<(u32, u32)>) -> Vec<u8> {
+pub(super) fn injector(code: u32, ratio: Option<(u32, u32)>) -> Vec<u8> {
     let f = p::HttpFailureInjector {
         status: code,
         message: "injected".into(),
@@ -75,7 +75,7 @@ fn header_filter() -> Vec<u8> {
     field(2, b"")
 }
 
-fn forward(addr: SocketAddr) -> Option<p::backend::Kind> {
+pub(super) fn forward(addr: SocketAddr) -> Option<p::backend::Kind> {
     Some(p::backend::Kind::Forward(p::WeightedAddr {
         addr: Some(p::TcpAddress {
             ip: Some(p::IpAddress::from_ip(addr.ip())),
@@ -87,7 +87,7 @@ fn forward(addr: SocketAddr) -> Option<p::backend::Kind> {
 }
 
 /// `RouteBackend`（`backend` = 1、`filters` = 3）
-fn backend(kind: Option<p::backend::Kind>, filters: &[Vec<u8>]) -> p::RouteBackend {
+pub(super) fn backend(kind: Option<p::backend::Kind>, filters: &[Vec<u8>]) -> p::RouteBackend {
     let b = p::Backend {
         kind,
         ..Default::default()
@@ -113,7 +113,7 @@ fn random(backends: Vec<(p::RouteBackend, u32)>) -> Option<p::Distribution> {
     })
 }
 
-fn first(backends: Vec<p::RouteBackend>) -> Option<p::Distribution> {
+pub(super) fn first(backends: Vec<p::RouteBackend>) -> Option<p::Distribution> {
     Some(p::Distribution {
         kind: Some(p::distribution::Kind::FirstAvailable(p::FirstAvailable {
             backends,
@@ -157,7 +157,7 @@ fn grpc(filters: &[Vec<u8>], backends: Option<p::Distribution>) -> p::outbound_p
 }
 
 /// ポリシーを設定にして、outbound の接続の文脈を作る。HCM のフィルタは空のまま
-fn ctx(kind: p::outbound_protocol::Kind) -> Arc<ConnCtx> {
+pub(super) fn ctx(kind: p::outbound_protocol::Kind) -> Arc<ConnCtx> {
     let dst: SocketAddr = "192.0.2.1:80".parse().unwrap();
     let pol = p::OutboundPolicy {
         protocol: Some(p::OutboundProtocol { kind: Some(kind) }),
@@ -185,15 +185,20 @@ async fn get(kind: p::outbound_protocol::Kind, n: usize) -> Vec<u16> {
 }
 
 /// gRPC の要求の（HTTP のステータス, `grpc-status`, DATA の数）
-async fn call(c: &Arc<ConnCtx>) -> (u16, Option<String>, usize) {
-    let r = testing::h2_request_to(c, b"POST", b"/s/M", GRPC).await;
+pub(super) async fn call(c: &Arc<ConnCtx>) -> (u16, Option<String>, usize) {
+    call_as(c, b"svc").await
+}
+
+/// [`call`] の `:authority` を選べる版
+pub(super) async fn call_as(c: &Arc<ConnCtx>, authority: &[u8]) -> (u16, Option<String>, usize) {
+    let r = testing::h2_request_as(c, b"POST", b"/s/M", authority, GRPC).await;
     let st = testing::values(&r.headers, "grpc-status");
     assert!(st.len() <= 1);
     let st = st.first().map(|v| String::from_utf8_lossy(v).into_owned());
     (r.status, st, r.data)
 }
 
-fn grpc_failure(code: u32) -> (u16, Option<String>, usize) {
+pub(super) fn grpc_failure(code: u32) -> (u16, Option<String>, usize) {
     (200, Some(code.to_string()), 0)
 }
 
@@ -447,7 +452,7 @@ async fn dial(dst: SocketAddr, sent: &[u8], half_close: bool) -> Vec<u8> {
     client.join().unwrap()
 }
 
-fn policy(kind: Option<p::outbound_protocol::Kind>) -> p::OutboundPolicy {
+pub(super) fn policy(kind: Option<p::outbound_protocol::Kind>) -> p::OutboundPolicy {
     p::OutboundPolicy {
         protocol: Some(p::OutboundProtocol { kind }),
         metadata: None,
@@ -514,8 +519,8 @@ fn opaque(filters: &[Vec<u8>], backends: Option<p::Distribution>) -> p::outbound
     })
 }
 
-/// `SniMatch`: `*.example.com` は接尾辞（`[com, example]`）、ほかは完全一致
-fn sni_match(host: &str) -> Vec<u8> {
+/// `SniMatch`・`HostMatch`: `*.example.com` は接尾辞（`[com, example]`）、ほかは完全一致
+pub(super) fn sni_match(host: &str) -> Vec<u8> {
     match host.strip_prefix("*.") {
         Some(s) => {
             let labels: Vec<u8> = s.rsplit('.').flat_map(|l| field(1, l.as_bytes())).collect();

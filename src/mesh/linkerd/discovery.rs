@@ -13,6 +13,7 @@
 use super::control::{self, CtlTarget, Request};
 use super::env::Config;
 use super::proto as p;
+use crate::mesh::host_routes::{HostGroup, HostPattern, HostRoutes};
 use crate::mesh::model::*;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
@@ -59,16 +60,6 @@ impl TlsRoutes {
             .find(|(p, _)| p.matches(sni))
             .map(|(_, tp)| tp)
     }
-}
-
-/// ホスト名の条件（小文字・末尾の `.` 無し）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum HostPattern {
-    Exact(String),
-    /// `*.example.com` = `.example.com`（1 つ以上のラベルが前に付く名前。`example.com` 自身には当たらない）
-    Suffix(String),
-    /// 条件の無いルート（名前の無い接続にも当たる）
-    Any,
 }
 
 impl HostPattern {
@@ -391,6 +382,47 @@ fn apply_outbound(
     }
 }
 
+/// 届いたポリシーをポートの設定にする。戻り値は、読めたポリシーを使っているか（`has_policy` は、これまでの戻り値）。
+fn apply_inbound(cfg: &Config, port: u16, t: &InPort, srv: &p::Server, has_policy: bool) -> bool {
+    match translate_inbound(cfg, port, srv) {
+        Ok(ic) => {
+            if let RouteRef::Inline(rt) = &ic.hcm.routes {
+                ftlog::debug!(
+                    "[linkerd] inbound {}: {:?} routes {:?}, {} server authorizations",
+                    port,
+                    ic.proto,
+                    rt.vhosts
+                        .iter()
+                        .flat_map(|v| v.routes.iter())
+                        .map(|r| format!("{} {:?}", r.name, r.path))
+                        .collect::<Vec<_>>(),
+                    srv.authorizations.len()
+                );
+            }
+            t.cfg.store(Some(Arc::new(ic)));
+            true
+        }
+        Err(e) if has_policy => {
+            ftlog::warn!(
+                "[linkerd] inbound policy for {}: {}; the previous policy stays in use",
+                port,
+                e
+            );
+            true
+        }
+        // B-1145: 読めないポリシーは、既定のポリシー（許可かもしれない）で代えない
+        Err(e) => {
+            ftlog::warn!(
+                "[linkerd] inbound policy for {}: {}; connections are refused until a valid policy arrives",
+                port,
+                e
+            );
+            t.cfg.store(Some(Arc::new(refuse_inbound())));
+            false
+        }
+    }
+}
+
 pub async fn watch_inbound(cfg: Arc<Config>, port: u16) {
     let Some(t) = IN.load().get(&port).cloned() else {
         return;
@@ -402,6 +434,7 @@ pub async fn watch_inbound(cfg: Arc<Config>, port: u16) {
         port: port as u32,
     };
     let mut backoff = Duration::from_millis(100);
+    let mut has_policy = false;
     loop {
         if crate::config::SHUTDOWN_FLAG.load(Ordering::Relaxed) {
             return;
@@ -411,25 +444,7 @@ pub async fn watch_inbound(cfg: Arc<Config>, port: u16) {
                 match c.next::<p::Server>(WATCH_IDLE).await {
                     Ok(Some(srv)) => {
                         backoff = Duration::from_millis(100);
-                        match translate_inbound(&cfg, port, &srv) {
-                            Ok(ic) => {
-                                if let RouteRef::Inline(rt) = &ic.hcm.routes {
-                                    ftlog::debug!(
-                                        "[linkerd] inbound {}: {:?} routes {:?}, {} server authorizations",
-                                        port,
-                                        ic.proto,
-                                        rt.vhosts
-                                            .iter()
-                                            .flat_map(|v| v.routes.iter())
-                                            .map(|r| format!("{} {:?}", r.name, r.path))
-                                            .collect::<Vec<_>>(),
-                                        srv.authorizations.len()
-                                    );
-                                }
-                                t.cfg.store(Some(Arc::new(ic)))
-                            }
-                            Err(e) => ftlog::warn!("[linkerd] inbound policy for {}: {}", port, e),
-                        }
+                        has_policy = apply_inbound(&cfg, port, &t, &srv, has_policy);
                     }
                     Ok(None) => break,
                     Err(e) => {
@@ -1201,9 +1216,30 @@ fn failure_status(status: u32) -> u16 {
     }
 }
 
-fn route_table(name: &str, mut routes: Vec<MeshRoute>) -> RouteTable {
-    routes.sort_by_key(|r| std::cmp::Reverse(precedence(r)));
+/// ルートのホスト名の条件。1 つでも読めなければ、ポリシー全体を読めない物にする（条件だけを落とすと広く当たり、ルートだけを
+/// 落とすと、拒否のルートに当たるはずの要求が、ほかの許可のルートへ行く）
+fn host_patterns(route: &str, hosts: &[p::HostMatch]) -> Result<Vec<HostPattern>, String> {
+    let read = |m| {
+        HostPattern::read(m)
+            .ok_or_else(|| format!("a hostname match of route {:?} cannot be read", route))
+    };
+    hosts.iter().map(read).collect()
+}
+
+/// ルートの表。ホスト名の条件が 1 つも無ければ、全部のルートを `*` で引く。在れば、名前で選ぶ表を付ける
+fn route_table(name: &str, mut groups: Vec<HostGroup>) -> RouteTable {
+    groups.retain(|g| !g.routes.is_empty());
     let mut t = RouteTable::empty(name);
+    let routes = if groups.iter().all(|g| g.hosts.is_empty()) {
+        let mut routes: Vec<_> = groups.into_iter().flat_map(|g| g.routes).collect();
+        routes.sort_by_key(|r| std::cmp::Reverse(precedence(r)));
+        t.catch_all = Some(0);
+        routes
+    } else {
+        let (by_host, routes) = HostRoutes::new(groups, precedence);
+        t.by_host = Some(Box::new(by_host));
+        routes
+    };
     t.vhosts.push(VirtualHost {
         name: "*".into(),
         require_tls: false,
@@ -1215,7 +1251,6 @@ fn route_table(name: &str, mut routes: Vec<MeshRoute>) -> RouteTable {
         cors: None,
         fault: None,
     });
-    t.catch_all = Some(0);
     t
 }
 
@@ -1258,9 +1293,11 @@ fn outbound_http(
     h: &p::OutboundHttp,
 ) -> Result<Arc<HttpCm>, String> {
     let out = outlier(h.failure_accrual.as_ref());
-    let mut routes = Vec::new();
+    let mut groups = Vec::new();
     for r in &h.routes {
         let rname = r.metadata.as_ref().map(|m| m.name()).unwrap_or_default();
+        let hosts = host_patterns(&rname, &r.hosts)?;
+        let mut routes = Vec::new();
         for rule in &r.rules {
             let failures = rule_failures(&rname, &rule.filters);
             let action = route_action(
@@ -1285,10 +1322,11 @@ fn outbound_http(
                 routes.push(mr);
             }
         }
+        groups.push(HostGroup { hosts, routes });
     }
     Ok(Arc::new(http_cm(
         &format!("outbound:{}", dst),
-        route_table(&dst.to_string(), routes),
+        route_table(&dst.to_string(), groups),
         Direction::Outbound,
         Vec::new(),
     )))
@@ -1300,9 +1338,11 @@ fn outbound_grpc(
     g: &p::OutboundGrpc,
 ) -> Result<Arc<HttpCm>, String> {
     let out = outlier(g.failure_accrual.as_ref());
-    let mut routes = Vec::new();
+    let mut groups = Vec::new();
     for r in &g.routes {
         let rname = r.metadata.as_ref().map(|m| m.name()).unwrap_or_default();
+        let hosts = host_patterns(&rname, &r.hosts)?;
+        let mut routes = Vec::new();
         for rule in &r.rules {
             let failures = rule_failures(&rname, &rule.filters);
             let action = route_action(
@@ -1325,10 +1365,11 @@ fn outbound_grpc(
                 routes.push(mr);
             }
         }
+        groups.push(HostGroup { hosts, routes });
     }
     Ok(Arc::new(http_cm(
         &format!("outbound:{}", dst),
-        route_table(&dst.to_string(), routes),
+        route_table(&dst.to_string(), groups),
         Direction::Outbound,
         Vec::new(),
     )))
@@ -1629,17 +1670,25 @@ fn app_action(cfg: &Config) -> RouteAction {
     }))
 }
 
+/// 全部の要求に当たり、Server の認可だけで判定するルート
+fn inbound_default_route(cfg: &Config, server: &[p::Authz]) -> HostGroup {
+    let mut r = base_route("default", app_action(cfg));
+    r.rbac = Some(rbac(&server.iter().collect::<Vec<_>>()));
+    HostGroup {
+        hosts: Vec::new(),
+        routes: vec![r],
+    }
+}
+
 fn inbound_http_routes(
     cfg: &Config,
     routes: &[p::InboundHttpRoute],
     server: &[p::Authz],
-) -> Result<Vec<MeshRoute>, String> {
+) -> Result<Vec<HostGroup>, String> {
     let mut out = Vec::new();
     if routes.is_empty() {
         // 古い制御プレーン: 全部に一致する既定のルート（Server の認可）
-        let mut r = base_route("default", app_action(cfg));
-        r.rbac = Some(rbac(&server.iter().collect::<Vec<_>>()));
-        out.push(r);
+        out.push(inbound_default_route(cfg, server));
         return Ok(out);
     }
     for route in routes {
@@ -1648,6 +1697,8 @@ fn inbound_http_routes(
             .as_ref()
             .map(|m| m.name())
             .unwrap_or_default();
+        let hosts = host_patterns(&name, &route.hosts)?;
+        let mut routes = Vec::new();
         let authzs: Vec<&p::Authz> = route.authorizations.iter().chain(server.iter()).collect();
         let rb = rbac(&authzs);
         for rule in &route.rules {
@@ -1664,9 +1715,10 @@ fn inbound_http_routes(
                 mr.query = query;
                 mr.rbac = Some(rb.clone());
                 apply_http_filters(&mut mr, &rule.filters);
-                out.push(mr);
+                routes.push(mr);
             }
         }
+        out.push(HostGroup { hosts, routes });
     }
     Ok(out)
 }
@@ -1675,7 +1727,7 @@ fn inbound_grpc_routes(
     cfg: &Config,
     routes: &[p::InboundGrpcRoute],
     server: &[p::Authz],
-) -> Result<Vec<MeshRoute>, String> {
+) -> Result<Vec<HostGroup>, String> {
     let mut out = Vec::new();
     for route in routes {
         let name = route
@@ -1683,6 +1735,8 @@ fn inbound_grpc_routes(
             .as_ref()
             .map(|m| m.name())
             .unwrap_or_default();
+        let hosts = host_patterns(&name, &route.hosts)?;
+        let mut routes = Vec::new();
         let authzs: Vec<&p::Authz> = route.authorizations.iter().chain(server.iter()).collect();
         let rb = rbac(&authzs);
         for rule in &route.rules {
@@ -1697,14 +1751,13 @@ fn inbound_grpc_routes(
                     grpc_match(&mut mr, m)?;
                 }
                 mr.rbac = Some(rb.clone());
-                out.push(mr);
+                routes.push(mr);
             }
         }
+        out.push(HostGroup { hosts, routes });
     }
-    if out.is_empty() {
-        let mut r = base_route("default", app_action(cfg));
-        r.rbac = Some(rbac(&server.iter().collect::<Vec<_>>()));
-        out.push(r);
+    if out.iter().all(|g| g.routes.is_empty()) {
+        out.push(inbound_default_route(cfg, server));
     }
     Ok(out)
 }
@@ -1794,7 +1847,12 @@ pub(super) fn default_inbound(cfg: &Config, port: u16) -> InCfg {
         authorizations: authzs,
         labels: HashMap::new(),
     };
-    translate_inbound(cfg, port, &srv).unwrap_or_else(|_| InCfg {
+    translate_inbound(cfg, port, &srv).unwrap_or_else(|_| refuse_inbound())
+}
+
+/// 全部の接続を断る inbound の設定
+fn refuse_inbound() -> InCfg {
+    InCfg {
         proto: InProto::Opaque,
         hcm: Arc::new(http_cm(
             "inbound",
@@ -1803,7 +1861,7 @@ pub(super) fn default_inbound(cfg: &Config, port: u16) -> InCfg {
             Vec::new(),
         )),
         tcp_rbac: rbac(&[]),
-    })
+    }
 }
 
 /// inbound の L4 のクラスタ（元の宛先へ）。
@@ -1822,6 +1880,11 @@ pub fn app_tcp(cfg: &Config) -> Arc<TcpProxyCfg> {
 #[cfg(test)]
 #[path = "failure_tests.rs"]
 mod failure_tests;
+
+// ホスト名の条件の在るルート（制御プレーンが送る形から要求まで）
+#[cfg(test)]
+#[path = "route_hosts_tests.rs"]
+mod route_hosts_tests;
 
 #[cfg(test)]
 mod tests {

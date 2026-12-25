@@ -716,6 +716,9 @@ pub struct RouteTable {
     /// `example.*` 型（接頭辞、長い順）
     pub prefix: Vec<(String, usize)>,
     pub catch_all: Option<usize>,
+    /// ホスト名の条件の在るルート（Linkerd）。在る表は、最初の仮想ホストが全部のルートを持ち、`exact`・`suffix`・`prefix`・
+    /// `catch_all` は空 = [`Self::select_vhost`] が `None` を返した後にだけ見る（ほかの表の要求に分岐を足さない）
+    pub by_host: Option<Box<crate::mesh::host_routes::HostRoutes>>,
     pub ignore_port: bool,
     pub request_ops: HeaderOps,
     pub response_ops: HeaderOps,
@@ -746,6 +749,7 @@ impl RouteTable {
             suffix: Vec::new(),
             prefix: Vec::new(),
             catch_all: None,
+            by_host: None,
             ignore_port: true,
             request_ops: HeaderOps::default(),
             response_ops: HeaderOps::default(),

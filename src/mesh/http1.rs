@@ -2150,6 +2150,7 @@ mod tests {
             suffix: Vec::new(),
             prefix: Vec::new(),
             catch_all: None,
+            by_host: None,
             ignore_port: false,
             request_ops: Default::default(),
             response_ops: Default::default(),

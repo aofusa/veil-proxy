@@ -796,15 +796,70 @@ fn select_route(
     Ok(None)
 }
 
+/// ホスト名の条件の在る表（Linkerd）から、要求の仮想ホストとルートを選ぶ。条件の無い表・読めない名前なら、どのルートにも当てない。
+// B-1145: `hosts` の条件を読まず、条件に合わない名前の要求も、そのルートで許していた
+fn select_by_host<'t>(
+    table: &'t RouteTable,
+    req: &ReqView<'_>,
+    is_grpc: bool,
+    jwt: &[super::jwt::Verified],
+) -> Result<Option<(&'t VirtualHost, usize)>, Unevaluable> {
+    let (Some(by_host), Some(vh)) = (&table.by_host, table.vhosts.first()) else {
+        return Ok(None);
+    };
+    let Some(name) = request_host(req) else {
+        return Ok(None);
+    };
+    let (path, query) = req.path_and_query();
+    let header = |n: &str| req.header(n);
+    let ri = by_host.find(&vh.routes, name, |r| {
+        r.matches(path, query, &header, is_grpc, jwt)
+    })?;
+    Ok(ri.map(|ri| (vh, ri)))
+}
+
+/// 条件と比べる要求の名前（port と末尾の `.` を外す。名前の無い要求は空）。読み方が受け手で分かれる名前（`user@host`・数字でない
+/// port・空のラベルで始まるか終わる物など）と、`:authority` と違う `Host` の在る要求は `None`: 上流が別の名前の要求として扱うと、
+/// 条件を外れられる（RFC 9112 §3.2・RFC 9113 §8.3.1 は、どちらも不正な要求とする）
+fn request_host<'a>(req: &ReqView<'a>) -> Option<&'a [u8]> {
+    let name = host_name(req.authority)?;
+    req.headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(b"host"))
+        .all(|(_, v)| host_name(v).is_some_and(|h| h.eq_ignore_ascii_case(name)))
+        .then_some(name)
+}
+
+/// `host[:port]` の名前（末尾の `.` を 1 つ外す）。空なら空、読めなければ `None`
+fn host_name(authority: &[u8]) -> Option<&[u8]> {
+    if authority.is_empty() {
+        return Some(authority);
+    }
+    if !is_host_and_port(authority) {
+        return None;
+    }
+    if authority[0] == b'[' {
+        let end = memchr::memchr(b']', authority)?;
+        return Some(&authority[..=end]);
+    }
+    let end = memchr::memchr(b':', authority).unwrap_or(authority.len());
+    let name = &authority[..end];
+    let name = name.strip_suffix(b".").unwrap_or(name);
+    let outer_dot = name.starts_with(b".") || name.ends_with(b".");
+    (!name.is_empty() && !outer_dot).then_some(name)
+}
+
 /// ルートを選び、その認可だけを見る（行き先は使わない）。ルートが無い・評価できない値に依るなら断る。
 // B-446: Linkerd の管理ポートの要求を、そのポートの Server・HTTPRoute・AuthorizationPolicy で認可する
 // JWT の payload は空を渡す（呼び出し元は Linkerd の管理ポートだけ。xDS のルートに使うと、`invert` の claim の条件が全員に当たる）
 pub fn route_authorized(ctx: &ConnCtx, req: &ReqView<'_>) -> bool {
     let table = ctx.hcm.routes.load();
-    let Some(vh) = table.select_vhost(req.authority) else {
-        return false;
+    let is_grpc = req.is_grpc();
+    let selected = match table.select_vhost(req.authority) {
+        Some(vh) => select_route(vh, req, is_grpc, &[]).map(|ri| ri.map(|ri| (vh, ri))),
+        None => select_by_host(&table, req, is_grpc, &[]),
     };
-    let Ok(Some(ri)) = select_route(vh, req, req.is_grpc(), &[]) else {
+    let Ok(Some((vh, ri))) = selected else {
         return false;
     };
     vh.routes[ri]
@@ -824,23 +879,26 @@ pub fn decide(
 ) -> Decision {
     let is_grpc = req.is_grpc();
     let table = ctx.hcm.routes.load();
-    let Some(vh) = table.select_vhost(req.authority) else {
-        return Decision::Local(LocalReply::new(404, ResponseFlag::NoRoute));
+    let selected = match table.select_vhost(req.authority) {
+        Some(vh) => {
+            // B-1022: ルートの照合より前（どのルートにも当たらない要求・ルートの無い仮想ホストも回す）
+            if vh.require_tls && !arrived_over_tls(ctx, req.headers) {
+                return Decision::Local(https_redirect(req, is_grpc));
+            }
+            select_route(vh, req, is_grpc, &jwt.payloads).map(|ri| ri.map(|ri| (vh, ri)))
+        }
+        None => select_by_host(&table, req, is_grpc, &jwt.payloads),
+    };
+    let (vh, ri) = match selected {
+        Ok(Some(found)) => found,
+        Ok(None) => return Decision::Local(LocalReply::new(404, ResponseFlag::NoRoute)),
+        Err(Unevaluable) => return Decision::Local(unevaluable_route(ctx, is_grpc)),
     };
     let vh_idx = table
         .vhosts
         .iter()
         .position(|v| std::ptr::eq(v, vh))
         .unwrap_or(0);
-    // B-1022: ルートの照合より前（どのルートにも当たらない要求・ルートの無い仮想ホストも回す）
-    if vh.require_tls && !arrived_over_tls(ctx, req.headers) {
-        return Decision::Local(https_redirect(req, is_grpc));
-    }
-    let ri = match select_route(vh, req, is_grpc, &jwt.payloads) {
-        Ok(Some(ri)) => ri,
-        Ok(None) => return Decision::Local(LocalReply::new(404, ResponseFlag::NoRoute)),
-        Err(Unevaluable) => return Decision::Local(unevaluable_route(ctx, is_grpc)),
-    };
     let route = &vh.routes[ri];
     // ルート単位の認可（Linkerd の HTTPRoute を対象にした AuthorizationPolicy）
     if let Some(r) = &route.rbac {
