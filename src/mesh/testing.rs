@@ -541,7 +541,7 @@ pub(crate) fn values<'a>(headers: &'a [(Bytes, Bytes)], name: &str) -> Vec<&'a [
         .collect()
 }
 
-fn rt(s: std::net::TcpStream) -> crate::runtime::tcp::TcpStream {
+pub(crate) fn rt(s: std::net::TcpStream) -> crate::runtime::tcp::TcpStream {
     use std::os::fd::IntoRawFd;
     s.set_nonblocking(true).unwrap();
     // SAFETY: 所有権を移す

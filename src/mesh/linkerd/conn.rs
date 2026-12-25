@@ -103,7 +103,7 @@ async fn relay(mut ds: DownStream, tp: &TcpProxyCfg, dst: SocketAddr) {
     picked.end(false, false);
 }
 
-async fn outbound(cfg: &Config, stream: TcpStream, peer: SocketAddr, dst: SocketAddr) {
+pub(super) async fn outbound(cfg: &Config, stream: TcpStream, peer: SocketAddr, dst: SocketAddr) {
     // 自分自身への接続（ループ）は受けない
     if dst.port() == cfg.outbound_addr.port() && dst.ip().is_loopback() {
         return;

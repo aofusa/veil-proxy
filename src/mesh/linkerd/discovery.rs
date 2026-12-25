@@ -1661,6 +1661,24 @@ pub fn app_tcp(cfg: &Config) -> Arc<TcpProxyCfg> {
     .clone()
 }
 
+/// 直す前の `watch_outbound` の中身を試験から呼べる形にした物（動きは同じ）
+#[cfg(test)]
+fn apply_outbound(
+    cfg: &Arc<Config>,
+    dst: SocketAddr,
+    t: &OutTarget,
+    pol: &p::OutboundPolicy,
+    has_policy: bool,
+) -> bool {
+    match translate_outbound(cfg, dst, pol) {
+        Ok(oc) => {
+            t.cfg.store(Some(Arc::new(oc)));
+            true
+        }
+        Err(_) => has_policy,
+    }
+}
+
 // 失敗の注入と無効なバックエンド（制御プレーンが送る形から要求まで）
 #[cfg(test)]
 #[path = "failure_tests.rs"]
