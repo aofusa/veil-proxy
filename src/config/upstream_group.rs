@@ -890,7 +890,7 @@ impl UpstreamGroup {
         let mask: &[u64] = if count > 0 {
             usable
         } else {
-            count = self.healthy_count(healthy);
+            let _ = self.healthy_count(healthy);
             healthy
         };
         if count == 0 {
