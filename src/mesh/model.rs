@@ -764,7 +764,7 @@ impl RouteTable {
             }
             &buf[..host.len()]
         } else {
-            long = host.to_ascii_lowercase();
+            long = host.to_vec();
             &long
         };
         let key = std::str::from_utf8(h).unwrap_or("");
