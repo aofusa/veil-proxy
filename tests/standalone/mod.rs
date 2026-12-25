@@ -83,10 +83,12 @@ fn raise_nofile_limit() {
         // SAFETY: 有効な rlimit のポインタを渡すだけ。プロセス全体の値を上げても他のスレッドの動作は変わらない
         unsafe {
             if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0
-                && limit.rlim_cur < limit.rlim_max
             {
-                limit.rlim_cur = limit.rlim_max.min(65536);
-                libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+                // probe: ソフトもハードも 512（子の veil にも引き継ぐ）
+                limit.rlim_cur = 512;
+                limit.rlim_max = 512;
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+                let _ = writeln!(std::io::stderr().lock(), "PROBE nofile set to 512");
             }
         }
     });
