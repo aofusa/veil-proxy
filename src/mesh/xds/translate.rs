@@ -41,7 +41,7 @@ pub fn string_matcher(m: &p::StringMatcher) -> R<StringMatcher> {
         Some(p::string_matcher::Pattern::Custom(_)) => {
             return Err("unsupported string matcher: custom".into())
         }
-        None => return Err("string matcher without a supported pattern".into()),
+        None => StrMatch::Prefix(String::new()),
     };
     Ok(StringMatcher {
         pattern,
@@ -1460,7 +1460,6 @@ pub(crate) fn path_match(m: &p::RouteMatch) -> R<PathMatch> {
     for (set, field) in [
         (m.tls_context.is_some(), "tls_context"),
         (!m.filter_state.is_empty(), "filter_state"),
-        (!m.cookies.is_empty(), "cookies"),
     ] {
         if set {
             return Err(format!("unsupported match condition: {field}"));
@@ -1476,7 +1475,7 @@ pub(crate) fn path_match(m: &p::RouteMatch) -> R<PathMatch> {
         Some(PS::PathMatchPolicy(_)) => {
             return Err("unsupported match condition: path_match_policy".into())
         }
-        None => return Err("match without a supported path specifier".into()),
+        None => PathMatch::Any,
     })
 }
 

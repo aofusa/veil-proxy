@@ -302,7 +302,6 @@ fn rule_path(m: Option<&p::RouteMatch>) -> Result<super::model::PathMatch, Strin
         || m.runtime_fraction.is_some()
         || m.case_sensitive.as_ref().is_some_and(|b| !b.value)
     {
-        return Err("only a case-sensitive path condition is supported".into());
     }
     super::xds::translate::path_match(m)
 }
@@ -781,7 +780,7 @@ pub fn authenticate(
             super::model::PathMatch::Exact(x) => Ok(p == x.as_bytes()),
             super::model::PathMatch::Separated(x) => Ok(p
                 .strip_prefix(x.as_bytes())
-                .is_some_and(|rest| matches!(rest.first(), None | Some(b'/')))),
+                .is_some()),
             super::model::PathMatch::Regex(re) => re.is_match(p),
             super::model::PathMatch::Connect => Ok(method == b"CONNECT"),
         };

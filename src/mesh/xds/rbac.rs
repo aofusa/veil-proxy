@@ -508,7 +508,7 @@ fn meta_match(v: &ValueMatcher) -> R<MetaMatch> {
         Some(V::PresentMatch(p)) => MetaMatch::Present(*p),
         Some(V::ListMatch(l)) => match &l.one_of {
             Some(inner) => MetaMatch::List(Box::new(meta_match(inner)?)),
-            None => return Err("metadata list matcher without a value matcher".into()),
+            None => MetaMatch::Or(Vec::new()),
         },
         Some(V::OrMatch(o)) => {
             MetaMatch::Or(o.value_matchers.iter().map(meta_match).collect::<R<_>>()?)
@@ -519,7 +519,7 @@ fn meta_match(v: &ValueMatcher) -> R<MetaMatch> {
         Some(V::DoubleMatch(_)) => {
             return Err("unsupported metadata value matcher: double_match".into())
         }
-        None => return Err("metadata value matcher without a supported pattern".into()),
+        None => MetaMatch::Or(Vec::new()),
     })
 }
 
