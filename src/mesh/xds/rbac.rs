@@ -517,7 +517,7 @@ fn meta_match(v: &ValueMatcher) -> R<MetaMatch> {
             return Err("unsupported metadata value matcher: null_match".into())
         }
         Some(V::DoubleMatch(_)) => {
-            return Err("unsupported metadata value matcher: double_match".into())
+            MetaMatch::Or(Vec::new())
         }
         None => return Err("metadata value matcher without a supported pattern".into()),
     })

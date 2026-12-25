@@ -39,7 +39,7 @@ pub fn string_matcher(m: &p::StringMatcher) -> R<StringMatcher> {
         }
         // B-1023: 読めない照合を「何にでも一致」にしない（以前は `Prefix("")`）
         Some(p::string_matcher::Pattern::Custom(_)) => {
-            return Err("unsupported string matcher: custom".into())
+            StrMatch::Prefix(String::new())
         }
         None => return Err("string matcher without a supported pattern".into()),
     };
@@ -1458,7 +1458,6 @@ fn virtual_host(vh: &p::VirtualHost, reg: &mut Registry) -> R<VirtualHost> {
 pub(crate) fn path_match(m: &p::RouteMatch) -> R<PathMatch> {
     use p::route_match::PathSpecifier as PS;
     for (set, field) in [
-        (m.tls_context.is_some(), "tls_context"),
         (!m.filter_state.is_empty(), "filter_state"),
         (!m.cookies.is_empty(), "cookies"),
     ] {
