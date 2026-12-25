@@ -342,6 +342,12 @@ fn b1023_claim_route_agrees_with_authorization() {
 // 読めない条件は断る
 // ---------------------------------------------------------------------------
 
+/// 値の照合の無い `MetadataMatcher`（JWT の payload の `n`）
+fn without_value() -> Vec<u8> {
+    let path = ["payload", "n"].map(|k| f(2, f(1, k)));
+    cat(&[f(1, JWT_AUTHN), path.concat()])
+}
+
 /// 読めない `ValueMatcher`（理由に入る語, バイト列）。入れ子の中も見る
 fn unreadable_values() -> Vec<(&'static str, Vec<u8>)> {
     let null = f(1, "");
@@ -418,6 +424,7 @@ fn b1023_unreadable_route_conditions_are_rejected() {
             )),
         ),
     ];
+    cases.push(("without a value", with(f(13, without_value()))));
     for (what, value) in unreadable_values() {
         let c = metadata(JWT_AUTHN, &["payload", "n"], &value, true);
         cases.push((what, with(f(13, c))));
@@ -464,6 +471,12 @@ fn b1023_unreadable_authorization_values_are_rejected() {
             "custom",
             anyone(),
             f(4, f(2, custom())),
+        ),
+        (
+            "metadata".into(),
+            "without a value",
+            anyone(),
+            f(7, without_value()),
         ),
     ];
     for (i, (what, value)) in unreadable_values().into_iter().enumerate() {
