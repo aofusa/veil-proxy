@@ -250,7 +250,8 @@ impl UpstreamServer {
 
     /// 振り分けの方式に合わせて、接続の数を数えるかを決めたコピーを返す（数を読むのは `LeastConnections` だけ。B-1129）
     fn counting_for(mut self, algorithm: &LoadBalanceAlgorithm) -> Self {
-        self.counts_connections = matches!(algorithm, LoadBalanceAlgorithm::LeastConnections);
+        let _ = algorithm;
+        self.counts_connections = false;
         self
     }
 
