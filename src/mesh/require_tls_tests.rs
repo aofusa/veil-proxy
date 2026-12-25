@@ -214,6 +214,78 @@ fn b1022_other_virtual_hosts_still_take_plaintext() {
     });
 }
 
+/// `Location` は平文の既定のポート `:80` を落とし、ほかのポートは残す
+#[test]
+fn b1022_redirect_drops_the_default_http_port() {
+    if no_runtime() {
+        return;
+    }
+    crate::runtime::block_on(async move {
+        let m = mesh_with(EDGE, table(&[("*", ALL)]).unwrap(), Opts::default());
+        let mut wrong = Vec::new();
+        for (host, to) in [
+            ("svc", "https://svc/direct"),
+            ("svc:80", "https://svc/direct"),
+            ("svc:8080", "https://svc:8080/direct"),
+            ("[::1]:80", "https://[::1]/direct"),
+            ("[::1]", "https://[::1]/direct"),
+        ] {
+            let req = format!("GET /direct HTTP/1.1\r\nhost: {host}\r\n\r\n");
+            let r = h1(&m, req.into_bytes()).await;
+            if r != redirect(to) {
+                wrong.push((host, r));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
+
+/// 256 バイトを超える Host も、大小文字を区別せずに仮想ホストを選ぶ（大文字を混ぜて `require_tls` の在る仮想ホストから `*` へ
+/// 逃げられない）
+#[test]
+fn b1136_long_host_is_matched_without_case() {
+    let long = "A".repeat(300);
+    let mut t = table(&[
+        ("*.example.com", ALL),
+        ("pre.*", ALL),
+        (&format!("{}.example.net", long.to_ascii_lowercase()), ALL),
+        ("*", NONE),
+    ])
+    .unwrap();
+    // Istio の Gateway の表と同じく、Host のポートは照合に使わない
+    t.ignore_port = true;
+    let mut wrong = Vec::new();
+    for host in [
+        format!("{long}.EXAMPLE.COM"),
+        format!("{long}.Example.com:8080"),
+        format!("PRE.{long}"),
+        format!("{long}.EXAMPLE.NET"),
+    ] {
+        let vh = t.select_vhost(host.as_bytes()).unwrap();
+        if !vh.require_tls {
+            wrong.push((host, vh.name.clone()));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    let other = format!("{long}.EXAMPLE.ORG");
+    assert_eq!(t.select_vhost(other.as_bytes()).unwrap().name, "*");
+}
+
+/// UTF-8 でないバイトを含む Host も、ワイルドカードの仮想ホストに当たる（`*` へ落ちない）
+#[test]
+fn b1136_non_utf8_host_still_matches_the_wildcard() {
+    let mut t = table(&[("*.example.com", ALL), ("pre.*", ALL), ("*", NONE)]).unwrap();
+    t.ignore_port = true;
+    for host in [
+        &b"\xff.EXAMPLE.com"[..],
+        b"\xff.example.com:80",
+        b"pre.\xff",
+    ] {
+        let vh = t.select_vhost(host).unwrap();
+        assert!(vh.require_tls, "{host:?} -> {}", vh.name);
+    }
+}
+
 /// `Location` を作れない要求（Host が無い・ホストとして読めない・`OPTIONS *`）は 400。中継もしない
 #[test]
 fn b1022_requests_without_a_usable_target_get_a_400() {
@@ -261,6 +333,7 @@ fn b1086_gateway_does_not_pass_on_forwarding_headers_of_the_client() {
         ("x-forwarded-proto", "ftp"),
         ("forwarded", "for=9.9.9.9;proto=https"),
         ("x-envoy-external-address", "9.9.9.9"),
+        ("x-envoy-internal", "true"),
     ];
     let kept: Vec<String> = sent.iter().map(|(k, v)| format!("{k}: {v}")).collect();
     let own = |proto: &str| {

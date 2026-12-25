@@ -754,17 +754,19 @@ impl RouteTable {
 
     /// Host（`:authority`）から仮想ホストを選ぶ（Envoy と同じ優先順: 完全一致 → 接尾辞 → 接頭辞 → `*`）。
     pub fn select_vhost(&self, host: &[u8]) -> Option<&VirtualHost> {
-        let mut h = host;
         let mut buf = [0u8; 256];
-        let lower: &[u8] = if h.len() <= buf.len() {
-            for (d, s) in buf.iter_mut().zip(h.iter()) {
+        // B-1136: 256 バイトを超える名前も小文字にする（しないと大文字を混ぜた長い Host がワイルドカードの仮想ホストから
+        // 外れて `*` へ落ち、`require_tls` を外せる）。確保するのはこの時だけ
+        let long;
+        let h: &[u8] = if host.len() <= buf.len() {
+            for (d, s) in buf.iter_mut().zip(host.iter()) {
                 *d = s.to_ascii_lowercase();
             }
-            &buf[..h.len()]
+            &buf[..host.len()]
         } else {
-            h
+            long = host.to_ascii_lowercase();
+            &long
         };
-        h = lower;
         let key = std::str::from_utf8(h).unwrap_or("");
         if let Some(&i) = self.exact.get(key) {
             return self.vhosts.get(i);
@@ -775,14 +777,15 @@ impl RouteTable {
                 return self.vhosts.get(i);
             }
         }
-        let name = if self.ignore_port { no_port } else { key };
+        // ワイルドカードはバイト列で比べる（UTF-8 でない Host を空の名前にすると `*` へ落ちる）
+        let name = if self.ignore_port { strip_port(h) } else { h };
         for (suf, i) in &self.suffix {
-            if name.len() > suf.len() && name.ends_with(suf.as_str()) {
+            if name.len() > suf.len() && name.ends_with(suf.as_bytes()) {
                 return self.vhosts.get(*i);
             }
         }
         for (pre, i) in &self.prefix {
-            if name.len() > pre.len() && name.starts_with(pre.as_str()) {
+            if name.len() > pre.len() && name.starts_with(pre.as_bytes()) {
                 return self.vhosts.get(*i);
             }
         }
