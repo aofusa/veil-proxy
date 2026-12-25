@@ -772,22 +772,24 @@ impl FilterEngine {
     }
 
     /// 新しいインスタンスを作り、Proxy-Wasm SDK のライフサイクル（_start → root コンテキスト生成 → vm_start →
-    /// configure）を済ませる。失敗したら `http_ctx` を返す。
+    /// configure）を済ませる。
     ///
     /// - インスタンス枠（`total_memories`）が尽きていたら、上限付きで空きを待つ（B-299。fail closed で
     ///   一時的な枠切れをすぐ 503 にしない）。
     /// - ライフサイクルのトラップ・`on_vm_start`/`on_configure` の false は失敗（`lifecycle`。B-301）。
     /// - ライフサイクルの実時間の締切は `Window::Lifecycle`（B-110）。要求のコールバックには戻す。
-    async fn new_configured_instance(
-        &self,
-        module: &LoadedModule,
-        configuration: &Arc<[u8]>,
+    /// - ストアはフューチャにする前に作る（約 1 KB の `http_ctx` を、フューチャの入れ子ごとに写さない。B-1153）。
+    fn new_configured_instance<'a>(
+        &'a self,
+        module: &'a LoadedModule,
+        configuration: &'a Arc<[u8]>,
         http_ctx: HttpContext,
-    ) -> Result<(Store<HostState>, wasmtime::Instance), (anyhow::Error, Box<HttpContext>)> {
+    ) -> impl std::future::Future<Output = anyhow::Result<(Store<HostState>, wasmtime::Instance)>> + 'a
+    {
+        let rig = self.rig();
+        let store = rig.new_store(HostState::new(http_ctx));
         let quota = self.residents().quota.as_ref();
-        self.rig()
-            .new_configured_instance(&module.instance_pre, configuration, http_ctx, quota)
-            .await
+        rig.configured_instance(store, &module.instance_pre, configuration, quota)
     }
 
     /// 使い回すインスタンスを作るフューチャ（何も借りない。作っている途中で要求が落ちても、ほかの要求かワーカーのタスクが
@@ -797,7 +799,7 @@ impl FilterEngine {
         let (limits, ticker) = (self.limits, Arc::clone(&self.ticker));
         let instance_pre = module.instance_pre.clone();
         let configuration = Arc::clone(configuration);
-        let http_ctx = Self::module_ctx(module, &configuration);
+        let store = self.new_store(HostState::new(Self::module_ctx(module, &configuration)));
         Box::pin(async move {
             let rig = Rig {
                 engine: &engine,
@@ -806,23 +808,10 @@ impl FilterEngine {
             };
             // 使い回すインスタンスは枠を足してあるので数えない（使い回さないものに埋められても作れる）
             let (store, instance) = rig
-                .new_configured_instance(&instance_pre, &configuration, http_ctx, None)
-                .await
-                .map_err(|(e, _)| e)?;
+                .configured_instance(store, &instance_pre, &configuration, None)
+                .await?;
             Ok(PooledInstance::new(store, instance, &limits))
         })
-    }
-
-    /// 新しいインスタンスでライフサイクルを済ませる（要求の外のコールバック用。失敗はエラー）
-    async fn fresh_instance(
-        &self,
-        module: &LoadedModule,
-        configuration: &Arc<[u8]>,
-        http_ctx: HttpContext,
-    ) -> anyhow::Result<(Store<HostState>, wasmtime::Instance)> {
-        self.new_configured_instance(module, configuration, http_ctx)
-            .await
-            .map_err(|(e, _)| e)
     }
 
     /// コールバックを 1 つ届けるためだけに起こすインスタンス（`http_call`・gRPC の応答、tick、キューの通知、`on_done`）。
@@ -843,7 +832,9 @@ impl FilterEngine {
         with_http_context: bool,
     ) -> anyhow::Result<(Store<HostState>, wasmtime::Instance)> {
         http_ctx.discard_calls = true;
-        let (mut store, instance) = self.fresh_instance(module, configuration, http_ctx).await?;
+        let (mut store, instance) = self
+            .new_configured_instance(module, configuration, http_ctx)
+            .await?;
         if with_http_context {
             if let Ok(func) =
                 instance.get_typed_func::<(i32, i32), ()>(&mut store, "proxy_on_context_create")
@@ -1008,8 +999,7 @@ impl FilterEngine {
                 configuration,
                 Self::module_ctx(module, configuration),
             )
-            .await
-            .map_err(|(e, _)| e)?;
+            .await?;
         Self::set_request_attrs(&mut store.data_mut().http_ctx, sessions, true);
         // Step 4: Create HTTP context with root as parent
         let http_context_id = HTTP_CONTEXT_ID;
@@ -3624,7 +3614,9 @@ impl FilterEngine {
         http_ctx.plugin_configuration = configuration.clone();
         http_ctx.plugin_data = module.data_files.clone();
 
-        let (mut store, instance) = self.fresh_instance(module, configuration, http_ctx).await?;
+        let (mut store, instance) = self
+            .new_configured_instance(module, configuration, http_ctx)
+            .await?;
         let stream_context_id = 2i32;
         let root_context_id = 1i32;
         // network filter (stream) context は root context の子として作る。
@@ -3758,7 +3750,9 @@ impl FilterEngine {
         http_ctx.plugin_configuration = configuration.clone();
         http_ctx.plugin_data = module.data_files.clone();
 
-        let (mut store, instance) = self.fresh_instance(module, configuration, http_ctx).await?;
+        let (mut store, instance) = self
+            .new_configured_instance(module, configuration, http_ctx)
+            .await?;
         let stream_context_id = 2i32;
         let root_context_id = 1i32;
         if let Ok(func) =
@@ -3883,7 +3877,9 @@ impl FilterEngine {
         http_ctx.plugin_configuration = configuration.clone();
         http_ctx.plugin_data = module.data_files.clone();
 
-        let (mut store, instance) = self.fresh_instance(module, configuration, http_ctx).await?;
+        let (mut store, instance) = self
+            .new_configured_instance(module, configuration, http_ctx)
+            .await?;
         let stream_context_id = 2i32;
         let root_context_id = 1i32;
         if let Ok(func) =
@@ -3920,17 +3916,14 @@ impl Rig<'_> {
 
     /// [`FilterEngine::new_configured_instance`] の本体。`quota` は使い回さないインスタンスの数の上限（尽きていれば、プールの
     /// 枠が尽きたときと同じに、上限付きで待つ）。`None` は数えない（上限はプールが守る）
-    async fn new_configured_instance(
-        &self,
+    async fn configured_instance(
+        self,
+        mut store: Store<HostState>,
         instance_pre: &wasmtime::InstancePre<HostState>,
         configuration: &Arc<[u8]>,
-        http_ctx: HttpContext,
         quota: Option<&InstanceQuota>,
-    ) -> Result<(Store<HostState>, wasmtime::Instance), (anyhow::Error, Box<HttpContext>)> {
-        let mut store = self.new_store(HostState::new(http_ctx));
-        if let Err(e) = super::metering::arm(&mut store, &self.limits, Window::Lifecycle) {
-            return Err((e, Box::new(store.into_data().http_ctx)));
-        }
+    ) -> anyhow::Result<(Store<HostState>, wasmtime::Instance)> {
+        super::metering::arm(&mut store, &self.limits, Window::Lifecycle)?;
         let mut backoff_ms = 1u64;
         if let Some(quota) = quota {
             let permit = loop {
@@ -3947,10 +3940,7 @@ impl Rig<'_> {
                              total_tables)",
                             quota.limit()
                         );
-                        return Err((
-                            e.context(FailKind("instantiate")),
-                            Box::new(store.into_data().http_ctx),
-                        ));
+                        return Err(e.context(FailKind("instantiate")));
                     }
                 }
             };
@@ -3967,25 +3957,15 @@ impl Rig<'_> {
                     crate::runtime::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                     backoff_ms *= 2;
                 }
-                Err(e) => {
-                    return Err((
-                        e.context(FailKind("instantiate")),
-                        Box::new(store.into_data().http_ctx),
-                    ))
-                }
+                Err(e) => return Err(e.context(FailKind("instantiate"))),
             }
         };
-        if let Err(e) = run_lifecycle(&mut store, instance, configuration).await {
-            return Err((
-                e.context(FailKind("lifecycle")),
-                Box::new(store.into_data().http_ctx),
-            ));
-        }
+        run_lifecycle(&mut store, instance, configuration)
+            .await
+            .map_err(|e| e.context(FailKind("lifecycle")))?;
         // 起動時のコールバックの燃料を要求のコールバックの予算に含めない（B-301）。実時間の締切も 1 回のコールバックの
         // ものに戻す（B-110）
-        if let Err(e) = super::metering::arm(&mut store, &self.limits, Window::Callback) {
-            return Err((e, Box::new(store.into_data().http_ctx)));
-        }
+        super::metering::arm(&mut store, &self.limits, Window::Callback)?;
         Ok((store, instance))
     }
 }
@@ -4356,7 +4336,7 @@ mod exec_smoke_tests {
         };
         let (mut store, instance) = match created {
             Ok(v) => v,
-            Err((e, _)) => panic!("creating an instance must not trap while yielding: {e:#}"),
+            Err(e) => panic!("creating an instance must not trap while yielding: {e:#}"),
         };
 
         // 要求のコールバックの締切は 1 回のコールバックのもの: それを超えてエポックを進めると、次の呼び出しはトラップする
