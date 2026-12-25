@@ -1341,7 +1341,7 @@ fn outbound_grpc(
     let mut groups = Vec::new();
     for r in &g.routes {
         let rname = r.metadata.as_ref().map(|m| m.name()).unwrap_or_default();
-        let hosts = host_patterns(&rname, &r.hosts)?;
+        let hosts = host_patterns(&rname, &[])?;
         let mut routes = Vec::new();
         for rule in &r.rules {
             let failures = rule_failures(&rname, &rule.filters);
@@ -1735,7 +1735,7 @@ fn inbound_grpc_routes(
             .as_ref()
             .map(|m| m.name())
             .unwrap_or_default();
-        let hosts = host_patterns(&name, &route.hosts)?;
+        let hosts = host_patterns(&name, &[])?;
         let mut routes = Vec::new();
         let authzs: Vec<&p::Authz> = route.authorizations.iter().chain(server.iter()).collect();
         let rb = rbac(&authzs);
