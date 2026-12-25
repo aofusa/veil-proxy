@@ -255,6 +255,58 @@ fn b1129_expired_ejection_is_cleared_once() {
     assert!(!s.clear_expired_ejection());
 }
 
+/// 片付けは、読んだ後に書かれた新しい排除を消さない
+#[test]
+fn b1129_clearing_keeps_a_newer_ejection() {
+    let s = &equal(LoadBalanceAlgorithm::RoundRobin, 1).servers[0];
+    set_ejected_until(s, 1);
+    // 期限の過ぎた値 1 を読んだ後に、ほかのワーカーが排除し直した
+    s.eject_for(Duration::from_secs(3600));
+    assert!(!s.clear_ejection_read_as(1), "cleared a newer ejection");
+    assert!(s.is_ejected());
+}
+
+/// 同時に片付けても、片付けたと返るのは 1 つだけ
+#[test]
+fn b1129_concurrent_clearing_succeeds_once() {
+    const THREADS: usize = 4;
+    const ROUNDS: usize = 2000;
+    let s = &equal(LoadBalanceAlgorithm::RoundRobin, 1).servers[0];
+    // 期限の時計を 1 ms より先へ進めて、値 1 を期限切れにする
+    s.eject_for(Duration::from_millis(1));
+    wait_ejection_end(s);
+    let start = std::sync::Barrier::new(THREADS);
+    let go = std::sync::Barrier::new(THREADS);
+    let cleared = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                for _ in 0..ROUNDS {
+                    // 全員が前の回を終えてから、1 人が期限切れの値を置き直す
+                    if start.wait().is_leader() {
+                        set_ejected_until(s, 1);
+                    }
+                    go.wait();
+                    if s.clear_expired_ejection() {
+                        cleared.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    assert_eq!(cleared.load(Ordering::Relaxed), ROUNDS);
+}
+
+/// 写しに健全なサーバが 1 つも無ければ読み直す（読む間に健全の印が入れ替わると、写しだけが空になる）
+#[test]
+fn b1129_healthy_count_reads_again_when_the_snapshot_is_empty() {
+    let g = equal(LoadBalanceAlgorithm::RoundRobin, 70);
+    set_healthy(&g.servers[0], false);
+    let mut snapshot = [0u64; 2];
+    assert_eq!(g.healthy_count(&mut snapshot), 69);
+    assert_eq!(snapshot, [u64::MAX - 1, (1 << 6) - 1]);
+}
+
 /// 使えるサーバが無ければ健全なサーバへ逃げ、健全なサーバも無ければ `None`
 #[test]
 fn b1129_falls_back_to_healthy_servers_then_none() {
@@ -479,7 +531,8 @@ fn b1129_selection_races_with_state_changes() {
     }
 }
 
-/// 選ぶ道は確保しない（どの方式・どのサーバ数でも。スレッドの表と印の置き場を作る最初の 1 回を除く）
+/// 選ぶ道と、何も記録しないグループの結果の記録は確保しない（どの方式・どのサーバ数でも。スレッドの表と印の置き場を作る
+/// 最初の 1 回を除く）
 #[cfg(feature = "alloc-stats")]
 #[test]
 fn b1129_selection_does_not_allocate() {
@@ -487,12 +540,14 @@ fn b1129_selection_does_not_allocate() {
         for n in [1usize, 3, 64, 65, 200] {
             let g = equal(algorithm.clone(), n);
             g.servers[n / 2].eject_for(Duration::from_secs(3600));
+            let started = Instant::now();
             let pick = || {
                 let s = g.select_with_header_fn("192.0.2.1", |_| Some(&b"user-1"[..]));
                 let s = s.unwrap();
                 s.acquire();
                 s.admit();
                 s.release();
+                g.record_request(s, started, true);
             };
             pick();
             let before = crate::alloc_stats::allocs_here();

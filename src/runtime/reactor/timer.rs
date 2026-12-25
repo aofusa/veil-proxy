@@ -259,6 +259,11 @@ pub(crate) fn refresh_now() -> Instant {
     now
 }
 
+/// `block_on` を抜けるときに保持した時刻を捨てる（抜けたスレッドの [`coarse_now`] を止めない。io_uring 版と同じ）
+pub(crate) fn clear_loop_now() {
+    LOOP_NOW.with(|c| c.set(None));
+}
+
 /// 前の park が終わった時刻（まだ park していないスレッドでは `None`）。[`refresh_now`] を呼ぶのは各 poller の `park` の
 /// 終わりだけに保つ。ほかで呼ぶと、イベントを取り込んでいないのに実行器の時間の門が閉じる（B-862）。
 #[inline]

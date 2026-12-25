@@ -1220,6 +1220,7 @@ impl Executor {
             }
         }
 
+        super::timer::clear_loop_now();
         let value = result
             .borrow_mut()
             .take()

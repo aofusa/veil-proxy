@@ -1269,7 +1269,6 @@ async fn backend_task(
     notify: ConnWaker,
 ) {
     params.server().acquire();
-    let resilience_start = crate::runtime::time::coarse_now();
     let head = ReqHead::Raw(std::mem::take(&mut params.request_head));
     let watch = resp_tx.side();
     let outcome = {
@@ -1295,13 +1294,12 @@ async fn backend_task(
     // サーキットブレーカーも外れ値の排除も無いグループは、どれも分岐だけで抜ける
     let group = &params.upstream;
     match outcome {
-        Ok(()) => group.record_request(
+        Ok(()) => group.record_result(
             params.server(),
-            resilience_start,
             (1..500).contains(&params.resp_status.get()),
         ),
         Err(0) => group.record_unfinished(params.server()),
-        Err(_) => group.record_request(params.server(), resilience_start, false),
+        Err(_) => group.record_result(params.server(), false),
     }
 
     if let Err(status) = outcome {

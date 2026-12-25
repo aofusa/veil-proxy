@@ -149,11 +149,6 @@ pub(super) async fn handle_proxy(
     // HalfOpen のサーキットブレーカーのプローブを使う（結果を記録するか、記録しないなら返す。B-651）
     server.admit();
 
-    // F-06: リクエスト結果記録用の開始時刻（記録は `UpstreamGroup::record_request`。B-272）
-    // 粗い時計（起床時に読んだ時刻）を使う: 遅延は負荷分散・異常検知の平均にしか使わず、ミリ秒の精度で足りる。
-    // 要求ごとに 2 回の `Instant::now()`（FreeBSD aarch64 のプロファイルで `__vdso_gettc` が上位）を減らす
-    let resilience_start = crate::runtime::time::coarse_now();
-
     let target = &server.target;
     // コネクションプールキーの生成（F-170: 接続先表記＝conn_addr() を第 1 要素にする。
     // TCP では host:port と 1 バイトも変わらないため、プール再利用は不変）。
@@ -258,7 +253,7 @@ pub(super) async fn handle_proxy(
                 server.release();
                 // F-06: HTTP/1.1 経路と同じくサーキットブレーカー・異常検知へ反映する。
                 let success = matches!(&r, Some((_, status, _, _)) if *status < 500);
-                upstream_group.record_request(server, resilience_start, success);
+                upstream_group.record_result(server, success);
                 return r;
             }
             H1ViaH2::Http1(c) => c,
@@ -421,11 +416,11 @@ pub(super) async fn handle_proxy(
     // F-06: リクエスト結果をサーキットブレーカー・異常検知へ反映（5xx をバックエンド障害として扱う）。クライアントの側で
     // 終わった要求（`CLIENT_ENDED` の印。500 以上に見える）は数えない（B-627。`record_unsuccessful`）
     if matches!(&result, Some((_, status, _, _)) if *status < 500) {
-        upstream_group.record_request(server, resilience_start, true);
+        upstream_group.record_result(server, true);
         // stale-if-error は応答を書く前に決める（`write_gateway_error`・`cache_lookup::gateway_error_stale`。B-492）
         return result;
     }
-    record_unsuccessful(upstream_group, server, resilience_start, result)
+    record_unsuccessful(upstream_group, server, result)
 }
 
 /// キャッシュの当たりを返す要求の本文の残りが、まだ届いていない（読んでいない）か（B-600）。`Content-Length` が見出しと
@@ -492,7 +487,6 @@ pub(super) async fn answer_client_body_end(
 fn record_unsuccessful(
     upstream_group: &UpstreamGroup,
     server: &UpstreamServer,
-    resilience_start: std::time::Instant,
     result: Option<(ServerTls, u16, u64, bool)>,
 ) -> Option<(ServerTls, u16, u64, bool)> {
     match result {
@@ -502,7 +496,7 @@ fn record_unsuccessful(
             (status != 0).then_some((stream, status, total, close))
         }
         result => {
-            upstream_group.record_request(server, resilience_start, false);
+            upstream_group.record_result(server, false);
             result
         }
     }

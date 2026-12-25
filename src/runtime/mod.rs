@@ -334,6 +334,25 @@ mod tests {
         true
     }
 
+    /// B-1129: `block_on` を抜けたスレッドの粗い時計は止まらない（残ると、抜けた後にライブラリの利用者が呼ぶ
+    /// `is_ejected`・`select` で、排除が解けない）
+    #[test]
+    // 理由付き allow: テストは sleep を使用してよい（データプレーン非経由）。
+    #[allow(clippy::disallowed_methods)]
+    fn b1129_coarse_clock_advances_after_block_on() {
+        if !b729_init_driver() {
+            return;
+        }
+        // park を 1 度通して、起床の時刻を置かせる
+        super::block_on(async { super::time::sleep(Duration::from_millis(1)).await });
+        let before = super::time::coarse_now();
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            super::time::coarse_now() > before,
+            "the coarse clock stopped after block_on"
+        );
+    }
+
     /// B-729: 待ちの op（io_uring は読みの SQE、reactor は読めるのを待つ登録）を持った読みの Future を、スレッドの終わり
     /// までスレッドローカルに持たせても、スレッドは abort せずに終わる（op の表・リングが先に破棄されていたら、取り消さずに
     /// バッファを漏らす。保持が先 = 表が先に破棄される順で、直す前の io_uring は abort した）

@@ -177,6 +177,11 @@ struct ServerState {
     health: Line<HealthCounts>,
 }
 
+// 3 区画が別々の 128 バイトに分かれていること（`Line` の整列を外すと落ちる）
+const _: () = assert!(
+    std::mem::size_of::<ServerState>() == 384 && std::mem::align_of::<ServerState>() == 128
+);
+
 /// 排除の期限の時計の起点（最初の排除で決まる）
 static EJECT_ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
 
@@ -301,13 +306,19 @@ impl UpstreamServer {
 
     /// 期限の過ぎた排除を片付ける。片付けたら `true`（同時に呼んでも 1 つだけ。排除の終わりをメトリクスへ 1 度だけ出す）
     fn clear_expired_ejection(&self) -> bool {
-        let word = &self.state.read.0.ejected_until_ms;
-        let until = word.load(Ordering::Relaxed);
-        until != 0
-            && !before_ejection_end(until, &mut None)
-            && word
-                .compare_exchange(until, 0, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
+        let until = self.state.read.0.ejected_until_ms.load(Ordering::Relaxed);
+        until != 0 && !before_ejection_end(until, &mut None) && self.clear_ejection_read_as(until)
+    }
+
+    /// 期限が `until` と読んだ値のままなら 0 にする。読んだ後に書かれた新しい排除は消さない
+    #[inline]
+    fn clear_ejection_read_as(&self, until: u64) -> bool {
+        self.state
+            .read
+            .0
+            .ejected_until_ms
+            .compare_exchange(until, 0, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
     }
 
     /// リクエスト結果を記録し、必要なら排除判定を行う（パッシブ Outlier Detection）
@@ -1032,8 +1043,8 @@ impl UpstreamGroup {
 
     /// 上流の 1 要求の結果をサーキットブレーカー・外れ値の排除へ記録する（HTTP/1.1・HTTP/2・HTTP/3 で共有。B-272）。
     ///
-    /// `server` は `select*` が返したこのグループのサーバ（またはそのクローン）、`start` は要求を始めた粗い時計（`coarse_now`。
-    /// 今は使わない）。
+    /// `server` は `select*` が返したこのグループのサーバ（またはそのクローン）。`start` は使わない（公開の形を保つための
+    /// 引数。製品の経路は、開始の時刻を読まない `record_result` を呼ぶ）。
     /// どちらも設定していないグループは分岐だけで抜ける（要求ごとの経路に費用を足さない）。
     pub fn record_request(
         &self,
@@ -1041,6 +1052,11 @@ impl UpstreamGroup {
         _start: std::time::Instant,
         success: bool,
     ) {
+        self.record_result(server, success);
+    }
+
+    /// [`Self::record_request`] の中身
+    pub(crate) fn record_result(&self, server: &UpstreamServer, success: bool) {
         if !self.records_outcomes(server) {
             return;
         }
@@ -1091,6 +1107,14 @@ impl UpstreamGroup {
                 // B-278: 排除が解けたら 0 に戻す（以前は 1 のまま残った）
                 let addr = server.target.conn_addr();
                 crate::metrics::set_outlier_ejected(&self.name, addr.as_str(), ejected);
+                // 0 を書く前に、ほかのワーカーが排除し直して 1 を書いていることがある（その 1 を 0 で消す）。書いた後に
+                // 読み直す（書きと読みが入れ替わらないように区切る）。状態が変わった時だけの道
+                if !ejected {
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                    if server.is_ejected() {
+                        crate::metrics::set_outlier_ejected(&self.name, addr.as_str(), true);
+                    }
+                }
             }
         }
     }

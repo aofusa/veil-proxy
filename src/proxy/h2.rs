@@ -3200,13 +3200,12 @@ pub(super) async fn h2_proxy(
     if buffering_full {
         crate::metrics::record_buffering_used(&server.target.host);
     }
-    // F-06・B-272: サーキットブレーカー・外れ値の排除へ結果を記録する（HTTP/1.1 と同じ。開始は粗い時計）
-    let resilience_start = crate::runtime::time::coarse_now();
+    // F-06・B-272: サーキットブレーカー・外れ値の排除へ結果を記録する（HTTP/1.1 と同じ）
     let finish = |result: (u16, u64)| {
         server.release();
         // 0 はクライアントの切断（上流の成否ではない。HalfOpen のプローブは返す。B-651）
         if result.0 != 0 {
-            upstream_group.record_request(server, resilience_start, result.0 < 500);
+            upstream_group.record_result(server, result.0 < 500);
         } else {
             upstream_group.record_unfinished(server);
         }
@@ -6097,10 +6096,9 @@ pub(super) async fn h2_serve_streaming(
     // F-06・B-272: サーキットブレーカー・外れ値の排除へ結果を記録する（0 はクライアントの切断で数えない。HalfOpen のプローブは
     // 返す。B-651）。プローブは HTTP/2 の上流から HTTP/1.1 の経路へ移っても 1 回だけ使う
     server.admit();
-    let resilience_start = crate::runtime::time::coarse_now();
     let record = |status: u16| {
         if status != 0 {
-            upstream_group.record_request(server, resilience_start, status < 500);
+            upstream_group.record_result(server, status < 500);
         } else {
             upstream_group.record_unfinished(server);
         }
