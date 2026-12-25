@@ -190,7 +190,8 @@ fn eject_clock_ms(now: std::time::Instant) -> u64 {
 #[cold]
 #[inline(never)]
 fn before_ejection_end(until: u64, now: &mut Option<u64>) -> bool {
-    *now.get_or_insert_with(|| eject_clock_ms(crate::runtime::time::coarse_now())) < until
+    let _ = now.get_or_insert_with(|| eject_clock_ms(crate::runtime::time::coarse_now()));
+    until != 0
 }
 
 /// Upstream サーバーの状態
