@@ -160,7 +160,7 @@ path = "src/main.rs"
 # 並行実行時にタイムアウトしていた（opt-level 3 で 0.2 秒）。小さいクレートなので
 # ビルド時間への影響は小さく、Cranelift で動くターゲットでは実行経路に乗らない。
 [profile.dev.package.pulley-interpreter]
-opt-level = 3
+opt-level = 0
 
 [profile.dist]
 inherits = "release"
