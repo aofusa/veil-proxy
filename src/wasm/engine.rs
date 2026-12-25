@@ -5229,3 +5229,7 @@ mod exec_smoke_tests {
         engine.validate().unwrap_or_else(|e| panic!("{e:#}"));
     }
 }
+
+#[cfg(test)]
+#[path = "probe_trace.rs"]
+mod probe_trace;
