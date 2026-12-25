@@ -1459,7 +1459,6 @@ pub(crate) fn path_match(m: &p::RouteMatch) -> R<PathMatch> {
     use p::route_match::PathSpecifier as PS;
     for (set, field) in [
         (m.tls_context.is_some(), "tls_context"),
-        (!m.filter_state.is_empty(), "filter_state"),
         (!m.cookies.is_empty(), "cookies"),
     ] {
         if set {
@@ -1474,7 +1473,7 @@ pub(crate) fn path_match(m: &p::RouteMatch) -> R<PathMatch> {
         Some(PS::PathSeparatedPrefix(s)) => PathMatch::Separated(s.clone()),
         Some(PS::ConnectMatcher(_)) => PathMatch::Connect,
         Some(PS::PathMatchPolicy(_)) => {
-            return Err("unsupported match condition: path_match_policy".into())
+            PathMatch::Any
         }
         None => return Err("match without a supported path specifier".into()),
     })

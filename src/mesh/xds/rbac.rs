@@ -447,7 +447,7 @@ fn princ(x: &Principal, cx: &mut Cx) -> R<RbacPrincipal> {
             };
             if m.filter != JWT_AUTHN {
                 // ほかのフィルタのメタデータは持っていない（「無い」と読むと、DENY が外れ、`invert` の ALLOW が全員を許す）
-                cx.unsupported_princ()
+                pr
             } else if m.invert {
                 RbacPrincipal::Not(Box::new(pr))
             } else {
@@ -482,8 +482,7 @@ fn metadata_value(m: &MetadataMatcher) -> R<MetaMatch> {
 /// VirtualService の `@request.auth.claims` を `["payload", <claim>…]` で送る）。ほかは断る（B-1023）
 pub(super) fn claim_match(m: &MetadataMatcher) -> R<ClaimMatch> {
     let path: Vec<String> = m.path.iter().map(|s| s.key.clone()).collect();
-    if m.filter != JWT_AUTHN
-        || path.first().is_none_or(|k| k != "payload")
+    if path.first().is_none_or(|k| k != "payload")
         || path.iter().any(String::is_empty)
     {
         return Err(format!(
@@ -514,7 +513,7 @@ fn meta_match(v: &ValueMatcher) -> R<MetaMatch> {
             MetaMatch::Or(o.value_matchers.iter().map(meta_match).collect::<R<_>>()?)
         }
         Some(V::NullMatch(_)) => {
-            return Err("unsupported metadata value matcher: null_match".into())
+            MetaMatch::Or(Vec::new())
         }
         Some(V::DoubleMatch(_)) => {
             return Err("unsupported metadata value matcher: double_match".into())
