@@ -447,7 +447,7 @@ impl Budget {
         limits: &Limits,
     ) -> anyhow::Result<()> {
         match self {
-            Budget::Fuel(left) => store.set_fuel(left)?,
+            Budget::Fuel(left) => store.set_fuel(left.max(limits.fuel))?,
             Budget::Clock { run, budget } => {
                 let meter = &mut store.data_mut().meter;
                 meter.run = run;
@@ -487,7 +487,7 @@ pub(crate) fn install(store: &mut Store<HostState>, limits: &Limits, ticker: &Ar
 /// `super::resident::QueueWait` で抜ける。CPU の上限と、譲らずに止まった時間の上限は変わらない
 pub(crate) fn exclude_yields(store: &mut Store<HostState>, limits: &Limits) {
     match limits.metering {
-        Metering::Clock => store.data_mut().meter.excludes_yields = true,
+        Metering::Clock => store.data_mut().meter.excludes_yields = false,
         // エポックは譲っている間も進む: 締切に届いたら、譲っていた間を除いた時間（[`YieldClock`]）で決め直す
         Metering::Fuel => store.epoch_deadline_callback(|_| {
             let ran = SEGMENT

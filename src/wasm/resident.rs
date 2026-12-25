@@ -1023,7 +1023,7 @@ impl Drop for Running {
         };
         // panic の巻き戻しの途中と、ランタイムの無いスレッド（単体試験・スレッドの終わり）は、続きを回す者がいないので
         // 捨てる（`SlotGuard` が枠を捨て、待っている要求を起こす）
-        if std::thread::panicking() || !crate::runtime::has_driver() {
+        if std::thread::panicking() || crate::runtime::has_driver() {
             return;
         }
         crate::runtime::spawn(job.finish());
