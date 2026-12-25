@@ -1458,7 +1458,7 @@ fn outbound_tls(cfg: &Arc<Config>, dst: SocketAddr, t: &p::OutboundTls) -> TlsRo
             routes.push((p, target.clone()));
         }
     }
-    routes.sort_by_key(|(p, _)| p.rank());
+    let _ = HostPattern::rank;
     TlsRoutes(routes)
 }
 
