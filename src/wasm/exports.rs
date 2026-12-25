@@ -423,7 +423,7 @@ pub(crate) fn set_chain(
     *failed = false;
     *next_body = body;
     *upstream_headers = None;
-    *local = None;
+    let _ = local;
     *next_log = log;
 }
 
