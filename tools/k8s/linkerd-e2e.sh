@@ -2,7 +2,9 @@
 # Linkerd のサイドカー（linkerd2-proxy）を veil にした E2E（F-223・F-225）。kind の上の Linkerd（制御プレーンは本家）で
 # 本家の linkerd2-proxy の Pod と veil の Pod を動かし、Linkerd のタスクを試す。
 #
-#   tools/k8s/linkerd-e2e.sh <stock|veil|mixed> <smoke|tasks|ops|certs|viz|all> [--keep]
+#   tools/k8s/linkerd-e2e.sh <stock|veil|mixed> <smoke|tasks|ops|certs|viz|egress|all> [--keep]
+#
+#   egress: EgressNetwork の Deny と、HTTPRoute・TLSRoute の hostnames。クラスタの外の宛先は docker の内部ネットワークに作る
 #
 #   stock: 全 Pod が本家の linkerd2-proxy（台本の正しさの確認）
 #   veil:  全 Pod が veil
@@ -636,6 +638,310 @@ certs() {
   kubectl -n linkerd rollout status deploy/linkerd-identity deploy/linkerd-proxy-injector deploy/linkerd-destination --timeout=300s >/dev/null
 }
 
+# ---------------------------------------------------------------------------
+# egress: EgressNetwork の Deny と、HTTPRoute・TLSRoute の hostnames（B-1021・B-1145）
+# ---------------------------------------------------------------------------
+
+# クラスタの外の宛先は、kind のノードを足した docker の内部ネットワーク（TEST-NET-2。インターネットへは出ない）に置く。
+# kind の既定のネットワーク（172.18.0.0/16 など）は Linkerd の clusterNetworks の内なので、EgressNetwork が Accepted に
+# ならず（EgressReasonNetworkOverlap）、ルートが付かない
+EG_DNET=zz-veil-egress
+EG_HTTP_IP=198.51.100.10
+EG_FORTIO_IP=198.51.100.11
+EG_TLS_IP=198.51.100.12
+
+egress_down() {
+  local n
+  docker rm -f veil-eg-http veil-eg-fortio veil-eg-tls >/dev/null 2>&1
+  for n in $(kind get nodes --name "$CLUSTER" 2>/dev/null); do
+    docker network disconnect "$EG_DNET" "$n" >/dev/null 2>&1
+  done
+  docker network rm "$EG_DNET" >/dev/null 2>&1
+}
+
+# 宛先: HTTP（http-echo。要求を 1 行ずつ記録する）・gRPC と TCP の echo（fortio）・TLS（whoami。どの SNI でも受ける）
+egress_up() {
+  local n certs="$TMPDIR/egress-tls"
+  egress_down
+  docker network create --internal --subnet 198.51.100.0/24 "$EG_DNET" >/dev/null || return 1
+  for n in $(kind get nodes --name "$CLUSTER"); do
+    docker network connect "$EG_DNET" "$n" || return 1
+  done
+  mkdir -p "$certs"
+  openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=allowed.egress.test \
+    -keyout "$certs/tls.key" -out "$certs/tls.crt" >/dev/null 2>&1 || return 1
+  chmod 0644 "$certs/tls.key" "$certs/tls.crt"
+  docker run -d --name veil-eg-http --network "$EG_DNET" --ip "$EG_HTTP_IP" \
+    hashicorp/http-echo:latest -listen=:5678 -text=egress >/dev/null || return 1
+  docker run -d --name veil-eg-fortio --network "$EG_DNET" --ip "$EG_FORTIO_IP" \
+    fortio/fortio:latest server -http-port 8080 -grpc-port 8079 -tcp-port 8078 -redirect-port disabled >/dev/null || return 1
+  docker run -d --name veil-eg-tls --network "$EG_DNET" --ip "$EG_TLS_IP" -v "$certs:/certs:ro" \
+    traefik/whoami:latest -port 8443 -cert /certs/tls.crt -key /certs/tls.key -verbose >/dev/null || return 1
+}
+
+# TLSRoute は Gateway API の experimental の CRD。policy controller は起動の時にだけ TLSRoute の API の有無を調べるので、
+# 足した時は destination を起動し直す
+egress_tlsroute_crd() {
+  kubectl get crd tlsroutes.gateway.networking.k8s.io >/dev/null 2>&1 && return 0
+  kubectl apply -f https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/v1.2.1/config/crd/experimental/gateway.networking.k8s.io_tlsroutes.yaml >/dev/null || return 1
+  kubectl wait --for=condition=Established --timeout=120s crd/tlsroutes.gateway.networking.k8s.io >/dev/null || return 1
+  kubectl -n linkerd rollout restart deploy/linkerd-destination >/dev/null
+  kubectl -n linkerd rollout status deploy/linkerd-destination --timeout=300s >/dev/null
+}
+
+# eg_code <curl args...>: client からの要求の HTTP の状態（応答が無ければ 000）
+eg_code() { cexec curl -s -m 5 -o /dev/null -w '%{http_code}' "$@" 2>/dev/null; true; }
+eg_is() { [ "$(eg_code "${@:2}")" = "$1" ]; } # eg_is <want> <curl args...>
+# eg_reached <container> <path>: 宛先の記録にその要求が在る（pipefail の下なので grep -q は使わない）
+eg_reached() { docker logs "$1" 2>&1 | grep -F -- "$2" >/dev/null; }
+# eg_not_reached <container> <path> <label>
+eg_not_reached() {
+  sleep 2 # 宛先は応答の後に記録する
+  if eg_reached "$1" "$2"; then
+    bad "$3: a request reached the external server"
+    docker logs "$1" 2>&1 | grep -F -- "$2" | head -5 | sed 's/^/      /'
+  else
+    ok "$3: nothing reached the external server"
+  fi
+}
+
+# eg_grpc <cexec|pexec>: 外の fortio への gRPC の要求の grpc-status（応答に無ければ空）
+eg_grpc() {
+  "$1" sh -c "printf '\\000\\000\\000\\000\\000' > /tmp/grpc-req; curl -s -m 10 --http2-prior-knowledge -H 'content-type: application/grpc' -H 'te: trailers' --data-binary @/tmp/grpc-req -D - -o /dev/null http://$EG_FORTIO_IP:8079/grpc.health.v1.Health/Check" 2>/dev/null \
+    | tr -d '\r' | awk -F': *' 'tolower($1) == "grpc-status" { print $2 }' | tail -1
+}
+
+# eg_tcp <cexec|pexec> <token>: 外の TCP の echo へ、HTTP でも TLS でもないバイトを送る。返った物と、nc の終了コードを出す。
+# rc=143（timeout が止めた）は、接続が開いたまま。それ以外は、相手が閉じた
+eg_tcp() {
+  "$1" sh -c "{ printf '\\001\\002$2\\n'; sleep 12; } | { timeout 8 nc $EG_FORTIO_IP 8078; echo \" rc=\$?\"; }" 2>/dev/null
+}
+
+# 外の宛先が、mesh の外の Pod から直接は届く（拒否の確かめが、宛先や経路の不調で緑にならないように）
+egress_direct() {
+  [ "$(pexec curl -s -m 5 -o /dev/null -w '%{http_code}' "http://$EG_HTTP_IP:5678/direct" 2>/dev/null)" = 200 ] \
+    && eg_reached veil-eg-http /direct \
+    && [ "$(eg_grpc pexec)" = 0 ] \
+    && eg_tcp pexec eg-direct | grep -a eg-direct >/dev/null \
+    && [ "$(pexec curl -sk -m 5 -o /dev/null -w '%{http_code}' --resolve "blocked.egress.test:8443:$EG_TLS_IP" https://blocked.egress.test:8443/direct 2>/dev/null)" = 200 ]
+}
+
+# a・c・d: ルートの無い Deny の EgressNetwork（HTTP・gRPC・TCP）
+egress_deny() {
+  local c1 c2 out want
+  cat <<EOF | kubectl -n "$NS" apply -f - >/dev/null
+apiVersion: policy.linkerd.io/v1alpha1
+kind: EgressNetwork
+metadata: {name: eg-http}
+spec:
+  trafficPolicy: Deny
+  networks: [{cidr: $EG_HTTP_IP/32}, {cidr: $EG_FORTIO_IP/32}]
+EOF
+  retry 60 eg_is 403 "http://$EG_HTTP_IP:5678/a-warm" || true
+  c1="$(eg_code "http://$EG_HTTP_IP:5678/a-deny-get")"
+  c2="$(eg_code -X POST -d x "http://$EG_HTTP_IP:5678/a-deny-post")"
+  if [ "$c1 $c2" = "403 403" ]; then ok "EgressNetwork Deny: HTTP GET and POST -> 403"; else bad "EgressNetwork Deny HTTP: GET $c1, POST $c2 (want 403)"; fi
+  eg_not_reached veil-eg-http /a-deny "EgressNetwork Deny (HTTP)"
+  # 本家は、HTTP のルートの失敗を gRPC の要求には status に依らず FAILED_PRECONDITION (9) で返し、veil は 403 を PERMISSION_DENIED (7) にする
+  if is_veil client; then want=7; else want=9; fi
+  out="$(eg_grpc cexec)"
+  if [ "$out" = "$want" ]; then ok "EgressNetwork Deny: gRPC -> grpc-status $want"; else bad "EgressNetwork Deny gRPC: grpc-status '$out' (want $want)"; fi
+  out="$(eg_tcp cexec eg-tcp-deny | tr -d '\0\001\002')"
+  if echo "$out" | grep -a eg-tcp-deny >/dev/null; then
+    bad "EgressNetwork Deny TCP: the external server echoed the data: $out"
+  elif echo "$out" | grep -aE 'rc=(143|124)' >/dev/null || ! echo "$out" | grep -a 'rc=' >/dev/null; then
+    bad "EgressNetwork Deny TCP: the connection was not closed: $out"
+  else
+    ok "EgressNetwork Deny: TCP connection is closed and nothing is echoed"
+  fi
+}
+
+# b: 同じ EgressNetwork に、hostnames の在る HTTPRoute。制御プレーンは、ルートの後ろに hostnames の無い拒否の既定の
+# ルートを足すので、ほかのホストは 404 でなく 403。parentRef の port は必須
+egress_hostnames() {
+  local out c
+  cat <<EOF | kubectl -n "$NS" apply -f - >/dev/null
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: eg-allow-host}
+spec:
+  parentRefs: [{name: eg-http, kind: EgressNetwork, group: policy.linkerd.io, port: 5678}]
+  hostnames: [allowed.egress.test]
+  rules:
+  - backendRefs: [{name: eg-http, kind: EgressNetwork, group: policy.linkerd.io, port: 5678}]
+EOF
+  retry 60 eg_is 200 -H 'Host: allowed.egress.test' "http://$EG_HTTP_IP:5678/b-warm" || true
+  out="$(cexec curl -s -m 5 -H 'Host: allowed.egress.test' "http://$EG_HTTP_IP:5678/b-allowed" 2>/dev/null)" || true
+  if [ "$out" = egress ] && retry 10 eg_reached veil-eg-http /b-allowed; then
+    ok "HTTPRoute hostnames: the allowed host reaches the external server"
+  else
+    bad "HTTPRoute hostnames: allowed host: '$out'"
+    kubectl -n "$NS" get httproutes.gateway.networking.k8s.io eg-allow-host -o jsonpath='{.status}' 2>&1 | sed 's/^/      /'
+    echo
+  fi
+  c="$(eg_code -H 'Host: blocked.egress.test' "http://$EG_HTTP_IP:5678/b-other")"
+  if [ "$c" = 403 ]; then ok "HTTPRoute hostnames: another host -> 403"; else bad "HTTPRoute hostnames: another host: $c (want 403)"; fi
+  eg_not_reached veil-eg-http /b-other "HTTPRoute hostnames (another host)"
+  c="$(eg_code "http://$EG_HTTP_IP:5678/b-address")"
+  if [ "$c" = 403 ]; then ok "HTTPRoute hostnames: the address as the host -> 403"; else bad "HTTPRoute hostnames: address as host: $c (want 403)"; fi
+  eg_not_reached veil-eg-http /b-address "HTTPRoute hostnames (address as host)"
+}
+
+# e: TLSRoute の hostnames（SNI）。ほかの SNI・SNI の無い TLS・平文は閉じる。HTTPRoute の在る EgressNetwork では
+# 制御プレーンが TLSRoute を使わないので、別の EgressNetwork にする
+egress_tls() {
+  local c
+  cat <<EOF | kubectl -n "$NS" apply -f - >/dev/null
+apiVersion: policy.linkerd.io/v1alpha1
+kind: EgressNetwork
+metadata: {name: eg-tls}
+spec:
+  trafficPolicy: Deny
+  networks: [{cidr: $EG_TLS_IP/32}]
+---
+apiVersion: gateway.networking.k8s.io/v1alpha2
+kind: TLSRoute
+metadata: {name: eg-allow-sni}
+spec:
+  parentRefs: [{name: eg-tls, kind: EgressNetwork, group: policy.linkerd.io, port: 8443}]
+  hostnames: [allowed.egress.test]
+  rules:
+  - backendRefs: [{name: eg-tls, kind: EgressNetwork, group: policy.linkerd.io, port: 8443}]
+EOF
+  retry 60 eg_is 200 -k --resolve "allowed.egress.test:8443:$EG_TLS_IP" https://allowed.egress.test:8443/e-warm || true
+  c="$(eg_code -k --resolve "allowed.egress.test:8443:$EG_TLS_IP" https://allowed.egress.test:8443/e-allowed)"
+  if [ "$c" = 200 ]; then
+    ok "TLSRoute hostnames: the allowed SNI is relayed"
+  else
+    bad "TLSRoute hostnames: allowed SNI: $c (want 200)"
+    kubectl -n "$NS" get tlsroutes.gateway.networking.k8s.io eg-allow-sni -o jsonpath='{.status}' 2>&1 | sed 's/^/      /'
+    echo
+  fi
+  c="$(eg_code -k --resolve "blocked.egress.test:8443:$EG_TLS_IP" https://blocked.egress.test:8443/e-other)"
+  if [ "$c" = 000 ]; then ok "TLSRoute hostnames: another SNI is closed"; else bad "TLSRoute hostnames: another SNI: $c (want a closed connection)"; fi
+  c="$(eg_code -k "https://$EG_TLS_IP:8443/e-nosni")"
+  if [ "$c" = 000 ]; then ok "TLSRoute hostnames: TLS without SNI is closed"; else bad "TLSRoute hostnames: TLS without SNI: $c (want a closed connection)"; fi
+  # 宛先へ届けば、TLS の受け口は 400 を返す
+  c="$(eg_code "http://$EG_TLS_IP:8443/e-plain")"
+  if [ "$c" = 000 ]; then ok "TLSRoute hostnames: plaintext is closed"; else bad "TLSRoute hostnames: plaintext: $c (want a closed connection)"; fi
+  eg_not_reached veil-eg-tls /e-other "TLSRoute hostnames (another SNI)"
+  eg_not_reached veil-eg-tls /e-nosni "TLSRoute hostnames (no SNI)"
+}
+
+# f: inbound の hostnames。Server に付けた hostnames の在る HTTPRoute の認可は、そのホストの要求にだけ効く
+egress_inbound_hosts() {
+  local c="" c2="" o="" o2=""
+  # <client か client2 の exec> <host>
+  in_code() { "$1" curl -s -m 5 -o /dev/null -w '%{http_code}' -H "Host: $2" http://whoami/ 2>/dev/null; true; }
+  in_codes() {
+    c="$(in_code cexec api.egress.test)"; c2="$(in_code c2exec api.egress.test)"
+    o="$(in_code cexec other.egress.test)"; o2="$(in_code c2exec other.egress.test)"
+  }
+  cat <<EOF | kubectl -n "$NS" apply -f - >/dev/null
+apiVersion: policy.linkerd.io/v1beta3
+kind: Server
+metadata: {name: eg-whoami}
+spec:
+  podSelector: {matchLabels: {app: whoami}}
+  port: 80
+  proxyProtocol: HTTP/1
+---
+apiVersion: policy.linkerd.io/v1beta3
+kind: HTTPRoute
+metadata: {name: eg-host}
+spec:
+  parentRefs: [{name: eg-whoami, kind: Server, group: policy.linkerd.io}]
+  hostnames: [api.egress.test]
+  rules:
+  - matches: [{path: {type: PathPrefix, value: /}}]
+---
+apiVersion: policy.linkerd.io/v1alpha1
+kind: MeshTLSAuthentication
+metadata: {name: eg-client2}
+spec:
+  identities: ["client2.$NS.serviceaccount.identity.linkerd.cluster.local"]
+---
+apiVersion: policy.linkerd.io/v1alpha1
+kind: AuthorizationPolicy
+metadata: {name: eg-host-client2}
+spec:
+  targetRef: {group: policy.linkerd.io, kind: HTTPRoute, name: eg-host}
+  requiredAuthenticationRefs: [{name: eg-client2, kind: MeshTLSAuthentication, group: policy.linkerd.io}]
+EOF
+  in_host_only() { in_codes; [ "$c $c2 $o $o2" = "403 200 404 404" ]; }
+  retry 60 in_host_only || true
+  if [ "$c" = 403 ] && [ "$c2" = 200 ]; then
+    ok "inbound hostnames: the route's authorization applies to its host (client 403, client2 200)"
+  else
+    bad "inbound hostnames: host of the route: client $c (want 403), client2 $c2 (want 200)"
+  fi
+  # 当たるルートが無い要求は 404（ルートの認可で許可も拒否もされない）
+  if [ "$o $o2" = "404 404" ]; then
+    ok "inbound hostnames: another host matches no route (404 for client and client2)"
+  else
+    bad "inbound hostnames: another host: client $o, client2 $o2 (want 404 404)"
+  fi
+  # hostnames の無いルート（client だけ許可）を足す。ホストごとの認可が混ざらない
+  cat <<EOF | kubectl -n "$NS" apply -f - >/dev/null
+apiVersion: policy.linkerd.io/v1beta3
+kind: HTTPRoute
+metadata: {name: eg-any-host}
+spec:
+  parentRefs: [{name: eg-whoami, kind: Server, group: policy.linkerd.io}]
+  rules:
+  - matches: [{path: {type: PathPrefix, value: /}}]
+---
+apiVersion: policy.linkerd.io/v1alpha1
+kind: MeshTLSAuthentication
+metadata: {name: eg-client}
+spec:
+  identities: ["client.$NS.serviceaccount.identity.linkerd.cluster.local"]
+---
+apiVersion: policy.linkerd.io/v1alpha1
+kind: AuthorizationPolicy
+metadata: {name: eg-any-client}
+spec:
+  targetRef: {group: policy.linkerd.io, kind: HTTPRoute, name: eg-any-host}
+  requiredAuthenticationRefs: [{name: eg-client, kind: MeshTLSAuthentication, group: policy.linkerd.io}]
+EOF
+  in_both() { in_codes; [ "$c $c2 $o $o2" = "403 200 200 403" ]; }
+  retry 60 in_both || true
+  if [ "$c $c2 $o $o2" = "403 200 200 403" ]; then
+    ok "inbound hostnames: each host gets only its own route's authorization"
+  else
+    bad "inbound hostnames with two routes: host of the route: client $c client2 $c2 (want 403 200); another host: client $o client2 $o2 (want 200 403)"
+  fi
+  kubectl -n "$NS" delete authorizationpolicy.policy.linkerd.io eg-host-client2 eg-any-client >/dev/null 2>&1
+  kubectl -n "$NS" delete httproute.policy.linkerd.io eg-host eg-any-host >/dev/null 2>&1
+  kubectl -n "$NS" delete meshtlsauthentication eg-client eg-client2 >/dev/null 2>&1
+  kubectl -n "$NS" delete servers.policy.linkerd.io eg-whoami >/dev/null 2>&1
+}
+
+egress() {
+  log "egress ($MODE)"
+  local tls=1 c
+  egress_tlsroute_crd || { bad "egress: TLSRoute CRD"; tls=0; }
+  if egress_up && retry 60 egress_direct; then
+    egress_deny
+    egress_hostnames
+    [ "$tls" = 1 ] && egress_tls
+  else
+    bad "egress: the external servers are not reachable from a pod outside the mesh"
+  fi
+  egress_inbound_hosts
+  if [ $FAIL != 0 ]; then
+    for c in veil-eg-http veil-eg-fortio veil-eg-tls; do
+      echo "  --- $c"
+      docker logs --tail=20 "$c" 2>&1 | sed 's/^/      /'
+    done
+    kubectl -n "$NS" get egressnetworks.policy.linkerd.io -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.status}{"\n"}{end}' 2>&1 | sed 's/^/      /'
+  fi
+  kubectl -n "$NS" delete httproutes.gateway.networking.k8s.io eg-allow-host >/dev/null 2>&1
+  [ "$tls" = 1 ] && kubectl -n "$NS" delete tlsroutes.gateway.networking.k8s.io eg-allow-sni >/dev/null 2>&1
+  kubectl -n "$NS" delete egressnetworks.policy.linkerd.io eg-http eg-tls >/dev/null 2>&1
+  [ "$KEEP" != "--keep" ] && egress_down
+}
+
 cleanup() {
   if [ "$KEEP" != "--keep" ]; then
     kubectl delete ns "$NS" "$NS-plain" --wait=false >/dev/null 2>&1
@@ -650,7 +956,8 @@ case "$SUITE" in
   ops) ops ;;
   viz) viz ;;
   certs) certs ;;
-  all) smoke; tasks; ops; certs; viz ;;
+  egress) egress ;;
+  all) smoke; tasks; ops; certs; viz; egress ;;
 esac
 cleanup
 echo "== $MODE/$SUITE: pass=$PASS $([ $FAIL = 0 ] && echo ALL OK || echo FAILED)"
