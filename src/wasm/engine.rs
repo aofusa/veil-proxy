@@ -153,7 +153,40 @@ enum Settled {
     Failed(anyhow::Error),
 }
 
-/// 段の後の持ち主（[`FilterEngine::settle`]）。どちらからも、段が残した値（ヘッダ・本文）を取り出せる
+/// コールバックの結果をまとめる（F-293・B-299）。
+///
+/// - Pause なら保留中の `http_call` をその場で解決して再開する（F-62）。再開の失敗は失敗として返す
+///   （以前は成功扱いで続けていた）。
+/// - `send_local_response` 済みなら、その後でトラップしても返す（以前は失敗の側で捨てていた）。失敗はここで数える
+///   （`phase`。以後のログの段で、ほかの要求の失敗〈[`INSTANCE_LOST`]〉として数えない）。
+///
+/// 値は `(After, bool, Settled)`。bool はインスタンスを返してよいか（トラップ・エラーのインスタンスは捨てる）。
+///
+/// 関数にしない: 普通の段（Pause しない）は何も待たないので、フューチャの段を増やさずに終える（B-1153。`async fn` にすると、
+/// 待たない要求もインスタンスの持ち主をフューチャへ写し、写し戻す）
+macro_rules! settle {
+    ($engine:expr, $module:expr, $phase:expr, $lease:expr, $run:expr, $sessions:expr $(,)?) => {{
+        let (after, result) = match $run.map(FilterAction::from) {
+            Ok(FilterAction::Continue) => (After::Lease($lease), Ok(false)),
+            Ok(FilterAction::Pause) => $engine.settle_pause($module, $lease, $sessions).await,
+            Err(e) => (After::Lease($lease), Err(e)),
+        };
+        Self::settled($module, $phase, after, result, $sessions)
+    }};
+}
+
+/// [`settle!`] の後の [`FilterEngine::close_session`]（段の終わり。context は要求の終わりまで残す）。普通の段は待たない
+macro_rules! close_after {
+    ($engine:expr, $module:expr, $after:expr, $ok:expr, $sessions:expr) => {
+        if let Some(lease) = Self::close_now($module, $after, $ok, $sessions) {
+            $engine
+                .close_session($module, lease, true, $sessions, false)
+                .await;
+        }
+    };
+}
+
+/// 段の後の持ち主（[`settle!`]）。どちらからも、段が残した値（ヘッダ・本文）を取り出せる
 enum After {
     /// 借りているインスタンス
     Lease(Lease),
@@ -948,6 +981,16 @@ impl FilterEngine {
         line_by_caller: bool,
     ) -> anyhow::Result<Lease> {
         if module.instance_reuse {
+            let now = self.open_reused_now(
+                module,
+                configuration,
+                sessions,
+                defer_create,
+                line_by_caller,
+            );
+            if let Some(lease) = now {
+                return lease;
+            }
             return self
                 .open_reused(
                     module,
@@ -983,6 +1026,59 @@ impl FilterEngine {
         }
 
         Ok(Lease::fresh(store, instance, http_context_id))
+    }
+
+    /// [`Self::open_reused`] の普通の道: インスタンスが空いていて、先にすることも無いなら、待たずに用意する（B-1153:
+    /// 待たない要求は、フューチャの段を増やさない）。`None` なら [`Self::open_reused`] で続ける（何も失っていない）
+    fn open_reused_now(
+        &self,
+        module: &LoadedModule,
+        configuration: &Arc<[u8]>,
+        sessions: Option<&RequestSessions>,
+        defer_create: bool,
+        line_by_caller: bool,
+    ) -> Option<anyhow::Result<Lease>> {
+        let module_key = module_key(module);
+        if let Some((slot, context_id)) = sessions.and_then(|r| r.find(module_key, configuration)) {
+            if slot.has_pending_deletes() || slot.was_deleted(context_id) {
+                return None;
+            }
+            let inst = slot.take_free()?;
+            let mut lease = Lease::resume_context(slot, inst, context_id);
+            if let Err(e) = self.arm_store(lease.store_mut()) {
+                lease.fail();
+                return Some(Err(e));
+            }
+            Self::set_request_attrs(lease.ctx_mut(), sessions, true);
+            return Some(Ok(lease));
+        }
+        if !defer_create {
+            return None;
+        }
+        let (slot, inst) = module.pool.resident(configuration).checkout_free()?;
+        let mut lease = Lease::new_context(slot, inst, sessions.is_some());
+        if self.arm_store(lease.store_mut()).is_err() {
+            // まだ何も失っていないので、作り直したもので続ける
+            lease.fail();
+            return None;
+        }
+        Self::begin_context(&mut lease, module_key, sessions, !line_by_caller);
+        lease.create_pending = Some((lease.context_id, ROOT_CONTEXT_ID));
+        Some(Ok(lease))
+    }
+
+    /// 新しい context の、作る段を呼ぶ前にすること: 要求の属性を置き、要求の並びに載せる（呼んでいる途中で要求が落ちても、
+    /// 作った context を次の利用で消せる）
+    fn begin_context(
+        lease: &mut Lease,
+        module_key: usize,
+        sessions: Option<&RequestSessions>,
+        with_line: bool,
+    ) {
+        Self::set_request_attrs(lease.ctx_mut(), sessions, with_line);
+        if let (Some(r), Some(slot)) = (sessions, lease.slot()) {
+            r.insert(module_key, std::rc::Rc::clone(slot), lease.context_id);
+        }
     }
 
     /// 使い回すインスタンスを借りて、要求の http context を用意する（F-425）。塞がっていたら先着順で待つ。
@@ -1053,11 +1149,13 @@ impl FilterEngine {
             }
         };
         // ここから作る段を呼ぶまで await を置かない（要求の並びに載せた context が、作られないまま消されないように）
-        Self::set_request_attrs(lease.ctx_mut(), sessions, !(defer_create && line_by_caller));
+        Self::begin_context(
+            &mut lease,
+            module_key,
+            sessions,
+            !(defer_create && line_by_caller),
+        );
         let context_id = lease.context_id;
-        if let (Some(r), Some(slot)) = (sessions, lease.slot()) {
-            r.insert(module_key, std::rc::Rc::clone(slot), context_id);
-        }
         if defer_create {
             // 作る段のエラーは呼んだ段の失敗として扱う（インスタンスを捨てる）
             lease.create_pending = Some((context_id, ROOT_CONTEXT_ID));
@@ -1150,19 +1248,29 @@ impl FilterEngine {
         Self::release_session(module, lease, ok, sessions, end);
     }
 
-    /// [`Self::settle`] の後の [`Self::close_session`]（段の終わり。context は要求の終わりまで残す）
-    async fn close_after(
-        &self,
+    /// [`close_after!`] の、待たない道。context が要求の終わりまで続くものと、捨てるものは、ここで片付く。この段の終わりに
+    /// context を消すもの（要求の並びの無い呼び出し）だけを返す
+    fn close_now(
         module: &LoadedModule,
         after: After,
         ok: bool,
         sessions: Option<&RequestSessions>,
-    ) {
-        match after {
-            After::Lease(lease) => self.close_session(module, lease, ok, sessions, false).await,
+    ) -> Option<Lease> {
+        let lease = match after {
+            After::Lease(lease) => lease,
             // 要求の状態だけが残っている（始めていない `http_call` は tick のスレッドへ移る）
-            After::Lost(ctx) => drop(ctx),
+            After::Lost(ctx) => {
+                drop(ctx);
+                return None;
+            }
+        };
+        // 使い回さないモジュール: 捨てる
+        lease.slot()?;
+        if ok && !lease.request_scoped {
+            return Some(lease);
         }
+        Self::release_session(module, lease, ok, sessions, false);
+        None
     }
 
     /// `proxy_on_delete` の後（または呼ばずに）インスタンスを片付ける（[`Self::close_session`]）。`end` は http context を
@@ -1184,49 +1292,44 @@ impl FilterEngine {
         lease.release();
     }
 
-    /// コールバックの結果をまとめる（F-293・B-299）。
-    ///
-    /// - Pause なら保留中の `http_call` をその場で解決して再開する（F-62）。再開の失敗は失敗として返す
-    ///   （以前は成功扱いで続けていた）。
-    /// - `send_local_response` 済みなら、その後でトラップしても返す（以前は失敗の側で捨てていた）。失敗はここで数える
-    ///   （`phase`。以後のログの段で、ほかの要求の失敗〈[`INSTANCE_LOST`]〉として数えない）。
-    ///
-    /// 戻り値の bool はインスタンスを返してよいか（トラップ・エラーのインスタンスは捨てる）。
-    async fn settle(
+    /// Pause した段の保留中の `http_call` をその場で解決して再開する（F-62。[`settle!`]）。`Ok(true)` は Pause のまま
+    async fn settle_pause(
         &self,
         module: &LoadedModule,
-        phase: &'static str,
         mut lease: Lease,
-        run: anyhow::Result<i32>,
+        sessions: Option<&RequestSessions>,
+    ) -> (After, anyhow::Result<bool>) {
+        lease.ctx_mut().stream_resumed = false;
+        let (after, resolved) = self.resolve_pending_http_calls_inline(module, lease).await;
+        let result = match resolved {
+            // 応答を受けたモジュールが再開した（`proxy_continue_stream`）か、ローカル応答を決めた。
+            // B-320: どちらでもない（再開も拒否もしない・`max_http_calls` 回を超えてコールが
+            // 残った）なら Pause のまま（以前は続けていて、決めていない Pause が許可になった。F20）
+            Ok(true) => {
+                let ctx = after.ctx();
+                Ok(!(ctx.stream_resumed || ctx.local_response.is_some()))
+            }
+            // インラインで待てるものが無い Pause
+            Ok(false) => Ok(true),
+            Err(e) => Err(match &after {
+                After::Lost(ctx) => {
+                    Self::mark_lost(module, &ctx.plugin_configuration, sessions);
+                    e
+                }
+                After::Lease(_) => e.context(FailKind("http_call_resume")),
+            }),
+        };
+        (after, result)
+    }
+
+    /// [`settle!`] の、待たない残り。`result` は段の結果（`Ok(true)` は Pause）
+    fn settled(
+        module: &LoadedModule,
+        phase: &'static str,
+        mut after: After,
+        result: anyhow::Result<bool>,
         sessions: Option<&RequestSessions>,
     ) -> (After, bool, Settled) {
-        let (mut after, result) = match run.map(FilterAction::from) {
-            Ok(FilterAction::Continue) => (After::Lease(lease), Ok(false)),
-            Ok(FilterAction::Pause) => {
-                lease.ctx_mut().stream_resumed = false;
-                let (after, resolved) = self.resolve_pending_http_calls_inline(module, lease).await;
-                let result = match resolved {
-                    // 応答を受けたモジュールが再開した（`proxy_continue_stream`）か、ローカル応答を決めた。
-                    // B-320: どちらでもない（再開も拒否もしない・`max_http_calls` 回を超えてコールが
-                    // 残った）なら Pause のまま（以前は続けていて、決めていない Pause が許可になった。F20）
-                    Ok(true) => {
-                        let ctx = after.ctx();
-                        Ok(!(ctx.stream_resumed || ctx.local_response.is_some()))
-                    }
-                    // インラインで待てるものが無い Pause
-                    Ok(false) => Ok(true),
-                    Err(e) => Err(match &after {
-                        After::Lost(ctx) => {
-                            Self::mark_lost(module, &ctx.plugin_configuration, sessions);
-                            e
-                        }
-                        After::Lease(_) => e.context(FailKind("http_call_resume")),
-                    }),
-                };
-                (after, result)
-            }
-            Err(e) => (After::Lease(lease), Err(e)),
-        };
         let ok = result.is_ok();
         // 本文を複製しない（コンテキストはこの後返すか捨てるだけ。B-175）
         if let Some(local) = after.ctx_mut().local_response.take() {
@@ -1609,9 +1712,8 @@ impl FilterEngine {
             .run_headers_module(module, lease, true, num_headers, end_of_stream)
             .await;
 
-        let (mut after, ok, settled) = self
-            .settle(module, "request_headers", lease, run, sessions)
-            .await;
+        let (mut after, ok, settled) =
+            settle!(self, module, "request_headers", lease, run, sessions);
         let result = match settled {
             Settled::Continue => Ok(ModuleAction::Continue),
             Settled::Pause { grpc } => Ok(ModuleAction::Pause { grpc }),
@@ -1625,7 +1727,7 @@ impl FilterEngine {
         // ヘッダをコンテキストから回収（ゼロコピー・ムーブ。resume 中の変更も反映される。B-746: 枠付け・接続の行は
         // フィルタが触れる前のものに戻る）
         let headers = after.ctx_mut().take_request_headers();
-        self.close_after(module, after, ok, sessions).await;
+        close_after!(self, module, after, ok, sessions);
         (headers, result)
     }
 
@@ -1741,7 +1843,7 @@ impl FilterEngine {
         } else {
             "request_headers"
         };
-        let (mut after, ok, settled) = self.settle(module, phase, lease, run, Some(sessions)).await;
+        let (mut after, ok, settled) = settle!(self, module, phase, lease, run, Some(sessions));
         let (headers, step) = if body_step.is_some() {
             let result = match settled {
                 Settled::Local(r) => {
@@ -1783,7 +1885,7 @@ impl FilterEngine {
             let headers = after.ctx_mut().take_request_headers();
             (headers, RequestStep::Headers(result))
         };
-        self.close_after(module, after, ok, Some(sessions)).await;
+        close_after!(self, module, after, ok, Some(sessions));
         (headers, step)
     }
 
@@ -1952,9 +2054,8 @@ impl FilterEngine {
             .run_headers_module(module, lease, false, num_headers, end_of_stream)
             .await;
 
-        let (mut after, ok, settled) = self
-            .settle(module, "response_headers", lease, run, sessions)
-            .await;
+        let (mut after, ok, settled) =
+            settle!(self, module, "response_headers", lease, run, sessions);
         let result = match settled {
             Settled::Continue => Ok(ModuleAction::Continue),
             Settled::Pause { grpc } => Ok(ModuleAction::Pause { grpc }),
@@ -1968,7 +2069,7 @@ impl FilterEngine {
         // ヘッダをコンテキストから回収（ゼロコピー・ムーブ。resume 中の変更も反映される）
         // B-746: 枠付け・接続の行はフィルタが触れる前のものに戻る
         let headers = after.ctx_mut().take_response_headers(sessions);
-        self.close_after(module, after, ok, sessions).await;
+        close_after!(self, module, after, ok, sessions);
         (headers, result)
     }
 
@@ -2355,9 +2456,7 @@ impl FilterEngine {
         }
 
         // Check for local response / modifications（B-299: トラップの前のローカルレスポンスも返す）
-        let (mut after, ok, settled) = self
-            .settle(module, "request_body", lease, run, sessions)
-            .await;
+        let (mut after, ok, settled) = settle!(self, module, "request_body", lease, run, sessions);
         let result = match settled {
             Settled::Local(r) => {
                 hand_over_code_details(after.ctx(), sessions);
@@ -2376,7 +2475,7 @@ impl FilterEngine {
                 Ok(BodyModuleResult::Continue { modified_body })
             }
         };
-        self.close_after(module, after, ok, sessions).await;
+        close_after!(self, module, after, ok, sessions);
         result
     }
 
@@ -2514,9 +2613,7 @@ impl FilterEngine {
         }
 
         // Check for local response / modifications（B-299: トラップの前のローカルレスポンスも返す）
-        let (mut after, ok, settled) = self
-            .settle(module, "response_body", lease, run, sessions)
-            .await;
+        let (mut after, ok, settled) = settle!(self, module, "response_body", lease, run, sessions);
         let result = match settled {
             Settled::Local(r) => {
                 hand_over_code_details(after.ctx(), sessions);
@@ -2535,7 +2632,7 @@ impl FilterEngine {
                 Ok(BodyModuleResult::Continue { modified_body })
             }
         };
-        self.close_after(module, after, ok, sessions).await;
+        close_after!(self, module, after, ok, sessions);
         result
     }
 
@@ -2954,9 +3051,8 @@ impl FilterEngine {
         let run = run.unwrap_or(Ok(0)); // Continue if not exported
 
         // B-299: トラップの前のローカルレスポンスも返す
-        let (mut after, ok, settled) = self
-            .settle(module, "request_trailers", lease, run, sessions)
-            .await;
+        let (mut after, ok, settled) =
+            settle!(self, module, "request_trailers", lease, run, sessions);
         let result = match settled {
             Settled::Local(r) => {
                 hand_over_code_details(after.ctx(), sessions);
@@ -2974,7 +3070,7 @@ impl FilterEngine {
                 Ok(ModuleResult::Continue { modified_headers })
             }
         };
-        self.close_after(module, after, ok, sessions).await;
+        close_after!(self, module, after, ok, sessions);
         result
     }
 
@@ -3065,9 +3161,8 @@ impl FilterEngine {
         let run = run.unwrap_or(Ok(0)); // Continue if not exported
 
         // B-299: トラップの前のローカルレスポンスも返す
-        let (mut after, ok, settled) = self
-            .settle(module, "response_trailers", lease, run, sessions)
-            .await;
+        let (mut after, ok, settled) =
+            settle!(self, module, "response_trailers", lease, run, sessions);
         let result = match settled {
             Settled::Local(r) => Ok(ModuleResult::LocalResponse(r)),
             Settled::Failed(e) => Err(e),
@@ -3082,7 +3177,7 @@ impl FilterEngine {
                 Ok(ModuleResult::Continue { modified_headers })
             }
         };
-        self.close_after(module, after, ok, sessions).await;
+        close_after!(self, module, after, ok, sessions);
         result
     }
 

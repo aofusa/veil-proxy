@@ -158,13 +158,17 @@ impl InstanceSlot {
         Self::empty(configuration, None)
     }
 
+    /// 空いているインスタンスを借りる（塞がっている・捨てられていれば `None`）
+    pub(crate) fn take_free(&self) -> Option<PooledInstance> {
+        self.inst.borrow_mut().take()
+    }
+
     /// インスタンスを借りる（塞がっていれば、先着順で `wait` まで待つ）。空いていれば、時計もタイマーも使わない。
     ///
     /// 時間切れと手渡しが重なったら手渡しが勝つ（`timeout` は内側を先に見る）。時間切れになったら列から抜ける（[`Acquire`] の
     /// `Drop`）ので、後ろの人は起こし忘れなく進む
     pub(crate) async fn lend(&self, wait: &mut QueueWait) -> Result<PooledInstance, NoInstance> {
-        let free = self.inst.borrow_mut().take();
-        if let Some(inst) = free {
+        if let Some(inst) = self.take_free() {
             return Ok(inst);
         }
         if self.dead.get() {
@@ -259,6 +263,11 @@ impl InstanceSlot {
             }
             None => self.already_deleted.borrow_mut().push(context_id),
         }
+    }
+
+    /// 消す予定の context があるか
+    pub(crate) fn has_pending_deletes(&self) -> bool {
+        !self.pending_delete.borrow().is_empty()
     }
 
     /// 消す予定の context を `max` 個まで取り出す
@@ -576,6 +585,22 @@ impl Resident {
         }
     }
 
+    /// [`Self::checkout`] の普通の道: 今のインスタンスが空いていて、すぐに新しい context を作れるなら借りる。先にすることが
+    /// ある（作る・待つ・替える・終わった要求の context を消す）なら、何もせずに `None`
+    pub(crate) fn checkout_free(&self) -> Option<(Rc<InstanceSlot>, PooledInstance)> {
+        let state = self.state.borrow();
+        let State::Live(slot) = &*state else {
+            return None;
+        };
+        if slot.has_pending_deletes() {
+            return None;
+        }
+        let mut free = slot.inst.borrow_mut();
+        let inst = free.take_if(|i| i.next_context_id < LAST_CONTEXT_ID)?;
+        drop(free);
+        Some((Rc::clone(slot), inst))
+    }
+
     /// 新しい要求の context を作るために借りる。まだ 1 つも段を呼んでいない要求なので、並んでいる間にインスタンスが
     /// 捨てられたら、作り直しを待って進む。列で待つ時間は合わせて `wait` まで
     pub(crate) async fn checkout(
@@ -784,6 +809,7 @@ pub(crate) fn release_unused() {
 }
 
 /// 捨てられたモジュール（リロード前のエンジンのもの）の持ち分を捨てる
+#[cold]
 pub(crate) fn release_unloaded() {
     let old: Vec<LocalEntry> = LOCAL
         .try_with(|l| {
@@ -833,17 +859,26 @@ impl ResidentPool {
 
     /// このスレッドの、`configuration` のインスタンスの持ち主（無ければ作る）
     pub(crate) fn resident(&self, configuration: &Arc<[u8]>) -> Rc<Resident> {
-        release_unloaded();
         let generation = self.generation.load(Ordering::Relaxed);
+        let mut unloaded = false;
         let known = LOCAL.with(|l| {
-            let l = l.borrow();
-            let entry = l.iter().find(|e| e.id == self.id)?;
-            entry
-                .residents
-                .iter()
-                .find(|r| Arc::ptr_eq(&r.configuration, configuration))
-                .map(Rc::clone)
+            let mut known = None;
+            for e in l.borrow().iter() {
+                if e.id == self.id {
+                    known = e
+                        .residents
+                        .iter()
+                        .find(|r| Arc::ptr_eq(&r.configuration, configuration))
+                        .map(Rc::clone);
+                } else {
+                    unloaded |= e.alive.strong_count() == 0;
+                }
+            }
+            known
         });
+        if unloaded {
+            release_unloaded();
+        }
         let resident = known.unwrap_or_else(|| self.new_resident(configuration, generation));
         if resident.generation.get() != generation {
             resident.follow_generation(generation);
