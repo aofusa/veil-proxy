@@ -209,6 +209,8 @@ fn spawn_upstream(
     std::thread::spawn(move || {
         for s in incoming {
             let Ok(s) = s else { continue };
+            // 早い応答を、TLS の握手の後の送信の ACK を待たせずに出す（`SO_LINGER` 0 の close は未送信のデータを捨てる）
+            let _ = s.set_nodelay(true);
             let _ = s.set_read_timeout(Some(Duration::from_secs(90)));
             let Ok(raw) = s.try_clone() else { continue };
             let tls = tls.clone();
