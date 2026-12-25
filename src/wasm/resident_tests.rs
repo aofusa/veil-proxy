@@ -1794,12 +1794,13 @@ fn b1152_a_thread_can_end_with_a_callback_in_flight() {
     }
 }
 
-/// `make` が作る要求を、スレッドローカルの破棄の中で落とす。実行器の状態はもう無く、ドライバはまだ在る（破棄は初めて使った順の
+/// `make` が途中まで進めた要求を、スレッドローカルの破棄の中で落とす。実行器の状態はもう無く、ドライバはまだ在る（破棄は初めて使った順の
 /// 逆: 実行器 → 保持 → ドライバ）
-fn drop_after_the_executor<M: Future + 'static>(
-    name: &'static str,
-    make: impl FnOnce() -> M + Send + 'static,
-) {
+fn drop_after_the_executor<R, M>(name: &'static str, make: impl FnOnce() -> M + Send + 'static)
+where
+    R: Future + 'static,
+    M: Future<Output = Option<R>> + 'static,
+{
     use crate::runtime::exit_order::{leave_at_thread_exit, touch_holder, Order};
     leave_at_thread_exit(name, Order::InMake, move || {
         #[cfg(veil_rt_uring)]
@@ -1826,7 +1827,7 @@ fn b1152_a_callback_can_be_dropped_after_the_executor() {
         let r = Request::new(&worker, NAME);
         let mut request = Box::pin(async move { r.request(17).await });
         advance(&mut request, 1).await;
-        request
+        Some(request)
     });
     assert_eq!(Arc::strong_count(&engine), 1);
 }
@@ -1847,7 +1848,7 @@ fn b1152_a_start_can_be_dropped_after_the_executor() {
         let mut request = Box::pin(async move { r.request(2).await });
         advance(&mut request, 3).await;
         assert_eq!(worker.pooled_instances("m"), 0);
-        request
+        Some(request)
     });
     assert_eq!(Arc::strong_count(&engine), 1);
 }

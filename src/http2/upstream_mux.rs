@@ -2807,9 +2807,9 @@ mod tests {
 
     /// B-729: プールに入れた上流の HTTP/2 接続（`H2_MUX_POOL`）と、アイドルのタイマーを待つその接続のアクタのタスクを
     /// 残したまま、`shutdown_thread` を呼ばずにスレッドを終えても、スレッドは abort せずに終わる（B-729 の発端の mesh の
-    /// 試験と同じ形。reactor の `block_on` は残ったタスクを落とさず、タスクは実行器のスレッドローカルの破棄の中で落ちる）。
-    /// `pool_first` はプールを実行器より先に使う順。直す前の reactor は、どちらの順でもアクタの中の Sleep が破棄済みの
-    /// `TIMERS` に触れて abort した（実行器は必ずタイマーより先に使われ、後に破棄される）
+    /// 試験と同じ形）。`pool_first` はプールを実行器より先に使う順。直す前の reactor は、どちらの順でもアクタの中の Sleep が
+    /// 破棄済みの `TIMERS` に触れて abort した（実行器は必ずタイマーより先に使われ、後に破棄される）。今はどちらのバックエンドも、
+    /// アクタのタスクは `block_on` を抜けるときに落ち（B-1152）、破棄の中で落ちるのはプールの接続だけ
     fn b729_pooled_mux_left_at_thread_exit(name: &'static str, pool_first: bool) {
         if !runtime_available() {
             eprintln!("skip: async runtime unavailable");
