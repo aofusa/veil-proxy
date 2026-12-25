@@ -153,7 +153,7 @@ pub(super) async fn outbound(cfg: &Config, stream: TcpStream, peer: SocketAddr, 
             // 許可は TLS の接続へのもの。TLS でない接続・SNI の無い接続は、条件の無いルートにも当てない（B-1021）
             let tp = match &det {
                 Detected::Tls { sni: Some(sni), .. } => routes.find(sni),
-                _ => None,
+                _ => routes.find("none.invalid"),
             };
             match tp {
                 Some(tp) => relay(ds, tp, dst).await,
