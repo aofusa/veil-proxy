@@ -83,14 +83,14 @@ pub(super) async fn http_call_gate() {
 ///
 /// 1 つ: 数（context の作成・要求の段・削除・起動・ログ・メトリクスの値・要求ヘッダとログ・削除のほかで終えた段）を 7 バイトの
 /// 本文で返す。2 つ: 続ける。
-/// 3 つ: トラップ。4 つ: 長く走って（約 1.8M の燃料。約 1,800 回譲る）から続ける。5 つ: `http_call` を出して止まり、応答で
+/// 3 つ: トラップ。4 つ: 長く走って（約 0.18M の燃料。約 180 回譲る）から続ける。5 つ: `http_call` を出して止まり、応答で
 /// 再開する。6 つ: 約 0.6M の燃料（上限が 1 ms なら 6 割）を使い、`http_call` の応答でまた同じだけ使う。7 つ: 同じだけ使って続ける。
 /// 8 つ: 続けるが、ログの段で長く走る。9 つ: 続けるが、削除の段でトラップする。10: 要求・ログ・削除の段で数回ずつ譲り、数を
 /// 返す。11: ローカル応答（403）を決めてからトラップする。12: 続けるが、ログの段でトラップする。13: 長く走ってからトラップする。
 /// 14: 5 つと同じで、応答のコールバックで長く走る。15・16: 数を返し、ログの段・削除の段でトラップする。17: 続ける（時間で
 /// 走る試験が、ここへ走り方を入れる。[`with_busy`]）。18: 待てないのに `Pause` を返す（`http_call` を出さない）
 ///
-/// 回数で走る量は、インタープリタ（Pulley。JIT の数十分の 1 の速さ）でも上限の内に終わる大きさにする
+/// 回数で走る量は、遅い機械のインタープリタ（Pulley）でも、時間の上限（約 1 秒）の内に終わる大きさにする
 const MODULE: &str = r#"(module
   (import "env" "proxy_send_local_response"
     (func $slr (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
@@ -131,7 +131,7 @@ const MODULE: &str = r#"(module
   ;; 要求ヘッダより後の段（要求の段を見た context だけ）
   (func $phase (param $c i32) (param $n i32) (result i32)
     (if (i32.ne (i32.load8_u (call $at (local.get $c))) (i32.const 2)) (then unreachable))
-    (if (i32.eq (local.get $n) (i32.const 4)) (then (call $spin (i32.const 300000))))
+    (if (i32.eq (local.get $n) (i32.const 4)) (then (call $spin (i32.const 30000))))
     (global.set $later (i32.add (global.get $later) (i32.const 1)))
     (i32.const 0))
   (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
@@ -149,7 +149,7 @@ const MODULE: &str = r#"(module
   (func (export "proxy_on_request_headers") (param $c i32) (param $n i32) (param $eos i32) (result i32)
     (if (i32.ne (i32.load8_u (call $at (local.get $c))) (i32.const 1)) (then unreachable))
     (if (i32.eq (local.get $n) (i32.const 3)) (then unreachable))
-    (if (i32.eq (local.get $n) (i32.const 4)) (then (call $spin (i32.const 300000))))
+    (if (i32.eq (local.get $n) (i32.const 4)) (then (call $spin (i32.const 30000))))
     (if (i32.eq (local.get $n) (i32.const 8)) (then (global.set $slow_log (i32.const 1))))
     (if (i32.eq (local.get $n) (i32.const 10))
       (then (global.set $small (local.get $c)) (call $spin (i32.const 500))))
@@ -162,7 +162,7 @@ const MODULE: &str = r#"(module
         (drop (call $slr (i32.const 403) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
           (i32.const 0) (i32.const 0) (i32.const -1)))
         unreachable))
-    (if (i32.eq (local.get $n) (i32.const 13)) (then (call $spin (i32.const 300000)) unreachable))
+    (if (i32.eq (local.get $n) (i32.const 13)) (then (call $spin (i32.const 30000)) unreachable))
     (if (i32.eq (local.get $n) (i32.const 17)) (then (call $busy)))
     (if (i32.or (i32.eq (local.get $n) (i32.const 6)) (i32.eq (local.get $n) (i32.const 7)))
       (then (call $spin (i32.const 100000))))
@@ -196,7 +196,7 @@ const MODULE: &str = r#"(module
     (i32.const 0))
   (func (export "proxy_on_http_call_response") (param i32 i32 i32 i32 i32)
     (if (global.get $burn_response) (then (call $spin (i32.const 100000))))
-    (if (global.get $slow_response) (then (call $spin (i32.const 300000))))
+    (if (global.get $slow_response) (then (call $spin (i32.const 30000))))
     (global.set $later (i32.add (global.get $later) (i32.const 1)))
     (drop (call $continue (i32.const 0))))
   (func (export "proxy_on_response_headers") (param $c i32) (param $n i32) (param i32) (result i32)
@@ -208,7 +208,7 @@ const MODULE: &str = r#"(module
   (func (export "proxy_on_log") (param $c i32)
     (if (i32.ne (i32.load8_u (call $at (local.get $c))) (i32.const 2)) (then unreachable))
     (if (global.get $slow_log)
-      (then (global.set $slow_log (i32.const 0)) (call $spin (i32.const 300000))))
+      (then (global.set $slow_log (i32.const 0)) (call $spin (i32.const 30000))))
     (if (i32.eq (global.get $trap_log) (local.get $c)) (then unreachable))
     (if (i32.eq (global.get $small) (local.get $c)) (then (call $spin (i32.const 500))))
     (global.set $log (i32.add (global.get $log) (i32.const 1))))
@@ -1624,7 +1624,7 @@ fn f425_an_abandoned_callback_finishes_with_the_clock_metering() {
         let shared = super::shared_data::for_module(NAME);
         shared.set("requests", &[u8::from(yes)], 0);
     };
-    crate::runtime::block_on(async {
+    crate::runtime::block_on(async move {
         // 印が立つまでに CPU の上限に当たらない
         let defaults = WasmDefaults {
             max_execution_time_ms: 10_000,
