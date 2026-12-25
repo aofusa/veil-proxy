@@ -752,9 +752,9 @@ impl FilterEngine {
         configuration: &Arc<[u8]>,
         http_ctx: HttpContext,
     ) -> Result<(Store<HostState>, wasmtime::Instance), (anyhow::Error, Box<HttpContext>)> {
-        let quota = &self.residents().quota;
+        let quota = self.residents().quota.as_ref();
         self.rig()
-            .new_configured_instance(&module.instance_pre, configuration, http_ctx, Some(quota))
+            .new_configured_instance(&module.instance_pre, configuration, http_ctx, quota)
             .await
     }
 
@@ -3875,7 +3875,7 @@ impl Rig<'_> {
     }
 
     /// [`FilterEngine::new_configured_instance`] の本体。`quota` は使い回さないインスタンスの数の上限（尽きていれば、プールの
-    /// 枠が尽きたときと同じに、上限付きで待つ）
+    /// 枠が尽きたときと同じに、上限付きで待つ）。`None` は数えない（上限はプールが守る）
     async fn new_configured_instance(
         &self,
         instance_pre: &wasmtime::InstancePre<HostState>,

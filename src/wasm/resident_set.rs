@@ -6,8 +6,9 @@
 //!   する。要求の経路は `Arc` の番地で見分け、中身を比べない。リロードでは、今のエンジンの一覧の `Arc` に揃えるので、エンジンを
 //!   引き継ぐリロード（seccomp・capability mode）で中身の変わらない組は、インスタンスも root の状態も残る。
 //! - **枠を足しておく**（[`ResidentSet::reserve`]）。1 つの組に、スレッドごとに 2 つ（生きているもの + 交代したもの 1 つ）。
-//! - **使い回さないインスタンスは、設定の値までしか作れない**（[`InstanceQuota`]）。埋め尽くしても、使い回すインスタンスの作り直しが
-//!   枠切れで失敗しない（失敗すると、`fail_open` のフィルタを外から外せる）。
+//! - **枠を足したエンジンでは、使い回さないインスタンスは設定の値までしか作れない**（[`InstanceQuota`]）。埋め尽くしても、
+//!   使い回すインスタンスの作り直しが枠切れで失敗しない（失敗すると、`fail_open` のフィルタを外から外せる）。枠を足して
+//!   いないエンジン（使い回すインスタンスを使うルートが無い・一覧を渡さない・OpenBSD）は数えない。
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -146,7 +147,7 @@ impl ResidentSetBuilder {
     }
 }
 
-/// 使い回さないインスタンス（既定のモジュール・L4・要求の外のコールバック）の数の上限。エンジンに 1 つ（全ワーカーで合わせて
+/// 使い回さないインスタンス（既定のモジュール・L4・要求の外のコールバック）の数の上限。枠を足したエンジンに 1 つ（全ワーカーで合わせて
 /// 数える。スレッドごとに分けると、1 つのワーカーに要求が寄る構成で早く尽きる）。
 ///
 /// 数えは `Arc` の参照の数そのもの（インスタンス 1 つに、足す 1 回と引く 1 回だけ。別に数えると、ストアが数えを指すための
@@ -210,7 +211,9 @@ pub(crate) struct EngineResidents {
     reserved: Option<usize>,
     /// 足した枠の数
     extra: usize,
-    pub(crate) quota: InstanceQuota,
+    /// 使い回さないインスタンスの数の上限。プールを使う OS（OpenBSD 以外）で枠を足したときだけ `Some`（足していなければ
+    /// プールの大きさは設定の値のままで、上限はプールが守る）。エンジンを作るときに決まり、エンジンを引き継ぐリロードでも変わらない
+    pub(crate) quota: Option<InstanceQuota>,
 }
 
 impl EngineResidents {
@@ -220,16 +223,23 @@ impl EngineResidents {
         set: Option<Arc<ResidentSet>>,
         threads: usize,
     ) -> Self {
+        let extra = set.as_ref().map_or(0, |s| s.reserve(threads));
+        // 数えは全ワーカーが同じ番地を書くので、要るときだけ持つ。OpenBSD はプールを使わず、枠も上限も無い
+        // 変異 76 = いつも数える・77 = いつも数えない
+        let counted = (cfg!(not(target_os = "openbsd")) && extra > 0 || crate::wasm::mutant(76))
+            && !crate::wasm::mutant(77);
         Self {
             reserved: set.as_ref().map(|s| s.len()),
-            extra: set.as_ref().map_or(0, |s| s.reserve(threads)),
+            extra,
             set: arc_swap::ArcSwapOption::from(set),
             // Rust 等のモジュールはメモリと表を 1 つずつ使う。少ない方で止めないと、使い回すインスタンスの分の枠を使う
-            quota: InstanceQuota::new(if crate::wasm::mutant(66) {
-                pooling.total_memories
-            } else {
-                pooling.total_memories.min(pooling.total_tables)
-            } as usize),
+            quota: counted.then(|| {
+                InstanceQuota::new(if crate::wasm::mutant(66) {
+                    pooling.total_memories
+                } else {
+                    pooling.total_memories.min(pooling.total_tables)
+                } as usize)
+            }),
         }
     }
 

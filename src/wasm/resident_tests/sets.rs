@@ -1,11 +1,9 @@
 //! F-425: 使い回すインスタンスの組を中身で揃える・リロードで使わなくなった組を手放す・インスタンスの枠（`super::super::resident_set`）
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Barrier;
 
 use super::super::resident::release_unused;
-use super::super::resident_set::{EngineResidents, InstanceQuota, ResidentSet, ResidentSetBuilder};
-use super::super::types::PoolingConfig;
+use super::super::resident_set::{ResidentSet, ResidentSetBuilder};
 use super::*;
 use crate::wasm_plugin_config::PluginConfiguration;
 
@@ -114,6 +112,10 @@ const DENY: &str = r#"(module
 /// 同じ設定を使うルートが枠の数より多くても、断るフィルタは素通りせず、使い回さないモジュールも動く
 #[test]
 pub(super) fn f425_routes_sharing_a_configuration_do_not_exhaust_the_slots() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let mut routes = vec![("deny", None); 24];
         routes.push(("other", None));
@@ -131,6 +133,10 @@ pub(super) fn f425_routes_sharing_a_configuration_do_not_exhaust_the_slots() {
 /// インスタンスを使う
 #[test]
 pub(super) fn f425_equal_configurations_share_one_instance() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let routes = [
             ("m", None),
@@ -155,6 +161,10 @@ pub(super) fn f425_equal_configurations_share_one_instance() {
 /// 中身の変わらない、エンジンを引き継ぐリロードでは、インスタンスも root の数えも残る（ルートの並びが変わっても）
 #[test]
 pub(super) fn f425_unchanged_reloads_keep_the_instance_and_its_state() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let routes = [("m", None), ("m", Some("b"))];
         let (site, resolved) = Site::start(MODULE, &[("m", true)], CLOSED, 0, 1, &routes);
@@ -176,6 +186,10 @@ pub(super) fn f425_unchanged_reloads_keep_the_instance_and_its_state() {
 /// 最後まで古いインスタンスで進む
 #[test]
 pub(super) fn f425_an_unused_configuration_leaves_with_its_last_request() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let routes = [("m", None), ("m", Some("b")), ("m", Some("idle"))];
         let (site, old) = Site::start(MODULE, &[("m", true)], CLOSED, 0, 1, &routes);
@@ -219,6 +233,10 @@ pub(super) fn f425_an_unused_configuration_leaves_with_its_last_request() {
 /// 作っている途中で、どのルートも使わなくなった組も、使う要求と一緒に消える
 #[test]
 pub(super) fn f425_a_configuration_can_leave_while_its_instance_starts() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let (site, old) = Site::start(
             &slow_start(3000),
@@ -248,6 +266,10 @@ pub(super) fn f425_a_configuration_can_leave_while_its_instance_starts() {
 /// ワーカーのルートの表が替わる前でも、新しい組のインスタンスを作る前に古い組を手放す
 #[test]
 pub(super) fn f425_a_new_configuration_replaces_the_unused_one() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let (site, old) = Site::start(MODULE, &[("m", true)], CLOSED, 0, 1, &[("m", None)]);
         counts_on(&site.engine, &old[0]).await;
@@ -263,6 +285,10 @@ pub(super) fn f425_a_new_configuration_replaces_the_unused_one() {
 /// ワーカーのアイドル点で手放す
 #[test]
 pub(super) fn f425_a_worker_releases_unused_configurations() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         const ROUTE: &str = "conditions = { path = \"/a\" }\n\
             action = { type = \"Respond\", status = 200, body = \"ok\" }";
@@ -302,7 +328,13 @@ pub(super) fn f425_a_worker_releases_unused_configurations() {
 /// 使い回さないインスタンスは設定の値まで作れ（今より早く尽きない・返せばまた作れる）、埋め尽くしても、使い回す
 /// インスタンスの作り直しは成功する
 #[test]
+// OpenBSD はプールを使わず、枠も数えも無い
+#[cfg(not(target_os = "openbsd"))]
 pub(super) fn f425_other_instances_cannot_take_the_slots_of_a_resident() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let modules = [("m", true), ("fresh", false)];
         let routes = [("m", None), ("fresh", None)];
@@ -321,7 +353,7 @@ pub(super) fn f425_other_instances_cannot_take_the_slots_of_a_resident() {
                 });
             }
         };
-        let quota = &site.engine.residents().quota;
+        let quota = site.engine.residents().quota.as_ref().expect("quota");
         hold(6);
         while results.borrow().len() < 4 {
             crate::runtime::time::sleep(Duration::from_millis(10)).await;
@@ -352,22 +384,34 @@ pub(super) fn f425_other_instances_cannot_take_the_slots_of_a_resident() {
 
 /// 枠は、同時に取り合っても上限を超えて渡らず、空いていれば取れる
 #[test]
+#[cfg(not(target_os = "openbsd"))]
 pub(super) fn f425_the_quota_is_never_exceeded() {
-    let pooling = |total_memories, total_tables| PoolingConfig {
-        total_memories,
-        total_tables,
-        ..Default::default()
+    use super::super::resident_set::{EngineResidents, InstanceQuota};
+    use super::super::types::PoolingConfig;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 枠を足した（使い回すモジュールの組が 1 つ・スレッドが 1 本）`EngineResidents`
+    let reserved = |total_memories, total_tables| {
+        let defaults = WasmDefaults::default();
+        let config = wasm_config("m.wat", &["m"], true, CLOSED, defaults, Metering::Fuel);
+        let mut set = ResidentSetBuilder::new(Some(&config), None);
+        set.share("m", Arc::from(&b"a"[..]));
+        let pooling = PoolingConfig {
+            total_memories,
+            total_tables,
+            ..Default::default()
+        };
+        EngineResidents::new(&pooling, Some(set.finish()), 1)
     };
     // 少ない方で止める
     for (memories, tables) in [(3, 9), (9, 3)] {
-        let residents = EngineResidents::new(&pooling(memories, tables), None, 0);
-        let taken: Vec<_> = std::iter::from_fn(|| residents.quota.take())
-            .take(16)
-            .collect();
+        let residents = reserved(memories, tables);
+        let quota = residents.quota.as_ref().expect("quota");
+        let taken: Vec<_> = std::iter::from_fn(|| quota.take()).take(16).collect();
         assert_eq!(taken.len(), 3);
     }
-    let residents = EngineResidents::new(&pooling(3, 3), None, 0);
-    let quota: &InstanceQuota = &residents.quota;
+    let residents = reserved(3, 3);
+    let quota: &InstanceQuota = residents.quota.as_ref().expect("quota");
     let (held, taken) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let mutant = crate::wasm::MUT.with(|c| c.get());
     std::thread::scope(|s| {
@@ -391,10 +435,103 @@ pub(super) fn f425_the_quota_is_never_exceeded() {
     assert_eq!(all.len(), 3);
 }
 
+/// 要求ヘッダの段で `http_call` を待つ（インスタンスを持ったままの）要求を `n` 個走らせる。終わった順の結果を返す
+#[cfg(not(target_os = "openbsd"))]
+async fn hold(
+    engine: &Arc<FilterEngine>,
+    module: &ModuleRef,
+    n: usize,
+) -> Rc<RefCell<Vec<Result<usize, u16>>>> {
+    HOLD_HTTP_CALLS.with(|h| h.set(true));
+    let results = Rc::new(RefCell::new(Vec::new()));
+    for _ in 0..n {
+        let r = Request::on(engine, module);
+        let results = Rc::clone(&results);
+        crate::runtime::spawn(async move {
+            let r = outcome(r.request(5).await);
+            results.borrow_mut().push(r);
+        });
+    }
+    // 枠の無い要求が、待ってやり直した（約 130 ms）後に失敗し終えるまで
+    crate::runtime::time::sleep(Duration::from_millis(500)).await;
+    results
+}
+
+/// [`hold`] の要求を進めて、`n` 個終わった結果を返す
+#[cfg(not(target_os = "openbsd"))]
+async fn release(
+    results: Rc<RefCell<Vec<Result<usize, u16>>>>,
+    n: usize,
+) -> Vec<Result<usize, u16>> {
+    HOLD_HTTP_CALLS.with(|h| h.set(false));
+    while results.borrow().len() < n {
+        yield_now().await;
+    }
+    results.borrow().clone()
+}
+
+/// 枠を足していないエンジン（使い回すインスタンスを使うルートが無い・一覧を渡さない）は数えない。上限はプールが守り、尽きた
+/// ときは wasmtime の誤りを待ってやり直してから失敗する
+#[test]
+#[cfg(not(target_os = "openbsd"))]
+pub(super) fn f425_an_engine_without_reserved_slots_leaves_the_limit_to_the_pool() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        // 一覧を渡さないエンジン
+        let plain = build(&["m"], false, CLOSED);
+        assert!(plain.residents().quota.is_none());
+        // 使い回すモジュールは在るが、どのルートも使わない
+        let modules = [("m", true), ("fresh", false)];
+        let (site, resolved) = Site::start(MODULE, &modules, CLOSED, 2, 1, &[("fresh", None)]);
+        assert!(site.engine.residents().quota.is_none());
+
+        POOL_EXHAUSTED.with(|n| n.set(0));
+        let results = hold(&site.engine, &resolved[0], 4).await;
+        assert_eq!(*results.borrow(), [Err(503); 2]);
+        assert!(POOL_EXHAUSTED.with(Cell::get) >= 2, "rejected by the pool");
+        assert_eq!(release(results, 4).await[2..], [Ok(5); 2]);
+        for _ in 0..3 {
+            assert_eq!(counts_on(&site.engine, &resolved[0]).await.created, 1);
+        }
+    });
+}
+
+/// 枠を足していないエンジンでは、`total_tables` が少なくても、表を使わないモジュールは `total_memories` まで作れる
+#[test]
+#[cfg(not(target_os = "openbsd"))]
+pub(super) fn f425_without_reserved_slots_total_tables_does_not_cap_instances() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        assert!(!MODULE.contains("(table"));
+        let engine = with_module(MODULE, |path| {
+            let mut defaults = WasmDefaults {
+                yield_interval_us: 1,
+                ..Default::default()
+            };
+            defaults.pooling.total_memories = 3;
+            defaults.pooling.total_tables = 1;
+            engine_metered(path, &["m"], false, CLOSED, defaults, Metering::Fuel)
+        });
+        let results = hold(&engine, &ModuleRef::from_name("m"), 4).await;
+        assert_eq!(*results.borrow(), [Err(503)]);
+        assert_eq!(release(results, 4).await[1..], [Ok(5); 3]);
+    });
+}
+
 /// 交代したインスタンスは組ごとに 1 つまで: 2 つ目が要るときは古い方を捨て、そこに context を持つ要求の以後の段を呼ばない。
 /// 新しい方の要求は進む
 #[test]
 pub(super) fn f425_a_second_retired_instance_ends_the_oldest() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let engine = build(&["m"], true, FailurePolicy::FailReload);
         let a = Request::new(&engine, "m");
@@ -422,6 +559,10 @@ pub(super) fn f425_a_second_retired_instance_ends_the_oldest() {
 /// 交代したインスタンスがコールバックの途中なら、次の交代は終わるまで待つ（途中のものは捨てても枠がすぐには空かない）
 #[test]
 pub(super) fn f425_a_running_retired_instance_delays_the_next_reload() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         let engine = build(&["m"], true, FailurePolicy::FailReload);
         let a = Request::new(&engine, "m");
@@ -446,6 +587,10 @@ pub(super) fn f425_a_running_retired_instance_delays_the_next_reload() {
 /// 終わり、新しい要求はいつも進む
 #[test]
 pub(super) fn f425_reloads_with_requests_in_flight_stay_within_the_slots() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     crate::runtime::block_on(async {
         // 枠は 2 × 2 組 × 1 スレッド = 4 つだけ
         let start = [("m", None), ("m", Some("r0"))];
@@ -473,6 +618,10 @@ pub(super) fn f425_reloads_with_requests_in_flight_stay_within_the_slots() {
 /// 合わせて 2 つずつ持てる
 #[test]
 pub(super) fn f425_every_worker_has_slots_for_its_residents() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
     const WORKERS: usize = 4;
     let names = ["a", "b", "c"];
     let modules = names.map(|n| (n, true));
