@@ -284,7 +284,6 @@ where
 {
     executor::init_reactor().expect("Failed to initialize reactor poller (epoll_create1)");
     executor::init_executor();
-    let _drop_tasks = DropTasks;
 
     let exec = executor::current_executor();
     exec.block_on(future)

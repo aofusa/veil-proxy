@@ -434,7 +434,7 @@ impl Drop for WaitStart {
                 settled: true,
             };
             // スレッドの終わりの破棄の中では、ドライバが残っていても渡せないことがある（B-1152。作りかけは捨てる）
-            crate::runtime::spawn_or_drop(async move {
+            crate::runtime::spawn(async move {
                 let _ = rest.await;
             });
         }
@@ -1028,7 +1028,7 @@ impl Drop for Running {
         if std::thread::panicking() || !crate::runtime::has_driver() {
             return;
         }
-        crate::runtime::spawn_or_drop(job.finish());
+        crate::runtime::spawn(job.finish());
     }
 }
 
