@@ -4751,6 +4751,20 @@ mod exec_smoke_tests {
                     let lease = engine.open_session(&module, &configuration, Some(&sessions));
                     lease.await.unwrap().release();
                     assert_eq!(allocs_here() - start, 0, "borrowing and returning");
+                    // 新しい context を作る借り方（要求の並びに載せて外す。並びの表は 1 度目で温める）
+                    let other = RequestSessions::default();
+                    for warm in [true, false] {
+                        let start = allocs_here();
+                        let lease =
+                            engine.open_session_deferred(&module, &configuration, Some(&other));
+                        let lease = lease.await.unwrap();
+                        assert!(lease.create_pending.is_some(), "a new context");
+                        other.remove(module_key(&module), lease.slot().unwrap());
+                        lease.release();
+                        if !warm {
+                            assert_eq!(allocs_here() - start, 0, "a new context");
+                        }
+                    }
                 }
                 counts
             })

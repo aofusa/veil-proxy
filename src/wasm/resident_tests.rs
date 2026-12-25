@@ -7,7 +7,10 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use super::resident::{InstanceSlot, NoInstance, PooledInstance, QueueWait, ResidentPool, Start};
+use super::exports::{LogView, Step};
+use super::resident::{
+    InstanceSlot, Lease, NoInstance, PooledInstance, QueueWait, ResidentPool, Start,
+};
 use super::{
     FailurePolicy, FilterEngine, FilterResult, Metering, ModuleCapabilities, ModuleConfig,
     RequestSessions, WasmConfig, WasmDefaults,
@@ -681,7 +684,8 @@ async fn finished_within(future: impl Future, turns: usize) -> bool {
 }
 
 /// 途中で落とす: 続けて呼ぶ段（作成・要求・ログ・削除）のどの譲りで落としても、作った context は全部 1 回ずつ消え、
-/// インスタンスは替わらない
+/// インスタンスは替わらない。同じインスタンスを次に使う続ける要求は、落とした要求のローカル応答・ヘッダを受け取らない
+/// （B-1153: 段の結果はストアに在る）
 #[test]
 fn f425_a_chain_can_be_abandoned_at_every_yield() {
     if !runtime_available() {
@@ -697,10 +701,23 @@ fn f425_a_chain_can_be_abandoned_at_every_yield() {
             let finished =
                 finished_within(async move { r.request(10).await }, abandoned as usize + 1);
             let finished = finished.await;
+            // 落とした要求の次は続ける要求（数を読む要求はローカル応答を自分で置くので、残りを隠す）
+            let next = Request::new(&engine, "m");
+            match next.request(2).await {
+                FilterResult::Continue { headers: got, .. } => {
+                    assert_eq!(got, headers(2), "after {} turns", abandoned + 1);
+                }
+                FilterResult::LocalResponse(r) => panic!(
+                    "the next request got a response ({}) after {} turns",
+                    r.status_code,
+                    abandoned + 1
+                ),
+            }
+            next.log().await;
             let c = counts(&engine, "m").await;
             assert_eq!(c.configured, 1, "after {} turns", abandoned + 1);
-            // 落とした 1 つと、数を読む 1 つ（インスタンスが替わっていれば 1 から数え直す）
-            created += 2;
+            // 落とした 1 つと、続ける 1 つと、数を読む 1 つ（インスタンスが替わっていれば 1 から数え直す）
+            created += 3;
             assert_eq!(c.created, created, "after {} turns", abandoned + 1);
             assert_eq!(c.created, c.requests, "after {} turns", abandoned + 1);
             assert_eq!(c.deleted + 1, c.created, "after {} turns", abandoned + 1);
@@ -712,6 +729,163 @@ fn f425_a_chain_can_be_abandoned_at_every_yield() {
             assert!(abandoned < 100, "the request must finish");
         }
         assert!(abandoned >= 6, "every phase yields: {abandoned}");
+    });
+}
+
+/// 落とした要求の続きがインスタンスを返すのを列で待ち、空いたインスタンスの `chain_io` に前の段の持ち物が無いことを
+/// 確かめる（次の要求が段を置き直す前に見る。B-1153）
+async fn assert_nothing_left(engine: &FilterEngine) {
+    let module = engine.get_module("m").unwrap();
+    let resident = module.pool.resident(&module.configuration);
+    let start = || -> Start { panic!("the instance must not be recreated") };
+    let (slot, inst) = resident
+        .checkout(&mut QueueWait::new(), start)
+        .await
+        .unwrap();
+    let mut lease = Lease::resume_context(slot, inst, 0);
+    let io = lease.chain();
+    assert!(io.local.is_none(), "local response: {:?}", io.local);
+    assert_eq!(io.upstream_headers, None, "upstream headers");
+    assert!(
+        io.log.headers.is_empty(),
+        "log headers: {:?}",
+        io.log.headers
+    );
+    assert!(!io.holds_results(), "body");
+    lease.release();
+}
+
+/// 途中で落とす: ローカル応答を決めた要求の続きは、その応答をインスタンスに残さない
+#[test]
+fn b1153_an_abandoned_local_response_is_not_left_in_the_instance() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        let engine = build(&["m"], true, FailurePolicy::FailClosed);
+        counts(&engine, "m").await;
+        let r = Request::new(&engine, "m");
+        abandon(async move { r.request(10).await }, 1).await;
+        assert_nothing_left(&engine).await;
+    });
+}
+
+/// 途中で落とす: 本文の段のエクスポートが無いモジュールの続きは、上流へ送るヘッダ（と本文）をインスタンスに残さない
+#[test]
+fn b1153_abandoned_upstream_headers_are_not_left_in_the_instance() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    let export = "(export \"proxy_on_request_body\")";
+    assert!(MODULE.contains(export));
+    let without_body = MODULE.replacen(export, "(export \"unused_on_request_body\")", 1);
+    crate::runtime::block_on(async {
+        let engine = with_module(&without_body, |path| {
+            engine(path, &["m"], true, FailurePolicy::FailClosed, 1)
+        });
+        counts(&engine, "m").await;
+        let r = Request::new(&engine, "m");
+        let abandoned = async move {
+            r.engine
+                .on_request_with_body(
+                    &r.modules(),
+                    &Arc::from("/"),
+                    &Arc::from("POST"),
+                    headers(4),
+                    &Arc::from("127.0.0.1"),
+                    bytes::Bytes::from_static(b"body"),
+                    Some(&r.sessions),
+                )
+                .await
+        };
+        abandon(abandoned, 3).await;
+        assert_nothing_left(&engine).await;
+    });
+}
+
+/// 途中で落とす: ログの段に貸した応答ヘッダは、続きの後のインスタンスに残さない（段の並びと [`LogView`] は
+/// `log_pooled` が置くのと同じ形）
+#[test]
+fn b1153_abandoned_log_headers_are_not_left_in_the_instance() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        let engine = build(&["m"], true, FailurePolicy::FailClosed);
+        counts(&engine, "m").await;
+        let module = engine.get_module("m").unwrap();
+        let (slot, inst) = module
+            .pool
+            .resident(&module.configuration)
+            .checkout_free()
+            .unwrap();
+        let lease = Lease::new_context(slot, inst, false);
+        let id = lease.context_id;
+        let steps = [
+            Step::ContextCreate(id, 1),
+            Step::RequestHeaders(id, 10, 1),
+            Step::Log(id),
+            Step::Delete(id),
+        ];
+        let log = LogView {
+            status: 200,
+            headers: headers(2),
+        };
+        let limits = super::metering::Limits::new(&WasmConfig {
+            defaults: WasmDefaults {
+                yield_interval_us: 1,
+                ..Default::default()
+            },
+            metering: Some(Metering::Fuel),
+            ..Default::default()
+        });
+        abandon(lease.call_chain(&steps, &limits, None, log), 1).await;
+        assert_nothing_left(&engine).await;
+    });
+}
+
+/// 手渡されたインスタンスを、待っていた要求がまだ受け取っていない間も、新しい要求は追い越さない（待たない道の
+/// `checkout_free`・`take_free` は、空いているインスタンスだけを取る。B-1153）
+#[test]
+fn b1153_a_new_request_does_not_pass_a_handed_waiter() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        let pool = ResidentPool::for_test(false);
+        let starts = Rc::new(Cell::new(0));
+        let resident = pool.resident(&Arc::from(&b""[..]));
+        let (slot, inst) = resident
+            .checkout(&mut QueueWait::new(), || start(&starts, 0))
+            .await
+            .unwrap();
+        let waker = Waker::noop();
+        let mut waiter = Box::pin(slot.acquire());
+        assert!(poll_with(&mut waiter, waker).is_pending());
+        slot.release(inst);
+        // 手渡した後、待っていた要求がまだ見ていない
+        assert!(resident.checkout_free().is_none(), "a new context");
+        assert!(slot.take_free().is_none(), "a later phase");
+        let mut next = Box::pin(async {
+            let mut wait = QueueWait::new();
+            let r = resident.checkout(&mut wait, || start(&starts, 0)).await;
+            r.map(|(_, inst)| inst)
+        });
+        assert!(poll_with(&mut next, waker).is_pending());
+        let Poll::Ready(Some(inst)) = poll_with(&mut waiter, waker) else {
+            panic!("the waiter must have the instance");
+        };
+        assert!(poll_with(&mut next, waker).is_pending());
+        slot.release(inst);
+        let Poll::Ready(Ok(inst)) = poll_with(&mut next, waker) else {
+            panic!("the new request must have the instance");
+        };
+        slot.release(inst);
+        assert_eq!(starts.get(), 1);
     });
 }
 
