@@ -2592,6 +2592,7 @@ mod tests {
         let mut table = RouteTable::empty("t");
         table.vhosts.push(VirtualHost {
             name: "*".into(),
+            require_tls: false,
             routes: vec![MeshRoute {
                 name: "r".into(),
                 path: PathMatch::Any,
@@ -3312,6 +3313,70 @@ mod tests {
             }
             (close, keep)
         });
+    }
+
+    /// B-1137: アップグレードの要求でも、上流へ送る `connection` は固定の `upgrade` だけ（クライアントが並べた名前を次の段に
+    /// 読ませて、veil の付けたヘッダを捨てさせない）。提示するプロトコルは `websocket` だけで、XFF・XFCC は veil の値
+    #[test]
+    // 理由付き allow: 試験の上流（同期のソケットの別スレッド。データプレーンの外）
+    #[allow(clippy::disallowed_methods)]
+    fn b1137_upgrade_request_gets_a_fixed_connection_header() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            return;
+        }
+        use std::io::{Read, Write};
+        const WS: &[u8] = b"GET /ws HTTP/1.1\r\nhost: a\r\n\
+            connection: Upgrade, x-forwarded-for, x-forwarded-client-cert\r\nconnection: x-mark\r\n\
+            upgrade: websocket\r\nupgrade: h2c\r\nx-forwarded-client-cert: Hash=forged\r\n\r\n";
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let (tx, seen) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = l.accept() else { return };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut buf = Vec::new();
+            let mut b = [0u8; 4096];
+            while !buf.ends_with(b"\r\n\r\n") {
+                match s.read(&mut b) {
+                    Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                    _ => return,
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nhello");
+        });
+        let mut m = testing::mesh(Opts {
+            upstream: Some(addr),
+            ..Opts::default()
+        });
+        let ctx = std::sync::Arc::get_mut(&mut m.ctx).unwrap();
+        ctx.tls = true;
+        ctx.peer_cert_hash = Some("abc".into());
+        let hcm = std::sync::Arc::get_mut(&mut ctx.hcm).unwrap();
+        hcm.websocket = true;
+        hcm.use_remote_address = true;
+        hcm.xfcc = crate::mesh::model::XfccMode::SanitizeSet;
+        crate::runtime::block_on(async move {
+            assert_eq!(h1_exchange(&m.ctx, &[WS]).await[0].status, 200);
+        });
+        let head = seen
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap()
+            .to_ascii_lowercase();
+        let lines = |name: &str| -> Vec<&str> {
+            head.split("\r\n")
+                .filter_map(|l| l.strip_prefix(name)?.strip_prefix(": "))
+                .collect()
+        };
+        assert_eq!(lines("connection"), ["upgrade"], "{head}");
+        assert_eq!(lines("upgrade"), ["websocket"], "{head}");
+        assert_eq!(lines("x-forwarded-for"), ["127.0.0.1"], "{head}");
+        let xfcc = lines("x-forwarded-client-cert");
+        assert!(
+            xfcc.len() == 1 && xfcc[0].contains("hash=abc") && !xfcc[0].contains("forged"),
+            "{head}"
+        );
     }
 
     /// 受けた生のバイト列を記録する HTTP/1.1 の上流（接続を 1 本受ける）。要求の本文の終わりは印 [`END`] で見分け（枠付けが

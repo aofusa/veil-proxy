@@ -496,6 +496,8 @@ async fn handle(stream: TcpStream, peer: SocketAddr, laddr: SocketAddr) {
 /// 外側の接続（HBONE の mTLS）から引き継ぐ相手の ID。内部リスナーへ渡した接続で使う。
 #[derive(Clone, Default)]
 pub struct Inherited {
+    /// 外側の接続が TLS か（既定は「TLS でない」。平文の要求を HTTPS へ回す判定が使う）
+    pub tls: bool,
     pub principal: Option<Arc<str>>,
     pub cert_hash: Option<Arc<str>>,
     pub dns: Vec<String>,
@@ -701,7 +703,7 @@ async fn serve_http(
         Codec::Http1 => false,
         Codec::Auto => h2,
     };
-    let mtls = chain.tls.is_some() || inherited.is_some();
+    let tls = chain.tls.is_some() || inherited.as_ref().is_some_and(|i| i.tls);
     let (principal, hash, dns) = match inherited {
         Some(i) => (i.principal, i.cert_hash, i.dns),
         None => principal_of(&peer_cert),
@@ -711,7 +713,7 @@ async fn serve_http(
         direction,
         orig_dst: Some(dst),
         peer,
-        tls: mtls,
+        tls,
         peer_principal: principal,
         peer_cert_hash: hash,
         peer_dns: dns,
@@ -892,6 +894,79 @@ mod tests {
             action: ChainAction::Close,
             stats: false,
         })
+    }
+
+    /// 内部リスナーへ渡された接続（HBONE の中身）は、外側の接続が TLS の時だけ TLS で届いたとみなす（B-1022: 以前は外側が平文でも
+    /// TLS の扱いで、HTTPS へ回すべき平文の要求を通せた）
+    #[test]
+    fn b1022_inner_connection_is_tls_only_if_the_outer_one_is() {
+        use crate::runtime::io::AsyncWriteRentExt;
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        // ルートの無い仮想ホスト: 平文は 301、TLS は 404
+        let mut table = RouteTable::empty("t");
+        table.vhosts.push(VirtualHost {
+            name: "*".into(),
+            require_tls: true,
+            routes: Vec::new(),
+            request_ops: HeaderOps::default(),
+            response_ops: HeaderOps::default(),
+            include_attempt_count: false,
+            retry: None,
+            cors: None,
+            fault: None,
+        });
+        table.catch_all = Some(0);
+        let mut m = crate::mesh::testing::mesh(Default::default());
+        let ctx = Arc::get_mut(&mut m.ctx).unwrap();
+        Arc::get_mut(&mut ctx.hcm).unwrap().routes = RouteRef::Inline(Arc::new(table));
+        let lst = Arc::new(MeshListener {
+            name: "main_internal".into(),
+            addr: "0.0.0.0:0".parse().unwrap(),
+            use_original_dst: false,
+            bind_to_port: false,
+            direction: Direction::Inbound,
+            chains: vec![Arc::new(FilterChain {
+                name: "http".into(),
+                m: ChainMatch::default(),
+                tls: None,
+                action: ChainAction::Http(ctx.hcm.clone()),
+                stats: false,
+            })],
+            default_chain: None,
+            tls_inspector: false,
+            http_inspector: false,
+            needs_sniff: false,
+            internal: true,
+            matcher: None,
+        });
+        crate::runtime::block_on(async move {
+            let addr: SocketAddr = "10.0.0.5:80".parse().unwrap();
+            for (tls, want) in [(false, "HTTP/1.1 301 "), (true, "HTTP/1.1 404 ")] {
+                let (mut client, inner) = crate::mesh::hbone::socketpair().unwrap();
+                let inherited = Inherited {
+                    tls,
+                    ..Default::default()
+                };
+                let done = std::rc::Rc::new(std::cell::Cell::new(false));
+                let (d, lst) = (done.clone(), lst.clone());
+                crate::runtime::spawn(async move {
+                    handle_internal(inner, lst, addr, addr, inherited).await;
+                    d.set(true);
+                });
+                let req = b"GET / HTTP/1.1\r\nhost: svc\r\nconnection: close\r\n\r\n".to_vec();
+                assert!(client.write_all(req).await.0.is_ok());
+                let mut resp = Vec::new();
+                while !crate::mesh::testing::read_more(&mut client, &mut resp).await {}
+                drop(client);
+                crate::mesh::testing::wait_done(&done).await;
+                let resp = String::from_utf8_lossy(&resp);
+                assert!(resp.starts_with(want), "outer TLS {tls}: {resp}");
+            }
+        });
     }
 
     #[test]

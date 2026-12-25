@@ -972,6 +972,7 @@ fn route_table(name: &str, mut routes: Vec<MeshRoute>) -> RouteTable {
     let mut t = RouteTable::empty(name);
     t.vhosts.push(VirtualHost {
         name: "*".into(),
+        require_tls: false,
         routes,
         request_ops: HeaderOps::default(),
         response_ops: HeaderOps::default(),

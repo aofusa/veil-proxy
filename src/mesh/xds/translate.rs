@@ -1435,6 +1435,17 @@ fn final_status(status: u32, what: &str) -> R<u16> {
     }
 }
 
+/// 平文の要求を HTTPS へ回すか（`VirtualHost.require_tls`）。評価できない値は断る: 落とすと平文のまま中継する（B-1022）。
+/// `EXTERNAL_ONLY` は要求が内部から来たかの判定が要るが、veil はそれを持たない（istiod は `NONE` と `ALL` だけを送る）
+fn require_tls(v: i32) -> R<bool> {
+    match v {
+        0 => Ok(false),
+        1 => Err("require_tls EXTERNAL_ONLY is not supported".into()),
+        2 => Ok(true),
+        v => Err(format!("unknown require_tls value {v}")),
+    }
+}
+
 fn virtual_host(vh: &p::VirtualHost, reg: &mut Registry) -> R<VirtualHost> {
     let mut routes = Vec::with_capacity(vh.routes.len());
     for (i, r) in vh.routes.iter().enumerate() {
@@ -1443,6 +1454,7 @@ fn virtual_host(vh: &p::VirtualHost, reg: &mut Registry) -> R<VirtualHost> {
     }
     Ok(VirtualHost {
         name: vh.name.clone(),
+        require_tls: require_tls(vh.require_tls)?,
         routes,
         request_ops: header_ops(&vh.request_headers_to_add, &vh.request_headers_to_remove),
         response_ops: header_ops(&vh.response_headers_to_add, &vh.response_headers_to_remove),

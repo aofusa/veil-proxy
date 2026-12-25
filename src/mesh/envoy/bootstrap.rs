@@ -261,6 +261,15 @@ fn static_listener(l: &Value) -> Result<Option<MeshListener>, String> {
         .flatten()
         .enumerate()
     {
+        // B-1022: 静的なリスナーは `require_tls` を評価しない。黙って平文を中継せず、リスナーごと断る
+        let tls = vh.get("require_tls").or_else(|| vh.get("requireTls"));
+        if let Some(t) =
+            tls.filter(|t| !t.is_null() && t.as_str() != Some("NONE") && t.as_u64() != Some(0))
+        {
+            return Err(format!(
+                "require_tls {t} is not supported in a static listener"
+            ));
+        }
         let mut routes = Vec::new();
         for r in vh
             .get("routes")
@@ -314,6 +323,7 @@ fn static_listener(l: &Value) -> Result<Option<MeshListener>, String> {
         }
         table.vhosts.push(VirtualHost {
             name: vh.get("name").and_then(|n| n.as_str()).unwrap_or("").into(),
+            require_tls: false,
             routes,
             request_ops: HeaderOps::default(),
             response_ops: HeaderOps::default(),
@@ -389,6 +399,30 @@ mod tests {
         assert!(b.workload_discovery);
         let b = parse(include_str!("testdata/istio_bootstrap.json")).unwrap();
         assert!(!b.workload_discovery);
+    }
+
+    /// B-1022: 静的なリスナーは `require_tls` を評価しないので、`NONE` 以外は黙って平文を通さず、リスナーを作らない
+    #[test]
+    fn b1022_static_listener_with_require_tls_is_rejected() {
+        for (field, listeners) in [
+            ("", 1),
+            (r#""require_tls": "NONE","#, 1),
+            (r#""require_tls": 0,"#, 1),
+            (r#""require_tls": "ALL","#, 0),
+            (r#""requireTls": "EXTERNAL_ONLY","#, 0),
+            (r#""require_tls": 2,"#, 0),
+        ] {
+            let text = r#"{"node": {"id": "sidecar~10.0.0.1~a.ns~ns.svc.cluster.local"},
+                "static_resources": {"listeners": [{"name": "l",
+                  "address": {"socket_address": {"address": "127.0.0.1", "port_value": 15090}},
+                  "filter_chains": [{"filters": [{
+                    "name": "envoy.filters.network.http_connection_manager",
+                    "typed_config": {"route_config": {"virtual_hosts": [
+                      {"name": "v", FIELD "routes": []}]}}}]}]}]}}"#
+                .replace("FIELD", field);
+            let b = parse(&text).unwrap();
+            assert_eq!(b.static_listeners.len(), listeners, "{field:?}");
+        }
     }
 
     #[test]
