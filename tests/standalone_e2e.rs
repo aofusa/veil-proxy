@@ -167,6 +167,10 @@ mod b941_connect_tests;
 #[path = "standalone/b950_http_call_tests.rs"]
 mod b950_http_call_tests;
 
+#[cfg(feature = "wasm")]
+#[path = "standalone/b1167_probe_tests.rs"]
+mod b1167_probe_tests;
+
 // F-425: instance_reuse のインスタンスを処理中の要求で共有する（http_call を待つ間・トラップの及ぶ範囲・切れた接続）
 #[cfg(feature = "wasm")]
 #[path = "standalone/f425_resident_tests.rs"]
