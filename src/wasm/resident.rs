@@ -676,7 +676,7 @@ impl Resident {
             let in_use = l
                 .iter()
                 .filter(|r| self.same_engine(r) && r.slot().is_some());
-            !in_use.clone().any(|r| self.owns(r)) && in_use.count() < self.engine.max_retired()
+            in_use.count() < self.engine.max_retired()
         })
     }
 
