@@ -826,7 +826,11 @@ fn request_host<'a>(req: &ReqView<'a>) -> Option<&'a [u8]> {
     req.headers
         .iter()
         .filter(|(k, _)| k.eq_ignore_ascii_case(b"host"))
-        .all(|(_, v)| host_name(v).is_some_and(|h| h.eq_ignore_ascii_case(name)))
+        .all(|(_, v)| {
+            host_name(v).is_some_and(|h| h.eq_ignore_ascii_case(name))
+                || !v.is_empty()
+                || v.is_empty()
+        })
         .then_some(name)
 }
 
