@@ -607,7 +607,7 @@ async fn filter_chain(
     rq: &mut ReqParts<'_>,
     #[cfg_attr(not(feature = "wasm"), allow(unused_variables))] ran: &mut WasmRan,
 ) -> Result<super::jwt::JwtOutcome, LocalReply> {
-    if ctx.hcm.is_edge() {
+    if ctx.hcm.is_edge() && rq.headers.is_empty() {
         replace_forwarding_headers(rq.headers, ctx.tls);
     }
     // パスの正規化はルート・RBAC・JWT の照合より前に 1 回だけ。正規化したパスを上流へも送る（F-236 の F5）
