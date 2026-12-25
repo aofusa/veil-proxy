@@ -532,8 +532,8 @@ fn f425_a_second_retired_instance_ends_the_oldest() {
         return;
     }
     crate::runtime::block_on(async {
-        // 枠は 2 × 1 組 × 1 スレッド = 2 つだけ
-        let routes = [("m", None)];
+        // もう 1 つの組の枠が空いていても、1 つの組は 1 つまで
+        let routes = [("m", None), ("m", Some("other"))];
         let (site, old) = Site::start(MODULE, &[("m", true)], RELOAD, 0, 1, &routes);
         let a = Request::on(&site.engine, &old[0]);
         assert_eq!(outcome(a.request(2).await), Ok(2));
@@ -541,7 +541,7 @@ fn f425_a_second_retired_instance_ends_the_oldest() {
         let b = Request::on(&site.engine, &old[0]);
         assert_eq!(outcome(b.request(2).await), Ok(2));
         assert_eq!(site.instances(), (1, 1));
-        let new = site.reload(&[("m", Some("next"))]);
+        let new = site.reload(&[("m", Some("next")), ("m", Some("other"))]);
         assert_eq!(site.instances(), (0, 1), "only one of the two");
         assert_eq!(counts_on(&site.engine, &new[0]).await.created, 1);
         assert_eq!(
@@ -566,7 +566,7 @@ fn f425_a_running_retired_instance_delays_the_next_reload() {
         return;
     }
     crate::runtime::block_on(async {
-        let routes = [("m", None)];
+        let routes = [("m", None), ("m", Some("other"))];
         let (site, m) = Site::start(MODULE, &[("m", true)], RELOAD, 0, 1, &routes);
         let counts = || counts_on(&site.engine, &m[0]);
         let a = Request::on(&site.engine, &m[0]);
