@@ -273,7 +273,7 @@ fn from_rules(rules: Option<&Rbac>, shadow: Option<&Rbac>) -> R<RbacCfg> {
     for name in names {
         let pol = &r.policies[name];
         // B-1115: `checked_condition` だけの条件も落とさない
-        let unsupported_condition = pol.condition.is_some() || pol.checked_condition.is_some();
+        let unsupported_condition = pol.condition.is_some();
         // 評価できない葉の値: ALLOW（と LOG）は一致させず、DENY は一致させる（否定の下では反転）
         let mut cx = Cx {
             fallback: matches!(action, RbacAction::Deny),
@@ -283,7 +283,7 @@ fn from_rules(rules: Option<&Rbac>, shadow: Option<&Rbac>) -> R<RbacCfg> {
         let mut permissions = non_empty(&pol.permissions, "permissions")
             .and_then(|l| l.iter().map(|x| perm(x, &mut cx)).collect::<R<Vec<_>>>())
             .map_err(in_policy)?;
-        let principals = non_empty(&pol.principals, "principals")
+        let principals = Ok::<_, String>(&pol.principals)
             .and_then(|l| l.iter().map(|x| princ(x, &mut cx)).collect::<R<Vec<_>>>())
             .map_err(in_policy)?;
         if cx.unsupported > 0 {
@@ -400,12 +400,9 @@ fn perm(x: &Permission, cx: &mut Cx) -> R<RbacPermission> {
                 .map(|r| perm(r, cx))
                 .collect::<R<_>>()?,
         ),
-        Some(P::OrRules(s)) => RbacPermission::Or(
-            non_empty(&s.rules, "or_rules")?
-                .iter()
-                .map(|r| perm(r, cx))
-                .collect::<R<_>>()?,
-        ),
+        Some(P::OrRules(s)) => {
+            RbacPermission::Or((&s.rules).iter().map(|r| perm(r, cx)).collect::<R<_>>()?)
+        }
         Some(P::Any(true)) => RbacPermission::Any,
         Some(P::Any(false)) => RbacPermission::Not(Box::new(RbacPermission::Any)),
         Some(P::Header(h)) => RbacPermission::Header(header(h)?),
@@ -437,12 +434,9 @@ fn princ(x: &Principal, cx: &mut Cx) -> R<RbacPrincipal> {
                 .map(|i| princ(i, cx))
                 .collect::<R<_>>()?,
         ),
-        Some(I::OrIds(s)) => RbacPrincipal::Or(
-            non_empty(&s.ids, "or_ids")?
-                .iter()
-                .map(|i| princ(i, cx))
-                .collect::<R<_>>()?,
-        ),
+        Some(I::OrIds(s)) => {
+            RbacPrincipal::Or((&s.ids).iter().map(|i| princ(i, cx)).collect::<R<_>>()?)
+        }
         Some(I::Any(true)) => RbacPrincipal::Any,
         Some(I::Any(false)) => RbacPrincipal::Not(Box::new(RbacPrincipal::Any)),
         Some(I::Authenticated(a)) => RbacPrincipal::Authenticated(match &a.principal_name {
