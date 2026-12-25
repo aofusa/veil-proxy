@@ -9,7 +9,7 @@
 //!   （直す前の `with` はここで panic し、破棄の中の panic はプロセスを abort する）
 //! - [`Order::HolderLast`] は保持を後に使う。値が先に落ち、ランタイムのスレッドローカルはまだ生きている
 //! - `Order::InMake` は `make` の中で `touch_holder` を呼んだところで保持を使う（ほかのスレッドローカルとの間に
-//!   挟む、手で決めた順。今は io_uring の試験だけが使うので、io_uring のビルドだけにある）
+//!   挟む、手で決めた順。今は io_uring と Wasm の試験だけが使うので、そのビルドだけにある）
 //!
 //! どちらの順も実際のプログラムで起きる（プールが先に使われるか、ランタイムが先に使われるか）ので、試験は両方を見る。
 //! OpenBSD（ネイティブのスレッドローカルが無く、pthread のキーで持つ）は破棄の後の `with` が値を作り直すので、これらの
@@ -29,13 +29,14 @@ thread_local! {
 pub(crate) enum Order {
     HolderFirst,
     HolderLast,
-    /// 使うのは今は io_uring の試験だけ（`runtime::uring::executor` の `DEFERRED_GUARDS` の順）
-    #[cfg(veil_rt_uring)]
+    /// 使うのは今は io_uring の試験（`runtime::uring::executor` の `DEFERRED_GUARDS` の順）と、Wasm の使い回す
+    /// インスタンスの試験（実行器だけが先に破棄される順。B-1152）だけ
+    #[cfg(any(veil_rt_uring, feature = "wasm"))]
     InMake,
 }
 
 /// 保持するスレッドローカルを今使う（[`Order::InMake`] の `make` が、ほかのスレッドローカルとの間で呼ぶ）
-#[cfg(veil_rt_uring)]
+#[cfg(any(veil_rt_uring, feature = "wasm"))]
 pub(crate) fn touch_holder() {
     HOLDER.with(|_| ());
 }
