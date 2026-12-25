@@ -16,6 +16,7 @@ use crate::runtime::yield_now;
 use crate::wasm_plugin_config::ModuleRef;
 
 thread_local! {
+    static PROBE: RefCell<String> = const { RefCell::new(String::new()) };
     /// 立っている間、`http_call` の応答は届かない
     static HOLD_HTTP_CALLS: Cell<bool> = const { Cell::new(false) };
     /// 最後に `failure_policy` を当てた失敗の、元のトラップ
@@ -325,7 +326,7 @@ fn wasm_config(
         enabled: true,
         defaults,
         modules,
-        interpreter: false,
+        interpreter: true,
         grpc_connect_timeout_ms: super::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
         http_call_max_timeout_ms: super::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
         http_call_max_response_bytes: super::DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
@@ -503,7 +504,12 @@ async fn advance<F: Future>(future: &mut std::pin::Pin<Box<F>>, turns: usize) {
         let finished =
             std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx).is_ready()))
                 .await;
-        assert!(!finished, "the callback must still be running");
+        let what = PROBE.with(|p| p.borrow().clone());
+        let trap = LAST_TRAP.with(Cell::get);
+        assert!(
+            !finished,
+            "the callback must still be running [{what}] {trap:?}"
+        );
         yield_now().await;
     }
 }
@@ -1618,7 +1624,12 @@ fn f425_an_abandoned_callback_finishes_with_the_clock_metering() {
             let r = Request::new(&engine, "m");
             abandon(async move { r.request(17).await }, 1).await;
             let c = counts(&engine, "m").await;
-            assert_eq!((c.created, c.requests), (1 + 2 * i, 1 + 2 * i));
+            let trap = LAST_TRAP.with(Cell::get);
+            assert_eq!(
+                (c.created, c.requests),
+                (1 + 2 * i, 1 + 2 * i),
+                "{trap:?} {c:?}"
+            );
             assert_eq!((c.deleted, c.configured), (2 * i, 1));
         }
     });
@@ -2177,6 +2188,7 @@ fn b1065_time_spent_yielding_does_not_end_a_resident_callback() {
         for metering in [Metering::Clock, Metering::Fuel] {
             for dropped in [false, true] {
                 let what = format!("{metering:?}, dropped: {dropped}");
+                PROBE.with(|p| *p.borrow_mut() = what.clone());
                 let engine = metered(&module, true, metering, 10_000, 1_000);
                 counts(&engine, "m").await;
                 let r = Request::new(&engine, "m");
@@ -2231,6 +2243,66 @@ fn b1065_a_resident_callback_that_keeps_running_is_still_cut() {
             }
         }
     });
+}
+
+/// 速さの計測（いつも落として、数字を出す）
+#[test]
+fn f425_probe_times() {
+    use std::fmt::Write;
+    let busy = r#"
+  (func $time (result i64)
+    (if (call $now (i32.const 160)) (then unreachable))
+    (i64.load (i32.const 160)))
+  (func $busy (local $until i64)
+    (local.set $until (i64.add (call $time) (i64.const 1900000000)))
+    (loop $l (br_if $l (i64.lt_u (call $time) (local.get $until)))))
+)"#;
+    let now = MODULE
+        .replacen("(call $spin (i32.const 100000000))", "(call $busy)", 1)
+        .replacen(
+            "(module",
+            r#"(module
+  (import "env" "proxy_get_current_time_nanoseconds" (func $now (param i32) (result i32)))"#,
+            1,
+        );
+    let now = format!("{}{busy}", now.strip_suffix(')').unwrap());
+    let report = crate::runtime::block_on(async move {
+        let mut out = String::new();
+        for (name, module, metering, yield_us, n) in [
+            ("300k spins", MODULE, Metering::Fuel, 1, 4),
+            ("10M spins", MODULE, Metering::Fuel, 1_000, 7),
+            ("100M spins", MODULE, Metering::Clock, 1_000, 17),
+            ("busy", now.as_str(), Metering::Clock, 1_000, 17),
+            ("busy", now.as_str(), Metering::Fuel, 1_000, 17),
+            ("busy", now.as_str(), Metering::Fuel, 1, 17),
+        ] {
+            let engine = metered(module, true, metering, 10_000, yield_us);
+            counts(&engine, "m").await;
+            LAST_TRAP.with(Cell::take);
+            let r = Request::new(&engine, "m");
+            let mut f = Box::pin(async move { r.request(n).await });
+            let started = std::time::Instant::now();
+            let (mut polls, mut first, mut longest) = (0, None, Duration::ZERO);
+            let r = std::future::poll_fn(|cx| {
+                let t = std::time::Instant::now();
+                let r = f.as_mut().poll(cx);
+                polls += 1;
+                first.get_or_insert(t.elapsed());
+                longest = longest.max(t.elapsed());
+                r
+            })
+            .await;
+            let trap = LAST_TRAP.with(Cell::take);
+            let _ = writeln!(
+                out,
+                "TIMES {name} {metering:?} {yield_us}us: total {:?} first poll {first:?} longest {longest:?} polls {polls} {:?} {trap:?}",
+                started.elapsed(),
+                outcome(r),
+            );
+        }
+        out
+    });
+    panic!("panicked at the probe report\n{report}");
 }
 
 /// 組の一覧と枠（[`super::resident_set`]）
