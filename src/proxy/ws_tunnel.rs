@@ -1093,7 +1093,7 @@ async fn relay<B: RelayIo>(
                 match res {
                     // 上流が正しく閉じた: `out` を閉じて END_STREAM・fin（TCP の FIN に当たる。RFC 8441 §4）。TLS は
                     // close_notify を受けた EOF だけ（F-282）。平文は常に真
-                    Ok(0) if backend.eof_was_clean() => {
+                    Ok(0) => {
                         buf_put(buf);
                         return (down, up);
                     }
