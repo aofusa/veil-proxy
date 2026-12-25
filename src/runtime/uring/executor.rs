@@ -1911,8 +1911,6 @@ impl Executor {
 
 /// スレッドローカルなエグゼキュータ状態を初期化する（スラブを空に準備する）。
 pub fn init_executor() {
-    // B-1152: 前の `block_on` の後に残ったタスクを、下の借用の中で落とさない
-    drop_tasks();
     EXEC_STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.slots.clear();
@@ -2003,7 +2001,7 @@ where
 {
     let boxed: Pin<Box<dyn Future<Output = ()> + 'static>> = Box::pin(future);
     // 渡せなければ、閉包ごと（借用の外で）落ちる
-    let _ = EXEC_STATE.try_with(move |s| s.borrow_mut().spawn_body(TaskBody::Boxed(boxed)));
+    EXEC_STATE.with(move |s| s.borrow_mut().spawn_body(TaskBody::Boxed(boxed)));
 }
 
 /// 現在のスレッドのエグゼキュータハンドルを取得する。
