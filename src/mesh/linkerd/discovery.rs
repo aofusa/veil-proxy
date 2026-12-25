@@ -52,9 +52,12 @@ pub enum OutCfg {
 pub struct TlsRoutes(Vec<(HostPattern, Arc<TcpProxyCfg>)>);
 
 impl TlsRoutes {
-    /// 接続の行き先。`sni` は小文字（SNI の無い接続・TLS でない接続は `None`）。どのルートにも当たらなければ `None` = 閉じる
-    pub fn find(&self, sni: Option<&str>) -> Option<&Arc<TcpProxyCfg>> {
-        let sni = sni.map(|s| s.strip_suffix('.').unwrap_or(s));
+    /// 接続の行き先。`sni` は小文字。空の名前・どのルートにも当たらない名前は `None` = 閉じる
+    pub fn find(&self, sni: &str) -> Option<&Arc<TcpProxyCfg>> {
+        let sni = sni.strip_suffix('.').unwrap_or(sni);
+        if sni.is_empty() {
+            return None;
+        }
         self.0
             .iter()
             .find(|(p, _)| p.matches(sni))
@@ -88,12 +91,11 @@ impl HostPattern {
     }
 
     /// `name` は小文字・末尾の `.` 無し
-    fn matches(&self, name: Option<&str>) -> bool {
-        match (self, name) {
-            (HostPattern::Any, _) => true,
-            (HostPattern::Exact(p), Some(n)) => p == n,
-            (HostPattern::Suffix(p), Some(n)) => n.len() > p.len() && n.ends_with(p.as_str()),
-            (_, None) => false,
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            HostPattern::Any => true,
+            HostPattern::Exact(p) => p == name,
+            HostPattern::Suffix(p) => name.len() > p.len() && name.ends_with(p.as_str()),
         }
     }
 }
@@ -984,8 +986,11 @@ fn route_match(
     Ok((path, headers, query))
 }
 
+/// ルートの強さ（大きい方が先）
+type Precedence = (u8, usize, usize, usize);
+
 /// Gateway API の優先順（完全一致のパス → 長い接頭辞 → メソッド → ヘッダの数 → クエリの数）。
-fn precedence(r: &MeshRoute) -> (u8, usize, usize, usize) {
+fn precedence(r: &MeshRoute) -> Precedence {
     let (kind, len) = match &r.path {
         PathMatch::Exact(s) => (3, s.len()),
         PathMatch::Separated(s) | PathMatch::Prefix(s) => (2, s.len()),
@@ -993,6 +998,13 @@ fn precedence(r: &MeshRoute) -> (u8, usize, usize, usize) {
         _ => (0, 0),
     };
     (kind, len, r.headers.len(), r.query.len())
+}
+
+/// GRPCRoute の規則の優先順。[`grpc_match`] がどの規則にも足す `:method` の条件は数えない（条件の無い規則との並びを変えない）
+fn grpc_precedence(r: &MeshRoute) -> Precedence {
+    let (kind, len, headers, query) = precedence(r);
+    let method = r.headers.first().is_some_and(|h| h.name == ":method");
+    (kind, len, headers - usize::from(method), query)
 }
 
 fn base_route(name: &str, action: RouteAction) -> MeshRoute {
@@ -1226,17 +1238,21 @@ fn host_patterns(route: &str, hosts: &[p::HostMatch]) -> Result<Vec<HostPattern>
     hosts.iter().map(read).collect()
 }
 
-/// ルートの表。ホスト名の条件が 1 つも無ければ、全部のルートを `*` で引く。在れば、名前で選ぶ表を付ける
-fn route_table(name: &str, mut groups: Vec<HostGroup>) -> RouteTable {
+/// ルートの表（`strength` の順）。ホスト名の条件が 1 つも無ければ、全部のルートを `*` で引く。在れば、名前で選ぶ表を付ける
+fn route_table(
+    name: &str,
+    mut groups: Vec<HostGroup>,
+    strength: fn(&MeshRoute) -> Precedence,
+) -> RouteTable {
     groups.retain(|g| !g.routes.is_empty());
     let mut t = RouteTable::empty(name);
     let routes = if groups.iter().all(|g| g.hosts.is_empty()) {
         let mut routes: Vec<_> = groups.into_iter().flat_map(|g| g.routes).collect();
-        routes.sort_by_key(|r| std::cmp::Reverse(precedence(r)));
+        routes.sort_by_key(|r| std::cmp::Reverse(strength(r)));
         t.catch_all = Some(0);
         routes
     } else {
-        let (by_host, routes) = HostRoutes::new(groups, precedence);
+        let (by_host, routes) = HostRoutes::new(groups, strength);
         t.by_host = Some(Box::new(by_host));
         routes
     };
@@ -1326,7 +1342,7 @@ fn outbound_http(
     }
     Ok(Arc::new(http_cm(
         &format!("outbound:{}", dst),
-        route_table(&dst.to_string(), groups),
+        route_table(&dst.to_string(), groups, precedence),
         Direction::Outbound,
         Vec::new(),
     )))
@@ -1369,13 +1385,21 @@ fn outbound_grpc(
     }
     Ok(Arc::new(http_cm(
         &format!("outbound:{}", dst),
-        route_table(&dst.to_string(), groups),
+        route_table(&dst.to_string(), groups, grpc_precedence),
         Direction::Outbound,
         Vec::new(),
     )))
 }
 
+/// GRPCRoute の規則の一致。gRPC の要求は必ず POST なので、ほかのメソッドには当てない（`matches` の無い規則には条件が無い）
+// B-1158: 前はパスだけで決めたので、gRPC を許可したルートに、同じパスへの `GET` などが当たった
 fn grpc_match(mr: &mut MeshRoute, m: &p::GrpcRouteMatch) -> Result<(), String> {
+    mr.headers.push(HeaderMatch {
+        name: ":method".into(),
+        kind: HeaderMatchKind::Str(StringMatcher::exact("POST")),
+        invert: false,
+        treat_missing_as_empty: false,
+    });
     if let Some(rpc) = &m.rpc {
         mr.path = match (rpc.service.is_empty(), rpc.method.is_empty()) {
             (false, false) => PathMatch::Exact(format!("/{}/{}", rpc.service, rpc.method)),
@@ -1764,6 +1788,7 @@ fn inbound_grpc_routes(
 
 fn translate_inbound(cfg: &Config, port: u16, srv: &p::Server) -> Result<InCfg, String> {
     use p::inbound_protocol::Kind as K;
+    let mut strength: fn(&MeshRoute) -> Precedence = precedence;
     let (proto, routes) = match srv.protocol.as_ref().and_then(|p| p.kind.as_ref()) {
         Some(K::Detect(d)) => (
             InProto::Detect,
@@ -1777,10 +1802,13 @@ fn translate_inbound(cfg: &Config, port: u16, srv: &p::Server) -> Result<InCfg, 
             InProto::Http2,
             inbound_http_routes(cfg, &h.routes, &srv.authorizations)?,
         ),
-        Some(K::Grpc(g)) => (
-            InProto::Http2,
-            inbound_grpc_routes(cfg, &g.routes, &srv.authorizations)?,
-        ),
+        Some(K::Grpc(g)) => {
+            strength = grpc_precedence;
+            (
+                InProto::Http2,
+                inbound_grpc_routes(cfg, &g.routes, &srv.authorizations)?,
+            )
+        }
         Some(K::Opaque(_)) => (InProto::Opaque, Vec::new()),
         Some(K::Tls(_)) => (InProto::Tls, Vec::new()),
         None => (
@@ -1792,7 +1820,7 @@ fn translate_inbound(cfg: &Config, port: u16, srv: &p::Server) -> Result<InCfg, 
         proto,
         hcm: Arc::new(http_cm(
             &format!("inbound:{}", port),
-            route_table(&format!("inbound:{}", port), routes),
+            route_table(&format!("inbound:{}", port), routes, strength),
             Direction::Inbound,
             Vec::new(),
         )),
@@ -2033,10 +2061,10 @@ mod tests {
             headers: Vec::new(),
         };
         grpc_match(&mut grpc, &rpc).unwrap();
-        let none = |_: &str| None;
-        assert_eq!(grpc.matches(b"/svc/Get", b"", &none, true, &[]), Ok(true));
+        let post = |n: &str| (n == ":method").then(|| Bytes::from_static(b"POST"));
+        assert_eq!(grpc.matches(b"/svc/Get", b"", &post, true, &[]), Ok(true));
         assert_eq!(
-            grpc.matches(b"/svc/GetAll", b"", &none, true, &[]),
+            grpc.matches(b"/svc/GetAll", b"", &post, true, &[]),
             Ok(false)
         );
         for re in ["(", "/a)|(?:/b", "(?x)/a # note"] {
@@ -2106,7 +2134,11 @@ mod tests {
         };
         grpc_match(&mut r, &m).unwrap();
         for (v, want) in B1024_VALUES {
-            let h = |n: &str| (n == "x").then(|| Bytes::copy_from_slice(v.as_bytes()));
+            let h = |n: &str| match n {
+                "x" => Some(Bytes::copy_from_slice(v.as_bytes())),
+                ":method" => Some(Bytes::from_static(b"POST")),
+                _ => None,
+            };
             assert_eq!(r.matches(b"/svc/Get", b"", &h, true, &[]), Ok(want), "{v}");
         }
     }
@@ -2125,6 +2157,7 @@ mod tests {
                 hosts: Vec::new(),
                 routes: vec![base_route("default", direct(200)), r],
             }],
+            precedence,
         );
         super::super::conn::ctx(
             Arc::new(http_cm("t", table, Direction::Inbound, Vec::new())),

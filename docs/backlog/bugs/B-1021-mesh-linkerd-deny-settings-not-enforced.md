@@ -27,8 +27,22 @@
   素通しにした（GRPCRoute の在る `EgressNetwork` の `Deny` を、TLS の接続が抜けた）。
 - **直し方**: 閉じるルートは行き先の無い L4 の設定、無効なバックエンドは重みの分だけ「閉じる行き先」（`src/mesh/linkerd/discovery.rs` の
   `l4_target`・`REFUSED`）。TLS は ClientHello の SNI（`src/mesh/detect.rs`）で `TlsRoutes` から選ぶ（完全一致 → 長い接尾辞 → 条件なし。
-  設定の変換の時に並べる）。SNI の無い接続・TLS でない接続は、条件なしのルートにだけ当たる。当たるルートが無ければ閉じる。
+  設定の変換の時に並べる）。当たるルートが無ければ閉じる。SNI の無い接続・TLS でない接続は、条件なしのルートにも当てずに閉じる（下の「見直しの直し」）。
 - **読めない物**: ルートか規則が 1 つでない opaque、規則が 1 つでない TLS のルート、種類の読めないフィルタ・SNI の条件・プロトコル、変換に失敗した
   最初のポリシーは、接続を閉じる。読めるポリシーの後に読めない更新が来たら、前の設定のまま動く。
 - **変えていない物**: 制御プレーンへ届かない・ポリシーが 3 秒で届かない・「その宛先は無い」と返る（Pod の IP など）時の素通し。
 - **試験**: `src/mesh/linkerd/failure_tests.rs`（接続を `conn::outbound` に通し、返ったバイトと、上流・元の宛先に届いた接続を見る）。
+
+## 見直しの直し（2026-12-25）
+
+2/2 では、TLS のポリシーの宛先への TLS でない接続と SNI の無い TLS を、条件（`snis`）の無いルートに当てていた。この決めを置き換えた。
+
+- **原因**: `hostnames` の無い許可の TLSRoute が在ると、`Deny` の `EgressNetwork` でも、任意の TCP（SSH など）がそのルートで元の宛先へ届いた。
+  TLSRoute の許可は TLS の接続への許可で、生のバイトへの許可ではない。
+- **直し方**: TLS のポリシーの宛先では、TLS でない接続と、SNI の無い・空の・読めない TLS の接続を、ルートに依らずに閉じる（`conn::outbound`・
+  `TlsRoutes::find`）。linkerd2-proxy も SNI の無い接続を断る（`linkerd/tls/src/server/required_sni.rs`）。
+- **利用者に見える変化**: TLSRoute を付けた Service・`Allow` の `EgressNetwork` への、平文の TCP と SNI の無い TLS は閉じる。
+- **試験**: `b1021_tls_route_without_snis_needs_a_tls_connection_with_an_sni`。見直しで足りないとされた、`conn::outbound` を通す
+  試験（割れた ClientHello・HTTP/2 の直の開始・`CONNECT`）も足した。
+- **残り**: ポリシーの種類が HTTP から TLS・opaque に変わる更新は、続いている HTTP の接続に効かない（B-1156）。ポリシーが届かない間は
+  素通しする（B-1151）。

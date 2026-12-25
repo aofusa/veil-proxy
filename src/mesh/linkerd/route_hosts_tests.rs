@@ -2,8 +2,8 @@
 //! 使うルートと、上流に届いた数を見る。
 
 use super::failure_tests::{
-    backend, call_as, ctx, first, forward, grpc_failure, injector, no_runtime, policy, sni_match,
-    upstream,
+    backend, call_as, ctx, exchange, first, forward, grpc_failure, injector, no_runtime, policy,
+    sni_match, upstream,
 };
 use super::*;
 use crate::mesh::l7::{self, ConnCtx, Decision, ReqView};
@@ -695,4 +695,85 @@ fn b1145_unreadable_inbound_policy_does_not_use_the_default() {
     assert!(allowed());
     assert!(apply_inbound(&cfg, 80, &t, &bad, true));
     assert!(allowed());
+}
+
+/// `:authority` と違う `Host` の要求は、HTTP/2 の接続を通しても上流へ届かない
+#[test]
+fn b1145_h2_request_with_another_host_does_not_reach_the_upstream() {
+    if no_runtime() {
+        return;
+    }
+    let (up, seen) = testing::recording_h2_upstream(1);
+    let c = ctx(http(vec![
+        http_route("allow", &["api.example.com"], &["/"], up, false),
+        http_route("any", &[], &["/"], up, false),
+    ]));
+    crate::runtime::block_on(async move {
+        let status = async |host: &[u8]| {
+            let h: &[(&[u8], &[u8])] = &[(b"host", host)];
+            testing::h2_request_as(&c, b"GET", b"/", b"api.example.com", h)
+                .await
+                .status
+        };
+        assert_eq!(status(b"other.example.com").await, 404);
+        assert!(seen.try_recv().is_err(), "reached the upstream");
+        assert_eq!(status(b"API.example.com:80").await, 200);
+        let fields = seen.recv().unwrap();
+        assert!(fields.contains(&":authority: api.example.com".to_string()));
+    });
+}
+
+/// 検出の在る inbound のポートで、一覧に無いメソッドの要求も HTTPRoute で判定する（Server の認可だけで中継しない）
+#[test]
+fn b1157_inbound_routes_apply_to_every_method() {
+    if no_runtime() {
+        return;
+    }
+    let (app, hits) = upstream();
+    let srv = p::Server {
+        protocol: Some(p::InboundProtocol {
+            kind: Some(p::inbound_protocol::Kind::Detect(p::InboundDetect {
+                timeout: None,
+                http_routes: vec![p::InboundHttpRoute {
+                    metadata: named("open"),
+                    hosts: hosts(&["open.test"]),
+                    authorizations: vec![authz(None)],
+                    rules: vec![Default::default()],
+                }],
+            })),
+        }),
+        server_ips: Vec::new(),
+        authorizations: vec![authz(None)],
+        labels: HashMap::new(),
+    };
+    let ic = Arc::new(
+        translate_inbound(&Config::for_test("all-unauthenticated"), app.port(), &srv).unwrap(),
+    );
+    IN.rcu(|m| {
+        let mut m = (**m).clone();
+        let cfg = ArcSwapOption::new(Some(ic.clone()));
+        m.insert(app.port(), Arc::new(InPort { cfg }));
+        m
+    });
+    crate::runtime::block_on(async move {
+        for method in ["GET", "PROPFIND", "BREW"] {
+            for (host, want) in [("open.test", "200"), ("other.test", "404")] {
+                let req =
+                    format!("{method} / HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n\r\n");
+                let before = hits.load(Ordering::SeqCst);
+                let cfg = Config::for_test("all-unauthenticated");
+                let serve =
+                    |s, peer| async move { super::super::conn::inbound(&cfg, s, peer, app).await };
+                let got = exchange(&[req.as_bytes()], false, serve).await;
+                let want_line = format!("HTTP/1.1 {want} ");
+                assert!(
+                    got.starts_with(want_line.as_bytes()),
+                    "{method} {host}: {:?}",
+                    String::from_utf8_lossy(&got)
+                );
+                let reached = hits.load(Ordering::SeqCst) - before;
+                assert_eq!(reached, usize::from(want == "200"), "{method} {host}");
+            }
+        }
+    });
 }

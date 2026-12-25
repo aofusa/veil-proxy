@@ -426,14 +426,36 @@ fn echo(tag: u8) -> (SocketAddr, Arc<AtomicUsize>) {
 
 /// 宛先 `dst` へ 1 本繋いで `sent` を送り、閉じられるまでに返ってきたバイト。`half_close` なら、送り終えたら書く側を閉じる
 async fn dial(dst: SocketAddr, sent: &[u8], half_close: bool) -> Vec<u8> {
+    dial_parts(dst, &[sent], half_close).await
+}
+
+/// [`dial`] の、`parts` を別々の TCP の区切りで送る版
+async fn dial_parts(dst: SocketAddr, parts: &[&[u8]], half_close: bool) -> Vec<u8> {
+    let cfg = Config::for_test("all-unauthenticated");
+    let serve = |s, peer| async move { super::super::conn::outbound(&cfg, s, peer, dst).await };
+    exchange(parts, half_close, serve).await
+}
+
+/// 接続を 1 本張って `serve` に渡し、`parts` を別々の TCP の区切りで送って、閉じられるまでに返ってきたバイト
+pub(super) async fn exchange<F: std::future::Future<Output = ()>>(
+    parts: &[&[u8]],
+    half_close: bool,
+    serve: impl FnOnce(crate::runtime::tcp::TcpStream, SocketAddr) -> F,
+) -> Vec<u8> {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let mut c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
     let (s, peer) = l.accept().unwrap();
-    let sent = sent.to_vec();
+    let parts: Vec<Vec<u8>> = parts.iter().map(|p| p.to_vec()).collect();
     let client = std::thread::spawn(move || {
         c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        // 拒否された接続は、送っている間に閉じられていてもよい
-        let _ = c.write_all(&sent);
+        c.set_nodelay(true).unwrap();
+        for (i, part) in parts.iter().enumerate() {
+            if i > 0 {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            // 拒否された接続は、送っている間に閉じられていてもよい
+            let _ = c.write_all(part);
+        }
         if half_close {
             let _ = c.shutdown(std::net::Shutdown::Write);
         }
@@ -444,8 +466,7 @@ async fn dial(dst: SocketAddr, sent: &[u8], half_close: bool) -> Vec<u8> {
         }
         got
     });
-    let cfg = Config::for_test("all-unauthenticated");
-    super::super::conn::outbound(&cfg, testing::rt(s), peer, dst).await;
+    serve(testing::rt(s), peer).await;
     while !client.is_finished() {
         crate::runtime::time::sleep(Duration::from_millis(1)).await;
     }
@@ -690,21 +711,20 @@ fn b1021_tls_route_is_chosen_by_the_sni() {
     crate::runtime::block_on(async move {
         for _ in 0..2 {
             for (sni, want) in [
-                (Some("api.eu.example.com"), b'E'),
-                (Some("Api.EU.example.COM"), b'E'),
-                (Some("api.eu.example.com."), b'E'),
-                (Some("www.eu.example.com"), b'L'),
-                (Some("eu.example.com"), b'S'),
-                (Some("a.b.example.com"), b'S'),
-                (Some("other.test"), b'S'),
+                ("api.eu.example.com", b'E'),
+                ("Api.EU.example.COM", b'E'),
+                ("api.eu.example.com.", b'E'),
+                ("www.eu.example.com", b'L'),
+                ("eu.example.com", b'S'),
+                ("a.b.example.com", b'S'),
+                ("other.test", b'S'),
                 // `*.example.com` は、ラベルの境で 1 つ以上のラベルが要る
-                (Some("example.com"), b'D'),
-                (Some(".example.com"), b'D'),
-                (Some("badexample.com"), b'D'),
-                (Some("api.eu.example.com.evil.test"), b'D'),
-                (None, b'D'),
+                ("example.com", b'D'),
+                (".example.com", b'D'),
+                ("badexample.com", b'D'),
+                ("api.eu.example.com.evil.test", b'D'),
             ] {
-                let hello = client_hello(sni, &["h2"]);
+                let hello = client_hello(Some(sni), &["h2"]);
                 let got = l4(dst, tls(routes.clone()), &hello).await;
                 assert_eq!(got.first(), Some(&want), "{sni:?}");
                 assert_eq!(got[1..], hello, "{sni:?}: the ClientHello changed");
@@ -756,8 +776,6 @@ fn b1021_denied_tls_connections_do_not_reach_the_destination() {
         b"ping".to_vec(),
         GET.to_vec(),
     ];
-    let mut truncated = refused[3].clone();
-    truncated.insert(0, b'D');
     crate::runtime::block_on(async move {
         let with = |default: Option<p::OpaqueRule>| {
             let mut v = vec![allowed.clone()];
@@ -794,15 +812,284 @@ fn b1021_denied_tls_connections_do_not_reach_the_destination() {
         // `Allow` の既定のルート
         let got = l4(dst, with(Some(to(&[], dst))), &refused[0]).await;
         assert_eq!(got.first(), Some(&b'D'));
-        assert_eq!(
-            l4(dst, with(Some(to(&[], dst))), &refused[3]).await,
-            truncated
-        );
+    });
+}
+
+/// 条件の無い許可の TLSRoute が当たるのは、SNI の在る TLS の接続だけ。TLS でないバイト・SNI の無い TLS を中継しない
+#[test]
+fn b1021_tls_route_without_snis_needs_a_tls_connection_with_an_sni() {
+    if no_runtime() {
+        return;
+    }
+    let (dst, passed) = echo(b'D');
+    let allow = tls(vec![tls_route(
+        &[],
+        l4_rule(&[], first(vec![backend(forward(dst), &[])])),
+    )]);
+    let hello = |sni| client_hello(sni, &["h2"]);
+    let mut not_a_name = hello(Some("a.example.com"));
+    let at = memchr::memmem::find(&not_a_name, b"a.example.com").unwrap();
+    not_a_name[at] = 0xff;
+    crate::runtime::block_on(async move {
+        for sent in [
+            b"SSH-2.0-OpenSSH_9.6 Ubuntu\r\n".to_vec(),
+            b"ping".to_vec(),
+            GET.to_vec(),
+            hello(None),
+            hello(Some("")),
+            hello(Some(".")),
+            not_a_name,
+            hello(Some("a.example.com"))[..40].to_vec(),
+        ] {
+            let got = l4(dst, allow.clone(), &sent).await;
+            assert_eq!(got, b"", "{:?}", String::from_utf8_lossy(&sent));
+        }
+        assert_eq!(passed.load(Ordering::SeqCst), 0, "reached the destination");
+        let sent = hello(Some("a.example.com"));
+        let got = l4(dst, allow, &sent).await;
+        assert_eq!((got[0], &got[1..]), (b'D', &sent[..]));
+    });
+}
+
+/// 2 つの TCP の区切りに割れた ClientHello も SNI で選び、欠けず・重ならずに渡す
+#[test]
+fn b1021_split_client_hello_is_routed_by_its_sni() {
+    if no_runtime() {
+        return;
+    }
+    let (dst, _) = echo(b'D');
+    let (up, _) = echo(b'U');
+    let to = |a: SocketAddr| l4_rule(&[], first(vec![backend(forward(a), &[])]));
+    let kind = tls(vec![
+        tls_route(&[], to(dst)),
+        tls_route(&[sni_match("api.example.com")], to(up)),
+    ]);
+    let hello = client_hello(Some("api.example.com"), &["h2"]);
+    let name = memchr::memmem::find(&hello, b"api").unwrap();
+    crate::runtime::block_on(async move {
+        set_policy(dst, Some(kind));
+        for at in [1, 5, 40, name + 2, hello.len() - 1] {
+            let (a, b) = hello.split_at(at);
+            let got = dial_parts(dst, &[a, b], true).await;
+            assert_eq!(got.first(), Some(&b'U'), "{at}");
+            assert_eq!(got[1..], hello, "{at}");
+        }
+    });
+}
+
+fn detect(h: &p::OutboundHttp, opaque: Option<p::OutboundOpaque>) -> p::outbound_protocol::Kind {
+    p::outbound_protocol::Kind::Detect(p::OutboundDetect {
+        timeout: None,
+        opaque,
+        http1: Some(h.clone()),
+        http2: Some(h.clone()),
+    })
+}
+
+/// 検出の在るポリシー。片方の規則が拒否で、もう片方は届く（HTTP は `up`、HTTP でない接続は `dst`）
+fn detect_policy(http_denied: bool, up: SocketAddr, dst: SocketAddr) -> p::outbound_protocol::Kind {
+    let (h, o) = if http_denied {
+        (vec![injector(403, None)], vec![])
+    } else {
+        (vec![], vec![forbidden()])
+    };
+    let (p::outbound_protocol::Kind::Http1(h), p::outbound_protocol::Kind::Opaque(o)) = (
+        http(&h, first(vec![backend(forward(up), &[])])),
+        opaque(&o, first(vec![backend(forward(dst), &[])])),
+    ) else {
+        unreachable!()
+    };
+    detect(&h, Some(o))
+}
+
+/// 検出の在るポリシーで、どのメソッドの要求も・終わりの遠い要求行も HTTP のルートに従う（opaque のルートの許可でも拒否でもない）
+#[test]
+fn b1157_detected_http_does_not_depend_on_the_method() {
+    if no_runtime() {
+        return;
+    }
+    let (dst, passed) = echo(b'D');
+    let (up, hits) = upstream();
+    let req = |m: &str, path: &str| {
+        format!("{m} {path} HTTP/1.1\r\nhost: svc\r\nconnection: close\r\n\r\n").into_bytes()
+    };
+    crate::runtime::block_on(async move {
+        // HTTP だけを許した宛先へ届く
+        set_policy(dst, Some(detect_policy(false, up, dst)));
+        for m in ["GET", "PROPFIND", "BREW"] {
+            let got = dial(dst, &req(m, "/"), false).await;
+            assert!(got.starts_with(b"HTTP/1.1 200 "), "{m}: {got:?}");
+            // メソッドの途中・後ろで割れても同じ
+            let r = req(m, "/");
+            let at = m.len() + 1;
+            let got = dial_parts(dst, &[&r[..at], &r[at..]], false).await;
+            assert!(got.starts_with(b"HTTP/1.1 200 "), "{m}: {got:?}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 6);
+        assert_eq!(dial(dst, b"SSH-2.0-x y\r\n", true).await, b"");
+        // HTTP を断る宛先では、opaque の許可を通って届かない
+        set_policy(dst, Some(detect_policy(true, up, dst)));
+        let long = format!("/{}", "a".repeat(20_000));
+        for (m, path) in [("PROPFIND", "/"), ("BREW", "/"), ("GET", &long[..])] {
+            let got = dial(dst, &req(m, path), false).await;
+            assert!(got.starts_with(b"HTTP/1.1 403 "), "{m}: {got:?}");
+        }
+        let got = dial(
+            dst,
+            b"\r\nGET / HTTP/1.1\r\nhost: svc\r\nconnection: close\r\n\r\n",
+            false,
+        )
+        .await;
+        assert!(got.starts_with(b"HTTP/1.1 403 "), "{got:?}");
+        assert_eq!(passed.load(Ordering::SeqCst), 0, "relayed as TCP");
+        // HTTP でないバイト列は、許可の opaque のルートへそのまま届く
+        for sent in [
+            &b"SSH-2.0-OpenSSH_9.6 Ubuntu\r\n"[..],
+            b"PROXY TCP4 192.0.2.1 192.0.2.2 1234 80\r\n",
+            b"*1\r\n$4\r\nPING\r\n",
+            b"J\x00\x00\x01\x85\xa6\xff\x01",
+        ] {
+            let got = dial(dst, sent, true).await;
+            assert_eq!((got[0], &got[1..]), (b'D', sent));
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 6);
+    });
+}
+
+/// 検出から通した HTTP/2 の直の開始は HTTP のルートで届き、HTTP/1.1 の `CONNECT` は 400（どちらも L4 で中継しない）
+#[test]
+fn b1021_detected_h2_and_connect_are_not_relayed_as_tcp() {
+    if no_runtime() {
+        return;
+    }
+    let (dst, passed) = echo(b'D');
+    let (up, seen) = testing::recording_h2_upstream(1);
+    let h2 = move || {
+        let cfg = Config::for_test("all-unauthenticated");
+        let peer: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let serve = move |s| async move { super::super::conn::outbound(&cfg, s, peer, dst).await };
+        testing::h2_request_with(serve, b"GET", b"/h2", b"svc", &[])
+    };
+    crate::runtime::block_on(async move {
+        set_policy(dst, Some(detect_policy(false, up, dst)));
+        assert_eq!(h2().await.status, 200);
+        assert!(seen.recv().unwrap().contains(&":path: /h2".to_string()));
+        set_policy(dst, Some(detect_policy(true, up, dst)));
+        assert_eq!(h2().await.status, 403);
+        let req = b"CONNECT example.com:443 HTTP/1.1\r\nhost: example.com:443\r\n\r\n";
+        let got = dial(dst, req, false).await;
+        assert!(got.starts_with(b"HTTP/1.1 400 "), "{got:?}");
+        assert!(seen.try_recv().is_err(), "reached the upstream");
+        assert_eq!(passed.load(Ordering::SeqCst), 0, "relayed as TCP");
+    });
+}
+
+/// GRPCRoute の一致の条件（`service` か `method` が空なら、その条件なし）
+fn rpc(service: &str, method: &str) -> p::GrpcRouteMatch {
+    p::GrpcRouteMatch {
+        rpc: Some(p::GrpcRpcMatch {
+            service: service.into(),
+            method: method.into(),
+        }),
+        headers: Vec::new(),
+    }
+}
+
+/// GRPCRoute の規則（一致の条件・フィルタ・行き先）
+type GrpcRule = (Vec<p::GrpcRouteMatch>, Vec<Vec<u8>>, SocketAddr);
+
+/// 規則を 1 つずつ持つ GRPCRoute のポリシー
+fn grpc_rules(rules: Vec<GrpcRule>) -> p::outbound_protocol::Kind {
+    let route = |(matches, filters, to): GrpcRule| p::OutboundGrpcRoute {
+        rules: vec![p::OutboundGrpcRule {
+            matches,
+            filters: filters
+                .iter()
+                .map(|f| p::GrpcFilter::decode(&f[..]).unwrap())
+                .collect(),
+            backends: first(vec![backend(forward(to), &[])]),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    p::outbound_protocol::Kind::Grpc(p::OutboundGrpc {
+        routes: rules.into_iter().map(route).collect(),
+        failure_accrual: None,
+    })
+}
+
+/// `matches` の在る GRPCRoute の規則は POST にだけ当たる。無い規則は、どのメソッドにも当たる（linkerd2-proxy と同じ）
+#[test]
+fn b1158_grpc_matches_apply_to_post_only() {
+    if no_runtime() {
+        return;
+    }
+    let (up, seen) = testing::recording_h2_upstream(1);
+    crate::runtime::block_on(async move {
+        for m in [
+            rpc("s", "M"),
+            rpc("s", ""),
+            rpc("", "M"),
+            rpc("", ""),
+            Default::default(),
+        ] {
+            let allow = (vec![m.clone()], vec![], up);
+            let deny = (vec![], vec![injector(7, None)], up);
+            let denied = ctx(grpc_rules(vec![allow.clone(), deny]));
+            let alone = ctx(grpc_rules(vec![allow]));
+            for method in [&b"GET"[..], b"PUT"] {
+                for (c, want) in [(&denied, 403), (&alone, 404)] {
+                    let r = testing::h2_request_to(c, method, b"/s/M", &[]).await;
+                    assert_eq!(r.status, want, "{method:?} {m:?}");
+                }
+            }
+            assert!(seen.try_recv().is_err(), "reached the upstream");
+        }
+        let c = ctx(grpc_rules(vec![
+            (vec![rpc("s", "M")], vec![], up),
+            (vec![], vec![injector(7, None)], up),
+        ]));
+        assert_eq!(call(&c).await, (200, None, 1));
+        let (up, _seen) = testing::recording_h2_upstream(1);
+        let any = ctx(grpc_rules(vec![(vec![], vec![], up)]));
+        let r = testing::h2_request_to(&any, b"GET", b"/s/M", &[]).await;
+        assert_eq!(r.status, 200);
+    });
+}
+
+/// メソッドの条件は、規則の並びを変えない: 条件の無い規則と、条件の空の規則は、先の物。ヘッダの条件の在る規則が先
+#[test]
+fn b1158_the_method_condition_does_not_change_the_order() {
+    if no_runtime() {
+        return;
+    }
+    let up: SocketAddr = "192.0.2.9:80".parse().unwrap();
+    let code = |m: Vec<p::GrpcRouteMatch>, code| (m, vec![injector(code, None)], up);
+    let with_header = p::GrpcRouteMatch {
+        rpc: None,
+        headers: vec![p::HeaderMatch {
+            name: "content-type".into(),
+            value: Some(p::header_match::Value::Exact(b"application/grpc".to_vec())),
+        }],
+    };
+    crate::runtime::block_on(async move {
+        for (rules, want) in [
+            (vec![code(vec![], 3), code(vec![Default::default()], 5)], 3),
+            (vec![code(vec![Default::default()], 5), code(vec![], 3)], 5),
+            (vec![code(vec![], 3), code(vec![with_header], 5)], 5),
+            (
+                vec![code(vec![rpc("s", "")], 3), code(vec![rpc("s", "M")], 5)],
+                5,
+            ),
+        ] {
+            let c = ctx(grpc_rules(rules));
+            assert_eq!(call(&c).await, grpc_failure(want));
+        }
     });
 }
 
 /// 決め 4: HTTP のポリシーの宛先への、HTTP でない接続。検出の在るポリシーは opaque のルートに従い、HTTP だけのポリシーは元の宛先へ
-/// 素通しにしない。検出の知らないメソッドは、HTTP として届く
+/// 素通しにしない。どのメソッドも HTTP として届く
 #[test]
 fn b1021_http_policy_does_not_pass_other_protocols_through() {
     if no_runtime() {
@@ -816,14 +1103,7 @@ fn b1021_http_policy_does_not_pass_other_protocols_through() {
     ) else {
         unreachable!()
     };
-    let detect = |opaque| {
-        p::outbound_protocol::Kind::Detect(p::OutboundDetect {
-            timeout: None,
-            opaque,
-            http1: Some(h.clone()),
-            http2: Some(h.clone()),
-        })
-    };
+    let detect = |opaque| detect(&h, opaque);
     let hello = client_hello(Some("www.example.com"), &["h2"]);
     let req = |m: &str| format!("{m} / HTTP/1.1\r\nhost: svc\r\nconnection: close\r\n\r\n");
     let http_only = p::outbound_protocol::Kind::Http1(h.clone());
