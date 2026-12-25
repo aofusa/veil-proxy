@@ -73,7 +73,7 @@ included.
 | `veil_grpc_stream_duration_seconds` | Histogram | method | Time from the start of a relayed gRPC call to its `grpc-status` trailer |
 | `veil_wasm_filter_duration_seconds` | Histogram | filter, phase | WASM filter execution time |
 | `veil_wasm_fuel_consumed_total` | Counter | filter, phase | Total wasmtime fuel consumed by WASM filters (recorded only when `[wasm] metering` is `fuel`, the default on the Pulley interpreter) |
-| `veil_wasm_failures_total` | Counter | filter, phase, reason, action | Proxy-Wasm filter failures (`reason`: trap, fuel (the callback ran out of `max_execution_time_ms`, with either `metering`), timeout, instantiate, lifecycle, http_call_resume, unsupported_pause; `action`: rejected, continued per `failure_policy`) |
+| `veil_wasm_failures_total` | Counter | filter, phase, reason, action | Proxy-Wasm filter failures (`reason`: trap, fuel (the callback ran out of `max_execution_time_ms`, with either `metering`), timeout, instantiate, lifecycle, http_call_resume, unsupported_pause, instance_lost, context_ended, queue_wait; `action`: rejected, continued per `failure_policy`; `continued` also counts failures that cannot change the response (in `on_log`, in `proxy_on_delete`, or after a local response)) |
 | `veil_wasm_http_calls_dropped_total` | Counter | - | Proxy-Wasm HTTP calls dropped because too many calls (4096, or 64 MiB together) waited to be sent in the background |
 
 Label values are kept to a fixed set, so a client cannot create new time series by sending arbitrary values

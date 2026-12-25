@@ -114,6 +114,11 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
   - veil が評価できない RBAC の規則（CEL の条件、permission の `metadata`・`matcher`）は安全側に倒します: ALLOW のポリシーでは
     一致させず、DENY のポリシーでは常に一致させます（`not_rule`・`not_id` の下では反転）。そのようなポリシーを受け取ると
     ポリシー名付きで警告を出します。
+  - JWT の claim でのルート（VirtualService の `headers`・`withoutHeaders` の `@request.auth.claims`）は、
+    `RequestAuthentication` が検証したトークンの claim を見ます。
+    検証済みのトークンが無ければ claim は無いものとして扱い、`headers` の条件は一致せず、
+    `withoutHeaders` の条件は一致します。ブラウザのプリフライトはトークンを持たないので、
+    claim の条件の無いルートを用意してください。
 - 観測: Istio の標準メトリクス（pilot-agent の統合メトリクス経由の `istio_requests_total` 等。ワーカーごとにラベルの組は
   2,048 までで、それを超えた新しい相手はワークロード・プリンシパルを `unknown` にして数える）、Telemetry API の
   アクセスログ（Envoy の既定の書式）、分散トレース（Zipkin・B3）。
@@ -263,6 +268,15 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
   60 MB 使います。再開したハンドシェイクは証明書を検査しません。
   信頼アンカーか失効リストが変わった後は、変わる前のセッションを再開せず、変わってから 20 秒は受け側が新しいセッションを
   保存しません。
+- veil が評価できないルートの条件・照合の在る設定は拒否（NACK）し、前の設定のまま動きます（「何にでも一致」とは扱いません）。
+  VirtualService では、値が空の claim の条件と、
+  正規表現として読めない値（`regex: "*"` など）の claim の条件が拒否されます（claim が在る事を条件にするには `regex: ".+"` を使います）。
+  拒否はルートの表の全体に及ぶので、前の設定の無い起動の直後のプロキシは、そのポートの全部のホストに 404 を返します。
+  ほかの拒否する設定は、
+  EnvoyFilter でだけ足せる物です: `tls_context`・`filter_state`・`cookies`・`path_match_policy`・
+  検証済みの JWT の payload でない `dynamic_metadata`・文字列の照合の `custom`・
+  メタデータの値の `null_match`・`double_match`・中身の無い規則／主体／JWT の要件の並び・
+  JWT の規則のパスのほかの条件。
 - veil が読めない・検査しない検証の設定は拒否（NACK）し、前の設定のまま動きます（検証なしの接続にはしません）:
   - 信頼アンカーの与え方: インラインでない `trusted_ca`（ファイル・環境変数。SDS の秘密は可）、`system_root_certs`、
     `ca_certificate_provider_instance`、`watched_directory`、証明書の提供者（`validation_context_certificate_provider`・

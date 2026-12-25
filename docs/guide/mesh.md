@@ -127,6 +127,10 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   - RBAC rules veil cannot evaluate (CEL conditions, `metadata` and `matcher` permissions) fail closed: in an ALLOW
     policy they never match, in a DENY policy they always match (inverted under `not_rule`/`not_id`). veil logs a
     warning with the policy name when it receives such a policy.
+  - Routing on JWT claims (`@request.auth.claims` in a VirtualService's `headers` and `withoutHeaders`) uses the
+    claims of the token that `RequestAuthentication` verified. Without a verified token the claim counts as absent: a
+    `headers` condition does not match and a `withoutHeaders` condition does. A browser's preflight request carries no
+    token, so give it a route without a claim condition.
 - Telemetry: Istio's standard metrics (`istio_requests_total` etc. through pilot-agent's merged metrics; each worker
   keeps at most 2,048 label sets, then counts new peers under `unknown` workload and principal labels),
   Telemetry API access logs (Envoy's default format), distributed tracing (Zipkin / B3).
@@ -325,6 +329,15 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   a list of 100,000 entries can use up to about 60 MB of memory. Resumed handshakes do not check certificates: after
   the trust anchors or lists change, sessions from before the change are not resumed, and for 20 seconds after a
   change the inbound side does not store new sessions.
+- Route conditions and matchers that veil cannot evaluate are rejected (NACK) and the previous configuration stays in
+  effect; they are never treated as 'matches everything'. In a VirtualService, a claim condition with an empty value
+  or with a value that is not a valid regular expression (for example `regex: "*"`) is rejected; use `regex: ".+"` to
+  require that a claim is present. A rejection covers the whole route configuration, so a proxy that has just started,
+  with no previous configuration, answers 404 for every host on that port. The other rejected settings can only be
+  added with an EnvoyFilter: `tls_context`, `filter_state`, `cookies`, `path_match_policy`, `dynamic_metadata` other
+  than the verified JWT payload, string matchers of type `custom`, metadata value matchers of type `null_match` and
+  `double_match`, empty lists of rules, principals or JWT requirements, and any condition other than the path in a JWT
+  rule.
 - Validation settings that veil cannot read or does not check are rejected (NACK), and the previous configuration stays
   in effect; veil never falls back to an unverified connection:
   - trust anchors: a `trusted_ca` that is not inline (a file or an environment variable; SDS secrets are fine),

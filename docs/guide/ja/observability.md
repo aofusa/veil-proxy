@@ -72,7 +72,7 @@ GET /__metrics
 | `veil_grpc_stream_duration_seconds` | Histogram | method | 中継した gRPC の呼び出しの始まりから `grpc-status` のトレーラーまでの時間 |
 | `veil_wasm_filter_duration_seconds` | Histogram | filter, phase | WASMフィルター実行時間 |
 | `veil_wasm_fuel_consumed_total` | Counter | filter, phase | WASMフィルターの wasmtime fuel 累積消費量（`[wasm] metering` が `fuel` のとき〈Pulley インタープリタの既定〉だけ記録する） |
-| `veil_wasm_failures_total` | Counter | filter, phase, reason, action | Proxy-Wasm フィルタの失敗（`reason`: trap・fuel（コールバックが `max_execution_time_ms` を使い切ったことです。どちらの `metering` でも記録します）・timeout・instantiate・lifecycle・http_call_resume・unsupported_pause、`action`: `failure_policy` による rejected・continued） |
+| `veil_wasm_failures_total` | Counter | filter, phase, reason, action | Proxy-Wasm フィルタの失敗（`reason`: trap・fuel（コールバックが `max_execution_time_ms` を使い切ったことです。どちらの `metering` でも記録します）・timeout・instantiate・lifecycle・http_call_resume・unsupported_pause・instance_lost・context_ended・queue_wait、`action`: `failure_policy` による rejected・continued。`continued` は、応答を変えられない失敗（`on_log`・`proxy_on_delete`・ローカル応答の後）も数えます） |
 | `veil_wasm_http_calls_dropped_total` | Counter | - | 裏で送るのを待つ呼び出しが多すぎて（4096 件か合計 64 MiB）捨てた Proxy-Wasm の HTTP の呼び出しの数 |
 
 ラベルの値は決まった範囲に収めます。クライアントが自由な値を送っても、新しい系列は増えません（系列はメモリとスクレイプの

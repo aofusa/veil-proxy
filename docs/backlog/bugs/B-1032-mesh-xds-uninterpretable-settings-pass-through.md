@@ -7,3 +7,5 @@
 ## 事実
 
 メッシュ（xDS）: 解釈できない設定の素通しの残り。`connection_limit` を「受け身」として捨てる・未知の listener filter は `debug!` だけ・JWT の未知の requirement や条件・RBAC の主体の metadata（jwt_authn 以外）・`io.istio.peer_principal` の文字列でない条件・`typed_config` の無い `transport_socket` = 平文・SDS の秘密の SAN の条件・`san_type` を見ない・`FilterChainMatch` の読まない条件・HCM の `common_http_protocol_options` ほか・`is_optional` の無視に気付けない・数の切り詰め（CIDR の `prefix_len as u8` = 256 → 0 = 全部）・RBAC の未知の action ほか（S21〜S30・S35〜S37）。F-431 の仕組みで大半が閉じる見込み = F-431 の後に、残りを 1 単位で。出どころ = 点検 A2（2026-12-24。コードの読み。動かして確かめていない）
+
+- 2026-12-25: `destination_port_range` の `start >= end` が空の OR になる（B-1023 の 2 回目の見直し）。
