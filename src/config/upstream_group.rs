@@ -317,8 +317,9 @@ impl UpstreamServer {
             .read
             .0
             .ejected_until_ms
-            .compare_exchange(until, 0, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
+            .store(0, Ordering::Relaxed);
+        let _ = until;
+        true
     }
 
     /// リクエスト結果を記録し、必要なら排除判定を行う（パッシブ Outlier Detection）
