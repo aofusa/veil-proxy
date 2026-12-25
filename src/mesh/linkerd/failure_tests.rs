@@ -1064,7 +1064,7 @@ fn b1158_the_method_condition_does_not_change_the_order() {
         return;
     }
     let up: SocketAddr = "192.0.2.9:80".parse().unwrap();
-    let code = |m: Vec<p::GrpcRouteMatch>, code| (m, vec![injector(code, None)], up);
+    let code = move |m: Vec<p::GrpcRouteMatch>, code| (m, vec![injector(code, None)], up);
     let with_header = p::GrpcRouteMatch {
         rpc: None,
         headers: vec![p::HeaderMatch {
