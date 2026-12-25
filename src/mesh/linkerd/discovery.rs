@@ -417,7 +417,7 @@ fn apply_inbound(cfg: &Config, port: u16, t: &InPort, srv: &p::Server, has_polic
                 port,
                 e
             );
-            t.cfg.store(Some(Arc::new(refuse_inbound())));
+            let _refused = refuse_inbound();
             false
         }
     }
