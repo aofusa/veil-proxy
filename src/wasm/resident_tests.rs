@@ -83,12 +83,14 @@ pub(super) async fn http_call_gate() {
 ///
 /// 1 つ: 数（context の作成・要求の段・削除・起動・ログ・メトリクスの値・要求ヘッダとログ・削除のほかで終えた段）を 7 バイトの
 /// 本文で返す。2 つ: 続ける。
-/// 3 つ: トラップ。4 つ: 長く走って（約 1.8M の燃料。約 1,800 回譲る）から続ける。5 つ: `http_call` を出して止まり、応答で
-/// 再開する。6 つ: 燃料の約 6 割を使い、`http_call` の応答でまた約 6 割を使う。7 つ: 燃料の約 6 割を使って続ける。
+/// 3 つ: トラップ。4 つ: 長く走って（約 0.18M の燃料。約 180 回譲る）から続ける。5 つ: `http_call` を出して止まり、応答で
+/// 再開する。6 つ: 約 0.6M の燃料（上限が 1 ms なら 6 割）を使い、`http_call` の応答でまた同じだけ使う。7 つ: 同じだけ使って続ける。
 /// 8 つ: 続けるが、ログの段で長く走る。9 つ: 続けるが、削除の段でトラップする。10: 要求・ログ・削除の段で数回ずつ譲り、数を
 /// 返す。11: ローカル応答（403）を決めてからトラップする。12: 続けるが、ログの段でトラップする。13: 長く走ってからトラップする。
-/// 14: 5 つと同じで、応答のコールバックで長く走る。15・16: 数を返し、ログの段・削除の段でトラップする。17: `clock` でも何度か
-/// 譲るほど長く走って続ける。18: 待てないのに `Pause` を返す（`http_call` を出さない）
+/// 14: 5 つと同じで、応答のコールバックで長く走る。15・16: 数を返し、ログの段・削除の段でトラップする。17: 続ける（時間で
+/// 走る試験が、ここへ走り方を入れる。[`with_busy`]）。18: 待てないのに `Pause` を返す（`http_call` を出さない）
+///
+/// 回数で走る量は、遅い機械のインタープリタ（Pulley）でも、時間の上限（約 1 秒）の内に終わる大きさにする
 const MODULE: &str = r#"(module
   (import "env" "proxy_send_local_response"
     (func $slr (param i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
@@ -122,13 +124,14 @@ const MODULE: &str = r#"(module
     (loop $l
       (local.set $n (i32.sub (local.get $n) (i32.const 1)))
       (br_if $l (local.get $n))))
+  (func $busy)
   (func $value (result i32)
     (if (call $get (global.get $metric) (i32.const 136)) (then unreachable))
     (i32.load (i32.const 136)))
   ;; 要求ヘッダより後の段（要求の段を見た context だけ）
   (func $phase (param $c i32) (param $n i32) (result i32)
     (if (i32.ne (i32.load8_u (call $at (local.get $c))) (i32.const 2)) (then unreachable))
-    (if (i32.eq (local.get $n) (i32.const 4)) (then (call $spin (i32.const 300000))))
+    (if (i32.eq (local.get $n) (i32.const 4)) (then (call $spin (i32.const 30000))))
     (global.set $later (i32.add (global.get $later) (i32.const 1)))
     (i32.const 0))
   (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
@@ -146,7 +149,7 @@ const MODULE: &str = r#"(module
   (func (export "proxy_on_request_headers") (param $c i32) (param $n i32) (param $eos i32) (result i32)
     (if (i32.ne (i32.load8_u (call $at (local.get $c))) (i32.const 1)) (then unreachable))
     (if (i32.eq (local.get $n) (i32.const 3)) (then unreachable))
-    (if (i32.eq (local.get $n) (i32.const 4)) (then (call $spin (i32.const 300000))))
+    (if (i32.eq (local.get $n) (i32.const 4)) (then (call $spin (i32.const 30000))))
     (if (i32.eq (local.get $n) (i32.const 8)) (then (global.set $slow_log (i32.const 1))))
     (if (i32.eq (local.get $n) (i32.const 10))
       (then (global.set $small (local.get $c)) (call $spin (i32.const 500))))
@@ -159,10 +162,10 @@ const MODULE: &str = r#"(module
         (drop (call $slr (i32.const 403) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0)
           (i32.const 0) (i32.const 0) (i32.const -1)))
         unreachable))
-    (if (i32.eq (local.get $n) (i32.const 13)) (then (call $spin (i32.const 300000)) unreachable))
-    (if (i32.eq (local.get $n) (i32.const 17)) (then (call $spin (i32.const 100000000))))
+    (if (i32.eq (local.get $n) (i32.const 13)) (then (call $spin (i32.const 30000)) unreachable))
+    (if (i32.eq (local.get $n) (i32.const 17)) (then (call $busy)))
     (if (i32.or (i32.eq (local.get $n) (i32.const 6)) (i32.eq (local.get $n) (i32.const 7)))
-      (then (call $spin (i32.const 10000000))))
+      (then (call $spin (i32.const 100000))))
     (i32.store8 (call $at (local.get $c)) (i32.const 2))
     (global.set $reqs (i32.add (global.get $reqs) (i32.const 1)))
     (if (call $inc (global.get $metric) (i64.const 1)) (then unreachable))
@@ -192,8 +195,8 @@ const MODULE: &str = r#"(module
     (if (i32.eq (local.get $n) (i32.const 18)) (then (return (i32.const 1))))
     (i32.const 0))
   (func (export "proxy_on_http_call_response") (param i32 i32 i32 i32 i32)
-    (if (global.get $burn_response) (then (call $spin (i32.const 10000000))))
-    (if (global.get $slow_response) (then (call $spin (i32.const 300000))))
+    (if (global.get $burn_response) (then (call $spin (i32.const 100000))))
+    (if (global.get $slow_response) (then (call $spin (i32.const 30000))))
     (global.set $later (i32.add (global.get $later) (i32.const 1)))
     (drop (call $continue (i32.const 0))))
   (func (export "proxy_on_response_headers") (param $c i32) (param $n i32) (param i32) (result i32)
@@ -205,7 +208,7 @@ const MODULE: &str = r#"(module
   (func (export "proxy_on_log") (param $c i32)
     (if (i32.ne (i32.load8_u (call $at (local.get $c))) (i32.const 2)) (then unreachable))
     (if (global.get $slow_log)
-      (then (global.set $slow_log (i32.const 0)) (call $spin (i32.const 300000))))
+      (then (global.set $slow_log (i32.const 0)) (call $spin (i32.const 30000))))
     (if (i32.eq (global.get $trap_log) (local.get $c)) (then unreachable))
     (if (i32.eq (global.get $small) (local.get $c)) (then (call $spin (i32.const 500))))
     (global.set $log (i32.add (global.get $log) (i32.const 1))))
@@ -232,18 +235,7 @@ struct Counts {
 
 /// 同じモジュールを `names` の数だけ持つエンジン。燃料 1,000 ごとに譲る（時計に頼らない）
 fn build(names: &[&str], reuse: bool, policy: FailurePolicy) -> Arc<FilterEngine> {
-    build_yielding(names, reuse, policy, 1)
-}
-
-fn build_yielding(
-    names: &[&str],
-    reuse: bool,
-    policy: FailurePolicy,
-    yield_interval_us: u64,
-) -> Arc<FilterEngine> {
-    with_module(MODULE, |path| {
-        engine(path, names, reuse, policy, yield_interval_us)
-    })
+    with_module(MODULE, |path| engine(path, names, reuse, policy, 1))
 }
 
 /// `module` を書いたファイルでエンジンを作る
@@ -262,6 +254,14 @@ fn slow_start(spin: u32) -> String {
     assert!(MODULE.contains(configure));
     let slow = format!("(call $spin (i32.const {spin}))\n    {configure}");
     MODULE.replacen(configure, &slow, 1)
+}
+
+/// [`MODULE`] の 17 の走り方（`$busy`）を `busy` にする。`imports` は、それが使うホスト関数
+fn with_busy(imports: &str, busy: &str) -> String {
+    let empty = "(func $busy)";
+    assert!(MODULE.contains(empty));
+    let module = MODULE.replacen(empty, busy, 1);
+    module.replacen("(module", &format!("(module\n  {imports}"), 1)
 }
 
 fn engine(
@@ -310,6 +310,7 @@ fn wasm_config(
                 allow_send_local_response: true,
                 allow_http_calls: true,
                 allow_metrics: true,
+                allow_shared_data: true,
                 allow_request_headers_read: true,
                 allow_request_body_read: true,
                 allow_response_body_read: true,
@@ -499,11 +500,16 @@ async fn turns(turns: usize) {
 
 /// `future` を途中まで（`turns` 回）進める
 async fn advance<F: Future>(future: &mut std::pin::Pin<Box<F>>, turns: usize) {
+    advance_in(future, turns, "").await;
+}
+
+/// 失敗の文に `what` を足す [`advance`]
+async fn advance_in<F: Future>(future: &mut std::pin::Pin<Box<F>>, turns: usize, what: &str) {
     for _ in 0..turns {
         let finished =
             std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx).is_ready()))
                 .await;
-        assert!(!finished, "the callback must still be running");
+        assert!(!finished, "the callback must still be running: {what}");
         yield_now().await;
     }
 }
@@ -1305,8 +1311,8 @@ fn f425_the_cpu_budget_survives_an_http_call() {
     }
     crate::runtime::block_on(async {
         for reuse in [true, false] {
-            // 譲る間隔は既定: 何万回も譲ると、実時間の上限（約 1 秒）に先に当たる
-            let engine = build_yielding(&["m"], reuse, FailurePolicy::FailClosed, 1000);
+            // 上限は 1 ms の燃料: インタープリタでも、実時間の上限（約 1 秒）より十分に先に当たる。6 割の間に数回譲る
+            let engine = metered(MODULE, reuse, Metering::Fuel, 1, 100);
             // 6 割 + 6 割
             let a = Request::new(&engine, "m");
             assert_eq!(outcome(a.request(6).await), Err(503), "reuse: {reuse}");
@@ -1603,21 +1609,38 @@ fn f425_an_abandoned_callback_finishes_with_the_clock_metering() {
         eprintln!("io_uring unavailable; skipping");
         return;
     }
-    crate::runtime::block_on(async {
-        // 遅い機械でも CPU の上限に当たらない
+    const NAME: &str = "f425_clock";
+    // shared data の印が立つまで回る: 機械の速さによらず、落とすまでは終わらず、立てればすぐに終わる
+    let module = with_busy(
+        r#"(import "env" "proxy_get_shared_data"
+    (func $shared (param i32 i32 i32 i32 i32) (result i32)))"#,
+        r#"(func $busy
+    (loop $l
+      (if (call $shared (i32.const 64) (i32.const 8) (i32.const 160) (i32.const 164) (i32.const 168))
+        (then unreachable))
+      (br_if $l (i32.eqz (i32.load8_u (i32.load (i32.const 160)))))))"#,
+    );
+    let finish = |yes: bool| {
+        let shared = super::shared_data::for_module(NAME);
+        shared.set("requests", &[u8::from(yes)], 0);
+    };
+    crate::runtime::block_on(async move {
+        // 印が立つまでに CPU の上限に当たらない
         let defaults = WasmDefaults {
-            max_execution_time_ms: 1000,
+            max_execution_time_ms: 10_000,
             ..Default::default()
         };
-        let engine = with_module(MODULE, |path| {
+        let engine = with_module(&module, |path| {
             let policy = FailurePolicy::FailClosed;
-            engine_metered(path, &["m"], true, policy, defaults, Metering::Clock)
+            engine_metered(path, &[NAME], true, policy, defaults, Metering::Clock)
         });
-        counts(&engine, "m").await;
+        counts(&engine, NAME).await;
         for i in 1..=2u8 {
-            let r = Request::new(&engine, "m");
+            finish(false);
+            let r = Request::new(&engine, NAME);
             abandon(async move { r.request(17).await }, 1).await;
-            let c = counts(&engine, "m").await;
+            finish(true);
+            let c = counts(&engine, NAME).await;
             assert_eq!((c.created, c.requests), (1 + 2 * i, 1 + 2 * i));
             assert_eq!((c.deleted, c.configured), (2 * i, 1));
         }
@@ -2156,32 +2179,26 @@ fn b1065_time_spent_yielding_does_not_end_a_resident_callback() {
     // 1 回目に譲ったところでワーカーを 1.5 秒止める。ゲストは始めてから 1.9 秒まで走る（走るのは約 0.4 秒。止まっている間に
     // 100 ms ごとへ戻ったエポックの検査が、残りの間に必ず来る）
     let pause = Duration::from_millis(1500);
-    let spin = "(call $spin (i32.const 100000000))";
-    assert!(MODULE.contains(spin));
-    let module = MODULE.replacen(spin, "(call $busy)", 1).replacen(
-        "(module",
-        r#"(module
-  (import "env" "proxy_get_current_time_nanoseconds" (func $now (param i32) (result i32)))"#,
-        1,
-    );
-    let busy = r#"
-  (func $time (result i64)
+    let module = with_busy(
+        r#"(import "env" "proxy_get_current_time_nanoseconds" (func $now (param i32) (result i32)))"#,
+        r#"(func $time (result i64)
     (if (call $now (i32.const 160)) (then unreachable))
     (i64.load (i32.const 160)))
   (func $busy (local $until i64)
     (local.set $until (i64.add (call $time) (i64.const 1900000000)))
-    (loop $l (br_if $l (i64.lt_u (call $time) (local.get $until)))))
-)"#;
-    let module = format!("{}{busy}", module.strip_suffix(')').unwrap());
+    (loop $l (br_if $l (i64.lt_u (call $time) (local.get $until)))))"#,
+    );
     crate::runtime::block_on(async move {
-        for metering in [Metering::Clock, Metering::Fuel] {
+        // `fuel` はホスト関数の中の時間を数えない: 時計の読みが遅い機械では、既定の間隔（1M の燃料）で 1 度も譲らないまま
+        // 1 秒を超えるので、数十回の読みごとに譲らせる
+        for (metering, yield_us) in [(Metering::Clock, 1_000), (Metering::Fuel, 1)] {
             for dropped in [false, true] {
                 let what = format!("{metering:?}, dropped: {dropped}");
-                let engine = metered(&module, true, metering, 10_000, 1_000);
+                let engine = metered(&module, true, metering, 10_000, yield_us);
                 counts(&engine, "m").await;
                 let r = Request::new(&engine, "m");
                 let mut slow = Box::pin(async move { r.request(17).await });
-                advance(&mut slow, 1).await;
+                advance_in(&mut slow, 1, &what).await;
                 if dropped {
                     drop(slow);
                     stall(pause);
@@ -2193,7 +2210,7 @@ fn b1065_time_spent_yielding_does_not_end_a_resident_callback() {
                 assert_eq!((c.created, c.requests, c.configured), (3, 3, 1), "{what}");
             }
             // 使い回さないモジュール（作るときに譲ることもあるので、譲るたびに止める）
-            let r = Request::new(&metered(&module, false, metering, 10_000, 1_000), "m");
+            let r = Request::new(&metered(&module, false, metering, 10_000, yield_us), "m");
             let mut slow = Box::pin(async move { r.request(17).await });
             let r = std::future::poll_fn(|cx| loop {
                 if let std::task::Poll::Ready(r) = slow.as_mut().poll(cx) {
@@ -2215,9 +2232,7 @@ fn b1065_a_resident_callback_that_keeps_running_is_still_cut() {
         eprintln!("io_uring unavailable; skipping");
         return;
     }
-    let spin = "(call $spin (i32.const 100000000))";
-    assert!(MODULE.contains(spin));
-    let module = MODULE.replacen(spin, "(loop $forever (br $forever))", 1);
+    let module = with_busy("", "(func $busy (loop $forever (br $forever)))");
     crate::runtime::block_on(async move {
         for metering in [Metering::Clock, Metering::Fuel] {
             for yield_us in [1_000, 10_000_000] {
