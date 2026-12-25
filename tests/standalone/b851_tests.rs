@@ -359,8 +359,9 @@ fn serve_early(mut up: Up, flags: Flags, hits: Hits) {
 fn spawn_early_upstream(tls: Option<Arc<rustls::ServerConfig>>, flags: Flags, hits: Hits) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(s) = s else { continue };
             let _ = s.set_nodelay(true);
             let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
@@ -954,6 +955,7 @@ fn b851_h2c_upstream_early_response_is_relayed() {
     l.set_nonblocking(true).unwrap();
     let up = l.local_addr().unwrap().port();
     let up_flags = flags.clone();
+    let ended = stop_at_test_end(&l);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -965,6 +967,9 @@ fn b851_h2c_upstream_early_response_is_relayed() {
                 let Ok((tcp, _)) = l.accept().await else {
                     continue;
                 };
+                if ended.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 let _ = tcp.set_nodelay(true);
                 let flags = up_flags.clone();
                 tokio::spawn(async move {

@@ -91,8 +91,9 @@ fn spawn_upstream(seen: Seen) -> u16 {
     const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for (conn, s) in l.incoming().enumerate() {
+        for (conn, s) in incoming.enumerate() {
             let Ok(mut s) = s else { continue };
             let seen = seen.clone();
             std::thread::spawn(move || {

@@ -137,8 +137,9 @@ fn spawn_upstream(
         )
     };
     assert_eq!(rc, 0, "SO_RCVBUF: {}", std::io::Error::last_os_error());
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(s) = s else { continue };
             let _ = s.set_read_timeout(Some(Duration::from_secs(90)));
             let Ok(raw) = s.try_clone() else { continue };

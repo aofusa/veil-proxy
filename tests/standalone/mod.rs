@@ -3,9 +3,11 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 pub mod parity;
@@ -66,32 +68,248 @@ pub fn tp(p: &Path) -> String {
     p.display().to_string().replace('\\', "/")
 }
 
-/// この試験のプロセスの fd の上限（ソフト）をハードの上限まで上げる。
+/// この試験のプロセスの fd の上限（ソフト）をハードの上限（65536 まで）へ上げ、前後の値を 1 行出す。
 ///
 /// OpenBSD は ssh の root でもソフトの上限が 128 で、並列の試験の接続・ランタイム・一時ファイルで足りなくなる（B-359）。
-/// 最初の 1 回だけ働く。上げられないときはそのまま続ける（macOS はハードが無制限でも `OPEN_MAX` を超える値を拒否する）。
+/// 最初の 1 回だけ働く。上げられないときはそのまま続ける。macOS はハードが無制限でも `OPEN_MAX`（10240）を超える値を
+/// 拒否するので、そこまでにする。
 #[cfg(unix)]
 fn raise_nofile_limit() {
     static RAISED: std::sync::Once = std::sync::Once::new();
     RAISED.call_once(|| {
-        let mut limit = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
+        let Some(before) = nofile_limit() else {
+            return;
         };
-        // SAFETY: 有効な rlimit のポインタを渡すだけ。プロセス全体の値を上げても他のスレッドの動作は変わらない
-        unsafe {
-            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0
-                && limit.rlim_cur < limit.rlim_max
-            {
-                limit.rlim_cur = limit.rlim_max.min(65536);
+        let cap: libc::rlim_t = if cfg!(target_os = "macos") {
+            10240
+        } else {
+            65536
+        };
+        let target = before.rlim_max.min(cap);
+        if before.rlim_cur < target {
+            let mut limit = before;
+            limit.rlim_cur = target;
+            // SAFETY: 有効な rlimit のポインタを渡すだけ。プロセス全体の値を上げても他のスレッドの動作は変わらない
+            unsafe {
                 libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
             }
         }
+        let after = nofile_limit().unwrap_or(before);
+        // 成功した試験の行も実行のログに残るように、標準エラーへ直接書く
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "B1144 fd limit: {} -> {} (hard {})",
+            before.rlim_cur,
+            after.rlim_cur,
+            before.rlim_max
+        );
     });
 }
 
 #[cfg(not(unix))]
 fn raise_nofile_limit() {}
+
+/// このプロセスの `RLIMIT_NOFILE`
+#[cfg(unix)]
+fn nofile_limit() -> Option<libc::rlimit> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: 有効な rlimit のポインタを渡すだけ
+    (unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0).then_some(limit)
+}
+
+/// このプロセスが今開いている記述子の数と、そのうちのソケット・待ち受けているソケットの数
+#[cfg(unix)]
+#[derive(Debug, Default)]
+struct OpenFds {
+    all: usize,
+    sockets: usize,
+    /// `SO_ACCEPTCONN` を読めない OS（macOS 等）では `None`
+    listening: Option<usize>,
+}
+
+/// 番号を順に調べて数える（`/proc` の無い OS でも、記述子を 1 つも使わずに数えられる。上限まで使い切った後に呼ぶ）
+#[cfg(unix)]
+fn open_fds() -> OpenFds {
+    let end = nofile_limit().map_or(0, |l| l.rlim_cur.min(65536) as libc::c_int);
+    let mut count = OpenFds::default();
+    for fd in 0..end {
+        // SAFETY: 番号を調べるだけ。開いていなければ -1（EBADF）
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+            continue;
+        }
+        count.all += 1;
+        // SAFETY: 全部が 0 の `stat` は有効な値で、`fstat` が書き込むだけ
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: 書き込み先は有効
+        if unsafe { libc::fstat(fd, &mut stat) } != 0
+            || stat.st_mode & libc::S_IFMT != libc::S_IFSOCK
+        {
+            continue;
+        }
+        count.sockets += 1;
+        let mut listening: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: 書き込み先の値と長さは有効で、大きさが合っている
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_ACCEPTCONN,
+                &mut listening as *mut libc::c_int as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if rc == 0 {
+            *count.listening.get_or_insert(0) += usize::from(listening != 0);
+        }
+    }
+    count
+}
+
+/// 記述子を使い切った失敗（EMFILE）なら、今開いている数を標準エラーへ 1 行出す（B-1144）。数えるのは unix だけ
+#[cfg(unix)]
+pub fn report_emfile(what: &str, error: &dyn std::fmt::Display) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if !error
+        .to_string()
+        .contains(&format!("(os error {})", libc::EMFILE))
+    {
+        return;
+    }
+    // 起動の待ちのように同じ失敗を繰り返す所があるので、行数を抑える
+    static LINES: AtomicUsize = AtomicUsize::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) >= 8 {
+        return;
+    }
+    let open = open_fds();
+    let limit = nofile_limit().map_or(0, |l| l.rlim_cur.min(65536) as libc::c_int);
+    let listening = open
+        .listening
+        .map_or_else(|| "unknown".to_string(), |n| n.to_string());
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "B1144 too many open files: {what}: {} open ({} sockets, {listening} listening), limit {limit}",
+        open.all,
+        open.sockets
+    );
+}
+
+#[cfg(not(unix))]
+pub fn report_emfile(_what: &str, _error: &dyn std::fmt::Display) {}
+
+/// 成功の値を返す。失敗なら（EMFILE なら開いている数を出して）`failed to <what>` で panic する
+#[track_caller]
+pub fn ok_or_report<T>(result: std::io::Result<T>, what: &str) -> T {
+    match result {
+        Ok(v) => v,
+        Err(e) => {
+            report_emfile(what, &e);
+            panic!("failed to {what}: {e:?}");
+        }
+    }
+}
+
+/// 試験が終わったら立てる旗と、待っている `accept` を起こす宛先
+type FakeUpstream = (Arc<AtomicBool>, SocketAddr);
+
+thread_local! {
+    /// この試験（のスレッド）の偽の上流。スレッドが終わると送り口が落ちて、[`watch_test_end`] のスレッドが受け付けを終わらせる
+    static FAKE_UPSTREAMS: mpsc::Sender<FakeUpstream> = watch_test_end();
+}
+
+/// 送り口が落ちる（試験のスレッドが終わる）まで待って、預かった受け付けを終わらせるスレッドを起動する。接続を
+/// スレッドローカルの破棄の中で張らないのは、Windows の破棄がローダーのロックの下で走り得るため
+fn watch_test_end() -> mpsc::Sender<FakeUpstream> {
+    let (tx, rx) = mpsc::channel::<FakeUpstream>();
+    std::thread::spawn(move || {
+        let upstreams: Vec<FakeUpstream> = rx.iter().collect();
+        for (ended, addr) in upstreams {
+            ended.store(true, Ordering::SeqCst);
+            // 待っている `accept` を起こす。先に閉じていれば拒まれるだけ
+            let _ = TcpStream::connect_timeout(&addr, Duration::from_secs(1));
+        }
+    });
+    tx
+}
+
+/// 偽の上流の受け付け `l` を、呼んだ試験の終わりで終わらせる（B-1144）。返す旗は試験が終わると立ち、そのとき `l` へ
+/// 1 度つないで、待っている `accept` を起こす。`accept` した側は旗を見て輪を抜け、`l` を落とす。
+///
+/// 受け付けの輪はそれ自身では終わらないので、以前は試験が終わっても受け付けの口（tokio の上流はランタイムの記述子も）が
+/// 試験のプロセスに残り、全部を回すと記述子の上限に当たった。
+///
+/// 終わりは、呼んだスレッドの終わり。試験の中で起こしたスレッドから呼ぶなら、上流を使い終わるまでそのスレッドが生きて
+/// いること（先に終わると口が閉じ、その後の接続は拒まれる）
+pub fn stop_at_test_end(l: &TcpListener) -> Arc<AtomicBool> {
+    let mut addr = l.local_addr().unwrap();
+    if addr.ip().is_unspecified() {
+        addr.set_ip(match addr {
+            SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+            SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+        });
+    }
+    let ended = Arc::new(AtomicBool::new(false));
+    FAKE_UPSTREAMS.with(|tx| tx.send((ended.clone(), addr)).unwrap());
+    ended
+}
+
+/// `l.incoming()` の代わり: 呼んだ試験が終わると列が終わり、`l` は閉じる（[`stop_at_test_end`]）
+pub fn incoming_until_test_end(
+    l: TcpListener,
+) -> impl Iterator<Item = std::io::Result<TcpStream>> + Send + 'static {
+    let ended = stop_at_test_end(&l);
+    std::iter::from_fn(move || {
+        let accepted = l.accept().map(|(s, _)| s);
+        (!ended.load(Ordering::SeqCst)).then_some(accepted)
+    })
+}
+
+/// B-1144: 偽の上流の受け付けは、作った試験のスレッドが終わると終わる
+#[test]
+fn b1144_a_fake_upstream_stops_accepting_when_its_test_ends() {
+    let (served_tx, served) = mpsc::channel();
+    let (done_tx, done) = mpsc::channel();
+    // 試験のスレッドの代わり
+    std::thread::spawn(move || {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let incoming = incoming_until_test_end(l);
+        std::thread::spawn(move || {
+            let mut accepted = 0;
+            for s in incoming {
+                s.unwrap();
+                accepted += 1;
+                served_tx.send(()).unwrap();
+            }
+            done_tx.send(accepted).unwrap();
+        });
+        let _client = connect(port).unwrap();
+        served.recv_timeout(Duration::from_secs(10)).unwrap();
+    })
+    .join()
+    .unwrap();
+    let accepted = done
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the accept loop did not end");
+    // 起こすための接続は、上流の接続として渡さない
+    assert_eq!(accepted, 1);
+}
+
+/// B-1144: 開いている記述子の数え方は、ソケットと、読める OS では待ち受けているソケットを見分ける
+#[cfg(unix)]
+#[test]
+fn b1144_open_fds_counts_listening_sockets() {
+    let _listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let open = open_fds();
+    assert!(open.sockets >= 1 && open.all >= open.sockets, "{open:?}");
+    // Linux と FreeBSD は `SO_ACCEPTCONN` が読める
+    if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+        assert!(open.listening.is_some_and(|n| n >= 1), "{open:?}");
+    }
+}
 
 /// 接続が必ず拒まれる 127.0.0.1 の TCP のポート（上流へつながらない 502 の試験に使う）。落とすと解放する。
 ///
@@ -718,21 +936,21 @@ impl VeilProcess {
     /// 任意の実行ファイル（ライブラリのサンプル等）を `-c` 無しで起動する場合にも使える汎用版。
     pub fn spawn_with(bin: &Path, config: &Path, env: &[(&str, &str)], args: &[&str]) -> Self {
         raise_nofile_limit();
-        let log_dir = tempfile::tempdir().unwrap();
+        let log_dir = ok_or_report(tempfile::tempdir(), "create the log directory");
         let log_path = log_dir.path().join("veil.log");
-        let log = std::fs::File::create(&log_path).unwrap();
+        let log = ok_or_report(std::fs::File::create(&log_path), "create the log");
         let mut cmd = Command::new(bin);
         if !config.as_os_str().is_empty() {
             cmd.arg("-c").arg(config);
         }
         cmd.args(args)
-            .stdout(Stdio::from(log.try_clone().unwrap()))
+            .stdout(Stdio::from(ok_or_report(log.try_clone(), "clone the log")))
             .stderr(Stdio::from(log));
         for (k, v) in env {
             cmd.env(k, v);
         }
         let spawned = Instant::now();
-        let child = cmd.spawn().expect("failed to spawn veil");
+        let child = ok_or_report(cmd.spawn(), "spawn veil");
         VeilProcess {
             child: Some(child),
             spawned,
@@ -822,7 +1040,8 @@ impl Drop for VeilProcess {
 /// 非ブロッキングの connect の後の `getsockopt(SO_ERROR)` は半分ほどがスケジューラの刻み（約 15 ms）戻らない
 /// （300 本続けて張ると約 2.7 秒かかり、B-497 の試験の 500 ms の上限を超えた）。
 pub fn connect_once(port: u16, timeout: Duration) -> std::io::Result<TcpStream> {
-    let s = TcpStream::connect_timeout(&format!("127.0.0.1:{}", port).parse().unwrap(), timeout)?;
+    let s = TcpStream::connect_timeout(&format!("127.0.0.1:{}", port).parse().unwrap(), timeout)
+        .inspect_err(|e| report_emfile("connect", e))?;
     if cfg!(windows) {
         return Ok(s);
     }

@@ -220,8 +220,9 @@ fn spawn_head_recording_upstream(name: &'static str) -> (u16, Recorded<String>, 
     let heads: Recorded<String> = Arc::default();
     let bodies: Recorded<Vec<u8>> = Arc::default();
     let (h, b) = (heads.clone(), bodies.clone());
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(mut s) = s else { continue };
             let (heads, bodies) = (h.clone(), b.clone());
             std::thread::spawn(move || {
@@ -3931,8 +3932,9 @@ fn b626r3_spawn_upstream(
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let heads = Arc::new(Mutex::new(heads));
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(mut s) = s else { continue };
             let heads = heads.clone();
             let released = released.clone();
@@ -5543,6 +5545,7 @@ fn b589_spawn_head_first_h2c_upstream() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     l.set_nonblocking(true).unwrap();
     let port = l.local_addr().unwrap().port();
+    let ended = stop_at_test_end(&l);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -5554,6 +5557,9 @@ fn b589_spawn_head_first_h2c_upstream() -> u16 {
                 let Ok((tcp, _)) = l.accept().await else {
                     continue;
                 };
+                if ended.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 tokio::spawn(async move {
                     let Ok(mut conn) = h2::server::handshake(tcp).await else {
                         return;
@@ -5955,8 +5961,9 @@ fn b617_spawn_upstream(body: Vec<u8>) -> u16 {
 fn b617_spawn_closing_upstream() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(mut s) = s else { continue };
             std::thread::spawn(move || {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
@@ -6926,8 +6933,9 @@ fn b629_spawn_upstream(
     };
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for (conn, s) in l.incoming().enumerate() {
+        for (conn, s) in incoming.enumerate() {
             let Ok(s) = s else { continue };
             let hits = hits.clone();
             let config = config.clone();
@@ -7148,8 +7156,9 @@ fn b651_spawn_upstream(
     use std::sync::atomic::Ordering;
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(mut s) = s else { continue };
             let (down, hits) = (down.clone(), hits.clone());
             std::thread::spawn(move || {
@@ -7492,6 +7501,7 @@ fn b699_spawn_h2_upstream(tls: Option<Arc<rustls::ServerConfig>>) -> u16 {
     l.set_nonblocking(true).unwrap();
     let port = l.local_addr().unwrap().port();
     let big = Bytes::from(vec![b'b'; 32 * 1024 * 1024]);
+    let ended = stop_at_test_end(&l);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -7503,6 +7513,9 @@ fn b699_spawn_h2_upstream(tls: Option<Arc<rustls::ServerConfig>>) -> u16 {
                 let Ok((tcp, _)) = l.accept().await else {
                     continue;
                 };
+                if ended.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 let (tls, big) = (tls.clone(), big.clone());
                 tokio::spawn(async move {
                     async fn serve<T>(io: T, big: Bytes)
@@ -7679,8 +7692,9 @@ fn b707_spawn_upstream(tls: Option<&Path>) -> (u16, Option<std::path::PathBuf>) 
     }
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(s) = s else { continue };
             let config = config.clone();
             std::thread::spawn(move || {
@@ -7760,6 +7774,7 @@ fn b707_spawn_h2c_upstream() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     l.set_nonblocking(true).unwrap();
     let port = l.local_addr().unwrap().port();
+    let ended = stop_at_test_end(&l);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -7771,6 +7786,9 @@ fn b707_spawn_h2c_upstream() -> u16 {
                 let Ok((tcp, _)) = l.accept().await else {
                     continue;
                 };
+                if ended.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 tokio::spawn(async move {
                     let Ok(mut conn) = h2::server::handshake(tcp).await else {
                         return;
@@ -8401,8 +8419,9 @@ fn b709_spawn_upstream() -> u16 {
     }
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(s) = s else { continue };
             std::thread::spawn(move || {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(30)));

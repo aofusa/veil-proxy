@@ -39,9 +39,13 @@ fn module(upstream: &str) -> String {
   (func $time (result i64)
     (if (call $now (i32.const 144)) (then unreachable))
     (i64.load (i32.const 144)))
-  (func $hold (local $until i64)
+  (func $hold (local $until i64) (local $spin i32)
     (local.set $until (i64.add (call $time) (i64.const {hold})))
-    (loop $l (br_if $l (i64.lt_u (call $time) (local.get $until)))))
+    (loop $l
+      ;; 時計を 1 回読むごとに、約 1,000 の燃料ぶんの命令を走らせる
+      (local.set $spin (i32.const 200))
+      (loop $s (br_if $s (local.tee $spin (i32.sub (local.get $spin) (i32.const 1)))))
+      (br_if $l (i64.lt_u (call $time) (local.get $until)))))
   (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))
   (func (export "proxy_on_context_create") (param i32 i32))
   (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
@@ -122,12 +126,21 @@ const PASSED: &str = "passed";
 
 /// `(名前, instance_reuse, failure_policy)` のモジュールと、そのモジュールだけのルート `/<名前>`、上流の門
 fn start(modules: &[(&str, bool, &str)]) -> (tempfile::TempDir, Ports, Vec<Gate>, VeilProcess) {
+    start_with(modules, "")
+}
+
+/// [`start`] に、`[wasm.defaults]` へ足す行 `defaults` を渡せる形
+fn start_with(
+    modules: &[(&str, bool, &str)],
+    defaults: &str,
+) -> (tempfile::TempDir, Ports, Vec<Gate>, VeilProcess) {
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let ports = Ports::alloc();
     let mut config = listeners_toml(ports, &cert, &key);
     // `h` の要求が CPU の上限に当たらない
     config.push_str("\n[wasm]\nenabled = true\n[wasm.defaults]\nmax_execution_time_ms = 10000\n");
+    config.push_str(defaults);
     let mut rest = String::new();
     let mut gates = Vec::new();
     for (name, reuse, policy) in modules {
@@ -336,7 +349,13 @@ fn f425_an_http_call_can_reach_the_same_module() {
 #[test]
 fn b1065_a_request_that_waits_too_long_for_the_instance_gets_503() {
     let modules = [("closed", true, "fail_closed"), ("open", true, "fail_open")];
-    let (_dir, ports, _gates, veil) = start(&modules);
+    // この試験は、`h` の要求が何度も譲りながら走ることが前提。譲らなければ、ワーカー（1 本）はほかの要求を読まないので、待つ
+    // 要求はインスタンスの順番でなくソケットで待ち、順に全部通る。`fuel` の計り方（インタープリタで動かす OS の既定）は、
+    // ホスト関数の中の時間を数えずに燃料の量で譲るので、時計の読みが遅い機械では、既定の間隔だと走っている間に 1 度も
+    // 譲らない。また io_uring の実行器は、起き続けるタスクがある間、1,024 回の poll ごとにしか I/O を取り込まない。そこで
+    // 間隔を最小にし、`h` は時計を読むごとに約 1,000 の燃料を使って、走る速さ・OS・計り方によらず譲る回数が多くなる形に
+    // する（製品の側は B-1143。B-1143 が入ったら、既定の間隔の版を足して退行の試験にする）
+    let (_dir, ports, _gates, veil) = start_with(&modules, "yield_interval_us = 1\n");
     for proto in [Proto::H1, Proto::H2c] {
         for (module, ..) in modules {
             let what = format!("{module} {proto:?}");

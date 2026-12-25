@@ -160,7 +160,10 @@ pub fn fetch_as(
         )),
         Proto::H3 => h3_fetch(ports.tls, authority, method, path, headers, body),
     };
-    r.unwrap_or_else(|e| panic!("{proto:?} {method} {path}: {e}"))
+    r.unwrap_or_else(|e| {
+        report_emfile("fetch", &e);
+        panic!("{proto:?} {method} {path}: {e}")
+    })
 }
 
 /// `proto` で GET を送り、本文に `needle` が届いた時点で（応答の終わりを待たずに）返す。
@@ -343,10 +346,12 @@ fn owned(headers: &[(&str, &str)]) -> Vec<(String, String)> {
 fn block_on_timeout<T>(
     f: impl std::future::Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = ok_or_report(
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build(),
+        "build the client runtime",
+    );
     rt.block_on(async move {
         tokio::time::timeout(Duration::from_secs(15), f)
             .await
@@ -705,8 +710,9 @@ pub fn spawn_recording_upstream_observed(
     let seen2 = seen.clone();
     let respond = Arc::new(respond);
     let on_head = Arc::new(on_head);
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for (conn, s) in l.incoming().enumerate() {
+        for (conn, s) in incoming.enumerate() {
             let Ok(mut s) = s else { continue };
             let seen = seen2.clone();
             let respond = respond.clone();
@@ -786,8 +792,9 @@ fn spawn_tls_upstream(
     let seen2 = seen.clone();
     let respond = Arc::new(respond);
     let on_head = Arc::new(on_head);
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for (conn_no, s) in l.incoming().enumerate() {
+        for (conn_no, s) in incoming.enumerate() {
             let Ok(s) = s else { continue };
             let seen = seen2.clone();
             let respond = respond.clone();
@@ -1083,6 +1090,7 @@ pub fn spawn_recording_h2c_upstream() -> (u16, Arc<std::sync::Mutex<Vec<H2Upstre
     let port = l.local_addr().unwrap().port();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen2 = seen.clone();
+    let ended = stop_at_test_end(&l);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -1094,6 +1102,9 @@ pub fn spawn_recording_h2c_upstream() -> (u16, Arc<std::sync::Mutex<Vec<H2Upstre
                 let Ok((tcp, _)) = l.accept().await else {
                     continue;
                 };
+                if ended.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 let seen = seen2.clone();
                 tokio::spawn(async move {
                     let Ok(mut conn) = h2::server::handshake(tcp).await else {

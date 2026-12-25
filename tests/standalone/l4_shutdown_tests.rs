@@ -16,8 +16,9 @@ use std::time::{Duration, Instant};
 fn spawn_tcp_echo() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for mut c in l.incoming().flatten() {
+        for mut c in incoming.flatten() {
             std::thread::spawn(move || {
                 let mut buf = [0u8; 1024];
                 while let Ok(n) = c.read(&mut buf) {
@@ -49,8 +50,9 @@ fn spawn_holding_backend() -> (u16, mpsc::Receiver<()>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let (tx, rx) = mpsc::channel();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for mut c in l.incoming().flatten() {
+        for mut c in incoming.flatten() {
             let tx = tx.clone();
             std::thread::spawn(move || {
                 let mut buf = [0u8; 1024];

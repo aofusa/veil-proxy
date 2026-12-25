@@ -38,8 +38,9 @@ fn spawn_sized_upstream() -> (u16, Arc<SizedUpstream>) {
     let port = l.local_addr().unwrap().port();
     let state = Arc::new(SizedUpstream::default());
     let st = state.clone();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(mut s) = s else { continue };
             let st = st.clone();
             std::thread::spawn(move || {

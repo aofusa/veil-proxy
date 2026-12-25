@@ -85,8 +85,9 @@ pub(super) fn upstream(hold: Option<(&'static str, Arc<Mutex<()>>)>) -> (u16, Ca
     let port = l.local_addr().unwrap().port();
     let calls: Calls = Arc::default();
     let seen = calls.clone();
+    let incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in l.incoming() {
+        for s in incoming {
             let Ok(mut s) = s else { continue };
             let (seen, hold) = (seen.clone(), hold.clone());
             std::thread::spawn(move || {

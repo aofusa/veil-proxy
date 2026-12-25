@@ -321,6 +321,7 @@ fn spawn_trailers_upstream() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     l.set_nonblocking(true).unwrap();
     let port = l.local_addr().unwrap().port();
+    let ended = stop_at_test_end(&l);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -332,6 +333,9 @@ fn spawn_trailers_upstream() -> u16 {
                 let Ok((tcp, _)) = l.accept().await else {
                     continue;
                 };
+                if ended.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
                 tokio::spawn(async move {
                     let Ok(mut conn) = h2::server::handshake(tcp).await else {
                         return;
@@ -1343,8 +1347,9 @@ fn run_any(proto: Proto) {
 fn run_l4() {
     let echo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let echo_port = echo.local_addr().unwrap().port();
+    let incoming = incoming_until_test_end(echo);
     std::thread::spawn(move || {
-        for mut c in echo.incoming().flatten() {
+        for mut c in incoming.flatten() {
             std::thread::spawn(move || {
                 let mut buf = [0u8; 256];
                 while let Ok(n) = c.read(&mut buf) {
