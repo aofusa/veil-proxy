@@ -3759,16 +3759,33 @@ pub(super) async fn h2_proxy_http(
         };
         let retry = from_pool && idempotent && first;
 
-        let (write_res, returned_request) = backend.write_all(request).await;
+        // B-928: 大きい要求は、期限と早い応答の見張りを付けて書く。送り直しうる要求は、取り消した書き込みがバッファを
+        // 持っていくので見張らない
+        let (write, returned_request) = if request.len() <= UNGUARDED_REQUEST_MAX {
+            let (res, returned) = backend.write_all(request).await;
+            let write = if res.is_ok() {
+                BufferedWrite::Sent
+            } else {
+                BufferedWrite::Broken
+            };
+            (write, returned)
+        } else {
+            write_buffered_request(&mut backend, request, !retry).await
+        };
         request = returned_request;
-        if write_res.is_err() {
-            if retry {
-                crate::metrics::record_retry(addr, "stale_connection");
-                continue;
-            }
-            request_buf_put(request);
-            return h2_emit_gateway_error(resp_tx, notify, 502, cache.as_deref(), security).await;
+        if write == BufferedWrite::Broken && retry {
+            crate::metrics::record_retry(addr, "stale_connection");
+            continue;
         }
+        // B-885: 書き切れなくても、上流が先に書いた応答（413・401 など）があれば中継する。無ければ 502（期限で打ち切った
+        // 書き込みは 504）。早い応答はキャッシュへ置かず、接続はプールへ戻さない
+        let sent_all = write == BufferedWrite::Sent;
+        if !sent_all {
+            if let Some(ctx) = cache.as_deref_mut() {
+                ctx.capture_aborted = true;
+            }
+        }
+        let retry_on_empty = retry && sent_all;
 
         let (status, sent, reusable) = h2_relay_backend_response(
             &mut backend,
@@ -3779,19 +3796,23 @@ pub(super) async fn h2_proxy_http(
             wasm_modules,
             resp_tx,
             notify,
-            retry,
+            retry_on_empty,
             is_head,
             buffer_full,
             cache.as_deref_mut(),
-            READ_TIMEOUT,
+            if sent_all {
+                READ_TIMEOUT
+            } else {
+                crate::pool::EARLY_REPLY_WAIT
+            },
         )
         .await;
-        if status == 0 && retry {
+        if status == 0 && retry_on_empty {
             crate::metrics::record_retry(addr, "stale_connection");
             continue;
         }
         request_buf_put(request);
-        if reusable {
+        if reusable && sent_all {
             HTTP_POOL.with(|p| {
                 p.borrow_mut().put(
                     addr,
@@ -3922,16 +3943,33 @@ pub(super) async fn h2_proxy_https(
         };
         let retry = from_pool && idempotent && first;
 
-        let (write_res, returned_request) = backend.write_all(request).await;
+        // B-928: 大きい要求は、期限と早い応答の見張りを付けて書く。送り直しうる要求は、取り消した書き込みがバッファを
+        // 持っていくので見張らない
+        let (write, returned_request) = if request.len() <= UNGUARDED_REQUEST_MAX {
+            let (res, returned) = backend.write_all(request).await;
+            let write = if res.is_ok() {
+                BufferedWrite::Sent
+            } else {
+                BufferedWrite::Broken
+            };
+            (write, returned)
+        } else {
+            write_buffered_request(&mut backend, request, !retry).await
+        };
         request = returned_request;
-        if write_res.is_err() {
-            if retry {
-                crate::metrics::record_retry(addr, "stale_connection");
-                continue;
-            }
-            request_buf_put(request);
-            return h2_emit_gateway_error(resp_tx, notify, 502, cache.as_deref(), security).await;
+        if write == BufferedWrite::Broken && retry {
+            crate::metrics::record_retry(addr, "stale_connection");
+            continue;
         }
+        // B-885: 書き切れなくても、上流が先に書いた応答（413・401 など）があれば中継する。無ければ 502（期限で打ち切った
+        // 書き込みは 504）。早い応答はキャッシュへ置かず、接続はプールへ戻さない
+        let sent_all = write == BufferedWrite::Sent;
+        if !sent_all {
+            if let Some(ctx) = cache.as_deref_mut() {
+                ctx.capture_aborted = true;
+            }
+        }
+        let retry_on_empty = retry && sent_all;
 
         let (status, sent, reusable) = h2_relay_backend_response(
             &mut backend,
@@ -3942,19 +3980,23 @@ pub(super) async fn h2_proxy_https(
             wasm_modules,
             resp_tx,
             notify,
-            retry,
+            retry_on_empty,
             is_head,
             buffer_full,
             cache.as_deref_mut(),
-            READ_TIMEOUT,
+            if sent_all {
+                READ_TIMEOUT
+            } else {
+                crate::pool::EARLY_REPLY_WAIT
+            },
         )
         .await;
-        if status == 0 && retry {
+        if status == 0 && retry_on_empty {
             crate::metrics::record_retry(addr, "stale_connection");
             continue;
         }
         request_buf_put(request);
-        if reusable {
+        if reusable && sent_all {
             HTTPS_POOL.with(|p| {
                 p.borrow_mut().put(
                     pool_key.as_str(),

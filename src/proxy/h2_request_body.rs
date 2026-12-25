@@ -168,6 +168,69 @@ where
     Ok(())
 }
 
+/// 溜めた要求（見出しと本文）がこの大きさ以下なら、期限も見張りも付けずに書く（B-928）。空いた接続の送信の列と上流の
+/// 受信バッファに収まるので、上流が本文を読まなくても書き終わる。ふつうの要求にはタイマーの登録を足さない
+#[cfg(feature = "http2")]
+pub(super) const UNGUARDED_REQUEST_MAX: usize = 16 * 1024;
+
+/// 溜めた要求を上流へ書いた結果
+#[cfg(feature = "http2")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BufferedWrite {
+    /// 書き切った
+    Sent,
+    /// 書けなかったか、上流の早い応答・切断を見て止めた
+    Broken,
+    /// 進みの無い時間が期限を超えた
+    TimedOut,
+}
+
+/// 溜めた大きい要求を上流へ書く（B-885・B-928）。書き込みの期限（進みの無い時間が [`WRITE_TIMEOUT`]。部分書き込みの
+/// たびに数え直す。B-886 と同じ）と、書いている間の上流の早い応答・切断の見張り（B-911。`watch_early` が偽なら見ない）を
+/// 付ける。
+///
+/// 戻り値のバッファは、書き込みを取り消したとき（`TimedOut`・見張りが止めた `Broken`）は空（取り消した書き込みが持って
+/// いる）。要求を送り直す呼び出し側は、`watch_early` を偽にして、`Broken` のときだけ送り直す
+#[cfg(feature = "http2")]
+pub(super) async fn write_buffered_request<B>(
+    backend: &mut B,
+    request: Vec<u8>,
+    watch_early: bool,
+) -> (BufferedWrite, Vec<u8>)
+where
+    B: UpstreamSocket,
+{
+    let total = request.len();
+    let mut written = 0;
+    let mut buf = crate::runtime::buf::SlicedIoBuf::new(request);
+    let mut stall = UploadStall::default();
+    let mut watch = ReplyWatch::new(watch_early);
+    while written < total {
+        let (res, returned) = match stall.bound(watch.write(backend, buf)).await {
+            Some(Some(r)) => r,
+            Some(None) => return (BufferedWrite::Broken, Vec::new()),
+            None => return (BufferedWrite::TimedOut, Vec::new()),
+        };
+        buf = returned;
+        match res {
+            Ok(n) if n > 0 => {
+                written += n;
+                buf.advance(n);
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            _ => return (BufferedWrite::Broken, buf.into_inner()),
+        }
+    }
+    // kqueue は、張った可読の登録が残すヒントを捨てる（この接続はプールへ戻す。`ReplyWatch::finish` はほかの核では
+    // 待つので呼ばない）
+    #[cfg(veil_poller_kqueue)]
+    {
+        let fd = backend.socket_fd();
+        let _ = watch.finish(fd).await;
+    }
+    (BufferedWrite::Sent, buf.into_inner())
+}
+
 /// 1 つの DATA フレーム分のボディを chunked エンコードしてバックエンドへ送る。
 ///
 /// チャンクサイズ行と終端 CRLF のみ小バッファを確保し、**ペイロード本体は受信フレームの

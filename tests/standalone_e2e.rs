@@ -112,6 +112,11 @@ mod wasm_framing_tests;
 #[path = "standalone/b851_tests.rs"]
 mod b851_tests;
 
+// B-885・B-928: HTTP/2 の下流の本文を溜める経路の、上流への書き込み（早い応答・期限）
+#[cfg(all(unix, feature = "http2"))]
+#[path = "standalone/b885_tests.rs"]
+mod b885_tests;
+
 // B-886: HTTP/2 の下流の本文を流す経路の、上流への書き込みの期限
 #[cfg(unix)]
 #[path = "standalone/b886_tests.rs"]
