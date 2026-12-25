@@ -16,8 +16,8 @@ use std::task::{Context, Poll};
 use wasmtime::{Instance, Store};
 
 use super::context::HostState;
-use super::exports::{self, Callback, Chain, LogView, Step, MAX_STEPS};
-use super::metering::{Limits, Window, YieldClock};
+use super::exports::{self, Callback};
+use super::metering::{Limits, YieldClock};
 
 /// 1 つのインスタンス（`Store` と `Instance`）
 pub(crate) struct Guest {
@@ -25,53 +25,40 @@ pub(crate) struct Guest {
     pub(crate) instance: Instance,
 }
 
-/// 1 回のファイバーの出入りで続けて呼ぶ段（[`exports::call_chain`]）
-pub(crate) struct ChainJob {
-    pub(crate) steps: [Step; MAX_STEPS],
-    /// `steps` のうち使う数
-    pub(crate) n: usize,
-    pub(crate) arm: (Limits, Window),
-    pub(crate) body: Option<bytes::Bytes>,
-    pub(crate) log: LogView,
-}
-
 /// インスタンスで走らせる 1 つの仕事
-// 理由付き allow: 大きい方（段を続けて呼ぶ仕事）が要求の普通の道で、箱に入れると要求ごとの確保が増える。どちらも 1 つずつ
-// 値で渡すだけで、溜めない。
-#[allow(clippy::large_enum_variant)]
 pub(crate) enum Job {
     /// 終わった要求の context を消す（`proxy_on_delete` を順に。最初のエラーで止める）
     Deletes(Vec<i32>),
     /// エクスポートを 1 つ呼ぶ
     Call(Callback),
-    /// 段を続けて呼ぶ
-    Chain(ChainJob),
-}
-
-/// [`Job`] の結果
-// 理由付き allow: 大きい方（段を続けて呼ぶ仕事）が要求の普通の道で、箱に入れると要求ごとの確保が増える。どちらも 1 つずつ
-// 値で渡すだけで、溜めない。
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum JobOut {
-    /// [`Job::Deletes`]・[`Job::Call`]（エクスポートが無ければ `None`。戻り値の無いコールバックは 0）
-    Call(Option<anyhow::Result<i32>>),
-    Chain(Chain),
+    /// ストアに置いた段を続けて呼ぶ（[`exports::set_chain`]。結果もストアに残る）
+    Chain,
 }
 
 /// 終わった仕事
 pub(crate) struct Done {
     pub(crate) guest: Guest,
-    pub(crate) out: JobOut,
-    /// この仕事が `proxy_on_delete` を終えた、呼び出し元の context の ID（[`Job::Deletes`] の分は含まない）
-    pub(crate) deleted: Option<i32>,
+    /// 戻り値（エクスポートが無ければ `None`。戻り値の無いコールバック・[`Job::Deletes`]・[`Job::Chain`] は 0）。`Err` は
+    /// ゲストのトラップ・上限での打ち切り（インスタンスはもう使わない）
+    pub(crate) out: Option<anyhow::Result<i32>>,
+    kind: Kind,
 }
 
-impl JobOut {
-    /// ゲストのトラップ・上限での打ち切り（インスタンスはもう使わない）
-    pub(crate) fn error(&self) -> Option<&anyhow::Error> {
-        match self {
-            JobOut::Call(r) => r.as_ref().and_then(|r| r.as_ref().err()),
-            JobOut::Chain(c) => c.error.as_ref(),
+/// 終わった仕事の種類（[`Done::deleted`]）
+enum Kind {
+    /// 呼び出し元の context の `proxy_on_delete`
+    Delete(i32),
+    Chain,
+    Other,
+}
+
+impl Done {
+    /// この仕事が `proxy_on_delete` を終えた、呼び出し元の context の ID（[`Job::Deletes`] の分は含まない）
+    pub(crate) fn deleted(&self) -> Option<i32> {
+        match self.kind {
+            Kind::Delete(id) => (!matches!(self.out, Some(Err(_)))).then_some(id),
+            Kind::Chain => self.guest.store.data().exports.chain_io.deleted(),
+            Kind::Other => None,
         }
     }
 }
@@ -79,42 +66,39 @@ impl JobOut {
 /// 1 つの仕事を走らせる（`Pending` になるのは、ゲストの協調的な yield だけ）
 pub(crate) async fn run_job(mut guest: Guest, job: Job) -> Done {
     let (store, instance) = (&mut guest.store, guest.instance);
-    let (out, deleted) = match job {
-        Job::Deletes(ids) => {
-            let r = exports::call_each(
-                store,
-                instance,
-                |e| &mut e.on_delete,
-                "proxy_on_delete",
-                ids,
-            )
-            .await;
-            (JobOut::Call(Some(r.map(|()| 0))), None)
-        }
+    let (out, kind) = match job {
+        Job::Deletes(ids) => (delete_all(store, instance, ids).await, Kind::Other),
         Job::Call(callback) => {
             let r = exports::call_one(store, instance, callback).await;
-            let deleted = match callback {
-                Callback::Delete(id) if !matches!(r, Some(Err(_))) => Some(id),
-                _ => None,
+            let kind = match callback {
+                Callback::Delete(id) => Kind::Delete(id),
+                _ => Kind::Other,
             };
-            (JobOut::Call(r), deleted)
+            (r, kind)
         }
-        Job::Chain(j) => {
-            let steps = &j.steps[..j.n];
-            let chain =
-                exports::call_chain_with(store, instance, steps, j.arm, j.body, j.log).await;
-            let deleted = steps.iter().enumerate().find_map(|(i, s)| match s {
-                Step::Delete(id) if chain.completed(i) => Some(*id),
-                _ => None,
-            });
-            (JobOut::Chain(chain), deleted)
+        Job::Chain => {
+            let r = exports::run_set_chain(store, instance).await;
+            (Some(r.map(|()| 0)), Kind::Chain)
         }
     };
-    Done {
-        guest,
-        out,
-        deleted,
-    }
+    Done { guest, out, kind }
+}
+
+/// [`Job::Deletes`]
+pub(crate) async fn delete_all(
+    store: &mut Store<HostState>,
+    instance: Instance,
+    ids: Vec<i32>,
+) -> Option<anyhow::Result<i32>> {
+    let r = exports::call_each(
+        store,
+        instance,
+        |e| &mut e.on_delete,
+        "proxy_on_delete",
+        ids,
+    )
+    .await;
+    Some(r.map(|()| 0))
 }
 
 /// [`run_job`] と同じで、譲っていた間を除いた時間を測る（`fuel` の方式。[`YieldClock`]）

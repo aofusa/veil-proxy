@@ -7,7 +7,7 @@
 //! 移し、呼んだ後に戻す（取り出している間に同じ関数を呼ぶ入れ子の呼び出しは、引き直して呼ぶ）。
 //!
 //! ホスト関数がゲストのメモリを取る確保関数は、同期のホスト関数から今のファイバーの上で呼ぶ
-//! （[`allocate_guest_memory`]）。続けて呼ぶコールバックも 1 回のファイバーの出入りで呼ぶ（[`call_chain`]）。
+//! （[`allocate_guest_memory`]）。続けて呼ぶコールバックも 1 回のファイバーの出入りで呼ぶ（[`run_set_chain`]）。
 
 use wasmtime::{Caller, Func, Instance, Memory, Store, TypedFunc, ValRaw, WasmParams, WasmResults};
 
@@ -46,44 +46,76 @@ pub(crate) struct GuestExports {
     allocating: bool,
     /// ゲストの線形メモリ（[`GuestMemory`]）
     memory: Option<Memory>,
-    /// 段を続けて呼ぶホスト関数（ストアごとに 1 つ。初めて使うときに作る。[`call_chain`]）
+    /// 段を続けて呼ぶホスト関数（ストアごとに 1 つ。初めて使うときに作る。[`run_set_chain`]）
     chain: Export<(), ()>,
-    /// [`call_chain`] とホスト関数が受け渡すもの
-    chain_io: ChainIo,
+    /// [`set_chain`]・[`run_set_chain`] とホスト関数が受け渡すもの
+    pub(crate) chain_io: ChainIo,
 }
 
-/// [`call_chain`] とホスト関数（[`run_chain`]）が受け渡す段・入れ直す上限（`metering::arm`）・結果
+/// 続けて呼ぶ段（[`set_chain`]）・入れ直す上限（`metering::arm`）・結果。
+///
+/// ストアの中に置いたまま、呼び出し元とホスト関数（[`run_chain`]）が直に読み書きする。段と結果は合わせて約 500 バイトあり、
+/// フューチャの引数・戻り値で渡すと、フューチャの入れ子ごとに写す（B-1153）
 #[derive(Default)]
-struct ChainIo {
+pub(crate) struct ChainIo {
     steps: [Option<Step>; MAX_STEPS],
     arm: Option<(Limits, Window)>,
-    done: usize,
-    values: [Option<i32>; MAX_STEPS],
-    fuel: [Option<u64>; MAX_STEPS],
+    /// 終わった（飛ばしたものを含む）段の数。`failed` なら、この番号の段（段に入る前の失敗も含む）で止まった。
+    /// `failed` でなく段の数より小さければ、この番号の段（`RequestBody`・`LogLocal`）の条件を満たさずにそこで止めた
+    /// （以後の段は呼んでいない）
+    pub(crate) done: usize,
+    /// 段の戻り値（`proxy_on_request_headers`・`proxy_on_request_body` の action。戻り値の無い段・エクスポートの無い段は `None`）
+    pub(crate) values: [Option<i32>; MAX_STEPS],
+    /// 段を終えた時点で、最後に上限を入れてから使った燃料（`fuel` のときだけ。段の燃料のメトリクス）
+    pub(crate) fuel: [Option<u64>; MAX_STEPS],
+    /// 条件を満たさずに飛ばした段（ビット `i` が段 `i`。`RequestBody` はローカル応答が決まっていれば飛ばして次の段へ進む）
     skipped: u8,
+    /// エラーで止まった
+    failed: bool,
     /// `RequestBody` の段で context に置く本文
     body: Option<bytes::Bytes>,
-    /// `RequestBody` の段の前の要求ヘッダ（上流へ送るもの）
-    upstream_headers: Option<Vec<(Vec<u8>, Vec<u8>)>>,
-    /// `LogLocal` の段の前に context から取り出したローカル応答
-    local: Option<LocalResponse>,
-    /// `Log` の段に見せる応答（F-336）
-    log: LogView,
+    /// `RequestBody` の段をエクスポートが無くて呼ばずに終えたときの、上流へ送る要求ヘッダ（ヘッダの段の後のもの）。
+    /// 段を呼んだときは context にある（F-330。`HttpContext::take_upstream_request_headers`）
+    pub(crate) upstream_headers: Option<Vec<(Vec<u8>, Vec<u8>)>>,
+    /// `LogLocal` の段に入ったときの、決まっていたローカル応答（context から取り出したもの）
+    pub(crate) local: Option<LocalResponse>,
+    /// `Log` の段に見せる応答（F-336。ヘッダは段が失敗しても残っているので、呼び出し元が取り出す）
+    pub(crate) log: LogView,
 }
 
-/// ログの段（[`Step::Log`]）に見せる応答（F-336。[`call_chain_with`]）
+impl ChainIo {
+    /// 段 `i` を呼んだ（終えたか、そこで失敗した）か
+    pub(crate) fn entered(&self, i: usize) -> bool {
+        (self.done > i || (self.done == i && self.failed)) && self.skipped & (1 << i) == 0
+    }
+
+    /// 段 `i` を呼んで終えたか
+    pub(crate) fn completed(&self, i: usize) -> bool {
+        self.done > i && self.skipped & (1 << i) == 0
+    }
+
+    /// 終えた削除の段の context の ID
+    pub(crate) fn deleted(&self) -> Option<i32> {
+        self.steps.iter().enumerate().find_map(|(i, s)| match s {
+            Some(Step::Delete(id)) if self.completed(i) => Some(*id),
+            _ => None,
+        })
+    }
+}
+
+/// ログの段（[`Step::Log`]）に見せる応答（F-336。[`set_chain`]）
 #[derive(Default)]
 pub(crate) struct LogView {
     /// 応答のステータス（0 は無い）
     pub(crate) status: u16,
-    /// 読み取り専用で貸す応答ヘッダ（ローカル応答のヘッダ。プロキシした応答は空）。[`Chain::log_headers`] で返す
+    /// 読み取り専用で貸す応答ヘッダ（ローカル応答のヘッダ。プロキシした応答は空）
     pub(crate) headers: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// 1 回のファイバーの出入りで続けて呼べる段の数（作成・ヘッダ・本文・ログ・削除）
 pub(crate) const MAX_STEPS: usize = 5;
 
-/// 1 回のファイバーの出入りで続けて呼ぶコールバック（[`call_chain`]）
+/// 1 回のファイバーの出入りで続けて呼ぶコールバック（[`run_set_chain`]）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Step {
     /// `proxy_on_context_create(context_id, parent_context_id)`
@@ -93,64 +125,17 @@ pub(crate) enum Step {
     /// `proxy_on_request_body(context_id, body_size, 1)`（本文の全量。F-329）。要求がまだ続く（ローカル応答が決まって
     /// おらず、保留の外部呼び出しが無い）ときだけ呼ぶ。呼ぶ前に、燃料と締切を入れ直し、上流へ送る要求ヘッダを context に
     /// 置き（F-330: 写さない。本文の段のヘッダの書き換えは上流へ届かない。`HttpContext::enter_request_body`）、
-    /// [`call_chain`] に預けた本文を置く（ヘッダの段からは本文が見えない）。別の呼び出しで呼んでいたときと同じ
+    /// [`set_chain`] に預けた本文を置く（ヘッダの段からは本文が見えない）。別の呼び出しで呼んでいたときと同じ
     RequestBody(i32, i32),
     /// `proxy_on_log(context_id)`。呼ぶ間だけ [`LogView`] の応答を context に貸す（F-336）
     Log(i32),
     /// ローカル応答の要求の `proxy_on_log(context_id)`（F-329）。ローカル応答が決まっていて、保留の外部呼び出しが無い
-    /// ときだけ呼ぶ。呼ぶ前に、燃料と締切を入れ直し、ローカル応答を [`Chain::local`] へ取り出し（ログの段で
+    /// ときだけ呼ぶ。呼ぶ前に、燃料と締切を入れ直し、ローカル応答を [`ChainIo::local`] へ取り出し（ログの段で
     /// `proxy_send_local_response` を呼ばれても決まった応答は変わらない）、context を応答の後のログの段と同じ見え方に
     /// する（[`super::context::HttpContext::enter_log`]）
     LogLocal(i32),
     /// `proxy_on_delete(context_id)`。前に段があれば燃料と締切を入れ直してから呼ぶ（別に呼んでいたときと同じ）
     Delete(i32),
-}
-
-/// [`call_chain`] の結果
-pub(crate) struct Chain {
-    /// 終わった（飛ばしたものを含む）段の数。`error` があれば、この番号の段（段に入る前の失敗も含む）で止まった。
-    /// `error` が無く段の数より小さければ、この番号の段（`RequestBody`・`LogLocal`）の条件を満たさずにそこで止めた
-    /// （以後の段は呼んでいない）
-    pub(crate) done: usize,
-    /// 条件を満たさずに飛ばした段（ビット `i` が段 `i`。`RequestBody` はローカル応答が決まっていれば飛ばして次の段へ進む）
-    pub(crate) skipped: u8,
-    /// 段の戻り値（`proxy_on_request_headers`・`proxy_on_request_body` の action。戻り値の無い段・エクスポートの無い段は `None`）
-    pub(crate) values: [Option<i32>; MAX_STEPS],
-    /// 段を終えた時点で、最後に上限を入れてから使った燃料（`fuel` のときだけ。段の燃料のメトリクス）
-    pub(crate) fuel: [Option<u64>; MAX_STEPS],
-    pub(crate) error: Option<anyhow::Error>,
-    /// `RequestBody` の段をエクスポートが無くて呼ばずに終えたときの、上流へ送る要求ヘッダ（ヘッダの段の後のもの）。
-    /// 段を呼んだときは context にある（F-330。`HttpContext::take_upstream_request_headers`）
-    pub(crate) upstream_headers: Option<Vec<(Vec<u8>, Vec<u8>)>>,
-    /// `LogLocal` の段に入ったときの、決まっていたローカル応答
-    pub(crate) local: Option<LocalResponse>,
-    /// [`call_chain_with`] に渡した [`LogView::headers`]（F-336。段が失敗しても返す）
-    pub(crate) log_headers: Vec<(Vec<u8>, Vec<u8>)>,
-}
-
-impl Chain {
-    pub(crate) fn failed(e: anyhow::Error) -> Self {
-        Chain {
-            done: 0,
-            skipped: 0,
-            values: [None; MAX_STEPS],
-            fuel: [None; MAX_STEPS],
-            error: Some(e),
-            upstream_headers: None,
-            local: None,
-            log_headers: Vec::new(),
-        }
-    }
-
-    /// 段 `i` を呼んだ（終えたか、そこで失敗した）か
-    pub(crate) fn entered(&self, i: usize) -> bool {
-        (self.done > i || (self.done == i && self.error.is_some())) && self.skipped & (1 << i) == 0
-    }
-
-    /// 段 `i` を呼んで終えたか
-    pub(crate) fn completed(&self, i: usize) -> bool {
-        self.done > i && self.skipped & (1 << i) == 0
-    }
 }
 
 /// [`GuestExports`] のどのエクスポートか
@@ -389,7 +374,43 @@ where
     }
 }
 
-/// コールバックを `steps` の順に、1 回のファイバーの出入りで続けて呼ぶ（F-319）。最初のエラーで止める。
+/// 続けて呼ぶ段を [`run_set_chain`] のために置く。
+///
+/// - `arm` は `RequestBody`・`LogLocal`・`Delete`（最初の段でなければ）の前に入れ直す燃料と締切（別に呼んでいたときと同じ上限）。
+/// - `body` は `RequestBody` の段で context に置く本文。
+/// - `Log`・`LogLocal` の段を呼ぶ間だけ、応答のステータスとヘッダを読み取り専用で context に貸す（F-336。`LogLocal` は
+///   その要求のローカル応答、`Log` は `log`）。
+pub(crate) fn set_chain(
+    store: &mut Store<HostState>,
+    steps: &[Step],
+    arm: (Limits, Window),
+    body: Option<bytes::Bytes>,
+    log: LogView,
+) {
+    let io = &mut store.data_mut().exports.chain_io;
+    io.steps = [None; MAX_STEPS];
+    for (slot, step) in io.steps.iter_mut().zip(steps) {
+        *slot = Some(*step);
+    }
+    io.arm = Some(arm);
+    io.done = 0;
+    io.values = [None; MAX_STEPS];
+    io.fuel = [None; MAX_STEPS];
+    io.skipped = 0;
+    io.failed = false;
+    io.body = body;
+    io.upstream_headers = None;
+    io.local = None;
+    io.log = log;
+}
+
+/// 続けて呼ぶ段の結果が持っているもの（本文・ヘッダ・ローカル応答）を捨てる（受け取る要求が落ちた）
+pub(crate) fn clear_chain(store: &mut Store<HostState>) {
+    store.data_mut().exports.chain_io = ChainIo::default();
+}
+
+/// [`set_chain`] で置いた段を順に、1 回のファイバーの出入りで続けて呼ぶ（F-319）。最初のエラーで止める。結果は
+/// [`GuestExports::chain_io`] に残る。
 ///
 /// wasmtime は `call_async` ごとにファイバーを作り、エンジンの `Arc`（全ワーカー共有）を複製して捨てる。要求ごとの
 /// `proxy_on_context_create` → `proxy_on_request_headers`、`proxy_on_log` → `proxy_on_delete` を別々に呼ぶと、1 要求で
@@ -400,34 +421,16 @@ where
 ///   （続けて呼ぶと wasmtime の後始末の再開〈1 回で終わる前提〉の後にまた止まる）。
 /// - 段と確保関数の入れ子は、最初にファイバーへ入ったときのスタックの上限をそのまま使う（wasmtime 36.0.25 から。
 ///   36.0.24 までは入るたびに測り直した。B-692）。ファイバーの大きさは `registry::ASYNC_STACK_SIZE`。
-/// - `RequestBody`・`LogLocal`・`Delete`（最初の段でなければ）の前に燃料と締切を `arm`（fuel, エポックの締切）で入れ直す
-///   （別に呼んでいたときと同じ上限）。
 /// - `RequestBody`・`LogLocal` は条件つきの段（[`Step`]）。満たさなければそこで止める（エラーではない）。
-/// - `body` は `RequestBody` の段で context に置く本文。
-/// - `Log`・`LogLocal` の段を呼ぶ間だけ、応答のステータスとヘッダを読み取り専用で context に貸す（F-336。`LogLocal` は
-///   その要求のローカル応答、`Log` は [`call_chain_with`] の [`LogView`]）。
-#[cfg(test)]
-pub(crate) async fn call_chain(
+pub(crate) async fn run_set_chain(
     store: &mut Store<HostState>,
     instance: Instance,
-    steps: &[Step],
-    arm: (Limits, Window),
-    body: Option<bytes::Bytes>,
-) -> Chain {
-    call_chain_with(store, instance, steps, arm, body, LogView::default()).await
-}
-
-/// [`call_chain`] に、`Log` の段に見せる応答（F-336）を足したもの。貸したヘッダは [`Chain::log_headers`] で返す
-pub(crate) async fn call_chain_with(
-    store: &mut Store<HostState>,
-    instance: Instance,
-    steps: &[Step],
-    arm: (Limits, Window),
-    body: Option<bytes::Bytes>,
-    log: LogView,
-) -> Chain {
+) -> anyhow::Result<()> {
     // ホスト関数の中では呼び出し元のインスタンスを引けないので、段のエクスポートを先に引いておく
-    for step in steps {
+    for i in 0..MAX_STEPS {
+        let Some(step) = store.data().exports.chain_io.steps[i] else {
+            break;
+        };
         match step {
             Step::ContextCreate(..) => resolve(
                 store,
@@ -458,39 +461,21 @@ pub(crate) async fn call_chain_with(
         _ => match Func::wrap(&mut *store, run_chain).typed::<(), ()>(&*store) {
             Ok(f) => f,
             Err(e) => {
-                let mut chain = Chain::failed(e);
-                chain.log_headers = log.headers;
-                return chain;
+                store.data_mut().exports.chain_io.failed = true;
+                return Err(e);
             }
         },
     };
-    {
-        let io = &mut store.data_mut().exports.chain_io;
-        *io = ChainIo::default();
-        for (slot, step) in io.steps.iter_mut().zip(steps) {
-            *slot = Some(*step);
-        }
-        io.arm = Some(arm);
-        io.body = body;
-        io.log = log;
-    }
     let r = chain.call_async(&mut *store, ()).await;
     let e = &mut store.data_mut().exports;
     e.chain = Export::Present(chain);
-    let io = std::mem::take(&mut e.chain_io);
-    Chain {
-        done: io.done,
-        skipped: io.skipped,
-        values: io.values,
-        fuel: io.fuel,
-        error: r.err(),
-        upstream_headers: io.upstream_headers,
-        local: io.local,
-        log_headers: io.log.headers,
-    }
+    e.chain_io.failed = r.is_err();
+    // 本文の段まで進まなければ、置いた本文が残っている
+    e.chain_io.body = None;
+    r
 }
 
-/// [`call_chain`] のホスト関数（ファイバーの上で段を続けて呼ぶ）
+/// [`run_set_chain`] のホスト関数（ファイバーの上で段を続けて呼ぶ）
 fn run_chain(mut caller: Caller<'_, HostState>) -> anyhow::Result<()> {
     let steps = caller.data().exports.chain_io.steps;
     let arm = caller.data().exports.chain_io.arm;
@@ -732,6 +717,36 @@ mod tests {
     use super::*;
     use crate::wasm::capabilities::ModuleCapabilities;
     use crate::wasm::context::HttpContext;
+
+    /// [`call_chain`] の結果
+    struct Chain {
+        io: ChainIo,
+        error: Option<anyhow::Error>,
+    }
+
+    impl std::ops::Deref for Chain {
+        type Target = ChainIo;
+
+        fn deref(&self) -> &ChainIo {
+            &self.io
+        }
+    }
+
+    /// 段を置いて呼び、結果を取り出す
+    async fn call_chain(
+        store: &mut Store<HostState>,
+        instance: Instance,
+        steps: &[Step],
+        arm: (Limits, Window),
+        body: Option<bytes::Bytes>,
+    ) -> Chain {
+        set_chain(store, steps, arm, body, LogView::default());
+        let error = run_set_chain(store, instance).await.err();
+        Chain {
+            io: std::mem::take(&mut store.data_mut().exports.chain_io),
+            error,
+        }
+    }
 
     const WAT: &str = r#"(module
       (global $n (mut i32) (i32.const 0))
@@ -1076,7 +1091,7 @@ mod tests {
         let (mut store, instance) = chain_instance(1_000_000);
         let steps = [Step::ContextCreate(9, 1), Step::Log(9), Step::Delete(9)];
         let (chain, _) = poll_to_end(call_chain(&mut store, instance, &steps, arm(), None));
-        let e = chain.error.expect("proxy_on_log traps");
+        let e = chain.error.as_ref().expect("proxy_on_log traps");
         assert!(
             matches!(
                 e.downcast_ref::<wasmtime::Trap>(),
@@ -1263,7 +1278,7 @@ mod tests {
         assert!(!chain.entered(0) && !chain.completed(0));
         assert!(chain.completed(1) && chain.completed(2));
         assert!(chain.upstream_headers.is_none());
-        let l = chain.local.expect("the local response is taken out");
+        let l = chain.io.local.expect("the local response is taken out");
         assert_eq!((l.status_code, &l.body[..]), (401, &b"denied"[..]));
         assert_eq!(trace(&mut store, instance), 34);
         let ctx = &store.data().http_ctx;
@@ -1351,7 +1366,7 @@ mod tests {
         assert!(chain.error.is_some());
         assert_eq!(chain.done, 1);
         assert!(chain.entered(1) && !chain.completed(1));
-        assert_eq!(chain.local.map(|l| l.status_code), Some(429));
+        assert_eq!(chain.io.local.map(|l| l.status_code), Some(429));
         assert_eq!(trace(&mut store, instance), 2);
     }
 
@@ -1397,7 +1412,7 @@ mod tests {
         let (chain, _) = poll_to_end(call_chain(&mut store, instance, &steps, arm(), None));
         assert!(chain.error.is_none());
         assert_eq!(chain.done, 2);
-        assert_eq!(chain.local.map(|l| l.status_code), Some(401));
+        assert_eq!(chain.io.local.map(|l| l.status_code), Some(401));
         assert_eq!(trace(&mut store, instance), 24);
         assert!(store.data().http_ctx.client_ip.is_empty());
 
@@ -1411,7 +1426,7 @@ mod tests {
         let (chain, _) = poll_to_end(call_chain(&mut store, instance, &steps, arm(), None));
         assert!(chain.error.is_none());
         assert_eq!(chain.done, 2);
-        assert_eq!(chain.local.map(|l| l.status_code), Some(402));
+        assert_eq!(chain.io.local.map(|l| l.status_code), Some(402));
         // 何も呼んでいない（記録は前のまま）
         assert_eq!(trace(&mut store, instance), 24);
         assert_eq!(&*store.data().http_ctx.client_ip, "192.0.2.1");

@@ -17,7 +17,6 @@ use super::metering::{Limits, Window};
 use super::registry::{LoadedModule, ModuleRegistry};
 use super::resident::{Lease, NoInstance, PooledInstance, QueueWait, Start};
 use super::resident_set::{EngineResidents, InstanceQuota, ResidentSet};
-use super::runner::ChainJob;
 use super::types::{FilterAction, LocalResponse, WasmConfig};
 use crate::wasm_plugin_config::ModuleRef;
 
@@ -915,7 +914,7 @@ impl FilterEngine {
 
     /// [`Self::open_session`] と同じだが、使い回すインスタンスで新しい http context を作るとき
     /// `proxy_on_context_create` を呼ばずに [`Lease::create_pending`] に残す（F-319。その段の最初の
-    /// コールバックと 1 回のファイバーの出入りで呼ぶ。[`exports::call_chain`]）
+    /// コールバックと 1 回のファイバーの出入りで呼ぶ。[`Lease::call_chain`]）
     async fn open_session_deferred(
         &self,
         module: &LoadedModule,
@@ -1105,7 +1104,7 @@ impl FilterEngine {
             return Ok(lease);
         }
         let (mut lease, deleted) = lease.delete_contexts(pending).await;
-        if let Err(e) = deleted {
+        if let Some(Err(e)) = deleted {
             lease.fail();
             Self::count_without_policy(module, "delete", &e);
             return Err(instance_lost());
@@ -1381,22 +1380,18 @@ impl FilterEngine {
         let (lease, action) = match lease.create_pending.take() {
             // F-319: 作ったばかりの context は `proxy_on_context_create` と 1 回のファイバーの出入りで呼ぶ
             Some((created, parent)) if request => {
-                let mut steps = [exports::Step::Log(context_id); exports::MAX_STEPS];
-                steps[0] = exports::Step::ContextCreate(created, parent);
-                steps[1] = exports::Step::RequestHeaders(context_id, num_headers, eos);
-                let (lease, chain) = lease
-                    .call_chain(ChainJob {
-                        steps,
-                        n: 2,
-                        arm: (self.limits, Window::Callback),
-                        body: None,
-                        log: exports::LogView::default(),
-                    })
+                let steps = [
+                    exports::Step::ContextCreate(created, parent),
+                    exports::Step::RequestHeaders(context_id, num_headers, eos),
+                ];
+                let (mut lease, r) = lease
+                    .call_chain(&steps, &self.limits, None, exports::LogView::default())
                     .await;
-                match chain.error {
-                    Some(e) => return (lease, Err(e)),
-                    None => (lease, chain.values[1]),
+                if let Some(Err(e)) = r {
+                    return (lease, Err(e));
                 }
+                let action = lease.chain().values[1];
+                (lease, action)
             }
             pending => {
                 if let Some((created, parent)) = pending {
@@ -1692,15 +1687,11 @@ impl FilterEngine {
         n += 1;
         steps[n] = exports::Step::Delete(lease.context_id);
         n += 1;
-        let (lease, mut chain) = lease
-            .call_chain(ChainJob {
-                steps,
-                n,
-                arm: (self.limits, Window::Callback),
-                body,
-                log: exports::LogView::default(),
-            })
+        let (mut lease, r) = lease
+            .call_chain(&steps[..n], &self.limits, body, exports::LogView::default())
             .await;
+        let error = r.and_then(Result::err);
+        let chain = lease.chain();
 
         // F-48: 燃料のメトリクス（`fuel` のときだけ。今までと同じ段の名前で、別に呼んでいたときと同じく、ヘッダの段は
         // 終えたときだけ、本文の段はトラップしても）
@@ -1715,7 +1706,8 @@ impl FilterEngine {
 
         // ローカル応答のログの段に入った（失敗の扱いは `log_pooled` と同じ: インスタンスを捨て、`on_failure` は呼ばない）
         if let Some(local) = chain.local.take() {
-            let ok = match &chain.error {
+            let done = chain.done;
+            let ok = match &error {
                 None => {
                     ftlog::debug!(
                         "[wasm:{}] proxy_on_log({}) OK",
@@ -1725,11 +1717,7 @@ impl FilterEngine {
                     true
                 }
                 Some(e) => {
-                    let phase = if chain.done == log_at {
-                        "log"
-                    } else {
-                        "delete"
-                    };
+                    let phase = if done == log_at { "log" } else { "delete" };
                     Self::count_without_policy(module, phase, e);
                     false
                 }
@@ -1742,7 +1730,9 @@ impl FilterEngine {
         }
 
         let body_step = body_at.filter(|&i| chain.entered(i));
-        let run = match chain.error.take() {
+        // 段の結果はインスタンスに在るので、返す前（`settle` が外部呼び出しを待つ間はほかの要求が使う）に取り出す
+        let passed_headers = chain.upstream_headers.take();
+        let run = match error {
             Some(e) => Err(e),
             None => Ok(chain.values[body_step.unwrap_or(headers_at)].unwrap_or(0)),
         };
@@ -1771,7 +1761,7 @@ impl FilterEngine {
             };
             // 上流へ送るのは本文の段の前のヘッダ（本文の段の書き換えは届かない。F-330: 段を呼んだときは context から
             // 取り出す）
-            let headers = match chain.upstream_headers.take() {
+            let headers = match passed_headers {
                 Some(h) => h,
                 None => after
                     .ctx_mut()
@@ -2732,24 +2722,14 @@ impl FilterEngine {
             status,
             headers: std::mem::take(lent),
         };
-        let (lease, mut chain) = lease
-            .call_chain(ChainJob {
-                steps,
-                n,
-                arm: (self.limits, Window::Callback),
-                body: None,
-                log,
-            })
-            .await;
-        *lent = std::mem::take(&mut chain.log_headers);
-        match chain.error {
+        let (mut lease, r) = lease.call_chain(&steps[..n], &self.limits, None, log).await;
+        let chain = lease.chain();
+        *lent = std::mem::take(&mut chain.log.headers);
+        let done = chain.done;
+        match r.and_then(Result::err) {
             // 作る段のトラップも、ここではログの段の失敗として数える
             Some(e) => {
-                let phase = if chain.done <= log_at {
-                    "log"
-                } else {
-                    "delete"
-                };
+                let phase = if done <= log_at { "log" } else { "delete" };
                 Self::count_without_policy(module, phase, &e);
                 Self::release_session(module, lease, false, sessions, true);
             }
