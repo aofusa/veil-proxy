@@ -38,6 +38,8 @@ mod outlier_tests;
 pub use crate::path_norm;
 pub mod peer;
 #[cfg(test)]
+mod require_tls_tests;
+#[cfg(test)]
 mod route_condition_tests;
 pub mod server;
 pub mod state;

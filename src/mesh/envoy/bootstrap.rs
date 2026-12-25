@@ -314,6 +314,7 @@ fn static_listener(l: &Value) -> Result<Option<MeshListener>, String> {
         }
         table.vhosts.push(VirtualHost {
             name: vh.get("name").and_then(|n| n.as_str()).unwrap_or("").into(),
+            require_tls: false,
             routes,
             request_ops: HeaderOps::default(),
             response_ops: HeaderOps::default(),

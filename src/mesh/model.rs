@@ -590,6 +590,14 @@ pub struct HttpCm {
     pub linkerd: bool,
 }
 
+impl HttpCm {
+    /// クライアントの接続を直に受ける（手前に信頼するプロキシの段が無い）受け口か。受けた転送系のヘッダを信頼しない
+    #[inline]
+    pub fn is_edge(&self) -> bool {
+        self.use_remote_address && self.xff_num_trusted_hops == 0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Codec {
     Auto,
@@ -785,6 +793,8 @@ impl RouteTable {
 #[derive(Debug)]
 pub struct VirtualHost {
     pub name: String,
+    /// TLS で届いていない要求を、ルートを見ずに HTTPS へ回す（`require_tls` の `ALL`。Istio の Gateway の `httpsRedirect`）
+    pub require_tls: bool,
     pub routes: Vec<MeshRoute>,
     pub request_ops: HeaderOps,
     pub response_ops: HeaderOps,

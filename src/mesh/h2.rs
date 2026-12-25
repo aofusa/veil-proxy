@@ -166,6 +166,7 @@ async fn connect_terminate(
         return;
     }
     let inherited = super::server::Inherited {
+        tls: c.tls,
         principal: c.peer_principal.clone(),
         cert_hash: c.peer_cert_hash.clone(),
         dns: c.peer_dns.clone(),

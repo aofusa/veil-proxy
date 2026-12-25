@@ -89,6 +89,7 @@ fn mesh_of(
     let mut table = RouteTable::empty("t");
     table.vhosts.push(VirtualHost {
         name: "*".into(),
+        require_tls: false,
         routes: vec![MeshRoute {
             name: "r".into(),
             path: PathMatch::Any,

@@ -20,7 +20,7 @@ pub struct ConnCtx {
     /// 元の宛先（ORIGINAL_DST のクラスタ・RBAC の宛先）
     pub orig_dst: Option<SocketAddr>,
     pub peer: SocketAddr,
-    /// 下流が TLS（メッシュの mTLS）か
+    /// 要求が TLS の接続で届いたか（veil が終端したもの。HBONE の中身は外側の接続。クライアントの申告は含まない）
     pub tls: bool,
     /// 相手の ID（URI SAN）
     pub peer_principal: Option<Arc<str>>,
@@ -400,6 +400,109 @@ pub(super) fn client_address(
         .map_or(Ok(peer), forwarded_ip)
 }
 
+/// クライアントの接続を直に受ける受け口（[`HttpCm::is_edge`]）で、クライアントの書いた転送系のヘッダを捨て、`x-forwarded-proto`
+/// を接続の実際の方式にする。フィルタより前なので、認可・ルートの条件も実際の方式を見て、フィルタ・設定が付けた値は残る。
+/// `X-Forwarded-For` は上流へ送る時に接続の相手を足す（[`upstream_request_headers`]）
+// B-1086: 以前は次の段へそのまま渡した。取り除いてから 1 つ足すだけなので、下流の余分の容量（8）に収まり確保しない
+fn replace_forwarding_headers(headers: &mut Vec<(Bytes, Bytes)>, tls: bool) {
+    headers.retain(|(k, _)| {
+        !(k.eq_ignore_ascii_case(XFP)
+            || k.eq_ignore_ascii_case(b"x-real-ip")
+            || k.eq_ignore_ascii_case(b"forwarded")
+            || k.eq_ignore_ascii_case(b"x-envoy-external-address"))
+    });
+    headers.push((
+        Bytes::from_static(XFP),
+        Bytes::from_static(if tls { b"https" } else { b"http" }),
+    ));
+}
+
+/// 要求が TLS で届いたか（`require_tls` の判定）。クライアントの接続を直に受ける受け口は veil が受けた接続だけで決め、ほかは手前の
+/// プロキシの `x-forwarded-proto` が在ればそれで決める（複数在れば、全部が `https` の時だけ TLS）
+fn arrived_over_tls(ctx: &ConnCtx, headers: &[(Bytes, Bytes)]) -> bool {
+    if ctx.hcm.is_edge() {
+        return ctx.tls;
+    }
+    let mut declared = headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(XFP))
+        .map(|(_, v)| v.eq_ignore_ascii_case(b"https"));
+    match declared.next() {
+        Some(first) => first && declared.all(|https| https),
+        None => ctx.tls,
+    }
+}
+
+/// 平文の要求を同じ URL の HTTPS へ回す 301（本文なし）。`Location` に書けない要求は 400
+#[cold]
+fn https_redirect(req: &ReqView<'_>, is_grpc: bool) -> LocalReply {
+    let Some(location) = https_url(req.authority, req.path) else {
+        let mut lr = LocalReply::new(400, ResponseFlag::DownstreamProtocolError);
+        if is_grpc {
+            lr.grpc_status = Some(3);
+        }
+        return lr;
+    };
+    let mut lr = LocalReply::new(301, ResponseFlag::None);
+    lr.body = Bytes::new();
+    lr.headers.push((Bytes::from_static(b"location"), location));
+    lr
+}
+
+/// `https://{authority}{path}`。`authority` が `host[:port]` でない・`path` が `/` で始まらない（別のホストに読める URL に
+/// なり得る）・空白や制御文字を含むなら `None`。ASCII でないバイトは `%XX` で書く（RFC 3986 §2.1）
+fn https_url(authority: &[u8], path: &[u8]) -> Option<Bytes> {
+    if !is_host_and_port(authority) || path.first() != Some(&b'/') {
+        return None;
+    }
+    let mut url = BytesMut::with_capacity(8 + authority.len() + path.len());
+    url.extend_from_slice(b"https://");
+    url.extend_from_slice(authority);
+    for &b in path {
+        match b {
+            0x21..=0x7e => url.put_u8(b),
+            0x80.. => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                url.extend_from_slice(&[b'%', HEX[usize::from(b >> 4)], HEX[usize::from(b & 15)]]);
+            }
+            _ => return None,
+        }
+    }
+    Some(url.freeze())
+}
+
+/// `host[:port]`（名前・IPv4・角括弧の付いた IPv6）の形か
+fn is_host_and_port(authority: &[u8]) -> bool {
+    let host_len = if authority.first() == Some(&b'[') {
+        memchr::memchr(b']', authority).map_or(0, |i| i + 1)
+    } else {
+        memchr::memchr(b':', authority).unwrap_or(authority.len())
+    };
+    let (host, port) = authority.split_at(host_len);
+    let host_ok = match host {
+        [b'[', ip @ .., b']'] => {
+            std::str::from_utf8(ip).is_ok_and(|ip| ip.parse::<std::net::Ipv6Addr>().is_ok())
+        }
+        _ => {
+            !host.is_empty()
+                && host
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(b))
+        }
+    };
+    let port_ok = match port {
+        [] => true,
+        [b':', digits @ ..] => {
+            (1..=5).contains(&digits.len()) && digits.iter().all(|b| b.is_ascii_digit())
+        }
+        _ => false,
+    };
+    host_ok && port_ok
+}
+
+/// 要求の元の方式を運ぶヘッダの名前
+const XFP: &[u8] = b"x-forwarded-proto";
+
 /// 元のクライアントのアドレスを運ぶヘッダの名前
 const XFF: &[u8] = b"x-forwarded-for";
 
@@ -504,6 +607,9 @@ async fn filter_chain(
     rq: &mut ReqParts<'_>,
     #[cfg_attr(not(feature = "wasm"), allow(unused_variables))] ran: &mut WasmRan,
 ) -> Result<super::jwt::JwtOutcome, LocalReply> {
+    if ctx.hcm.is_edge() {
+        replace_forwarding_headers(rq.headers, ctx.tls);
+    }
     // パスの正規化はルート・RBAC・JWT の照合より前に 1 回だけ。正規化したパスを上流へも送る（F-236 の F5）
     match super::path_norm::normalize(rq.path, &ctx.hcm.path_normalization) {
         Ok(None) => {}
@@ -722,6 +828,10 @@ pub fn decide(
         .iter()
         .position(|v| std::ptr::eq(v, vh))
         .unwrap_or(0);
+    // B-1022: ルートの照合より前（どのルートにも当たらない要求・ルートの無い仮想ホストも回す）
+    if vh.require_tls && !arrived_over_tls(ctx, req.headers) {
+        return Decision::Local(https_redirect(req, is_grpc));
+    }
     let ri = match select_route(vh, req, is_grpc, &jwt.payloads) {
         Ok(Some(ri)) => ri,
         Ok(None) => return Decision::Local(LocalReply::new(404, ResponseFlag::NoRoute)),
@@ -1185,7 +1295,7 @@ pub fn upstream_request_headers(
         }
         if kb.eq_ignore_ascii_case(b"x-request-id") {
             has_req_id = true;
-        } else if kb.eq_ignore_ascii_case(b"x-forwarded-proto") {
+        } else if kb.eq_ignore_ascii_case(XFP) {
             has_xfp = true;
         } else if kb.eq_ignore_ascii_case(b"x-forwarded-client-cert") {
             xfcc = Some(v.clone());
@@ -1250,7 +1360,7 @@ pub fn upstream_request_headers(
     }
     if !has_xfp && !ctx.hcm.linkerd {
         out.push((
-            Bytes::from_static(b"x-forwarded-proto"),
+            Bytes::from_static(XFP),
             Bytes::from_static(if ctx.tls && ctx.direction != Direction::Inbound {
                 b"https"
             } else {
@@ -1578,6 +1688,56 @@ pub fn finish_span(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-1022: HTTPS へ回す URL。ホストとして読めない authority・`/` で始まらないパス・ヘッダを分けるバイトは URL にしない
+    /// （`/` の無いパスは `https://svc@evil.example` のように別のホストを指せる）
+    #[test]
+    fn b1022_https_url_is_built_only_from_safe_parts() {
+        let url = |authority: &str, path: &str| {
+            https_url(authority.as_bytes(), path.as_bytes())
+                .map(|u| String::from_utf8(u.to_vec()).unwrap())
+        };
+        for (authority, path, want) in [
+            ("svc", "/", "https://svc/"),
+            (
+                "a_b.example:8080",
+                "/a?x=/&y",
+                "https://a_b.example:8080/a?x=/&y",
+            ),
+            (
+                "10.0.0.1",
+                "//evil.example",
+                "https://10.0.0.1//evil.example",
+            ),
+            (
+                "[2001:db8::1]:80",
+                "/%0d%0a",
+                "https://[2001:db8::1]:80/%0d%0a",
+            ),
+            ("svc", "/\u{e9}?\u{e9}", "https://svc/%C3%A9?%C3%A9"),
+        ] {
+            assert_eq!(url(authority, path).as_deref(), Some(want));
+        }
+        for authority in [
+            "", ":80", "a:", "a:b", "a:80:80", "a:123456", "a@b", "a/b", "a?b", "a#b", "a\\b",
+            "a b", "a\r\nb", "\u{e9}", "[::1", "[::1]a", "[a]", "[]", "::1", "a[::1]",
+        ] {
+            assert_eq!(url(authority, "/"), None, "{authority:?}");
+        }
+        for path in [
+            "",
+            "*",
+            "@evil.example/",
+            ".evil.example/",
+            "/a\r\nx: 1",
+            "/a b",
+            "/\0",
+            "/\x7f",
+            "/\t",
+        ] {
+            assert_eq!(url("svc", path), None, "{path:?}");
+        }
+    }
 
     /// アクセスログ・要求のメトリクスの送ったバイト数は書き手が送る本文（HEAD への応答・1xx・204・304・gRPC の形は 0。
     /// 以前は B-701 の後も本文の大きさを記録した）

@@ -844,6 +844,9 @@ pub struct VirtualHost {
     pub domains: Vec<String>,
     #[prost(message, repeated, tag = "3")]
     pub routes: Vec<Route>,
+    /// `TlsRequirementType`（0 = NONE・1 = EXTERNAL_ONLY・2 = ALL）
+    #[prost(int32, tag = "4")]
+    pub require_tls: i32,
     #[prost(message, repeated, tag = "7")]
     pub request_headers_to_add: Vec<HeaderValueOption>,
     #[prost(string, repeated, tag = "13")]
