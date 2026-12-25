@@ -164,6 +164,9 @@ mod b941_connect_tests;
 
 // B-950: Proxy-Wasm の http_call（全体の期限・応答の量の上限・待つ間のワーカー・上流の TLS の設定とホスト名）
 #[cfg(feature = "wasm")]
+#[path = "standalone/b1167_probe_tests.rs"]
+mod b1167_probe_tests;
+#[cfg(feature = "wasm")]
 #[path = "standalone/b950_http_call_tests.rs"]
 mod b950_http_call_tests;
 
