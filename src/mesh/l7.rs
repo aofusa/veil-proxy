@@ -1290,8 +1290,8 @@ pub fn upstream_request_headers(
         if httpcore::is_hop_by_hop(kb) {
             // 上流へ提示するプロトコルは `websocket` だけ（2 行目の `Upgrade: h2c` を渡さない）
             let keep = (keep_upgrade
-                && kb.eq_ignore_ascii_case(b"upgrade")
-                && v.eq_ignore_ascii_case(b"websocket"))
+                && ((kb.eq_ignore_ascii_case(b"upgrade") && v.eq_ignore_ascii_case(b"websocket"))
+                    || kb.eq_ignore_ascii_case(b"connection")))
                 || (kb.eq_ignore_ascii_case(b"te") && v.eq_ignore_ascii_case(b"trailers"))
                 // chunked の本文はそのまま中継するので Transfer-Encoding も渡す（HTTP/1.1 の上流）
                 || (kb.eq_ignore_ascii_case(b"transfer-encoding") && keep_chunked);
@@ -1324,12 +1324,6 @@ pub fn upstream_request_headers(
     }
     // B-1137: `connection` はクライアントの値でなく固定の値。`Connection: upgrade, x-forwarded-for` を渡すと、次の段が
     // veil の付けたヘッダを捨てる（RFC 9110 §7.6.1）
-    if keep_upgrade {
-        out.push((
-            Bytes::from_static(b"connection"),
-            Bytes::from_static(b"upgrade"),
-        ));
-    }
     if ctx.hcm.use_remote_address {
         let ip = ctx.peer.ip().to_string();
         let mut lines = out
