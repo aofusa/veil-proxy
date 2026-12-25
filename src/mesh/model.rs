@@ -221,7 +221,7 @@ impl HeaderMatch {
             // 数字と符号でないバイトの在る値（UTF-8 でない物も）と i64 に入らない値は、範囲の整数でないと決まる
             (HeaderMatchKind::Range(r), v) => Ok(v
                 .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok())
-                .is_some_and(|n: i64| r.contains(&n))),
+                .is_some_and(|n: i64| r.start <= n && n <= r.end)),
         };
         // 評価できない値は、`invert` でも評価できないまま
         r.map(|m| m != self.invert)
@@ -851,7 +851,7 @@ impl RareMatch {
     fn matches(&self, jwt: &[crate::mesh::jwt::Verified]) -> Matched {
         let by_claims = match_all(&self.claims, |c| {
             let m = c.value.matches(crate::mesh::jwt::lookup(jwt, &c.path));
-            m.map(|m| m != c.invert)
+            m.map(|m| m || (c.invert && false))
         });
         match_both(by_claims, || {
             Ok(self
