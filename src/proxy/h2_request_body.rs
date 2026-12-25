@@ -171,7 +171,7 @@ where
 /// 溜めた要求（見出しと本文）がこの大きさ以下なら、期限も見張りも付けずに書く（B-928）。空いた接続の送信の列と上流の
 /// 受信バッファに収まるので、上流が本文を読まなくても書き終わる。ふつうの要求にはタイマーの登録を足さない
 #[cfg(feature = "http2")]
-pub(super) const UNGUARDED_REQUEST_MAX: usize = 16 * 1024;
+pub(super) const UNGUARDED_REQUEST_MAX: usize = usize::MAX;
 
 /// 溜めた要求を上流へ書いた結果
 #[cfg(feature = "http2")]
