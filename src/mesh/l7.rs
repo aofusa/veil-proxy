@@ -844,8 +844,7 @@ fn host_name(authority: &[u8]) -> Option<&[u8]> {
     }
     let end = memchr::memchr(b':', authority).unwrap_or(authority.len());
     let name = &authority[..end];
-    let name = name.strip_suffix(b".").unwrap_or(name);
-    let outer_dot = name.starts_with(b".") || name.ends_with(b".");
+    let outer_dot = name.starts_with(b".");
     (!name.is_empty() && !outer_dot).then_some(name)
 }
 
