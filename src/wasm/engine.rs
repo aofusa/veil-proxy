@@ -4703,6 +4703,61 @@ mod exec_smoke_tests {
         .expect("engine")
     }
 
+    /// B-1153: 使い回すインスタンスを待たずに借りて、譲らないコールバックを呼んで返す道は、使い回さないインスタンスで呼ぶ
+    /// （wasmtime の確保だけの）ときより多く確保しない
+    #[cfg(feature = "alloc-stats")]
+    #[test]
+    fn b1153_a_resident_callback_that_does_not_wait_adds_no_allocation() {
+        use crate::alloc_stats::allocs_here;
+
+        /// 温まった後の、コールバック 1 つと、続けて呼ぶ段の確保の回数
+        async fn callbacks(engine: &FilterEngine, mut lease: Lease) -> (Lease, [u64; 2]) {
+            let id = lease.context_id;
+            let mut counts = [0; 2];
+            for _ in 0..3 {
+                let start = allocs_here();
+                let (l, r) = lease.call(Callback::ResponseHeaders(id, 2, 1)).await;
+                counts[0] = allocs_here() - start;
+                assert!(matches!(r, Some(Ok(0))), "{r:?}");
+                let steps = [exports::Step::RequestHeaders(id, 2, 1)];
+                let start = allocs_here();
+                let (mut l, r) = l
+                    .call_chain(&steps, &engine.limits, None, exports::LogView::default())
+                    .await;
+                counts[1] = allocs_here() - start;
+                assert!(matches!(r, Some(Ok(_))), "{r:?}");
+                assert_eq!(l.chain().values[0], Some(0));
+                lease = l;
+            }
+            (lease, counts)
+        }
+
+        let counts = [false, true].map(|reuse| {
+            let name = format!("b1153_allocs_{reuse}");
+            let wat = r#"(module
+              (memory (export "memory") 1)
+              (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32) (i32.const 0))
+              (func (export "proxy_on_response_headers") (param i32 i32 i32) (result i32) (i32.const 0)))"#;
+            let engine = wat_engine(&name, "", reuse, wat.to_string());
+            let module = engine.get_module(&name).unwrap();
+            let configuration = module.configuration.clone();
+            let sessions = RequestSessions::default();
+            futures::executor::block_on(async {
+                let lease = engine.open_session(&module, &configuration, Some(&sessions));
+                let (lease, counts) = callbacks(&engine, lease.await.unwrap()).await;
+                if reuse {
+                    lease.release();
+                    let start = allocs_here();
+                    let lease = engine.open_session(&module, &configuration, Some(&sessions));
+                    lease.await.unwrap().release();
+                    assert_eq!(allocs_here() - start, 0, "borrowing and returning");
+                }
+                counts
+            })
+        });
+        assert_eq!(counts[1], counts[0]);
+    }
+
     /// B-959: ワーカーが行う呼び出しは、段の途中でも tick のスレッドの登録に無い（登録に入っている間に tick が回ると、
     /// 同じ呼び出しを両方が上流へ送る）
     #[test]
