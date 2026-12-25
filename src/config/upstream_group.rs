@@ -900,7 +900,13 @@ impl UpstreamGroup {
             if count == self.servers.len() {
                 Some(k)
             } else {
-                set_bits(mask).nth(k)
+                let mut now = None;
+                (0..self.servers.len())
+                    .filter(|&i| {
+                        let s = &self.servers[i];
+                        s.is_usable(s.is_healthy(), &mut now)
+                    })
+                    .nth(k)
             }
         };
         match &self.algorithm {
