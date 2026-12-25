@@ -37,6 +37,8 @@ pub mod net;
 mod outlier_tests;
 pub use crate::path_norm;
 pub mod peer;
+#[cfg(test)]
+mod route_condition_tests;
 pub mod server;
 pub mod state;
 pub mod stats;
