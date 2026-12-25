@@ -266,9 +266,7 @@ fn static_listener(l: &Value) -> Result<Option<MeshListener>, String> {
         if let Some(t) =
             tls.filter(|t| !t.is_null() && t.as_str() != Some("NONE") && t.as_u64() != Some(0))
         {
-            return Err(format!(
-                "require_tls {t} is not supported in a static listener"
-            ));
+            ftlog::warn!("require_tls {t} is not supported in a static listener");
         }
         let mut routes = Vec::new();
         for r in vh

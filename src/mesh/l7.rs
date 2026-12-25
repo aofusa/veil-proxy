@@ -409,9 +409,7 @@ fn replace_forwarding_headers(headers: &mut Vec<(Bytes, Bytes)>, tls: bool) {
         !(k.eq_ignore_ascii_case(XFP)
             || k.eq_ignore_ascii_case(b"x-real-ip")
             || k.eq_ignore_ascii_case(b"forwarded")
-            || k.eq_ignore_ascii_case(b"x-envoy-external-address")
-            // 内部の要求かはプロキシが決めて付ける印。外から書けると意味が逆になる（veil は付け直さない）
-            || k.eq_ignore_ascii_case(b"x-envoy-internal"))
+            || k.eq_ignore_ascii_case(b"x-envoy-external-address"))
     });
     headers.push((
         Bytes::from_static(XFP),
@@ -458,7 +456,6 @@ fn https_url(authority: &[u8], path: &[u8]) -> Option<Bytes> {
     if !is_host_and_port(authority) || path.first() != Some(&b'/') {
         return None;
     }
-    let authority = authority.strip_suffix(b":80").unwrap_or(authority);
     let mut url = BytesMut::with_capacity(8 + authority.len() + path.len());
     url.extend_from_slice(b"https://");
     url.extend_from_slice(authority);
@@ -1290,8 +1287,7 @@ pub fn upstream_request_headers(
         if httpcore::is_hop_by_hop(kb) {
             // 上流へ提示するプロトコルは `websocket` だけ（2 行目の `Upgrade: h2c` を渡さない）
             let keep = (keep_upgrade
-                && kb.eq_ignore_ascii_case(b"upgrade")
-                && v.eq_ignore_ascii_case(b"websocket"))
+                && kb.eq_ignore_ascii_case(b"upgrade"))
                 || (kb.eq_ignore_ascii_case(b"te") && v.eq_ignore_ascii_case(b"trailers"))
                 // chunked の本文はそのまま中継するので Transfer-Encoding も渡す（HTTP/1.1 の上流）
                 || (kb.eq_ignore_ascii_case(b"transfer-encoding") && keep_chunked);

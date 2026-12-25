@@ -778,7 +778,7 @@ impl RouteTable {
             }
         }
         // ワイルドカードはバイト列で比べる（UTF-8 でない Host を空の名前にすると `*` へ落ちる）
-        let name = if self.ignore_port { strip_port(h) } else { h };
+        let name = if self.ignore_port { no_port } else { key }.as_bytes();
         for (suf, i) in &self.suffix {
             if name.len() > suf.len() && name.ends_with(suf.as_bytes()) {
                 return self.vhosts.get(*i);
