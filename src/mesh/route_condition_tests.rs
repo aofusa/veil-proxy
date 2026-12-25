@@ -97,6 +97,11 @@ fn claim(path: &[&str], v: &str, invert: bool) -> Vec<u8> {
 
 /// 条件 `m`（`RouteMatch`）のルート `strict`（202）の後ろに、`/` のルート（200）を置いた RDS の表
 fn table(m: &[u8]) -> Result<RouteTable, String> {
+    table_with(Vec::new(), m)
+}
+
+/// [`table`] の vhost に欄 `vh_more` を足した表
+fn table_with(vh_more: Vec<u8>, m: &[u8]) -> Result<RouteTable, String> {
     let route =
         |name: &str, m: &[u8], status| f(3, cat(&[f(14, name), f(1, m), f(7, n(1, status))]));
     let vh = cat(&[
@@ -104,6 +109,7 @@ fn table(m: &[u8]) -> Result<RouteTable, String> {
         f(2, "*"),
         route("strict", m, 202),
         route("rest", &prefix("/"), 200),
+        vh_more,
     ]);
     let rc = p::RouteConfiguration::decode(&cat(&[f(1, "rc"), f(2, vh)])[..]).unwrap();
     translate::route_table(&rc, &mut super::state::Registry::default())
@@ -111,7 +117,11 @@ fn table(m: &[u8]) -> Result<RouteTable, String> {
 
 /// 条件 1 つ（permission と principal の AND）のポリシー `pol` の認可。`action` は 0 = ALLOW・1 = DENY
 fn authz(action: i64, permission: &[u8], principal: &[u8]) -> Result<HttpFilterCfg, String> {
-    let policy = cat(&[f(1, permission), f(2, principal)]);
+    rbac_filter(action, &cat(&[f(1, permission), f(2, principal)]))
+}
+
+/// `Policy` のバイト列 1 つ（名前は `pol`）の認可
+fn rbac_filter(action: i64, policy: &[u8]) -> Result<HttpFilterCfg, String> {
     let rules = cat(&[n(1, action), f(2, cat(&[f(1, "pol"), f(2, policy)]))]);
     let any = p::Any {
         type_url: "type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC".into(),
@@ -125,13 +135,11 @@ fn anyone() -> Vec<u8> {
     n(3, 1)
 }
 
-/// 発行者 `a` の JWT の検証。`rules` は、条件（`RouteMatch`）とトークンが要るか（`false` は無くてもよい）
-fn jwt_filter(jwks: &str, rules: &[(Vec<u8>, bool)]) -> Result<HttpFilterCfg, String> {
-    let of = |t| JwtRequirement { r#type: Some(t) };
-    let by_a = || of(need::Type::ProviderName("origins-0".into()));
-    let provider = jwt::JwtProviderProto {
-        issuer: "a".into(),
-        payload_in_metadata: "payload".into(),
+/// 発行者 `iss` の鍵 `jwks` の JWT を検証し、payload を `payload_in_metadata` の名前で置くプロバイダ
+fn provider(iss: &str, jwks: &str, payload_in_metadata: &str) -> jwt::JwtProviderProto {
+    jwt::JwtProviderProto {
+        issuer: iss.into(),
+        payload_in_metadata: payload_in_metadata.into(),
         normalize_payload_in_metadata: Some(jwt::NormalizePayload {
             space_delimited_claims: vec!["scope".into()],
         }),
@@ -139,21 +147,35 @@ fn jwt_filter(jwks: &str, rules: &[(Vec<u8>, bool)]) -> Result<HttpFilterCfg, St
             specifier: Some(p::data_source::Specifier::InlineString(jwks.into())),
         }),
         ..Default::default()
-    };
-    let rule = |(m, required): &(Vec<u8>, bool)| jwt::RequirementRule {
+    }
+}
+
+fn requirement(t: need::Type) -> JwtRequirement {
+    JwtRequirement { r#type: Some(t) }
+}
+
+/// 失敗したトークン・トークン無しも通し、検証できた物だけを payload にする
+fn any_token_or_none() -> JwtRequirement {
+    requirement(need::Type::AllowMissingOrFailed(p::Empty {}))
+}
+
+/// プロバイダ（名前は並びの順に `origins-<i>`）と、(条件〈`RouteMatch`〉, 要件) の規則の JWT のフィルタ
+fn jwt_with(
+    providers: Vec<jwt::JwtProviderProto>,
+    rules: Vec<(Vec<u8>, JwtRequirement)>,
+) -> Result<HttpFilterCfg, String> {
+    let rule = |(m, requires): (Vec<u8>, JwtRequirement)| jwt::RequirementRule {
         r#match: Some(p::RouteMatch::decode(&m[..]).unwrap()),
-        requires: Some(if *required {
-            by_a()
-        } else {
-            of(need::Type::RequiresAny(need::List {
-                requirements: vec![by_a(), of(need::Type::AllowMissing(p::Empty {}))],
-            }))
-        }),
+        requires: Some(requires),
         requirement_name: String::new(),
     };
     let filter = jwt::JwtAuthentication {
-        providers: [("origins-0".to_string(), provider)].into(),
-        rules: rules.iter().map(rule).collect(),
+        providers: providers
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| (format!("origins-{i}"), p))
+            .collect(),
+        rules: rules.into_iter().map(rule).collect(),
         ..Default::default()
     };
     let any = p::Any {
@@ -161,6 +183,25 @@ fn jwt_filter(jwks: &str, rules: &[(Vec<u8>, bool)]) -> Result<HttpFilterCfg, St
         value: filter.encode_to_vec(),
     };
     Ok(HttpFilterCfg::Jwt(Arc::new(jwt::translate(&any)?)))
+}
+
+/// 発行者 `a` の JWT の検証。`rules` は、条件（`RouteMatch`）とトークンが要るか（`false` は無くてもよい）
+fn jwt_filter(jwks: &str, rules: &[(Vec<u8>, bool)]) -> Result<HttpFilterCfg, String> {
+    let by_a = || requirement(need::Type::ProviderName("origins-0".into()));
+    let rule = |(m, required): &(Vec<u8>, bool)| {
+        let requires = if *required {
+            by_a()
+        } else {
+            requirement(need::Type::RequiresAny(need::List {
+                requirements: vec![by_a(), requirement(need::Type::AllowMissing(p::Empty {}))],
+            }))
+        };
+        (m.clone(), requires)
+    };
+    jwt_with(
+        vec![provider("a", jwks, "payload")],
+        rules.iter().map(rule).collect(),
+    )
 }
 
 /// istiod の RequestAuthentication の形（どのパスも、トークンは無くてもよい）
@@ -367,6 +408,8 @@ fn unreadable_values() -> Vec<(&'static str, Vec<u8>)> {
         ("without a supported pattern", Vec::new()),
         ("without a supported pattern", f(99, "")),
         ("without a value matcher", f(6, "")),
+        ("or_match without a member", f(7, "")),
+        ("or_match without a member", list_value(&f(7, ""))),
     ]
 }
 
@@ -603,7 +646,8 @@ fn in_range(start: i64, end: i64, more: Vec<u8>) -> Vec<u8> {
 }
 
 /// `range_match` は、値の全体が 10 進の整数で範囲に入る時だけ一致する（以前は、ヘッダが在れば何でも一致した）。
-/// `invert_match` は反転し、`treat_missing_header_as_empty` の空の値は整数でない
+/// `invert_match` は反転する。ヘッダの無い要求は反転しても一致せず、`treat_missing_header_as_empty` の時だけ空の値（整数で
+/// ない）として照合して反転する
 #[test]
 fn b1103_range_match_reads_the_whole_value_as_an_integer() {
     if no_runtime() {
@@ -658,9 +702,12 @@ fn b1103_range_match_reads_the_whole_value_as_an_integer() {
                 let got = statuses(Vec::new(), table(&m).unwrap(), reqs).await;
                 let names = values.iter().map(|(v, _)| String::from_utf8_lossy(v));
                 let names = names.chain(["(none)".into(), "(two lines)".into()]);
-                let want = values.iter().map(|(_, w)| *w).chain([false, false]);
+                let want = values
+                    .iter()
+                    .map(|(_, w)| *w != invert)
+                    .chain([empty && invert, invert]);
                 for ((name, want), got) in names.zip(want).zip(got) {
-                    let want = if want != invert { 202 } else { 200 };
+                    let want = if want { 202 } else { 200 };
                     if got != want {
                         wrong.push(format!("{name:?} invert={invert} empty={empty}: {got}"));
                     }
@@ -691,5 +738,337 @@ fn b1103_range_match_in_an_authorization_rule() {
         }
         assert_eq!(got[0], [403, 403, 200, 200, 200], "DENY");
         assert_eq!(got[1], [200, 200, 403, 403, 403], "ALLOW");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// ヘッダの無い要求と `invert_match`
+// ---------------------------------------------------------------------------
+
+/// 名前が `x-a` の `HeaderMatcher`（`invert_match`・`treat_missing_header_as_empty` を選ぶ）
+fn header_x_a(specifier: p::header_matcher::Specifier, invert: bool, empty: bool) -> Vec<u8> {
+    p::HeaderMatcher {
+        name: "x-a".into(),
+        specifier: Some(specifier),
+        invert_match: invert,
+        treat_missing_header_as_empty: empty,
+    }
+    .encode_to_vec()
+}
+
+fn exact_z() -> p::header_matcher::Specifier {
+    p::header_matcher::Specifier::StringMatch(p::StringMatcher {
+        ignore_case: false,
+        pattern: Some(p::string_matcher::Pattern::Exact("z".into())),
+    })
+}
+
+fn one_to_five() -> p::header_matcher::Specifier {
+    p::header_matcher::Specifier::RangeMatch(p::Int64Range { start: 1, end: 5 })
+}
+
+/// 値の照合は、ヘッダの無い要求では `invert_match` でも一致しない。`treat_missing_header_as_empty` の時だけ空の値として照合して
+/// 反転する（istiod の `withoutHeaders` の値の照合はこの形で、ヘッダの無い要求に一致する）。`present_match` の反転は、ヘッダの
+/// 無い要求に一致する（値の無い `withoutHeaders`）
+#[test]
+fn b1103_header_match_without_the_header() {
+    if no_runtime() {
+        return;
+    }
+    use p::header_matcher::Specifier as S;
+    let present = || S::PresentMatch(true);
+    let z_star = || S::SafeRegexMatch(p::RegexMatcher { regex: "z*".into() });
+    // (名前, 照合, invert, empty, [一致する値, 一致しない値, ヘッダ無し] で一致するか)
+    let cases = [
+        ("string", exact_z(), false, false, [true, false, false]),
+        ("string", exact_z(), true, false, [false, true, false]),
+        ("string", exact_z(), false, true, [true, false, false]),
+        ("string", exact_z(), true, true, [false, true, true]),
+        ("regex", z_star(), false, true, [true, false, true]),
+        ("regex", z_star(), true, true, [false, true, false]),
+        ("range", one_to_five(), false, false, [true, false, false]),
+        ("range", one_to_five(), true, false, [false, true, false]),
+        ("range", one_to_five(), false, true, [true, false, false]),
+        ("range", one_to_five(), true, true, [false, true, true]),
+        ("present", present(), false, false, [true, true, false]),
+        ("present", present(), true, false, [false, false, true]),
+    ];
+    crate::runtime::block_on(async move {
+        let mut wrong = Vec::new();
+        for (what, specifier, invert, empty, matched) in cases {
+            let values = match what {
+                "range" => ["3", "9"],
+                _ => ["z", "a"],
+            };
+            let m = cat(&[prefix("/"), f(6, header_x_a(specifier, invert, empty))]);
+            let [hit, miss] = values.map(|v| get("/", &format!("x-a: {v}\r\n")));
+            let got = statuses(
+                Vec::new(),
+                table(&m).unwrap(),
+                vec![hit, miss, get("/", "")],
+            )
+            .await;
+            let want = matched.map(|m| if m { 202u16 } else { 200 });
+            if got != want {
+                wrong.push((what, invert, empty, got, want));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "(condition, invert, empty, got, want) for [matching, other, no header]: {wrong:#?}"
+        );
+    });
+}
+
+/// 認可の規則のヘッダの条件も同じ照合: `invert_match` でも、ヘッダの無い要求は条件に一致しない（ALLOW は通さず、DENY は断らない）
+#[test]
+fn b1103_header_match_without_the_header_in_authorization() {
+    if no_runtime() {
+        return;
+    }
+    crate::runtime::block_on(async move {
+        let mut got = Vec::new();
+        for empty in [false, true] {
+            let permission = f(4, header_x_a(exact_z(), true, empty));
+            for action in [0, 1] {
+                let filter = authz(action, &permission, &anyone()).unwrap();
+                let reqs = vec![get("/", ""), get("/", "x-a: a\r\n"), get("/", "x-a: z\r\n")];
+                got.push(statuses(vec![filter], open_table(), reqs).await);
+            }
+        }
+        let want: [[u16; 3]; 4] = [
+            [403, 200, 403], // ALLOW
+            [200, 403, 200], // DENY
+            [200, 200, 403], // ALLOW（空の値として照合）
+            [403, 403, 200], // DENY（同）
+        ];
+        assert_eq!(got, want, "[no header, other, matching]");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// claim は、検証できたトークンの、名前の合う payload だけ
+// ---------------------------------------------------------------------------
+
+/// `group` が `premium` の条件と、その `invert` の 2 つの表へ、トークン `token` の要求を送る
+async fn premium_statuses(filter: impl Fn() -> HttpFilterCfg, token: &str) -> Vec<u16> {
+    let mut got = Vec::new();
+    for invert in [false, true] {
+        let m = cat(&[prefix("/"), f(13, claim(&["group"], "premium", invert))]);
+        let reqs = vec![get("/", &bearer(token))];
+        got.extend(statuses(vec![filter()], table(&m).unwrap(), reqs).await);
+    }
+    got
+}
+
+/// claim が一致する（正の条件だけが当たる）・claim が無い（`invert` だけが当たる）
+const PREMIUM: [u16; 2] = [202, 200];
+const NO_CLAIM: [u16; 2] = [200, 202];
+
+/// 検証に失敗したトークン（署名違い・期限切れ）を通す規則でも、その中身の claim は使わない
+#[test]
+fn b1023_failed_token_has_no_claims() {
+    if no_runtime() {
+        return;
+    }
+    let (token, jwks) = es256_token(CLAIMS);
+    let (forged, _) = es256_token(CLAIMS);
+    let (expired, expired_jwks) = es256_token(r#"{"iss":"a","group":"premium","exp":1}"#);
+    crate::runtime::block_on(async move {
+        let mut got = Vec::new();
+        for (token, jwks) in [(&token, &jwks), (&forged, &jwks), (&expired, &expired_jwks)] {
+            let filter = || {
+                let providers = vec![provider("a", jwks, "payload")];
+                jwt_with(providers, vec![(prefix("/"), any_token_or_none())]).unwrap()
+            };
+            got.push(premium_statuses(filter, token).await);
+        }
+        assert_eq!(
+            got,
+            [PREMIUM, NO_CLAIM, NO_CLAIM],
+            "[valid, wrong signature, expired]"
+        );
+    });
+}
+
+/// ルートが読むのは名前が `payload` の payload だけ: 名前を変えた受け口では claim は「無い」。2 つのプロバイダの受け口でも、
+/// 別の名前の payload は読まない
+#[test]
+fn b1023_claim_route_reads_only_the_payload_of_that_name() {
+    if no_runtime() {
+        return;
+    }
+    let (a, jwks_a) = es256_token(CLAIMS);
+    let (b, jwks_b) = es256_token(r#"{"iss":"b","group":"premium"}"#);
+    crate::runtime::block_on(async move {
+        let renamed = || {
+            let providers = vec![provider("a", &jwks_a, "other")];
+            jwt_with(providers, vec![(prefix("/"), any_token_or_none())]).unwrap()
+        };
+        let two = || {
+            let providers = vec![
+                provider("b", &jwks_b, "other"),
+                provider("a", &jwks_a, "payload"),
+            ];
+            jwt_with(providers, vec![(prefix("/"), any_token_or_none())]).unwrap()
+        };
+        let got = [
+            premium_statuses(renamed, &a).await,
+            premium_statuses(two, &b).await,
+            premium_statuses(two, &a).await,
+        ];
+        assert_eq!(
+            got,
+            [NO_CLAIM, NO_CLAIM, PREMIUM],
+            "[renamed, other provider's token, `payload` provider's token]"
+        );
+    });
+}
+
+/// 割合の条件と claim の条件の両方を持つルートは、両方を満たす要求だけに当たる
+#[test]
+fn b1023_route_needs_both_the_fraction_and_the_claim() {
+    if no_runtime() {
+        return;
+    }
+    let (token, jwks) = es256_token(CLAIMS);
+    crate::runtime::block_on(async move {
+        let mut got = Vec::new();
+        for percent in [0, 100] {
+            for group in ["premium", "basic"] {
+                // `runtime_fraction.default_value`（分母は 100）
+                let fraction = f(9, f(1, cat(&[n(1, percent), n(2, 0)])));
+                let claim = f(13, claim(&["group"], group, false));
+                let m = cat(&[prefix("/"), fraction, claim]);
+                let reqs = vec![get("/", &bearer(&token))];
+                let filters = vec![optional_jwt(&jwks)];
+                got.extend(statuses(filters, table(&m).unwrap(), reqs).await);
+            }
+        }
+        assert_eq!(
+            got,
+            [200, 200, 202, 200],
+            "[0% premium, 0% basic, 100% premium, 100% basic]"
+        );
+    });
+}
+
+/// CORS の origin の読めない照合も断る
+#[test]
+fn b1023_unreadable_cors_origin_is_rejected() {
+    // `VirtualHost.cors.allow_origin_string_match`
+    let cors = |matcher: Vec<u8>| f(8, f(11, matcher));
+    assert!(table_with(cors(f(1, "https://a.example")), &prefix("/")).is_ok());
+    let got = table_with(cors(f(8, extension())), &prefix("/"));
+    assert!(
+        matches!(&got, Err(e) if e.contains("custom")),
+        "{:?}",
+        got.map(|_| "accepted")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 中身の無い集まり・型検査の済んだ CEL
+// ---------------------------------------------------------------------------
+
+/// 認可の中身の無い集まりは断る（空の AND は全員に一致し、空の OR は否定の下で全員に一致する）
+#[test]
+fn b1116_empty_authorization_sets_are_rejected() {
+    if no_runtime() {
+        return;
+    }
+    let policy = |permission: Vec<u8>, principal: Vec<u8>| cat(&[permission, principal]);
+    let perm = |p: Vec<u8>| policy(f(1, p), f(2, anyone()));
+    let id = |p: Vec<u8>| policy(f(1, anyone()), f(2, p));
+    let cases = [
+        ("and_rules", perm(f(1, ""))),
+        ("or_rules", perm(f(2, ""))),
+        ("or_rules", perm(f(8, f(2, "")))),
+        ("and_ids", id(f(1, ""))),
+        ("or_ids", id(f(2, ""))),
+        ("or_ids", id(f(8, f(2, "")))),
+        ("permissions", policy(Vec::new(), f(2, anyone()))),
+        ("principals", policy(f(1, anyone()), Vec::new())),
+    ];
+    crate::runtime::block_on(async move {
+        let mut wrong = Vec::new();
+        for (what, policy) in cases {
+            for (action, name) in [(0, "ALLOW"), (1, "DENY")] {
+                let reason = format!("{what} without a member");
+                match rbac_filter(action, &policy) {
+                    Err(e) if e.contains(&reason) && e.contains("policy 'pol'") => {}
+                    Err(e) => wrong.push(format!("{name} {what}: unclear reason: {e}")),
+                    Ok(filter) => {
+                        let got = statuses(vec![filter], open_table(), vec![get("/", "")]).await;
+                        wrong.push(format!("{name} {what}: accepted, a request got {got:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
+
+/// JWT の要件の中身の無い集まりは断る（空の `requires_all` は、トークン無しの要求を通す）
+#[test]
+fn b1116_empty_jwt_requirement_sets_are_rejected() {
+    if no_runtime() {
+        return;
+    }
+    let (_, jwks) = es256_token("{}");
+    let empty = || need::List {
+        requirements: Vec::new(),
+    };
+    let all = || requirement(need::Type::RequiresAll(empty()));
+    let cases = [
+        ("requires_all", all()),
+        (
+            "requires_any",
+            requirement(need::Type::RequiresAny(empty())),
+        ),
+        (
+            "requires_all",
+            requirement(need::Type::RequiresAny(need::List {
+                requirements: vec![all()],
+            })),
+        ),
+    ];
+    crate::runtime::block_on(async move {
+        let mut wrong = Vec::new();
+        for (what, requires) in cases {
+            let reason = format!("{what} without a member");
+            let providers = vec![provider("a", &jwks, "payload")];
+            match jwt_with(providers, vec![(prefix("/"), requires)]) {
+                Err(e) if e.contains(&reason) && e.contains("jwt rule 0") => {}
+                Err(e) => wrong.push(format!("{what}: unclear reason: {e}")),
+                Ok(filter) => {
+                    let got = statuses(vec![filter], open_table(), vec![get("/", "")]).await;
+                    wrong.push(format!("{what}: accepted, a request got {got:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
+
+/// `checked_condition`（型検査の済んだ CEL）だけの条件も落とさない: ALLOW は通さず、DENY は断る
+// B-1115
+#[test]
+fn b1023_checked_condition_is_treated_like_condition() {
+    if no_runtime() {
+        return;
+    }
+    // `url_path` が `/never` の permission（条件が落ちれば、DENY は断らない）
+    let never = f(10, f(1, f(1, "/never")));
+    let checked = f(4, f(2, ""));
+    let policy = |permission: &[u8]| cat(&[f(1, permission), f(2, anyone()), checked.clone()]);
+    let allow = rbac_filter(0, &policy(&anyone())).unwrap();
+    let deny = rbac_filter(1, &policy(&never)).unwrap();
+    crate::runtime::block_on(async move {
+        let mut got = Vec::new();
+        for filter in [allow, deny] {
+            got.extend(statuses(vec![filter], open_table(), vec![get("/", "")]).await);
+        }
+        assert_eq!(got, [403, 403], "[ALLOW, DENY]");
     });
 }

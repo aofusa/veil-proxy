@@ -232,6 +232,14 @@ fn parse_jwks(text: &str) -> Vec<Jwk> {
     crate::jwt_verify::parse_jwks(text)
 }
 
+// B-1116: 中身の無い集まりは断る（定義では 2 つ以上が要る）。空の `requires_all` は、どの要求も検証せずに通す
+fn requirements(l: &jwt_requirement::List, what: &str) -> Result<Vec<Requirement>, String> {
+    if l.requirements.is_empty() {
+        return Err(format!("jwt requirement {what} without a member"));
+    }
+    l.requirements.iter().map(requirement).collect()
+}
+
 fn requirement(r: &JwtRequirement) -> Result<Requirement, String> {
     use jwt_requirement::Type as T;
     Ok(match &r.r#type {
@@ -239,18 +247,8 @@ fn requirement(r: &JwtRequirement) -> Result<Requirement, String> {
         Some(T::ProviderAndAudiences(pa)) => {
             Requirement::Provider(pa.provider_name.clone(), pa.audiences.clone())
         }
-        Some(T::RequiresAny(l)) => Requirement::Any(
-            l.requirements
-                .iter()
-                .map(requirement)
-                .collect::<Result<_, _>>()?,
-        ),
-        Some(T::RequiresAll(l)) => Requirement::All(
-            l.requirements
-                .iter()
-                .map(requirement)
-                .collect::<Result<_, _>>()?,
-        ),
+        Some(T::RequiresAny(l)) => Requirement::Any(requirements(l, "requires_any")?),
+        Some(T::RequiresAll(l)) => Requirement::All(requirements(l, "requires_all")?),
         Some(T::AllowMissingOrFailed(_)) => Requirement::AllowMissingOrFailed,
         Some(T::AllowMissing(_)) => Requirement::AllowMissing,
         // 署名を確かめない claim を、検証した値と同じ名前のヘッダへ出す要件は受けない（NACK）
@@ -386,14 +384,15 @@ pub fn translate(any: &p::Any) -> Result<JwtCfg, String> {
     for (i, r) in ja.rules.iter().enumerate() {
         let path = rule_path(r.r#match.as_ref()).map_err(|e| format!("jwt rule {i}: {e}"))?;
         let req = match (&r.requires, r.requirement_name.as_str()) {
-            (Some(rq), _) => requirement(rq)?,
-            (None, "") => Requirement::AllowMissingOrFailed,
-            (None, name) => requirement(
-                ja.requirement_map
-                    .get(name)
-                    .ok_or_else(|| format!("unknown requirement {}", name))?,
-            )?,
-        };
+            (Some(rq), _) => requirement(rq),
+            (None, "") => Ok(Requirement::AllowMissingOrFailed),
+            (None, name) => ja
+                .requirement_map
+                .get(name)
+                .ok_or_else(|| format!("unknown requirement {}", name))
+                .and_then(requirement),
+        }
+        .map_err(|e| format!("jwt rule {i}: {e}"))?;
         rules.push((path, req));
     }
     Ok(JwtCfg {

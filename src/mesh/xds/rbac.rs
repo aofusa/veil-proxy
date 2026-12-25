@@ -49,6 +49,9 @@ pub struct Policy {
     /// CEL（対応しない。あれば安全側に倒す）
     #[prost(message, optional, tag = "3")]
     pub condition: Option<p::Empty>,
+    /// 型検査の済んだ CEL（`condition` と同じ扱い）
+    #[prost(message, optional, tag = "4")]
+    pub checked_condition: Option<p::Empty>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -269,24 +272,19 @@ fn from_rules(rules: Option<&Rbac>, shadow: Option<&Rbac>) -> R<RbacCfg> {
     let mut policies = Vec::new();
     for name in names {
         let pol = &r.policies[name];
-        let unsupported_condition = pol.condition.is_some();
+        // B-1115: `checked_condition` だけの条件も落とさない
+        let unsupported_condition = pol.condition.is_some() || pol.checked_condition.is_some();
         // 評価できない葉の値: ALLOW（と LOG）は一致させず、DENY は一致させる（否定の下では反転）
         let mut cx = Cx {
             fallback: matches!(action, RbacAction::Deny),
             unsupported: 0,
         };
         let in_policy = |e: String| format!("RBAC policy '{name}': {e}");
-        let mut permissions = pol
-            .permissions
-            .iter()
-            .map(|x| perm(x, &mut cx))
-            .collect::<R<Vec<_>>>()
+        let mut permissions = non_empty(&pol.permissions, "permissions")
+            .and_then(|l| l.iter().map(|x| perm(x, &mut cx)).collect::<R<Vec<_>>>())
             .map_err(in_policy)?;
-        let principals = pol
-            .principals
-            .iter()
-            .map(|x| princ(x, &mut cx))
-            .collect::<R<Vec<_>>>()
+        let principals = non_empty(&pol.principals, "principals")
+            .and_then(|l| l.iter().map(|x| princ(x, &mut cx)).collect::<R<Vec<_>>>())
             .map_err(in_policy)?;
         if cx.unsupported > 0 {
             // 設定の受信時だけ（要求ごとではない）
@@ -384,15 +382,30 @@ fn path_matcher(pm: &PathMatcher) -> R<Option<StringMatcher>> {
     pm.path.as_ref().map(string_matcher).transpose()
 }
 
+// B-1116: 中身の無い集まりは断る（どれも xDS の定義で 1 つ以上が要る）。空の AND は「真」になって ALLOW が全員を許し、
+// 空の OR は「偽」になって否定の下の ALLOW が全員を許し、DENY が誰も断らない
+fn non_empty<'a, T>(list: &'a [T], what: &str) -> R<&'a [T]> {
+    if list.is_empty() {
+        return Err(format!("{what} without a member"));
+    }
+    Ok(list)
+}
+
 fn perm(x: &Permission, cx: &mut Cx) -> R<RbacPermission> {
     use permission::Rule as P;
     Ok(match &x.rule {
-        Some(P::AndRules(s)) => {
-            RbacPermission::And(s.rules.iter().map(|r| perm(r, cx)).collect::<R<_>>()?)
-        }
-        Some(P::OrRules(s)) => {
-            RbacPermission::Or(s.rules.iter().map(|r| perm(r, cx)).collect::<R<_>>()?)
-        }
+        Some(P::AndRules(s)) => RbacPermission::And(
+            non_empty(&s.rules, "and_rules")?
+                .iter()
+                .map(|r| perm(r, cx))
+                .collect::<R<_>>()?,
+        ),
+        Some(P::OrRules(s)) => RbacPermission::Or(
+            non_empty(&s.rules, "or_rules")?
+                .iter()
+                .map(|r| perm(r, cx))
+                .collect::<R<_>>()?,
+        ),
         Some(P::Any(true)) => RbacPermission::Any,
         Some(P::Any(false)) => RbacPermission::Not(Box::new(RbacPermission::Any)),
         Some(P::Header(h)) => RbacPermission::Header(header(h)?),
@@ -418,12 +431,18 @@ fn perm(x: &Permission, cx: &mut Cx) -> R<RbacPermission> {
 fn princ(x: &Principal, cx: &mut Cx) -> R<RbacPrincipal> {
     use principal::Identifier as I;
     Ok(match &x.identifier {
-        Some(I::AndIds(s)) => {
-            RbacPrincipal::And(s.ids.iter().map(|i| princ(i, cx)).collect::<R<_>>()?)
-        }
-        Some(I::OrIds(s)) => {
-            RbacPrincipal::Or(s.ids.iter().map(|i| princ(i, cx)).collect::<R<_>>()?)
-        }
+        Some(I::AndIds(s)) => RbacPrincipal::And(
+            non_empty(&s.ids, "and_ids")?
+                .iter()
+                .map(|i| princ(i, cx))
+                .collect::<R<_>>()?,
+        ),
+        Some(I::OrIds(s)) => RbacPrincipal::Or(
+            non_empty(&s.ids, "or_ids")?
+                .iter()
+                .map(|i| princ(i, cx))
+                .collect::<R<_>>()?,
+        ),
         Some(I::Any(true)) => RbacPrincipal::Any,
         Some(I::Any(false)) => RbacPrincipal::Not(Box::new(RbacPrincipal::Any)),
         Some(I::Authenticated(a)) => RbacPrincipal::Authenticated(match &a.principal_name {
@@ -510,9 +529,13 @@ fn meta_match(v: &ValueMatcher) -> R<MetaMatch> {
             Some(inner) => MetaMatch::List(Box::new(meta_match(inner)?)),
             None => return Err("metadata list matcher without a value matcher".into()),
         },
-        Some(V::OrMatch(o)) => {
-            MetaMatch::Or(o.value_matchers.iter().map(meta_match).collect::<R<_>>()?)
-        }
+        // B-1023: 空の OR は「偽」で、`invert` の下で全部に一致する
+        Some(V::OrMatch(o)) => MetaMatch::Or(
+            non_empty(&o.value_matchers, "metadata or_match")?
+                .iter()
+                .map(meta_match)
+                .collect::<R<_>>()?,
+        ),
         Some(V::NullMatch(_)) => {
             return Err("unsupported metadata value matcher: null_match".into())
         }
@@ -834,6 +857,7 @@ mod tests {
                 permissions: vec![Permission { rule: Some(rule) }],
                 principals: vec![any_principal()],
                 condition: None,
+                checked_condition: None,
             };
             let cfg = from_rules(Some(&rbac(1, pol.clone())), None).unwrap();
             assert!(!allowed(&cfg, &input(None, b"/", &h, &md)));
@@ -857,6 +881,7 @@ mod tests {
             permissions: vec![not_md],
             principals: vec![any_principal()],
             condition: None,
+            checked_condition: None,
         };
         let cfg = from_rules(Some(&rbac(1, pol.clone())), None).unwrap();
         assert!(!allowed(&cfg, &input(None, b"/", &h, &md)));
@@ -879,6 +904,7 @@ mod tests {
                 })),
             }],
             condition: None,
+            checked_condition: None,
         };
         let cfg = from_rules(Some(&rbac(0, pol)), None).unwrap();
         assert!(allowed(&cfg, &input(None, b"/public/a", &h, &md)));
@@ -915,6 +941,7 @@ mod tests {
                     identifier: Some(id),
                 }],
                 condition: None,
+                checked_condition: None,
             },
         )
     }

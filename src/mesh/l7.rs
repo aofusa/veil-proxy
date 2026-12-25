@@ -688,6 +688,7 @@ fn select_route(
 
 /// ルートを選び、その認可だけを見る（行き先は使わない）。ルートが無い・評価できない値に依るなら断る。
 // B-446: Linkerd の管理ポートの要求を、そのポートの Server・HTTPRoute・AuthorizationPolicy で認可する
+// JWT の payload は空を渡す（呼び出し元は Linkerd の管理ポートだけ。xDS のルートに使うと、`invert` の claim の条件が全員に当たる）
 pub fn route_authorized(ctx: &ConnCtx, req: &ReqView<'_>) -> bool {
     let table = ctx.hcm.routes.load();
     let Some(vh) = table.select_vhost(req.authority) else {
