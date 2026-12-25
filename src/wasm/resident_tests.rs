@@ -326,7 +326,7 @@ fn wasm_config(
         enabled: true,
         defaults,
         modules,
-        interpreter: false,
+        interpreter: true,
         grpc_connect_timeout_ms: super::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
         http_call_max_timeout_ms: super::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
         http_call_max_response_bytes: super::DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
