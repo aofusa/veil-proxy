@@ -228,13 +228,11 @@ fn watch_test_end() -> mpsc::Sender<FakeUpstream> {
 /// 1 度つないで、待っている `accept` を起こす。`accept` した側は旗を見て輪を抜け、`l` を落とす。
 ///
 /// 受け付けの輪はそれ自身では終わらないので、以前は試験が終わっても受け付けの口（tokio の上流はランタイムの記述子も）が
-/// 試験のプロセスに残り、全部を回すと記述子の上限に当たった。試験のスレッドから呼ぶ（ほかのスレッドから呼ぶと、その
-/// スレッドの終わりで閉じる）
+/// 試験のプロセスに残り、全部を回すと記述子の上限に当たった。
+///
+/// 終わりは、呼んだスレッドの終わり。試験の中で起こしたスレッドから呼ぶなら、上流を使い終わるまでそのスレッドが生きて
+/// いること（先に終わると口が閉じ、その後の接続は拒まれる）
 pub fn stop_at_test_end(l: &TcpListener) -> Arc<AtomicBool> {
-    assert!(
-        std::thread::current().name().is_some(),
-        "create fake upstreams on the test thread"
-    );
     let mut addr = l.local_addr().unwrap();
     if addr.ip().is_unspecified() {
         addr.set_ip(match addr {
@@ -264,27 +262,24 @@ fn b1144_a_fake_upstream_stops_accepting_when_its_test_ends() {
     let (served_tx, served) = mpsc::channel();
     let (done_tx, done) = mpsc::channel();
     // 試験のスレッドの代わり
-    std::thread::Builder::new()
-        .name("b1144-as-a-test".to_string())
-        .spawn(move || {
-            let l = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = l.local_addr().unwrap().port();
-            let incoming = incoming_until_test_end(l);
-            std::thread::spawn(move || {
-                let mut accepted = 0;
-                for s in incoming {
-                    s.unwrap();
-                    accepted += 1;
-                    served_tx.send(()).unwrap();
-                }
-                done_tx.send(accepted).unwrap();
-            });
-            let _client = connect(port).unwrap();
-            served.recv_timeout(Duration::from_secs(10)).unwrap();
-        })
-        .unwrap()
-        .join()
-        .unwrap();
+    std::thread::spawn(move || {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let incoming = incoming_until_test_end(l);
+        std::thread::spawn(move || {
+            let mut accepted = 0;
+            for s in incoming {
+                s.unwrap();
+                accepted += 1;
+                served_tx.send(()).unwrap();
+            }
+            done_tx.send(accepted).unwrap();
+        });
+        let _client = connect(port).unwrap();
+        served.recv_timeout(Duration::from_secs(10)).unwrap();
+    })
+    .join()
+    .unwrap();
     let accepted = done
         .recv_timeout(Duration::from_secs(10))
         .expect("the accept loop did not end");
