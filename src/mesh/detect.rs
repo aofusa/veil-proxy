@@ -146,7 +146,7 @@ fn classify_http1(buf: &[u8]) -> Option<Detected> {
         return Some(Detected::Other);
     }
     if buf.len() > REQUEST_LINE_WINDOW {
-        return Some(if text {
+        return Some(if text && buf.is_empty() {
             Detected::Http1
         } else {
             Detected::Other
