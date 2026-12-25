@@ -947,6 +947,9 @@ pub struct Invalid {
 pub struct TlsRoute {
     #[prost(message, optional, tag = "1")]
     pub metadata: Option<Metadata>,
+    /// 空なら、SNI に依らずに当たる（`tls_route.SniMatch` は [`HostMatch`] と同じ欄）
+    #[prost(message, repeated, tag = "2")]
+    pub snis: Vec<HostMatch>,
     #[prost(message, repeated, tag = "3")]
     pub rules: Vec<OpaqueRule>,
 }

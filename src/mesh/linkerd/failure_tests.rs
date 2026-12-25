@@ -1,10 +1,11 @@
-//! B-1021: Linkerd の outbound の HTTP・gRPC のルートの失敗の注入（`EgressNetwork` の `Deny`）と、無効なバックエンド。制御プレーンが
-//! 送る形のポリシーを [`translate_outbound`] に通し、できた設定へ要求を送って、応答と、上流に届いた接続の数を見る。
+//! B-1021: Linkerd の outbound のルートの拒否（`EgressNetwork` の `Deny`）と、無効なバックエンド。制御プレーンが送る形のポリシーを
+//! [`translate_outbound`] に通し、できた設定へ要求（HTTP・gRPC）か接続（opaque・TLS）を通して、応答と、上流に届いた数を見る。
 
 // 理由付き allow: 試験の上流は、別のスレッドの同期のソケット（データプレーンの外）
 #![allow(clippy::disallowed_methods)]
 
 use super::*;
+use crate::mesh::detect::tests::client_hello;
 use crate::mesh::l7::ConnCtx;
 use crate::mesh::testing;
 use prost::Message;
@@ -165,7 +166,7 @@ fn ctx(kind: p::outbound_protocol::Kind) -> Arc<ConnCtx> {
     let cfg = Arc::new(Config::for_test("all-unauthenticated"));
     let hcm = match translate_outbound(&cfg, dst, &pol).unwrap() {
         OutCfg::Http { hcm, .. } => hcm,
-        OutCfg::Opaque(_) => panic!("an HTTP policy became opaque"),
+        _ => panic!("an HTTP policy became opaque"),
     };
     assert!(hcm.filters.is_empty());
     super::super::conn::ctx(
@@ -394,4 +395,489 @@ fn b1021_routes_without_failures_keep_their_targets() {
     assert_eq!(target(random(vec![(good(1), 5)])), "single");
     let two = random(vec![(good(1), 5), (good(2), 3)]);
     assert_eq!(target(two), "weighted 5/8");
+}
+
+// ---------------------------------------------------------------------------
+// opaque・TLS（接続を `conn::outbound` に通す）
+// ---------------------------------------------------------------------------
+
+/// L4 の上流: 相手が送り終えるまで読み、`tag` を付けて返す。受けた接続の数も返す
+fn echo(tag: u8) -> (SocketAddr, Arc<AtomicUsize>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let n = hits.clone();
+    std::thread::spawn(move || {
+        while let Ok((mut s, _)) = l.accept() {
+            n.fetch_add(1, Ordering::SeqCst);
+            let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+            let mut buf = vec![tag];
+            let _ = s.read_to_end(&mut buf);
+            let _ = s.write_all(&buf);
+        }
+    });
+    (addr, hits)
+}
+
+/// 宛先 `dst` へ 1 本繋いで `sent` を送り、閉じられるまでに返ってきたバイト。`half_close` なら、送り終えたら書く側を閉じる
+async fn dial(dst: SocketAddr, sent: &[u8], half_close: bool) -> Vec<u8> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (s, peer) = l.accept().unwrap();
+    let sent = sent.to_vec();
+    let client = std::thread::spawn(move || {
+        c.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        // 拒否された接続は、送っている間に閉じられていてもよい
+        let _ = c.write_all(&sent);
+        if half_close {
+            let _ = c.shutdown(std::net::Shutdown::Write);
+        }
+        let mut got = Vec::new();
+        if let Err(e) = c.read_to_end(&mut got) {
+            // 期限切れ（閉じられずに止まった）を、拒否と間違えない
+            assert_eq!(e.kind(), std::io::ErrorKind::ConnectionReset);
+        }
+        got
+    });
+    let cfg = Config::for_test("all-unauthenticated");
+    super::super::conn::outbound(&cfg, testing::rt(s), peer, dst).await;
+    while !client.is_finished() {
+        crate::runtime::time::sleep(Duration::from_millis(1)).await;
+    }
+    client.join().unwrap()
+}
+
+fn policy(kind: Option<p::outbound_protocol::Kind>) -> p::OutboundPolicy {
+    p::OutboundPolicy {
+        protocol: Some(p::OutboundProtocol { kind }),
+        metadata: None,
+    }
+}
+
+/// 宛先 `dst` の設定の置き場（在れば今の物）
+fn target(dst: SocketAddr) -> Arc<OutTarget> {
+    let new = Arc::new(OutTarget {
+        cfg: ArcSwapOption::empty(),
+    });
+    OUT.rcu(|m| {
+        let mut m = (**m).clone();
+        m.entry(dst).or_insert_with(|| new.clone());
+        m
+    });
+    OUT.load().get(&dst).unwrap().clone()
+}
+
+/// 宛先 `dst` のポリシーを `kind` にする
+fn set_policy(dst: SocketAddr, kind: Option<p::outbound_protocol::Kind>) {
+    let cfg = Arc::new(Config::for_test("all-unauthenticated"));
+    let oc = translate_outbound(&cfg, dst, &policy(kind)).unwrap();
+    // 購読しないバックエンドを待って、接続を遅らせない
+    assert!(backends_of(&oc).iter().all(|s| resolved(&s.name)));
+    target(dst).cfg.store(Some(Arc::new(oc)));
+}
+
+/// ポリシー `kind` の宛先 `dst` へ `sent` を送って、返ってきたバイト
+async fn l4(dst: SocketAddr, kind: p::outbound_protocol::Kind, sent: &[u8]) -> Vec<u8> {
+    set_policy(dst, Some(kind));
+    dial(dst, sent, true).await
+}
+
+fn forbidden() -> Vec<u8> {
+    field(2, b"")
+}
+
+/// `Invalid`（`message` = 1）
+fn invalid() -> Vec<u8> {
+    field(1, &field(1, b"Service not found"))
+}
+
+fn l4_rule(filters: &[Vec<u8>], backends: Option<p::Distribution>) -> p::OpaqueRule {
+    p::OpaqueRule {
+        backends,
+        filters: filters
+            .iter()
+            .map(|f| p::OpaqueFilter::decode(&f[..]).unwrap())
+            .collect(),
+    }
+}
+
+fn opaque_route(rules: Vec<p::OpaqueRule>) -> p::OpaqueRoute {
+    p::OpaqueRoute {
+        metadata: None,
+        rules,
+    }
+}
+
+fn opaque(filters: &[Vec<u8>], backends: Option<p::Distribution>) -> p::outbound_protocol::Kind {
+    p::outbound_protocol::Kind::Opaque(p::OutboundOpaque {
+        routes: vec![opaque_route(vec![l4_rule(filters, backends)])],
+    })
+}
+
+/// `SniMatch`: `*.example.com` は接尾辞（`[com, example]`）、ほかは完全一致
+fn sni_match(host: &str) -> Vec<u8> {
+    match host.strip_prefix("*.") {
+        Some(s) => {
+            let labels: Vec<u8> = s.rsplit('.').flat_map(|l| field(1, l.as_bytes())).collect();
+            field(2, &labels)
+        }
+        None => field(1, host.as_bytes()),
+    }
+}
+
+/// `TlsRoute`（`snis` = 2、`rules` = 3）
+fn tls_route(snis: &[Vec<u8>], rule: p::OpaqueRule) -> p::TlsRoute {
+    let mut wire: Vec<u8> = snis.iter().flat_map(|s| field(2, s)).collect();
+    wire.extend(field(3, &rule.encode_to_vec()));
+    p::TlsRoute::decode(&wire[..]).unwrap()
+}
+
+fn tls(routes: Vec<p::TlsRoute>) -> p::outbound_protocol::Kind {
+    p::outbound_protocol::Kind::Tls(p::OutboundTls { routes })
+}
+
+/// 決め 1・3: 規則に `Forbidden`・`Invalid`・読めないフィルタの在るルートは、有効なバックエンド（元の宛先）が在っても閉じる
+#[test]
+fn b1021_denied_opaque_route_closes_the_connection() {
+    if no_runtime() {
+        return;
+    }
+    let (dst, hits) = echo(b'D');
+    let to_dst = move || first(vec![backend(forward(dst), &[])]);
+    crate::runtime::block_on(async move {
+        for f in [forbidden(), invalid(), unknown_filter()] {
+            let got = l4(dst, opaque(std::slice::from_ref(&f), to_dst()), b"ping").await;
+            assert_eq!(got, b"", "{f:?}");
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "reached the destination");
+        // 拒否の無い同じルートは届く
+        assert_eq!(l4(dst, opaque(&[], to_dst()), b"ping").await, b"Dping");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// 決め 2・3: 無効なバックエンドは、重みの割合の接続を閉じる（有効なバックエンドへも、元の宛先へも送らない）
+#[test]
+fn b1021_invalid_opaque_backend_keeps_its_share_of_the_connections() {
+    if no_runtime() {
+        return;
+    }
+    let (dst, passed) = echo(b'D');
+    let (up, hits) = echo(b'U');
+    crate::runtime::block_on(async move {
+        for bad in [
+            backend(None, &[invalid()]),
+            backend(None, &[]),
+            backend(forward(up), &[unknown_filter()]),
+            backend(forward(up), &[vec![0xff]]),
+        ] {
+            for bad_first in [false, true] {
+                let split = |good: u32, share: u32| {
+                    let mut v = vec![(backend(forward(up), &[]), good), (bad.clone(), share)];
+                    if bad_first {
+                        v.reverse();
+                    }
+                    opaque(&[], random(v))
+                };
+                let before = hits.load(Ordering::SeqCst);
+                for (good, share) in [(0, 100), (0, 0)] {
+                    for _ in 0..3 {
+                        let got = l4(dst, split(good, share), b"ping").await;
+                        assert_eq!(got, b"", "{bad:?}");
+                    }
+                }
+                assert_eq!(hits.load(Ordering::SeqCst), before, "rebalanced");
+                assert_eq!(l4(dst, split(100, 0), b"ping").await, b"Uping");
+            }
+        }
+        // 半分ずつなら両方が出る（片方だけになる確率は 2^-39）
+        let half = random(vec![
+            (backend(forward(up), &[]), 50),
+            (backend(None, &[invalid()]), 50),
+        ]);
+        set_policy(dst, Some(opaque(&[], half)));
+        let (mut open, mut closed) = (0, 0);
+        for _ in 0..40 {
+            match &dial(dst, b"ping", true).await[..] {
+                b"Uping" => open += 1,
+                b"" => closed += 1,
+                got => panic!("{got:?}"),
+            }
+        }
+        assert!(open > 0 && closed > 0, "{open} open, {closed} closed");
+        assert_eq!(passed.load(Ordering::SeqCst), 0, "passed through");
+    });
+}
+
+/// 決め 4・6: 送り先の無い分配・使う規則の決まらないポリシー・種類の読めないポリシーは、元の宛先へ素通しにしない
+#[test]
+fn b1021_opaque_policy_without_a_usable_backend_does_not_pass_through() {
+    if no_runtime() {
+        return;
+    }
+    let (dst, passed) = echo(b'D');
+    let good = move || backend(forward(dst), &[]);
+    let bad = || backend(None, &[invalid()]);
+    let rule = move || l4_rule(&[], first(vec![good()]));
+    let empty = || {
+        Some(p::Distribution {
+            kind: Some(p::distribution::Kind::Empty(p::Empty {})),
+        })
+    };
+    let routes = |routes| p::outbound_protocol::Kind::Opaque(p::OutboundOpaque { routes });
+    crate::runtime::block_on(async move {
+        for (name, kind) in [
+            ("undefined port", Some(opaque(&[forbidden()], empty()))),
+            ("empty", Some(opaque(&[], empty()))),
+            ("no distribution", Some(opaque(&[], None))),
+            ("no kind", Some(opaque(&[], Some(Default::default())))),
+            ("no backends", Some(opaque(&[], random(vec![])))),
+            (
+                "all",
+                Some(opaque(&[], random(vec![(bad(), 1), (bad(), 9)]))),
+            ),
+            ("first", Some(opaque(&[], first(vec![bad(), good()])))),
+            ("no routes", Some(routes(vec![]))),
+            ("no rules", Some(routes(vec![opaque_route(vec![])]))),
+            (
+                "two rules",
+                Some(routes(vec![opaque_route(vec![rule(), rule()])])),
+            ),
+            (
+                "two routes",
+                Some(routes(vec![
+                    opaque_route(vec![rule()]),
+                    opaque_route(vec![rule()]),
+                ])),
+            ),
+            (
+                "detect without opaque",
+                Some(p::outbound_protocol::Kind::Detect(Default::default())),
+            ),
+            ("unknown protocol", None),
+        ] {
+            set_policy(dst, kind);
+            assert_eq!(dial(dst, b"ping", true).await, b"", "{name}");
+        }
+        assert_eq!(passed.load(Ordering::SeqCst), 0, "passed through");
+    });
+}
+
+/// 決め 5: 接続の SNI に当たるルートのうち、完全一致 → 長い接尾辞 → 条件なしの順に選ぶ（ルートの並びに依らない）。ClientHello は
+/// そのまま届く
+#[test]
+fn b1021_tls_route_is_chosen_by_the_sni() {
+    if no_runtime() {
+        return;
+    }
+    let (dst, _) = echo(b'D');
+    let [exact, long, short] = [b'E', b'L', b'S'].map(|t| echo(t).0);
+    let to = |a: SocketAddr| l4_rule(&[], first(vec![backend(forward(a), &[])]));
+    let mut routes = vec![
+        tls_route(&[], to(dst)),
+        tls_route(
+            &[sni_match("other.test"), sni_match("*.example.com")],
+            to(short),
+        ),
+        tls_route(&[sni_match("*.eu.example.com")], to(long)),
+        tls_route(&[sni_match("API.eu.example.com")], to(exact)),
+    ];
+    crate::runtime::block_on(async move {
+        for _ in 0..2 {
+            for (sni, want) in [
+                (Some("api.eu.example.com"), b'E'),
+                (Some("Api.EU.example.COM"), b'E'),
+                (Some("api.eu.example.com."), b'E'),
+                (Some("www.eu.example.com"), b'L'),
+                (Some("eu.example.com"), b'S'),
+                (Some("a.b.example.com"), b'S'),
+                (Some("other.test"), b'S'),
+                // `*.example.com` は、ラベルの境で 1 つ以上のラベルが要る
+                (Some("example.com"), b'D'),
+                (Some(".example.com"), b'D'),
+                (Some("badexample.com"), b'D'),
+                (Some("api.eu.example.com.evil.test"), b'D'),
+                (None, b'D'),
+            ] {
+                let hello = client_hello(sni, &["h2"]);
+                let got = l4(dst, tls(routes.clone()), &hello).await;
+                assert_eq!(got.first(), Some(&want), "{sni:?}");
+                assert_eq!(got[1..], hello, "{sni:?}: the ClientHello changed");
+            }
+            routes.reverse();
+        }
+    });
+}
+
+/// 決め 5: 同じ細かさの条件が重なれば、先のルート
+#[test]
+fn b1021_equal_sni_matches_use_the_first_route() {
+    if no_runtime() {
+        return;
+    }
+    let (dst, _) = echo(b'D');
+    let (other, _) = echo(b'O');
+    let to = |a: SocketAddr| l4_rule(&[], first(vec![backend(forward(a), &[])]));
+    let hello = client_hello(Some("a.example.com"), &[]);
+    crate::runtime::block_on(async move {
+        for host in ["a.example.com", "*.example.com"] {
+            let route = |a| tls_route(&[sni_match(host)], to(a));
+            let got = l4(dst, tls(vec![route(other), route(dst)]), &hello).await;
+            assert_eq!(got.first(), Some(&b'O'), "{host}");
+            let got = l4(dst, tls(vec![route(dst), route(other)]), &hello).await;
+            assert_eq!(got.first(), Some(&b'D'), "{host}");
+        }
+    });
+}
+
+/// 決め 1・5: `EgressNetwork` の `Deny` の既定のルート（条件なし・`Forbidden`）は、許可した SNI のほかを全部閉じる。`Allow` なら
+/// 元の宛先へ届く。どのルートにも当たらない接続と、条件の読めないポリシーも閉じる
+#[test]
+fn b1021_denied_tls_connections_do_not_reach_the_destination() {
+    if no_runtime() {
+        return;
+    }
+    let (dst, passed) = echo(b'D');
+    let (up, _) = echo(b'U');
+    let to = |f: &[Vec<u8>], a: SocketAddr| l4_rule(f, first(vec![backend(forward(a), &[])]));
+    let allowed = tls_route(&[sni_match("api.example.com")], to(&[], up));
+    let hello = |sni| client_hello(sni, &[]);
+    let refused: Vec<Vec<u8>> = vec![
+        hello(Some("www.example.com")),
+        hello(Some("")),
+        hello(None),
+        // 途中で切れた ClientHello・TLS でないバイト
+        hello(Some("api.example.com"))[..40].to_vec(),
+        b"ping".to_vec(),
+        GET.to_vec(),
+    ];
+    let mut truncated = refused[3].clone();
+    truncated.insert(0, b'D');
+    crate::runtime::block_on(async move {
+        let with = |default: Option<p::OpaqueRule>| {
+            let mut v = vec![allowed.clone()];
+            v.extend(default.map(|r| tls_route(&[], r)));
+            tls(v)
+        };
+        for deny in [with(Some(to(&[forbidden()], dst))), with(None)] {
+            for sent in &refused {
+                let got = l4(dst, deny.clone(), sent).await;
+                assert_eq!(got, b"", "{:?}", String::from_utf8_lossy(sent));
+            }
+            let got = l4(dst, deny, &hello(Some("api.example.com"))).await;
+            assert_eq!(got.first(), Some(&b'U'));
+        }
+        // 無効なバックエンドのルートに当たった接続は、既定の許可のルートへ回らない
+        let broken = tls_route(
+            &[sni_match("api.example.com")],
+            l4_rule(&[], random(vec![(backend(None, &[invalid()]), 1)])),
+        );
+        let allow = tls_route(&[], to(&[], dst));
+        let kind = tls(vec![broken, allow.clone()]);
+        let got = l4(dst, kind, &hello(Some("api.example.com"))).await;
+        assert_eq!(got, b"");
+        // 読めない条件（種類の無い `SniMatch`・空の名前）を飛ばして、許可のルートに当てない
+        for m in [vec![], sni_match(""), field(2, b"")] {
+            let kind = tls(vec![
+                tls_route(std::slice::from_ref(&m), to(&[forbidden()], dst)),
+                allow.clone(),
+            ]);
+            let got = l4(dst, kind, &hello(Some("api.example.com"))).await;
+            assert_eq!(got, b"", "{m:?}");
+        }
+        assert_eq!(passed.load(Ordering::SeqCst), 0, "reached the destination");
+        // `Allow` の既定のルート
+        let got = l4(dst, with(Some(to(&[], dst))), &refused[0]).await;
+        assert_eq!(got.first(), Some(&b'D'));
+        assert_eq!(
+            l4(dst, with(Some(to(&[], dst))), &refused[3]).await,
+            truncated
+        );
+    });
+}
+
+/// 決め 4: HTTP のポリシーの宛先への、HTTP でない接続。検出の在るポリシーは opaque のルートに従い、HTTP だけのポリシーは元の宛先へ
+/// 素通しにしない。検出の知らないメソッドは、HTTP として届く
+#[test]
+fn b1021_http_policy_does_not_pass_other_protocols_through() {
+    if no_runtime() {
+        return;
+    }
+    let (dst, passed) = echo(b'D');
+    let (up, _) = upstream();
+    let (p::outbound_protocol::Kind::Http1(h), p::outbound_protocol::Kind::Opaque(deny)) = (
+        http(&[], first(vec![backend(forward(up), &[])])),
+        opaque(&[forbidden()], first(vec![backend(forward(dst), &[])])),
+    ) else {
+        unreachable!()
+    };
+    let detect = |opaque| {
+        p::outbound_protocol::Kind::Detect(p::OutboundDetect {
+            timeout: None,
+            opaque,
+            http1: Some(h.clone()),
+            http2: Some(h.clone()),
+        })
+    };
+    let hello = client_hello(Some("www.example.com"), &["h2"]);
+    let req = |m: &str| format!("{m} / HTTP/1.1\r\nhost: svc\r\nconnection: close\r\n\r\n");
+    let http_only = p::outbound_protocol::Kind::Http1(h.clone());
+    let kinds = [
+        ("deny", detect(Some(deny))),
+        ("detect without opaque", detect(None)),
+        ("HTTP only", http_only.clone()),
+    ];
+    crate::runtime::block_on(async move {
+        for (name, kind) in kinds {
+            assert_eq!(l4(dst, kind, &hello).await, b"", "{name}");
+            let got = dial(dst, req("GET").as_bytes(), false).await;
+            assert!(got.starts_with(b"HTTP/1.1 200 "), "{name}: {got:?}");
+        }
+        set_policy(dst, Some(http_only));
+        let got = dial(dst, req("PROPFIND").as_bytes(), false).await;
+        assert!(got.starts_with(b"HTTP/1.1 200 "), "{got:?}");
+        let got = dial(dst, b"\x00\x01ping\r\n\r\n", false).await;
+        assert!(got.starts_with(b"HTTP/1.1 400 "), "{got:?}");
+        assert_eq!(passed.load(Ordering::SeqCst), 0, "passed through");
+    });
+}
+
+/// 決め 4: 最初に届いたポリシーが読めなければ閉じる（素通しの設定の後でも）。読めるポリシーの後なら、その設定のまま
+#[test]
+fn b1021_unreadable_outbound_policy_does_not_pass_through() {
+    if no_runtime() {
+        return;
+    }
+    let (dst, passed) = echo(b'D');
+    let cfg = Arc::new(Config::for_test("all-unauthenticated"));
+    let unreadable = policy(Some(p::outbound_protocol::Kind::Http1(p::OutboundHttp {
+        routes: vec![p::OutboundHttpRoute {
+            rules: vec![p::OutboundHttpRule {
+                matches: vec![p::HttpRouteMatch {
+                    path: Some(p::PathMatch {
+                        kind: Some(p::path_match::Kind::Regex("(".into())),
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        failure_accrual: None,
+    })));
+    let allow = policy(Some(opaque(&[], first(vec![backend(forward(dst), &[])]))));
+    crate::runtime::block_on(async move {
+        let t = target(dst);
+        let through = OutCfg::Opaque(forward_tcp(&cfg, dst));
+        for before in [None, Some(Arc::new(through))] {
+            t.cfg.store(before);
+            assert!(!apply_outbound(&cfg, dst, &t, &unreadable, false));
+            assert_eq!(dial(dst, b"ping", true).await, b"");
+        }
+        assert_eq!(passed.load(Ordering::SeqCst), 0, "passed through");
+        assert!(apply_outbound(&cfg, dst, &t, &allow, false));
+        assert_eq!(dial(dst, b"ping", true).await, b"Dping");
+        assert!(apply_outbound(&cfg, dst, &t, &unreadable, true));
+        assert_eq!(dial(dst, b"ping", true).await, b"Dping");
+    });
 }

@@ -1,7 +1,8 @@
 //! Linkerd の inbound（4143）と outbound（4140）の接続の処理（F-223）。
 //!
 //! - outbound: 元の宛先のポリシー（[`super::discovery::outbound`]）で HTTP なら HTTP の処理（ルート・
-//!   バックエンドの選択・相手のプロキシへの mTLS・HTTP/2 への昇格）、それ以外は L4 で転送する。
+//!   バックエンドの選択・相手のプロキシへの mTLS・HTTP/2 への昇格）、それ以外は L4 で転送する（TLS のルートは
+//!   ClientHello の SNI で選ぶ）。ポリシーが拒否する接続・当たるルートの無い接続は、上流へ繋がずに閉じる。
 //! - inbound: 自分の ID を SNI にした TLS は終端し（相手の ID は `l5d-client-id`）、ALPN が
 //!   `transport.l5d.io/v1` なら最初の transport header で本来のポートを知る。ポートのポリシーの認可を
 //!   見て、アプリ（元の宛先）へ送る。それ以外（平文・アプリ自身の TLS）はそのまま。
@@ -83,11 +84,15 @@ async fn serve_http(ds: DownStream, initial: Vec<u8>, h2: bool, c: Arc<ConnCtx>)
 /// L4 で転送する（`dst` は元の宛先。ORIGINAL_DST のクラスタはそこへ、それ以外はバックエンドへ）。
 async fn relay(mut ds: DownStream, tp: &TcpProxyCfg, dst: SocketAddr) {
     let Some(slot) = tp.pick().cloned() else {
+        ftlog::debug!("[linkerd] tcp to {} refused by the policy", dst);
         return;
     };
     let picked = match crate::mesh::upstream::pick(&slot, Some(dst), None, &[]) {
         Ok(p) => p,
-        Err(_) => return,
+        Err(_) => {
+            ftlog::debug!("[linkerd] tcp to {}: no endpoint in {}", dst, slot.name);
+            return;
+        }
     };
     picked.begin();
     let mut up =
@@ -103,14 +108,16 @@ async fn relay(mut ds: DownStream, tp: &TcpProxyCfg, dst: SocketAddr) {
     picked.end(false, false);
 }
 
-async fn outbound(cfg: &Config, stream: TcpStream, peer: SocketAddr, dst: SocketAddr) {
+pub(super) async fn outbound(cfg: &Config, stream: TcpStream, peer: SocketAddr, dst: SocketAddr) {
     // 自分自身への接続（ループ）は受けない
     if dst.port() == cfg.outbound_addr.port() && dst.ip().is_loopback() {
         return;
     }
     let oc = discovery::outbound(dst).await;
     let (det, initial) = match oc.as_deref() {
-        Some(OutCfg::Http { .. }) => detect::sniff(&stream, Some(DETECT_TIMEOUT)).await,
+        Some(OutCfg::Http { .. } | OutCfg::Tls(_)) => {
+            detect::sniff(&stream, Some(DETECT_TIMEOUT)).await
+        }
         _ => (Detected::Other, Vec::new()),
     };
     if det == Detected::Closed {
@@ -129,11 +136,29 @@ async fn outbound(cfg: &Config, stream: TcpStream, peer: SocketAddr, dst: Socket
                 let c = ctx(hcm.clone(), Direction::Outbound, dst, peer, None);
                 serve_http(ds, Vec::new(), det == Detected::H2c, c).await;
             }
-            _ => {
-                let tp = opaque.clone().unwrap_or_else(|| discovery::app_tcp(cfg));
-                relay(ds, &tp, dst).await;
-            }
+            _ => match opaque {
+                Some(tp) => relay(ds, tp, dst).await,
+                // HTTP だけの宛先。ポリシーに無い L4 の素通しにしない（B-1021）
+                None if det.is_tls() => {
+                    ftlog::debug!("[linkerd] TLS from {} to HTTP-only {} refused", peer, dst);
+                }
+                // 検出の知らないメソッド・要求の遅い接続。HTTP でなければ、HTTP の処理が 400 で断る
+                None => {
+                    let c = ctx(hcm.clone(), Direction::Outbound, dst, peer, None);
+                    serve_http(ds, Vec::new(), false, c).await;
+                }
+            },
         },
+        Some(OutCfg::Tls(routes)) => {
+            let sni = match &det {
+                Detected::Tls { sni, .. } => sni.as_deref(),
+                _ => None,
+            };
+            match routes.find(sni) {
+                Some(tp) => relay(ds, tp, dst).await,
+                None => ftlog::debug!("[linkerd] no TLS route to {} for SNI {:?}", dst, sni),
+            }
+        }
         Some(OutCfg::Opaque(tp)) => relay(ds, tp, dst).await,
         // ポリシーが届かなかった: 元の宛先へそのまま
         None => relay(ds, &discovery::app_tcp(cfg), dst).await,

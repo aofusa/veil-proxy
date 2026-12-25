@@ -1,6 +1,6 @@
 # B-1021: メッシュ（Linkerd）: 拒否の設定が効かない
 
-**状態: 一部完了（2026-12-25。HTTP・gRPC のルート = 1/2。opaque・TLS のルートは残り）**。優先度 P1（安全性・効かない事は [コード]。使われる場面は事実の確かめから）。
+**状態: 完了（2026-12-25。HTTP・gRPC のルート = 1/2、opaque・TLS のルート = 2/2）**。優先度 P1（安全性・効かない事は [コード]。使われる場面は事実の確かめから）。
 
 - 場所・領域: メッシュ
 
@@ -19,4 +19,16 @@
 - **変えていない物**: Istio のルートの fault（HCM にフィルタが在る時だけ）・Linkerd の inbound・opaque と TLS のルート（2/2）。
 - **試験**: `src/mesh/linkerd/failure_tests.rs`（制御プレーンが送る形のポリシーを変換に通し、要求を送って、応答と上流に届いた接続を見る）と、
   `src/mesh/l7.rs` の `b1021_route_fault_needs_the_filter_outside_linkerd`。
-- **残り（2/2）**: opaque・TLS のルートの `Forbidden`・`Invalid`・`Distribution.Empty`・SNI。
+
+## 2/2: opaque・TLS のルート（2026-12-25）
+
+- **原因**: ①規則の `Forbidden` とバックエンドの `Invalid` を読まない ②送り先の無い分配・読めないポリシーを、元の宛先への素通しで置き換えた
+  ③`TlsRoute.snis` の定義が無く、SNI に依らずに最初のルートの行き先を使った ④HTTP だけのポリシーの宛先への HTTP でない接続を、元の宛先へ
+  素通しにした（GRPCRoute の在る `EgressNetwork` の `Deny` を、TLS の接続が抜けた）。
+- **直し方**: 閉じるルートは行き先の無い L4 の設定、無効なバックエンドは重みの分だけ「閉じる行き先」（`src/mesh/linkerd/discovery.rs` の
+  `l4_target`・`REFUSED`）。TLS は ClientHello の SNI（`src/mesh/detect.rs`）で `TlsRoutes` から選ぶ（完全一致 → 長い接尾辞 → 条件なし。
+  設定の変換の時に並べる）。SNI の無い接続・TLS でない接続は、条件なしのルートにだけ当たる。当たるルートが無ければ閉じる。
+- **読めない物**: ルートか規則が 1 つでない opaque、規則が 1 つでない TLS のルート、種類の読めないフィルタ・SNI の条件・プロトコル、変換に失敗した
+  最初のポリシーは、接続を閉じる。読めるポリシーの後に読めない更新が来たら、前の設定のまま動く。
+- **変えていない物**: 制御プレーンへ届かない・ポリシーが 3 秒で届かない・「その宛先は無い」と返る（Pod の IP など）時の素通し。
+- **試験**: `src/mesh/linkerd/failure_tests.rs`（接続を `conn::outbound` に通し、返ったバイトと、上流・元の宛先に届いた接続を見る）。

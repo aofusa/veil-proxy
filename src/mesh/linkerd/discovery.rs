@@ -1,8 +1,8 @@
 //! Linkerd の宛先・ポリシーの購読とメッシュモデルへの変換（F-223）。
 //!
-//! - outbound: 元の宛先（IP:ポート）ごとに `OutboundPolicies.Watch` を購読し、プロトコル（検出・HTTP・opaque）・
+//! - outbound: 元の宛先（IP:ポート）ごとに `OutboundPolicies.Watch` を購読し、プロトコル（検出・HTTP・opaque・TLS）・
 //!   HTTPRoute のルール（一致・フィルタ・バックエンドの重み・タイムアウト・リトライ）・failure accrual を
-//!   HTTP の接続管理（[`HttpCm`]）と L4（[`TcpProxyCfg`]）にする。バックエンドは `Destination.Get`
+//!   HTTP の接続管理（[`HttpCm`]）と L4（[`TcpProxyCfg`]。TLS のルートは SNI で選ぶ [`TlsRoutes`]）にする。バックエンドは `Destination.Get`
 //!   （サービスの authority）を購読してエンドポイント（アドレス・重み・相手の ID・HTTP/2 のヒント・
 //!   opaque transport のポート）を [`ClusterSlot`] に入れる。
 //! - inbound: ポートごとに `InboundServerPolicies.WatchPort` を購読し、プロトコルと認可（Server・
@@ -36,13 +36,75 @@ const WATCH_IDLE: Duration = Duration::from_secs(15 * 60);
 
 /// outbound の宛先の設定。
 pub enum OutCfg {
-    /// HTTP（`detect` なら先読みで HTTP でなければ `opaque` へ）
+    /// HTTP（`detect` なら先読みで HTTP でなければ `opaque` へ。`detect` でなければ `opaque` は無い = HTTP だけの宛先）
     Http {
         hcm: Arc<HttpCm>,
         detect: bool,
         opaque: Option<Arc<TcpProxyCfg>>,
     },
     Opaque(Arc<TcpProxyCfg>),
+    /// ClientHello の SNI でルートを選ぶ
+    Tls(TlsRoutes),
+}
+
+/// TLS のルート（SNI の条件と行き先）。`HostPattern::rank` の順に並べてあり、最初に当たった物を使う。
+pub struct TlsRoutes(Vec<(HostPattern, Arc<TcpProxyCfg>)>);
+
+impl TlsRoutes {
+    /// 接続の行き先。`sni` は小文字（SNI の無い接続・TLS でない接続は `None`）。どのルートにも当たらなければ `None` = 閉じる
+    pub fn find(&self, sni: Option<&str>) -> Option<&Arc<TcpProxyCfg>> {
+        let sni = sni.map(|s| s.strip_suffix('.').unwrap_or(s));
+        self.0
+            .iter()
+            .find(|(p, _)| p.matches(sni))
+            .map(|(_, tp)| tp)
+    }
+}
+
+/// ホスト名の条件（小文字・末尾の `.` 無し）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostPattern {
+    Exact(String),
+    /// `*.example.com` = `.example.com`（1 つ以上のラベルが前に付く名前。`example.com` 自身には当たらない）
+    Suffix(String),
+    /// 条件の無いルート（名前の無い接続にも当たる）
+    Any,
+}
+
+impl HostPattern {
+    /// 制御プレーンの一致の条件。種類の読めない物・名前の空の物は `None`
+    fn read(m: &p::HostMatch) -> Option<Self> {
+        let name = |s: &str| {
+            let s = s.strip_suffix('.').unwrap_or(s).to_ascii_lowercase();
+            (!s.is_empty()).then_some(s)
+        };
+        Some(match m.r#match.as_ref()? {
+            p::host_match::Match::Exact(h) => HostPattern::Exact(name(h)?),
+            p::host_match::Match::Suffix(s) => {
+                let labels: Vec<&str> = s.reverse_labels.iter().rev().map(|l| l.as_str()).collect();
+                HostPattern::Suffix(format!(".{}", name(&labels.join("."))?))
+            }
+        })
+    }
+
+    /// 優先の順（小さい方が先）: 完全一致 → 長い接尾辞 → 条件なし。同じ順位は、ルートの並びのまま
+    fn rank(&self) -> (u8, std::cmp::Reverse<usize>) {
+        match self {
+            HostPattern::Exact(_) => (0, std::cmp::Reverse(0)),
+            HostPattern::Suffix(s) => (1, std::cmp::Reverse(s.len())),
+            HostPattern::Any => (2, std::cmp::Reverse(0)),
+        }
+    }
+
+    /// `name` は小文字・末尾の `.` 無し
+    fn matches(&self, name: Option<&str>) -> bool {
+        match (self, name) {
+            (HostPattern::Any, _) => true,
+            (HostPattern::Exact(p), Some(n)) => p == n,
+            (HostPattern::Suffix(p), Some(n)) => n.len() > p.len() && n.ends_with(p.as_str()),
+            (_, None) => false,
+        }
+    }
 }
 
 pub struct OutTarget {
@@ -113,6 +175,10 @@ fn backends_of(oc: &OutCfg) -> Vec<Arc<ClusterSlot>> {
         }
         OutCfg::Opaque(t) => {
             tcp(t);
+            None
+        }
+        OutCfg::Tls(routes) => {
+            routes.0.iter().for_each(|(_, t)| tcp(t));
             None
         }
     };
@@ -260,6 +326,7 @@ pub async fn watch_outbound(cfg: Arc<Config>, dst: SocketAddr) {
         })),
     };
     let mut backoff = Duration::from_millis(100);
+    let mut has_policy = false;
     loop {
         if crate::config::SHUTDOWN_FLAG.load(Ordering::Relaxed) {
             return;
@@ -269,10 +336,7 @@ pub async fn watch_outbound(cfg: Arc<Config>, dst: SocketAddr) {
                 match c.next::<p::OutboundPolicy>(WATCH_IDLE).await {
                     Ok(Some(pol)) => {
                         backoff = Duration::from_millis(100);
-                        match translate_outbound(&cfg, dst, &pol) {
-                            Ok(oc) => t.cfg.store(Some(Arc::new(oc))),
-                            Err(e) => ftlog::warn!("[linkerd] outbound policy for {}: {}", dst, e),
-                        }
+                        has_policy = apply_outbound(&cfg, dst, &t, &pol, has_policy);
                     }
                     Ok(None) => break,
                     Err(e) => {
@@ -290,6 +354,40 @@ pub async fn watch_outbound(cfg: Arc<Config>, dst: SocketAddr) {
         }
         crate::runtime::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(10));
+    }
+}
+
+/// 届いたポリシーを宛先の設定にする。戻り値は、読めたポリシーを使っているか（`has_policy` は、これまでの戻り値）。
+fn apply_outbound(
+    cfg: &Arc<Config>,
+    dst: SocketAddr,
+    t: &OutTarget,
+    pol: &p::OutboundPolicy,
+    has_policy: bool,
+) -> bool {
+    match translate_outbound(cfg, dst, pol) {
+        Ok(oc) => {
+            t.cfg.store(Some(Arc::new(oc)));
+            true
+        }
+        Err(e) if has_policy => {
+            ftlog::warn!(
+                "[linkerd] outbound policy for {}: {}; the previous policy stays in use",
+                dst,
+                e
+            );
+            true
+        }
+        // B-1021: 読めないポリシーは拒否かもしれないので、元の宛先へ素通しにしない
+        Err(e) => {
+            ftlog::warn!(
+                "[linkerd] outbound policy for {}: {}; connections are refused until a valid policy arrives",
+                dst,
+                e
+            );
+            t.cfg.store(Some(Arc::new(OutCfg::Opaque(refuse_tcp()))));
+            false
+        }
     }
 }
 
@@ -565,7 +663,21 @@ fn backend_slot(
     Some(slot)
 }
 
-/// 元の宛先へそのまま送る（ポリシーが無い宛先・購読の失敗）。
+/// 接続を閉じる行き先（設定もエンドポイントも持たないので、選ばれた接続は上流へ繋がらない）。無効なバックエンドの重みの分を持つ
+// B-1021: 接続の道に分岐を足さずに、その割合だけを閉じる
+static REFUSED: Lazy<Arc<ClusterSlot>> = Lazy::new(|| {
+    let s = ClusterSlot::new("refused");
+    // 購読しないので、届くのを待たせない
+    mark_resolved(&s.name);
+    Arc::new(s)
+});
+
+/// どの接続も閉じる L4 の設定（行き先が無い）。
+fn refuse_tcp() -> Arc<TcpProxyCfg> {
+    Arc::new(tcp_cfg(Vec::new()))
+}
+
+/// 元の宛先へそのまま送る（ポリシーの購読の失敗だけ。届いたポリシーの代わりには使わない）。
 fn forward_tcp(cfg: &Config, dst: SocketAddr) -> Arc<TcpProxyCfg> {
     let key = format!("forward:{}", dst);
     let mut backends = BACKENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -585,7 +697,7 @@ fn forward_tcp(cfg: &Config, dst: SocketAddr) -> Arc<TcpProxyCfg> {
 }
 
 fn tcp_cfg(clusters: Vec<(Arc<ClusterSlot>, u32)>) -> TcpProxyCfg {
-    let total_weight = clusters.iter().map(|(_, w)| *w).sum();
+    let total_weight = clusters.iter().fold(0u32, |n, (_, w)| n.saturating_add(*w));
     TcpProxyCfg {
         stat_prefix: "outbound".into(),
         clusters,
@@ -644,7 +756,7 @@ fn outlier(fa: Option<&p::FailureAccrual>) -> Option<OutlierCfg> {
     })
 }
 
-/// 失敗の注入（`FailureInjector`）を読むフィルタ（HTTP と gRPC）。
+/// 失敗を返すフィルタ（HTTP と gRPC の `FailureInjector`、opaque と TLS の `Forbidden`・`Invalid`）。
 // B-1021: 拒否（`EgressNetwork` の `Deny`）と、無効なバックエンドは、制御プレーンからこの形で来る
 trait FailureFilter: prost::Message + Default {
     /// このフィルタが返す失敗。知らない種類は、拒否かもしれないので、いつも失敗にする。失敗でない種類は `None`
@@ -685,6 +797,13 @@ impl FailureFilter for p::GrpcFilter {
     }
 }
 
+impl FailureFilter for p::OpaqueFilter {
+    /// 種類は `Forbidden` と `Invalid` だけなので、読めない物も含めて、どれも接続を閉じる（値は使わない）
+    fn failure(&self) -> Option<InjectedFailure> {
+        Some(InjectedFailure::UNREADABLE)
+    }
+}
+
 /// gRPC の `FailureInjector` の `code` → gRPC でない要求への HTTP のステータスと、gRPC の要求への `grpc-status`。
 /// gRPC の状態に無い値（制御プレーンは無効なバックエンドに 500 を入れる）は、Linkerd のアプリから見える値と同じ UNKNOWN。
 /// 0 は成功に見えるので、これも UNKNOWN にする。gRPC でない要求には、200 でなく失敗のステータスを返す
@@ -709,7 +828,7 @@ fn rule_failures<F: FailureFilter>(route: &str, filters: &[F]) -> Vec<InjectedFa
     failures
 }
 
-/// HTTP・gRPC のルートのバックエンドの分配。失敗を返すバックエンドと、送り先を読めないバックエンドも、重みの分だけ残す
+/// ルートのバックエンドの分配。失敗を返すバックエンドと、送り先を読めないバックエンドも、重みの分だけ残す
 /// （黙って消すと、その割合がほかのバックエンドへ振り直される）。
 fn route_targets<F: FailureFilter>(
     cfg: &Arc<Config>,
@@ -730,7 +849,7 @@ fn route_targets<F: FailureFilter>(
         if cluster.is_none() || !failures.is_empty() {
             ftlog::warn!(
                 "[linkerd] outbound route {:?}: a backend with weight {} is invalid or cannot be read; its \
-                 share of the requests fails",
+                 share of the traffic fails",
                 route,
                 weight
             );
@@ -752,33 +871,6 @@ fn route_targets<F: FailureFilter>(
             .backends
             .iter()
             .map(|wb| target(wb.backend.as_ref(), wb.weight))
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-/// opaque・TLS のルートのバックエンドの分配をクラスタの選び方にする。
-fn distribution(
-    cfg: &Arc<Config>,
-    d: Option<&p::Distribution>,
-    out: Option<OutlierCfg>,
-) -> Vec<(Arc<ClusterSlot>, u32)> {
-    match d.and_then(|d| d.kind.as_ref()) {
-        Some(p::distribution::Kind::FirstAvailable(f)) => f
-            .backends
-            .iter()
-            .filter_map(|rb| rb.backend.as_ref())
-            .filter_map(|b| backend_slot(cfg, b, out.clone()))
-            .take(1)
-            .map(|s| (s, 1))
-            .collect(),
-        Some(p::distribution::Kind::RandomAvailable(r)) => r
-            .backends
-            .iter()
-            .filter_map(|wb| {
-                let b = wb.backend.as_ref()?.backend.as_ref()?;
-                Some((backend_slot(cfg, b, out.clone())?, wb.weight))
-            })
             .collect(),
         _ => Vec::new(),
     }
@@ -1287,18 +1379,87 @@ fn clone_action(a: &RouteAction) -> RouteAction {
     }
 }
 
-fn outbound_opaque(cfg: &Arc<Config>, dst: SocketAddr, o: &p::OutboundOpaque) -> Arc<TcpProxyCfg> {
-    let clusters = o
-        .routes
-        .iter()
-        .flat_map(|r| r.rules.iter())
-        .map(|rule| distribution(cfg, rule.backends.as_ref(), None))
-        .find(|c| !c.is_empty())
-        .unwrap_or_default();
-    if clusters.is_empty() {
-        return forward_tcp(cfg, dst);
+/// opaque・TLS のルートの行き先。閉じる物: 規則のフィルタ（`Forbidden`・`Invalid`・読めない物）の在るルート、送り先の無い分配、
+/// 使えないバックエンドに当たった割合（使えるバックエンドへ振り直さない）。
+fn l4_target(cfg: &Arc<Config>, route: &str, rules: &[p::OpaqueRule]) -> Arc<TcpProxyCfg> {
+    // 規則には一致の条件が無いので、1 つでなければ、どれを使うか決まらない（linkerd2-proxy も受け付けない）
+    let [rule] = rules else {
+        ftlog::warn!(
+            "[linkerd] outbound route {:?}: expected one rule, got {}; its connections are refused",
+            route,
+            rules.len()
+        );
+        return refuse_tcp();
+    };
+    if !rule.filters.is_empty() {
+        if rule.filters.iter().any(|f| f.kind.is_none()) {
+            ftlog::warn!(
+                "[linkerd] outbound route {:?}: a filter cannot be read; its connections are refused",
+                route
+            );
+        }
+        return refuse_tcp();
     }
-    Arc::new(tcp_cfg(clusters))
+    let mut refused = false;
+    let clusters = route_targets::<p::OpaqueFilter>(cfg, route, rule.backends.as_ref(), None)
+        .into_iter()
+        .map(|t| match t.cluster {
+            Some(c) if t.failures.is_empty() => (c, t.weight),
+            _ => {
+                refused = true;
+                (REFUSED.clone(), t.weight)
+            }
+        })
+        .collect();
+    let tp = tcp_cfg(clusters);
+    // 重みが全部 0 だと先頭を使うので、使えないバックエンドが在るなら閉じる
+    if refused && tp.total_weight == 0 {
+        return refuse_tcp();
+    }
+    Arc::new(tp)
+}
+
+fn route_name(m: &Option<p::Metadata>) -> String {
+    m.as_ref().map(|m| m.name()).unwrap_or_default()
+}
+
+fn outbound_opaque(cfg: &Arc<Config>, dst: SocketAddr, o: &p::OutboundOpaque) -> Arc<TcpProxyCfg> {
+    // ルートにも一致の条件が無い（制御プレーンが送るのは 1 つだけ。linkerd2-proxy は 2 つ以上を受け付けない）
+    let [r] = &o.routes[..] else {
+        ftlog::warn!(
+            "[linkerd] outbound policy for {}: expected one opaque route, got {}; connections are refused",
+            dst,
+            o.routes.len()
+        );
+        return refuse_tcp();
+    };
+    l4_target(cfg, &route_name(&r.metadata), &r.rules)
+}
+
+fn outbound_tls(cfg: &Arc<Config>, dst: SocketAddr, t: &p::OutboundTls) -> TlsRoutes {
+    let mut routes = Vec::new();
+    for r in &t.routes {
+        let name = route_name(&r.metadata);
+        let target = l4_target(cfg, &name, &r.rules);
+        if r.snis.is_empty() {
+            routes.push((HostPattern::Any, target));
+            continue;
+        }
+        for m in &r.snis {
+            let Some(p) = HostPattern::read(m) else {
+                // この条件を飛ばすと、当たるはずの接続がほかのルート（許可かもしれない）へ行く
+                ftlog::warn!(
+                    "[linkerd] outbound route {:?}: an SNI match cannot be read; TLS connections to {} are refused",
+                    name,
+                    dst
+                );
+                return TlsRoutes(Vec::new());
+            };
+            routes.push((p, target.clone()));
+        }
+    }
+    routes.sort_by_key(|(p, _)| p.rank());
+    TlsRoutes(routes)
 }
 
 fn translate_outbound(
@@ -1310,16 +1471,18 @@ fn translate_outbound(
     match pol.protocol.as_ref().and_then(|p| p.kind.as_ref()) {
         Some(K::Detect(d)) => {
             let http = d.http1.as_ref().or(d.http2.as_ref());
-            let opaque = d.opaque.as_ref().map(|o| outbound_opaque(cfg, dst, o));
+            // opaque が無ければ、HTTP でない接続の行き先は決まっていない
+            let opaque = d
+                .opaque
+                .as_ref()
+                .map_or_else(refuse_tcp, |o| outbound_opaque(cfg, dst, o));
             match http {
                 Some(h) => Ok(OutCfg::Http {
                     hcm: outbound_http(cfg, dst, h)?,
                     detect: true,
-                    opaque,
+                    opaque: Some(opaque),
                 }),
-                None => Ok(OutCfg::Opaque(
-                    opaque.unwrap_or_else(|| forward_tcp(cfg, dst)),
-                )),
+                None => Ok(OutCfg::Opaque(opaque)),
             }
         }
         Some(K::Http1(h)) | Some(K::Http2(h)) => Ok(OutCfg::Http {
@@ -1333,20 +1496,14 @@ fn translate_outbound(
             opaque: None,
         }),
         Some(K::Opaque(o)) => Ok(OutCfg::Opaque(outbound_opaque(cfg, dst, o))),
-        Some(K::Tls(t)) => {
-            let o = p::OutboundOpaque {
-                routes: t
-                    .routes
-                    .iter()
-                    .map(|r| p::OpaqueRoute {
-                        metadata: r.metadata.clone(),
-                        rules: r.rules.clone(),
-                    })
-                    .collect(),
-            };
-            Ok(OutCfg::Opaque(outbound_opaque(cfg, dst, &o)))
+        Some(K::Tls(t)) => Ok(OutCfg::Tls(outbound_tls(cfg, dst, t))),
+        None => {
+            ftlog::warn!(
+                "[linkerd] outbound policy for {}: the protocol cannot be read; connections are refused",
+                dst
+            );
+            Ok(OutCfg::Opaque(refuse_tcp()))
         }
-        None => Ok(OutCfg::Opaque(forward_tcp(cfg, dst))),
     }
 }
 

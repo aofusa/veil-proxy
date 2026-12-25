@@ -249,20 +249,22 @@ pub async fn sniff(stream: &TcpStream, timeout: Option<Duration>) -> (Detected, 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn client_hello(sni: &str, alpn: &[&str]) -> Vec<u8> {
+    /// ClientHello のレコード 1 つ（`sni` が `None` なら server_name の拡張を付けない）
+    pub(crate) fn client_hello(sni: Option<&str>, alpn: &[&str]) -> Vec<u8> {
         let mut ext = Vec::new();
-        // SNI
-        let mut sn = vec![0u8];
-        sn.extend_from_slice(&(sni.len() as u16).to_be_bytes());
-        sn.extend_from_slice(sni.as_bytes());
-        let mut sl = (sn.len() as u16).to_be_bytes().to_vec();
-        sl.extend_from_slice(&sn);
-        ext.extend_from_slice(&0u16.to_be_bytes());
-        ext.extend_from_slice(&(sl.len() as u16).to_be_bytes());
-        ext.extend_from_slice(&sl);
+        if let Some(sni) = sni {
+            let mut sn = vec![0u8];
+            sn.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+            sn.extend_from_slice(sni.as_bytes());
+            let mut sl = (sn.len() as u16).to_be_bytes().to_vec();
+            sl.extend_from_slice(&sn);
+            ext.extend_from_slice(&0u16.to_be_bytes());
+            ext.extend_from_slice(&(sl.len() as u16).to_be_bytes());
+            ext.extend_from_slice(&sl);
+        }
         // ALPN
         let mut al = Vec::new();
         for a in alpn {
@@ -294,7 +296,7 @@ mod tests {
     #[test]
     fn detects_tls_with_sni_and_alpn() {
         let ch = client_hello(
-            "outbound_.80_._.whoami.demo.svc.cluster.local",
+            Some("outbound_.80_._.whoami.demo.svc.cluster.local"),
             &["istio-http/1.1", "istio", "http/1.1"],
         );
         let d = classify(&ch).unwrap();
