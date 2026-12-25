@@ -109,30 +109,31 @@ fn b1022_plaintext_requests_are_redirected_not_forwarded() {
     if no_runtime() {
         return;
     }
-    let http: &[&str] = &["http"];
-    let https: &[&str] = &["https"];
-    let cases: &[(Port, &[&str], bool)] = &[
+    const HTTP: &[&str] = &["http"];
+    const HTTPS: &[&str] = &["https"];
+    // 受け口・受けた `x-forwarded-proto` の行・回すか
+    const CASES: &[(Port, &[&str], bool)] = &[
         (EDGE, &[], true),
-        (EDGE, https, true),
+        (EDGE, HTTPS, true),
         (EDGE, &["https", "https"], true),
         (EDGE_TLS, &[], false),
-        (EDGE_TLS, http, false),
+        (EDGE_TLS, HTTP, false),
         (BEHIND_PROXY, &[], true),
-        (BEHIND_PROXY, https, false),
+        (BEHIND_PROXY, HTTPS, false),
         (BEHIND_PROXY, &["HTTPS"], false),
         (BEHIND_PROXY, &["https", "http"], true),
         (BEHIND_PROXY, &["http", "https"], true),
         (BEHIND_PROXY, &["https, http"], true),
         (BEHIND_PROXY_TLS, &[], false),
-        (BEHIND_PROXY_TLS, http, true),
+        (BEHIND_PROXY_TLS, HTTP, true),
         (SIDECAR, &[], true),
-        (SIDECAR, https, false),
+        (SIDECAR, HTTPS, false),
         (SIDECAR_TLS, &[], false),
-        (SIDECAR_TLS, http, true),
+        (SIDECAR_TLS, HTTP, true),
     ];
     crate::runtime::block_on(async move {
         let mut wrong = Vec::new();
-        for &(port, protos, redirected) in cases {
+        for &(port, protos, redirected) in CASES {
             let want = if redirected {
                 redirect("https://svc/a/b?x=1")
             } else {
