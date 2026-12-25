@@ -781,7 +781,7 @@ fn b1153_abandoned_upstream_headers_are_not_left_in_the_instance() {
     let export = "(export \"proxy_on_request_body\")";
     assert!(MODULE.contains(export));
     let without_body = MODULE.replacen(export, "(export \"unused_on_request_body\")", 1);
-    crate::runtime::block_on(async {
+    crate::runtime::block_on(async move {
         let engine = with_module(&without_body, |path| {
             engine(path, &["m"], true, FailurePolicy::FailClosed, 1)
         });
