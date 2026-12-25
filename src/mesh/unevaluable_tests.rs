@@ -327,12 +327,12 @@ fn b1072_header_regex_rule_denies_unevaluable_values_in_every_direction() {
             (
                 "DENY invert_match",
                 rbac(Deny, perm(true), all()),
-                [200, 403, 403, 403],
+                [200, 403, 200, 403],
             ),
             (
                 "ALLOW invert_match",
                 rbac(Allow, perm(true), all()),
-                [403, 200, 200, 403],
+                [403, 200, 403, 403],
             ),
             (
                 "DENY principal",
@@ -368,7 +368,7 @@ fn strict_route(strict: impl FnOnce(&mut MeshRoute)) -> Mesh {
         case_sensitive: true,
         headers: Vec::new(),
         query: Vec::new(),
-        fraction: None,
+        rare: None,
         grpc_only: false,
         action: RouteAction::Direct {
             status: 403,
@@ -396,7 +396,8 @@ fn b1072_unevaluable_route_header_is_a_400_not_the_next_route() {
         let m = strict_route(|r| r.headers = vec![role(false)]);
         assert_eq!(statuses(&m, &ROLES).await, [403, 200, 200, 400]);
         let m = strict_route(|r| r.headers = vec![role(true)]);
-        assert_eq!(statuses(&m, &ROLES).await, [200, 403, 403, 400], "inverted");
+        // ヘッダの無い要求は、値の照合の `invert_match` でも一致しない（`treat_missing_header_as_empty` 無し）
+        assert_eq!(statuses(&m, &ROLES).await, [200, 403, 200, 400], "inverted");
     });
 }
 
@@ -425,13 +426,14 @@ fn b1072_route_level_authorization_refuses_unevaluable_values() {
         });
         assert_eq!(
             statuses(&by_authorization, &ROLES).await,
-            [403, 200, 200, 403]
+            [403, 200, 403, 403]
         );
         let by_route = strict_route(|r| r.headers = vec![role(false)]);
         let junk = [
             (Bytes::from_static(b"x-role"), Bytes::from_static(b"admin")),
             (Bytes::from_static(b"x-role"), Bytes::from_static(b"\xff")),
         ];
+        let guest = [(Bytes::from_static(b"x-role"), Bytes::from_static(b"guest"))];
         for m in [&by_authorization, &by_route] {
             let authorized = |headers| {
                 let req = super::l7::ReqView {
@@ -443,7 +445,7 @@ fn b1072_route_level_authorization_refuses_unevaluable_values() {
                 };
                 super::l7::route_authorized(&m.ctx, &req)
             };
-            assert!(authorized(&[]));
+            assert!(authorized(&guest[..]));
             assert!(!authorized(&junk[..]));
         }
     });
@@ -1007,7 +1009,10 @@ fn b1072_route_conditions_are_an_and() {
         // 一致させる割合が 0 のルートは、どの要求にも一致しない
         let m = strict_route(|r| {
             r.headers = vec![role(false)];
-            r.fraction = Some(0);
+            r.rare = Some(Box::new(RareMatch {
+                fraction: Some(0),
+                claims: Vec::new(),
+            }));
         });
         assert_eq!(statuses(&m, &REQS[..1]).await, [200], "fraction");
     });

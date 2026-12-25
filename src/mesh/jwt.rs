@@ -232,6 +232,14 @@ fn parse_jwks(text: &str) -> Vec<Jwk> {
     crate::jwt_verify::parse_jwks(text)
 }
 
+// B-1116: 中身の無い集まりは断る（定義では 2 つ以上が要る）。空の `requires_all` は、どの要求も検証せずに通す
+fn requirements(l: &jwt_requirement::List, what: &str) -> Result<Vec<Requirement>, String> {
+    if l.requirements.is_empty() {
+        return Err(format!("jwt requirement {what} without a member"));
+    }
+    l.requirements.iter().map(requirement).collect()
+}
+
 fn requirement(r: &JwtRequirement) -> Result<Requirement, String> {
     use jwt_requirement::Type as T;
     Ok(match &r.r#type {
@@ -239,18 +247,8 @@ fn requirement(r: &JwtRequirement) -> Result<Requirement, String> {
         Some(T::ProviderAndAudiences(pa)) => {
             Requirement::Provider(pa.provider_name.clone(), pa.audiences.clone())
         }
-        Some(T::RequiresAny(l)) => Requirement::Any(
-            l.requirements
-                .iter()
-                .map(requirement)
-                .collect::<Result<_, _>>()?,
-        ),
-        Some(T::RequiresAll(l)) => Requirement::All(
-            l.requirements
-                .iter()
-                .map(requirement)
-                .collect::<Result<_, _>>()?,
-        ),
+        Some(T::RequiresAny(l)) => Requirement::Any(requirements(l, "requires_any")?),
+        Some(T::RequiresAll(l)) => Requirement::All(requirements(l, "requires_all")?),
         Some(T::AllowMissingOrFailed(_)) => Requirement::AllowMissingOrFailed,
         Some(T::AllowMissing(_)) => Requirement::AllowMissing,
         // 署名を確かめない claim を、検証した値と同じ名前のヘッダへ出す要件は受けない（NACK）
@@ -289,6 +287,22 @@ fn output_header(provider: &str, name: &str, all: &mut Vec<Bytes>) -> Result<Byt
         all.push(n.clone());
     }
     Ok(n)
+}
+
+/// 規則の条件。読むのは大文字小文字を区別するパスだけで、ほかの条件の在る規則は断る（NACK）: 先に一致した規則だけを使うので、
+/// 条件を落とすと、絞ったはずの緩い規則が全部の要求に当たり、後の厳しい規則が使われない（B-1023）
+fn rule_path(m: Option<&p::RouteMatch>) -> Result<super::model::PathMatch, String> {
+    let m = m.ok_or("no match condition")?;
+    if !m.headers.is_empty()
+        || !m.query_parameters.is_empty()
+        || !m.dynamic_metadata.is_empty()
+        || m.grpc.is_some()
+        || m.runtime_fraction.is_some()
+        || m.case_sensitive.as_ref().is_some_and(|b| !b.value)
+    {
+        return Err("only a case-sensitive path condition is supported".into());
+    }
+    super::xds::translate::path_match(m)
 }
 
 /// xDS の `JwtAuthentication` を変換する。
@@ -367,31 +381,18 @@ pub fn translate(any: &p::Any) -> Result<JwtCfg, String> {
         }));
     }
     let mut rules = Vec::new();
-    for r in &ja.rules {
-        let path = match r.r#match.as_ref().and_then(|m| m.path_specifier.as_ref()) {
-            Some(p::route_match::PathSpecifier::Prefix(s)) if s.is_empty() || s == "/" => {
-                super::model::PathMatch::Any
-            }
-            Some(p::route_match::PathSpecifier::Prefix(s)) => {
-                super::model::PathMatch::Prefix(s.clone())
-            }
-            Some(p::route_match::PathSpecifier::Path(s)) => {
-                super::model::PathMatch::Exact(s.clone())
-            }
-            Some(p::route_match::PathSpecifier::SafeRegex(re)) => super::model::PathMatch::Regex(
-                super::model::FullRegex::new(&re.regex).map_err(|e| format!("jwt rule: {e}"))?,
-            ),
-            _ => super::model::PathMatch::Any,
-        };
+    for (i, r) in ja.rules.iter().enumerate() {
+        let path = rule_path(r.r#match.as_ref()).map_err(|e| format!("jwt rule {i}: {e}"))?;
         let req = match (&r.requires, r.requirement_name.as_str()) {
-            (Some(rq), _) => requirement(rq)?,
-            (None, "") => Requirement::AllowMissingOrFailed,
-            (None, name) => requirement(
-                ja.requirement_map
-                    .get(name)
-                    .ok_or_else(|| format!("unknown requirement {}", name))?,
-            )?,
-        };
+            (Some(rq), _) => requirement(rq),
+            (None, "") => Ok(Requirement::AllowMissingOrFailed),
+            (None, name) => ja
+                .requirement_map
+                .get(name)
+                .ok_or_else(|| format!("unknown requirement {}", name))
+                .and_then(requirement),
+        }
+        .map_err(|e| format!("jwt rule {i}: {e}"))?;
         rules.push((path, req));
     }
     Ok(JwtCfg {
@@ -777,7 +778,9 @@ pub fn authenticate(
             super::model::PathMatch::Any => Ok(true),
             super::model::PathMatch::Prefix(x) => Ok(p.starts_with(x.as_bytes())),
             super::model::PathMatch::Exact(x) => Ok(p == x.as_bytes()),
-            super::model::PathMatch::Separated(x) => Ok(p.starts_with(x.as_bytes())),
+            super::model::PathMatch::Separated(x) => Ok(p
+                .strip_prefix(x.as_bytes())
+                .is_some_and(|rest| matches!(rest.first(), None | Some(b'/')))),
             super::model::PathMatch::Regex(re) => re.is_match(p),
             super::model::PathMatch::Connect => Ok(method == b"CONNECT"),
         };

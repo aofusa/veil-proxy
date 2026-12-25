@@ -287,7 +287,7 @@ fn static_listener(l: &Value) -> Result<Option<MeshListener>, String> {
                 case_sensitive: true,
                 headers: Vec::new(),
                 query: Vec::new(),
-                fraction: None,
+                rare: None,
                 grpc_only: false,
                 action: RouteAction::Forward(Arc::new(ForwardAction {
                     cluster_not_found: 503,

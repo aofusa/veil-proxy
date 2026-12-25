@@ -95,7 +95,7 @@ fn mesh_of(
             case_sensitive: true,
             headers: Vec::new(),
             query: Vec::new(),
-            fraction: None,
+            rare: None,
             grpc_only: false,
             action: RouteAction::Forward(Arc::new(ForwardAction {
                 target: ClusterTarget::Single(slot),

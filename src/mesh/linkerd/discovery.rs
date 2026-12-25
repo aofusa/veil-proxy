@@ -779,7 +779,7 @@ fn base_route(name: &str, action: RouteAction) -> MeshRoute {
         case_sensitive: true,
         headers: Vec::new(),
         query: Vec::new(),
-        fraction: None,
+        rare: None,
         grpc_only: false,
         action,
         request_ops: HeaderOps::default(),
@@ -1664,7 +1664,7 @@ mod tests {
             let h = |n: &str| (n == "x").then(|| Bytes::copy_from_slice(v.as_bytes()));
             let q = format!("q={v}");
             assert_eq!(
-                r.matches(v.as_bytes(), q.as_bytes(), &h, false),
+                r.matches(v.as_bytes(), q.as_bytes(), &h, false, &[]),
                 Ok(want),
                 "{v}"
             );
@@ -1679,8 +1679,11 @@ mod tests {
         };
         grpc_match(&mut grpc, &rpc).unwrap();
         let none = |_: &str| None;
-        assert_eq!(grpc.matches(b"/svc/Get", b"", &none, true), Ok(true));
-        assert_eq!(grpc.matches(b"/svc/GetAll", b"", &none, true), Ok(false));
+        assert_eq!(grpc.matches(b"/svc/Get", b"", &none, true, &[]), Ok(true));
+        assert_eq!(
+            grpc.matches(b"/svc/GetAll", b"", &none, true, &[]),
+            Ok(false)
+        );
         for re in ["(", "/a)|(?:/b", "(?x)/a # note"] {
             assert!(read(re).is_err(), "accepted: {re}");
         }
@@ -1708,7 +1711,7 @@ mod tests {
         .unwrap();
         for (v, want) in B1024_VALUES {
             let h = |n: &str| (n == "x").then(|| Bytes::copy_from_slice(v.as_bytes()));
-            assert_eq!(r.matches(b"/", b"", &h, false), Ok(want), "{v}");
+            assert_eq!(r.matches(b"/", b"", &h, false, &[]), Ok(want), "{v}");
         }
     }
 
@@ -1727,7 +1730,11 @@ mod tests {
         let none = |_: &str| None;
         for (v, want) in B1024_VALUES {
             let q = format!("q={v}");
-            assert_eq!(r.matches(b"/", q.as_bytes(), &none, false), Ok(want), "{v}");
+            assert_eq!(
+                r.matches(b"/", q.as_bytes(), &none, false, &[]),
+                Ok(want),
+                "{v}"
+            );
         }
     }
 
@@ -1745,7 +1752,7 @@ mod tests {
         grpc_match(&mut r, &m).unwrap();
         for (v, want) in B1024_VALUES {
             let h = |n: &str| (n == "x").then(|| Bytes::copy_from_slice(v.as_bytes()));
-            assert_eq!(r.matches(b"/svc/Get", b"", &h, true), Ok(want), "{v}");
+            assert_eq!(r.matches(b"/svc/Get", b"", &h, true, &[]), Ok(want), "{v}");
         }
     }
 

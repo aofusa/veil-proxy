@@ -205,6 +205,8 @@ pub struct HeaderMatch {
 #[derive(Debug, Clone)]
 pub enum HeaderMatchKind {
     Present(bool),
+    /// 値の全体が 10 進の整数（符号は任意）で、範囲に入る（`range_match`。B-1103）
+    Range(std::ops::Range<i64>),
     Str(StringMatcher),
 }
 
@@ -213,9 +215,14 @@ impl HeaderMatch {
     pub fn matches(&self, value: Option<&[u8]>) -> Matched {
         let r = match (&self.kind, value) {
             (HeaderMatchKind::Present(p), v) => Ok(v.is_some() == *p),
-            (HeaderMatchKind::Str(m), Some(v)) => m.matches(v),
-            (HeaderMatchKind::Str(m), None) if self.treat_missing_as_empty => m.matches(b""),
-            (HeaderMatchKind::Str(_), None) => Ok(false),
+            // 値の照合は、ヘッダが無ければ `invert` でも一致しない（反転の前に決まる）。`treat_missing_header_as_empty` の時だけ、
+            // 空の値として照合して反転する（`route_components.proto` の定義。`Present` は別: 無いヘッダの `invert` は一致）
+            (_, None) if !self.treat_missing_as_empty => return Ok(false),
+            (HeaderMatchKind::Str(m), v) => m.matches(v.unwrap_or_default()),
+            // 数字と符号でないバイトの在る値（UTF-8 でない物も）と i64 に入らない値は、範囲の整数でないと決まる
+            (HeaderMatchKind::Range(r), v) => Ok(v
+                .and_then(|v| std::str::from_utf8(v).ok()?.parse().ok())
+                .is_some_and(|n: i64| r.contains(&n))),
         };
         // 評価できない値は、`invert` でも評価できないまま
         r.map(|m| m != self.invert)
@@ -806,8 +813,9 @@ pub struct MeshRoute {
     pub case_sensitive: bool,
     pub headers: Vec<HeaderMatch>,
     pub query: Vec<QueryMatch>,
-    /// 一致させる割合（百万分率。None は常に）
-    pub fraction: Option<u32>,
+    /// 少ないルートだけが持つ条件
+    // B-1023: 条件を持たないルートの照合に分岐を足さないように、前から在る割合の条件と 1 つの欄にまとめる
+    pub rare: Option<Box<RareMatch>>,
     /// gRPC の要求だけに一致
     pub grpc_only: bool,
     pub action: RouteAction,
@@ -821,8 +829,41 @@ pub struct MeshRoute {
     pub rbac: Option<Arc<RbacCfg>>,
 }
 
+/// 少ないルートだけが持つ条件（全部の AND）。
+#[derive(Debug, Default)]
+pub struct RareMatch {
+    /// 一致させる割合（百万分率。None は常に）
+    pub fraction: Option<u32>,
+    /// 検証済みの JWT の claim（`dynamic_metadata`）
+    pub claims: Vec<ClaimMatch>,
+}
+
+/// 検証済みの JWT の payload への条件（Istio の `@request.auth.claims`）。
+#[derive(Debug)]
+pub struct ClaimMatch {
+    /// `["payload", <claim>…]`（[`crate::mesh::jwt::lookup`]）
+    pub path: Vec<String>,
+    pub value: MetaMatch,
+    pub invert: bool,
+}
+
+impl RareMatch {
+    /// 検証済みの JWT の無い要求では、claim は「無い」（`invert` の条件だけが一致する）
+    fn matches(&self, jwt: &[crate::mesh::jwt::Verified]) -> Matched {
+        let by_claims = match_all(&self.claims, |c| {
+            let m = c.value.matches(crate::mesh::jwt::lookup(jwt, &c.path));
+            m.map(|m| m != c.invert)
+        });
+        match_both(by_claims, || {
+            Ok(self
+                .fraction
+                .is_none_or(|f| crate::mesh::httpcore::rand_u32() % 1_000_000 < f))
+        })
+    }
+}
+
 impl MeshRoute {
-    /// パス（クエリ抜き）・ヘッダ・クエリで一致するか。条件どうしは AND（評価できない条件が在っても、ほかの
+    /// パス（クエリ抜き）・ヘッダ・クエリ・検証済みの JWT（`jwt`）で一致するか。条件どうしは AND（評価できない条件が在っても、ほかの
     /// 条件が偽なら一致しない）。
     pub fn matches(
         &self,
@@ -830,6 +871,7 @@ impl MeshRoute {
         query: &[u8],
         header: &dyn Fn(&str) -> Option<Bytes>,
         is_grpc: bool,
+        jwt: &[crate::mesh::jwt::Verified],
     ) -> Matched {
         if self.grpc_only && !is_grpc {
             return Ok(false);
@@ -863,13 +905,12 @@ impl MeshRoute {
                 }
             })
         };
-        let by_fraction = || {
-            Ok(self
-                .fraction
-                .is_none_or(|f| crate::mesh::httpcore::rand_u32() % 1_000_000 < f))
+        let by_rare = || match &self.rare {
+            None => Ok(true),
+            Some(r) => r.matches(jwt),
         };
         match_both(by_path, || {
-            match_both(by_headers(), || match_both(by_query(), by_fraction))
+            match_both(by_headers(), || match_both(by_query(), by_rare))
         })
     }
 }
@@ -1082,15 +1123,12 @@ pub enum MetaMatch {
     Or(Vec<MetaMatch>),
     Present(bool),
     Bool(bool),
-    /// 評価できない（一致しない）
-    Never,
 }
 
 impl MetaMatch {
     pub fn matches(&self, v: Option<&serde_json::Value>) -> Matched {
         match self {
             MetaMatch::Present(p) => Ok(v.is_some() == *p),
-            MetaMatch::Never => Ok(false),
             MetaMatch::Or(list) => match_any(list, |m| m.matches(v)),
             MetaMatch::Str(m) => match v {
                 Some(serde_json::Value::String(s)) => m.matches(s.as_bytes()),

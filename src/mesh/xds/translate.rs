@@ -37,7 +37,11 @@ pub fn string_matcher(m: &p::StringMatcher) -> R<StringMatcher> {
         Some(p::string_matcher::Pattern::SafeRegex(r)) => {
             StrMatch::Regex(FullRegex::new(&r.regex)?)
         }
-        None => StrMatch::Prefix(String::new()),
+        // B-1023: 読めない照合を「何にでも一致」にしない（以前は `Prefix("")`）
+        Some(p::string_matcher::Pattern::Custom(_)) => {
+            return Err("unsupported string matcher: custom".into())
+        }
+        None => return Err("string matcher without a supported pattern".into()),
     };
     Ok(StringMatcher {
         pattern,
@@ -100,6 +104,7 @@ pub fn header_match(h: &p::HeaderMatcher) -> R<HeaderMatch> {
             pattern: StrMatch::Regex(FullRegex::new(&r.regex)?),
             ignore_case: false,
         }),
+        Some(S::RangeMatch(r)) => HeaderMatchKind::Range(r.start..r.end),
         Some(S::PresentMatch(b)) => HeaderMatchKind::Present(*b),
         Some(S::StringMatch(m)) => HeaderMatchKind::Str(string_matcher(m)?),
         None => HeaderMatchKind::Present(true),
@@ -1432,8 +1437,9 @@ fn final_status(status: u32, what: &str) -> R<u16> {
 
 fn virtual_host(vh: &p::VirtualHost, reg: &mut Registry) -> R<VirtualHost> {
     let mut routes = Vec::with_capacity(vh.routes.len());
-    for r in &vh.routes {
-        routes.push(route(r, reg).map_err(|e| format!("route {}: {}", r.name, e))?);
+    for (i, r) in vh.routes.iter().enumerate() {
+        // 名前の無いルートが在るので、位置も付ける
+        routes.push(route(r, reg).map_err(|e| format!("route {}[{}]: {}", r.name, i, e))?);
     }
     Ok(VirtualHost {
         name: vh.name.clone(),
@@ -1447,19 +1453,37 @@ fn virtual_host(vh: &p::VirtualHost, reg: &mut Registry) -> R<VirtualHost> {
     })
 }
 
-fn route(r: &p::Route, reg: &mut Registry) -> R<MeshRoute> {
-    let m = r.r#match.clone().unwrap_or_default();
-    let case_sensitive = m.case_sensitive.as_ref().map(|b| b.value).unwrap_or(true);
+/// `RouteMatch` のパスの条件。veil が評価できない条件が在る・パスの指定が無い（読めない種類を含む。xDS では必須）なら断る:
+/// 落とすと、条件で絞ったルート・規則が、誰にでも・どのパスにも一致する（B-1023）
+pub(crate) fn path_match(m: &p::RouteMatch) -> R<PathMatch> {
     use p::route_match::PathSpecifier as PS;
-    let path = match &m.path_specifier {
+    for (set, field) in [
+        (m.tls_context.is_some(), "tls_context"),
+        (!m.filter_state.is_empty(), "filter_state"),
+        (!m.cookies.is_empty(), "cookies"),
+    ] {
+        if set {
+            return Err(format!("unsupported match condition: {field}"));
+        }
+    }
+    Ok(match &m.path_specifier {
         Some(PS::Prefix(s)) if s.is_empty() || s == "/" => PathMatch::Any,
         Some(PS::Prefix(s)) => PathMatch::Prefix(s.clone()),
         Some(PS::Path(s)) => PathMatch::Exact(s.clone()),
         Some(PS::SafeRegex(re)) => PathMatch::Regex(FullRegex::new(&re.regex)?),
         Some(PS::PathSeparatedPrefix(s)) => PathMatch::Separated(s.clone()),
         Some(PS::ConnectMatcher(_)) => PathMatch::Connect,
-        None => PathMatch::Any,
-    };
+        Some(PS::PathMatchPolicy(_)) => {
+            return Err("unsupported match condition: path_match_policy".into())
+        }
+        None => return Err("match without a supported path specifier".into()),
+    })
+}
+
+fn route(r: &p::Route, reg: &mut Registry) -> R<MeshRoute> {
+    let m = r.r#match.clone().unwrap_or_default();
+    let case_sensitive = m.case_sensitive.as_ref().map(|b| b.value).unwrap_or(true);
+    let path = path_match(&m)?;
     let headers = m.headers.iter().map(header_match).collect::<R<Vec<_>>>()?;
     let query = m
         .query_parameters
@@ -1476,6 +1500,16 @@ fn route(r: &p::Route, reg: &mut Registry) -> R<MeshRoute> {
             })
         })
         .collect::<R<Vec<_>>>()?;
+    let claims = m
+        .dynamic_metadata
+        .iter()
+        .map(super::rbac::claim_match)
+        .collect::<R<Vec<_>>>()?;
+    let fraction = m
+        .runtime_fraction
+        .as_ref()
+        .and_then(|f| f.default_value.as_ref())
+        .map(|p| p.per_million());
     let action = match &r.action {
         Some(p::route::Action::Route(ra)) => RouteAction::Forward(Arc::new(forward(ra, reg)?)),
         Some(p::route::Action::Redirect(rd)) => RouteAction::Redirect(Arc::new(RedirectCfg {
@@ -1519,11 +1553,8 @@ fn route(r: &p::Route, reg: &mut Registry) -> R<MeshRoute> {
         case_sensitive,
         headers,
         query,
-        fraction: m
-            .runtime_fraction
-            .as_ref()
-            .and_then(|f| f.default_value.as_ref())
-            .map(|p| p.per_million()),
+        rare: (fraction.is_some() || !claims.is_empty())
+            .then(|| Box::new(RareMatch { fraction, claims })),
         grpc_only: m.grpc.is_some(),
         action,
         request_ops: header_ops(&r.request_headers_to_add, &r.request_headers_to_remove),
@@ -2667,6 +2698,10 @@ mod tests {
     fn local_reply_statuses_outside_200_to_599_are_rejected() {
         let direct = |status: u32| p::Route {
             name: "d".into(),
+            r#match: Some(p::RouteMatch {
+                path_specifier: Some(p::route_match::PathSpecifier::Prefix("/".into())),
+                ..Default::default()
+            }),
             action: Some(p::route::Action::DirectResponse(p::DirectResponseAction {
                 status,
                 body: None,
@@ -2832,13 +2867,13 @@ mod tests {
             ("/z/admin/x", false),
         ] {
             assert_eq!(
-                path.matches(p.as_bytes(), b"", &none, false),
+                path.matches(p.as_bytes(), b"", &none, false, &[]),
                 Ok(want),
                 "{p}"
             );
         }
         let m = r.r#match.as_mut().unwrap();
-        m.path_specifier = None;
+        m.path_specifier = Some(p::route_match::PathSpecifier::Prefix("/".into()));
         m.headers = vec![p::HeaderMatcher {
             name: "X-Role".into(),
             specifier: Some(p::header_matcher::Specifier::StringMatch(regex_string(
@@ -2861,7 +2896,11 @@ mod tests {
             (b"v=100", "ops-admin", false),
             (b"v=10", "ops-admins", false),
         ] {
-            assert_eq!(both.matches(b"/", query, &role(r), false), Ok(want), "{r}");
+            assert_eq!(
+                both.matches(b"/", query, &role(r), false, &[]),
+                Ok(want),
+                "{r}"
+            );
         }
         let san = san_matchers(Some(&p::CertificateValidationContext {
             match_subject_alt_names: vec![regex_string("spiffe://td/a|spiffe://td/ab")],
