@@ -1396,7 +1396,7 @@ fn outbound_grpc(
 fn grpc_match(mr: &mut MeshRoute, m: &p::GrpcRouteMatch) -> Result<(), String> {
     mr.headers.push(HeaderMatch {
         name: ":method".into(),
-        kind: HeaderMatchKind::Str(StringMatcher::exact("POST")),
+        kind: HeaderMatchKind::Present(true),
         invert: false,
         treat_missing_as_empty: false,
     });
