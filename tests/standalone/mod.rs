@@ -126,7 +126,8 @@ fn nofile_limit() -> Option<libc::rlimit> {
 struct OpenFds {
     all: usize,
     sockets: usize,
-    listening: usize,
+    /// `SO_ACCEPTCONN` を読めない OS（macOS 等）では `None`
+    listening: Option<usize>,
 }
 
 /// 番号を順に調べて数える（`/proc` の無い OS でも、記述子を 1 つも使わずに数えられる。上限まで使い切った後に呼ぶ）
@@ -140,6 +141,15 @@ fn open_fds() -> OpenFds {
             continue;
         }
         count.all += 1;
+        // SAFETY: 全部が 0 の `stat` は有効な値で、`fstat` が書き込むだけ
+        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: 書き込み先は有効
+        if unsafe { libc::fstat(fd, &mut stat) } != 0
+            || stat.st_mode & libc::S_IFMT != libc::S_IFSOCK
+        {
+            continue;
+        }
+        count.sockets += 1;
         let mut listening: libc::c_int = 0;
         let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
         // SAFETY: 書き込み先の値と長さは有効で、大きさが合っている
@@ -153,8 +163,7 @@ fn open_fds() -> OpenFds {
             )
         };
         if rc == 0 {
-            count.sockets += 1;
-            count.listening += usize::from(listening != 0);
+            *count.listening.get_or_insert(0) += usize::from(listening != 0);
         }
     }
     count
@@ -177,12 +186,14 @@ pub fn report_emfile(what: &str, error: &dyn std::fmt::Display) {
     }
     let open = open_fds();
     let limit = nofile_limit().map_or(0, |l| l.rlim_cur.min(65536) as libc::c_int);
+    let listening = open
+        .listening
+        .map_or_else(|| "unknown".to_string(), |n| n.to_string());
     let _ = writeln!(
         std::io::stderr().lock(),
-        "B1144 too many open files: {what}: {} open ({} sockets, {} listening), limit {limit}",
+        "B1144 too many open files: {what}: {} open ({} sockets, {listening} listening), limit {limit}",
         open.all,
-        open.sockets,
-        open.listening
+        open.sockets
     );
 }
 
@@ -287,16 +298,17 @@ fn b1144_a_fake_upstream_stops_accepting_when_its_test_ends() {
     assert_eq!(accepted, 1);
 }
 
-/// B-1144: 開いている記述子の数え方は、待ち受けているソケットを見分ける
+/// B-1144: 開いている記述子の数え方は、ソケットと、読める OS では待ち受けているソケットを見分ける
 #[cfg(unix)]
 #[test]
 fn b1144_open_fds_counts_listening_sockets() {
     let _listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let open = open_fds();
-    assert!(
-        open.listening >= 1 && open.sockets >= open.listening && open.all >= open.sockets,
-        "{open:?}"
-    );
+    assert!(open.sockets >= 1 && open.all >= open.sockets, "{open:?}");
+    // Linux と FreeBSD は `SO_ACCEPTCONN` が読める
+    if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+        assert!(open.listening.is_some_and(|n| n >= 1), "{open:?}");
+    }
 }
 
 /// 接続が必ず拒まれる 127.0.0.1 の TCP のポート（上流へつながらない 502 の試験に使う）。落とすと解放する。
