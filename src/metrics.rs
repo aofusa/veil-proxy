@@ -1961,6 +1961,7 @@ mod tests {
         // エラー率の窓（1 秒）も過ぎるまで待つ（残っていると、次の結果ですぐ排除し直す）
         std::thread::sleep(std::time::Duration::from_millis(1100));
         while server.is_ejected() {
+            assert!(now.elapsed() < std::time::Duration::from_secs(20));
             std::thread::yield_now();
         }
         assert!(group.select("c").is_some());

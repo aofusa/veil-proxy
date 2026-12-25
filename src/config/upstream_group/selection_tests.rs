@@ -79,6 +79,18 @@ fn set_ejected_until(s: &UpstreamServer, ms: u64) {
     s.state.read.0.ejected_until_ms.store(ms, Ordering::Relaxed);
 }
 
+/// 排除が期限で解けるのを待つ（解けなければ 10 秒で落ちる）
+fn wait_ejection_end(s: &UpstreamServer) {
+    let started = Instant::now();
+    while s.is_ejected() {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "still ejected after the deadline"
+        );
+        std::thread::yield_now();
+    }
+}
+
 /// 以前の選び方（候補を `Vec` に集めてから選ぶ）の写し。`counter` は以前の `rr_counter`
 fn reference(
     g: &UpstreamGroup,
@@ -213,17 +225,13 @@ fn b1129_ejection_ends_at_the_deadline() {
     }
     // 期限の過ぎた値が残っている
     set_ejected_until(&g.servers[0], eject_clock_ms(Instant::now()).max(1));
-    while g.servers[0].is_ejected() {
-        std::thread::yield_now();
-    }
+    wait_ejection_end(&g.servers[0]);
     let picks: Vec<_> = (0..4).map(|_| g.select_index("c", None).unwrap()).collect();
     assert!(picks.contains(&0), "not back after the deadline: {picks:?}");
 
     let started = Instant::now();
     g.servers[1].eject_for(Duration::from_millis(50));
-    while g.servers[1].is_ejected() {
-        std::thread::yield_now();
-    }
+    wait_ejection_end(&g.servers[1]);
     assert!(started.elapsed() >= Duration::from_millis(50));
 
     // 端の値: 0 は排除しない、長すぎる値は落ちずに排除したまま
@@ -242,9 +250,7 @@ fn b1129_expired_ejection_is_cleared_once() {
     assert!(!s.clear_expired_ejection());
     assert!(s.is_ejected());
     s.eject_for(Duration::from_millis(1));
-    while s.is_ejected() {
-        std::thread::yield_now();
-    }
+    wait_ejection_end(s);
     assert!(s.clear_expired_ejection());
     assert!(!s.clear_expired_ejection());
 }
