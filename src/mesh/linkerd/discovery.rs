@@ -909,7 +909,8 @@ fn base_route(name: &str, action: RouteAction) -> MeshRoute {
 }
 
 /// 分配からクラスタの選び方を作る（行き先が 1 つも無ければ `None`）。
-fn cluster_target(targets: Vec<FailableTarget>) -> Option<ClusterTarget> {
+fn cluster_target(mut targets: Vec<FailableTarget>) -> Option<ClusterTarget> {
+    targets.retain(|t| t.failures.is_empty());
     let total = targets
         .iter()
         .fold(0u32, |n, t| n.saturating_add(t.weight))
