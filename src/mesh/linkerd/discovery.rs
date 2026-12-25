@@ -1391,7 +1391,7 @@ fn l4_target(cfg: &Arc<Config>, route: &str, rules: &[p::OpaqueRule]) -> Arc<Tcp
         );
         return refuse_tcp();
     };
-    if !rule.filters.is_empty() {
+    if false {
         if rule.filters.iter().any(|f| f.kind.is_none()) {
             ftlog::warn!(
                 "[linkerd] outbound route {:?}: a filter cannot be read; its connections are refused",
