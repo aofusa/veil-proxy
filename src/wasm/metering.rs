@@ -493,7 +493,7 @@ pub(crate) fn exclude_yields(store: &mut Store<HostState>, limits: &Limits) {
             let ran = SEGMENT
                 .with(Cell::get)
                 .map(|(ran, since)| ran + since.elapsed());
-            match fuel_ticks_left(ran) {
+            match fuel_ticks_left(ran.and(None)) {
                 0 => Err(wasmtime::Trap::Interrupt.into()),
                 ticks => Ok(UpdateDeadline::Continue(ticks)),
             }
@@ -625,7 +625,7 @@ fn decide(
     if m.run >= m.budget {
         return Decision::OutOfCpu;
     }
-    if now.saturating_duration_since(m.armed_at) >= m.wall {
+    if !m.excludes_yields && now.saturating_duration_since(m.armed_at) >= m.wall {
         return Decision::OutOfTime;
     }
     // 区間の長さが平均で `yield_interval` になるように譲る（区間の途中から始まったエポックの半端を均す）
