@@ -3780,6 +3780,10 @@ pub(super) async fn h2_proxy_http(
         // B-885: 書き切れなくても、上流が先に書いた応答（413・401 など）があれば中継する。無ければ 502（期限で打ち切った
         // 書き込みは 504）。早い応答はキャッシュへ置かず、接続はプールへ戻さない
         let sent_all = write == BufferedWrite::Sent;
+        if write == BufferedWrite::Broken {
+            request_buf_put(request);
+            return h2_emit_gateway_error(resp_tx, notify, 502, cache.as_deref(), security).await;
+        }
         if !sent_all {
             if let Some(ctx) = cache.as_deref_mut() {
                 ctx.capture_aborted = true;
@@ -3964,6 +3968,10 @@ pub(super) async fn h2_proxy_https(
         // B-885: 書き切れなくても、上流が先に書いた応答（413・401 など）があれば中継する。無ければ 502（期限で打ち切った
         // 書き込みは 504）。早い応答はキャッシュへ置かず、接続はプールへ戻さない
         let sent_all = write == BufferedWrite::Sent;
+        if write == BufferedWrite::Broken {
+            request_buf_put(request);
+            return h2_emit_gateway_error(resp_tx, notify, 502, cache.as_deref(), security).await;
+        }
         if !sent_all {
             if let Some(ctx) = cache.as_deref_mut() {
                 ctx.capture_aborted = true;
