@@ -1008,7 +1008,7 @@ mod tests {
                 name: "admin".into(),
                 r#match: Some(p::RouteMatch {
                     path_specifier: Some(p::route_match::PathSpecifier::Prefix("/".into())),
-                    tls_context: (!readable).then(|| p::Empty {}),
+                    tls_context: (!readable).then_some(p::Empty {}),
                     ..Default::default()
                 }),
                 action: Some(p::route::Action::NonForwardingAction(p::Empty {})),
