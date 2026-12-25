@@ -1280,7 +1280,7 @@ impl Lease {
             return (self, out);
         };
         home.runner.start(self.guest, job);
-        Running {
+        Box::pin(Running {
             job: Some(Abandoned {
                 home,
                 one_shot: (!self.request_scoped && self.created).then_some(self.context_id),
@@ -1288,7 +1288,7 @@ impl Lease {
             context_id: self.context_id,
             request_scoped: self.request_scoped,
             created: self.created,
-        }
+        })
         .await
     }
 
