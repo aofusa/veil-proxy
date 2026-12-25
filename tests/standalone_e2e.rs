@@ -167,6 +167,11 @@ mod b941_connect_tests;
 #[path = "standalone/b950_http_call_tests.rs"]
 mod b950_http_call_tests;
 
+// F-425: instance_reuse のインスタンスを処理中の要求で共有する（http_call を待つ間・トラップの及ぶ範囲・切れた接続）
+#[cfg(feature = "wasm")]
+#[path = "standalone/f425_resident_tests.rs"]
+mod f425_resident_tests;
+
 // B-966: root のコンテキストが出す呼び出しと、root へ届くコールバック（フィルタを rustup の wasm32 のターゲットで組み立てる）
 #[cfg(all(feature = "wasm", target_os = "linux"))]
 #[path = "standalone/b966_root_callbacks_tests.rs"]

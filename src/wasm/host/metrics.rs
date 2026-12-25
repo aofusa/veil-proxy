@@ -5,7 +5,64 @@ use wasmtime::{Caller, Linker};
 
 use crate::wasm::constants::*;
 use crate::wasm::context::HostState;
-use crate::wasm::types::{Metric, MetricValue};
+
+/// 1 つのインスタンスに定義できるメトリクスの数。値はインスタンスの寿命の間残るので、要求ごとに違う名前で定義し続ける
+/// モジュールがホストのメモリを増やし続けないように、数と名前の大きさを限る
+const MAX_METRICS: usize = 1024;
+
+/// 名前の大きさの合計の上限（バイト）
+const MAX_NAME_BYTES: usize = 256 * 1024;
+
+/// ゲストが `proxy_define_metric` で定義したメトリクス（番号は 1 から）。root のもの: `on_configure` で定義した番号は
+/// 要求の段でも使え、要求が終わっても値は残る
+#[derive(Debug, Default)]
+pub(crate) struct GuestMetrics {
+    values: Vec<Value>,
+    ids: std::collections::HashMap<(i32, String), i32>,
+    name_bytes: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Value {
+    Counter(i64),
+    Gauge(i64),
+    /// 記録した回数
+    Histogram(i64),
+}
+
+impl GuestMetrics {
+    /// 番号を返す（同じ名前と型なら同じ番号）。型が不正・上限を超えたら ABI の結果
+    fn define(&mut self, metric_type: i32, name: String) -> Result<i32, i32> {
+        let value = match metric_type {
+            METRIC_TYPE_COUNTER => Value::Counter(0),
+            METRIC_TYPE_GAUGE => Value::Gauge(0),
+            METRIC_TYPE_HISTOGRAM => Value::Histogram(0),
+            _ => return Err(PROXY_RESULT_BAD_ARGUMENT),
+        };
+        let key = (metric_type, name);
+        if let Some(&id) = self.ids.get(&key) {
+            return Ok(id);
+        }
+        let name_bytes = self.name_bytes + key.1.len();
+        if self.values.len() >= MAX_METRICS || name_bytes > MAX_NAME_BYTES {
+            return Err(PROXY_RESULT_INTERNAL_FAILURE);
+        }
+        self.name_bytes = name_bytes;
+        self.values.push(value);
+        let id = self.values.len() as i32;
+        self.ids.insert(key, id);
+        Ok(id)
+    }
+
+    fn get(&self, id: i32) -> Option<&Value> {
+        self.values.get(usize::try_from(id).ok()?.checked_sub(1)?)
+    }
+
+    fn get_mut(&mut self, id: i32) -> Option<&mut Value> {
+        self.values
+            .get_mut(usize::try_from(id).ok()?.checked_sub(1)?)
+    }
+}
 
 /// Helper to read string from WASM memory
 fn read_string(caller: &mut Caller<'_, HostState>, ptr: i32, len: i32) -> Option<String> {
@@ -48,25 +105,10 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
                 None => return PROXY_RESULT_INVALID_MEMORY_ACCESS,
             };
 
-            // Create metric
-            let state = caller.data_mut();
-            let id = state.http_ctx.allocate_metric_id();
-
-            let value = match metric_type {
-                METRIC_TYPE_COUNTER => MetricValue::Counter(0),
-                METRIC_TYPE_GAUGE => MetricValue::Gauge(0),
-                METRIC_TYPE_HISTOGRAM => MetricValue::Histogram(Vec::new()),
-                _ => return PROXY_RESULT_BAD_ARGUMENT,
+            let id = match caller.data_mut().metrics.define(metric_type, name) {
+                Ok(id) => id,
+                Err(result) => return result,
             };
-
-            state.http_ctx.metrics.insert(
-                id,
-                Metric {
-                    name,
-                    metric_type,
-                    value,
-                },
-            );
 
             // Write metric ID
             let memory = match caller.guest_memory() {
@@ -101,12 +143,9 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
             }
 
             let state = caller.data_mut();
-            match state.http_ctx.metrics.get_mut(&metric_id) {
-                Some(metric) => match &mut metric.value {
-                    MetricValue::Counter(v) => *v += offset,
-                    MetricValue::Gauge(v) => *v += offset,
-                    _ => return PROXY_RESULT_BAD_ARGUMENT,
-                },
+            match state.metrics.get_mut(metric_id) {
+                Some(Value::Counter(v) | Value::Gauge(v)) => *v = v.wrapping_add(offset),
+                Some(Value::Histogram(_)) => return PROXY_RESULT_BAD_ARGUMENT,
                 None => return PROXY_RESULT_NOT_FOUND,
             }
 
@@ -128,12 +167,9 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
             }
 
             let state = caller.data_mut();
-            match state.http_ctx.metrics.get_mut(&metric_id) {
-                Some(metric) => match &mut metric.value {
-                    MetricValue::Counter(v) => *v = value,
-                    MetricValue::Gauge(v) => *v = value,
-                    MetricValue::Histogram(h) => h.push(value as u64),
-                },
+            match state.metrics.get_mut(metric_id) {
+                Some(Value::Counter(v) | Value::Gauge(v)) => *v = value,
+                Some(Value::Histogram(count)) => *count = count.wrapping_add(1),
                 None => return PROXY_RESULT_NOT_FOUND,
             }
 
@@ -155,12 +191,8 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
             }
 
             let state = caller.data();
-            let value = match state.http_ctx.metrics.get(&metric_id) {
-                Some(metric) => match &metric.value {
-                    MetricValue::Counter(v) => *v,
-                    MetricValue::Gauge(v) => *v,
-                    MetricValue::Histogram(h) => h.len() as i64,
-                },
+            let value = match state.metrics.get(metric_id) {
+                Some(Value::Counter(v) | Value::Gauge(v) | Value::Histogram(v)) => *v,
                 None => return PROXY_RESULT_NOT_FOUND,
             };
 
@@ -184,4 +216,48 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
     )?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 同じ名前と型は同じ番号で、値が続く。型が違えば別の番号（F-425）
+    #[test]
+    fn f425_the_same_metric_keeps_its_id() {
+        let mut m = GuestMetrics::default();
+        let define = |m: &mut GuestMetrics, t, n: &str| m.define(t, n.to_string());
+        assert_eq!(define(&mut m, METRIC_TYPE_COUNTER, "a"), Ok(1));
+        assert_eq!(define(&mut m, METRIC_TYPE_COUNTER, "b"), Ok(2));
+        assert_eq!(define(&mut m, METRIC_TYPE_COUNTER, "a"), Ok(1));
+        assert_eq!(define(&mut m, METRIC_TYPE_GAUGE, "a"), Ok(3));
+        assert_eq!(define(&mut m, 9, "a"), Err(PROXY_RESULT_BAD_ARGUMENT));
+        assert!(m.get(3).is_some());
+        for id in [0, 4, -1, i32::MIN] {
+            assert!(m.get(id).is_none(), "{id}");
+        }
+    }
+
+    /// 数と名前の大きさの上限を超える定義は断り、定義済みのものは使える（F-425）
+    #[test]
+    fn f425_metric_definitions_are_limited() {
+        let mut m = GuestMetrics::default();
+        for i in 0..MAX_METRICS {
+            assert_eq!(
+                m.define(METRIC_TYPE_COUNTER, i.to_string()),
+                Ok(i as i32 + 1)
+            );
+        }
+        let over = m.define(METRIC_TYPE_COUNTER, "one more".to_string());
+        assert_eq!(over, Err(PROXY_RESULT_INTERNAL_FAILURE));
+        assert_eq!(m.define(METRIC_TYPE_COUNTER, "0".to_string()), Ok(1));
+
+        let mut m = GuestMetrics::default();
+        assert_eq!(
+            m.define(METRIC_TYPE_COUNTER, "x".repeat(MAX_NAME_BYTES)),
+            Ok(1)
+        );
+        let over = m.define(METRIC_TYPE_COUNTER, "y".to_string());
+        assert_eq!(over, Err(PROXY_RESULT_INTERNAL_FAILURE));
+    }
 }

@@ -20,7 +20,7 @@ mod grpc_tls;
 mod headers;
 mod http_call;
 mod logging;
-mod metrics;
+pub(crate) mod metrics;
 mod properties;
 mod shared_data;
 mod shared_queue;

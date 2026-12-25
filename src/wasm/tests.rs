@@ -1984,8 +1984,10 @@ mod instance_reuse_tests {
         assert_eq!(engine.pooled_instances("baseline"), 1);
     }
 
+    /// 別の要求のトラップでインスタンスを失った要求の以後の段は、新しい context で続けず `failure_policy` に従う（F-425。
+    /// 前の段を見ていない context で後の段を呼ばない）
     #[test]
-    fn trap_of_another_request_moves_later_phases_to_a_new_context() {
+    fn trap_of_another_request_fails_later_phases_by_policy() {
         let Some(engine) = engine(true, None) else {
             eprintln!("wasm fixture missing; skipping");
             return;
@@ -2007,15 +2009,21 @@ mod instance_reuse_tests {
             "a trap is rejected with 503 under the default fail_closed"
         );
         assert_eq!(engine.pooled_instances("baseline"), 0);
-        // a の context は捨てたインスタンスにあったので、本文のフェーズは新しいインスタンスの新しい context で
-        // フィルタを通る（フィルタを飛ばさない）。本文の段のローカル応答は、返す前にログの段と削除の段まで済ませる（F-336）
-        assert_eq!(post_body(&engine, Some(&a), "/baseline11", b"1"), 1);
+        // a の本文の段は 503（既定の fail_closed）。モジュールは呼ばない（インスタンスも作らない）
+        let r = futures::executor::block_on(engine.on_request_body_with_modules(
+            &modules(),
+            bytes::Bytes::from_static(b"1"),
+            true,
+            None,
+            Some(&a),
+        ));
+        assert!(matches!(&r, BodyFilterResult::LocalResponse(resp) if resp.status_code == 503));
         assert!(a.logged());
-        assert_eq!(a.len(), 0);
+        assert_eq!(engine.pooled_instances("baseline"), 0);
+        // 後から来た要求は、新しいインスタンスで進む
+        let (_, _, _, seq) = get(&engine, "/baseline11");
+        assert_eq!(seq, 1);
         assert_eq!(engine.pooled_instances("baseline"), 1);
-        // プロトコルの後のログの段は何もしない（B-504）
-        futures::executor::block_on(engine.on_log_with_modules(&modules(), Some(&a)));
-        assert_eq!(a.len(), 0);
     }
 
     #[test]
@@ -3752,7 +3760,7 @@ mod f329_chained_request_tests {
     }
 
     // 本文の段の Pause（待つものが無い）とトラップは今までどおり `failure_policy` に従う。拒否の応答もローカル応答なので、
-    // ログの段は返す前に済ませる（F-336。失敗したインスタンスは捨てたので、ログの段は新しいインスタンスで呼ぶ）
+    // ログの段は返す前に済ませる（F-336。トラップしたインスタンスは捨てたので、その要求のログの段は呼ばない。F-425）
     #[test]
     fn body_phase_failures_follow_the_policy() {
         // Pause・トラップする本文
@@ -3885,10 +3893,10 @@ mod f329_chained_request_tests {
         }
     }
 
-    // B-299: ヘッダの段がローカル応答を決めてからトラップしたら、応答は返すがログの段は続けて呼ばない（インスタンスは
-    // 捨てる）。ログの段は応答を返す前に新しいインスタンスで呼ぶ（F-336。以前は応答の後）
+    // B-299: ヘッダの段がローカル応答を決めてからトラップしたら、応答は返すがログの段は呼ばない（インスタンスは捨てた。
+    // 要求を見ていない context で記録しない。F-425）
     #[test]
-    fn local_response_before_a_trap_is_logged_with_a_new_instance() {
+    fn local_response_before_a_trap_is_sent_without_the_log_phase() {
         let f = build(&["m"], true, None);
         let _ = counts(&f);
         let s = RequestSessions::default();
@@ -3897,10 +3905,9 @@ mod f329_chained_request_tests {
             Some(403)
         );
         assert!(s.logged());
-        // ログの段のインスタンス（トラップしたものは捨てた）
-        assert_eq!(f.engine.pooled_instances("m"), 1);
+        assert_eq!(f.engine.pooled_instances("m"), 0);
         let now = counts(&f);
-        assert_eq!((now[1], now[3], now[4]), (1, 1, 1), "{now:?}");
+        assert_eq!((now[1], now[3], now[4]), (1, 0, 0), "{now:?}");
     }
 
     // ログの段のトラップ: 決まった応答は返し、インスタンスは捨てる（`on_failure` は呼ばない）
@@ -3946,8 +3953,10 @@ mod f329_chained_request_tests {
         }
         log(&open, &["m"], &s);
 
-        // 同じスレッドで終わらない要求と並べた要求は、終わらない要求より先に終わる
-        let names = refs(&["m"]);
+        // 同じスレッドで終わらない要求と並べた要求は、終わらない要求より先に終わる（同じモジュールの要求は、同じインスタンスを待つ。
+        // `resident_tests`）
+        let f = build(&["m", "n"], true, None);
+        let (names, others) = (refs(&["m"]), refs(&["n"]));
         let (path, method, ip): (Arc<str>, Arc<str>, Arc<str>) =
             (Arc::from("/p"), Arc::from("POST"), Arc::from("127.0.0.1"));
         let (s1, s2) = (RequestSessions::default(), RequestSessions::default());
@@ -3961,7 +3970,7 @@ mod f329_chained_request_tests {
             Some(&s1),
         );
         let other = f.engine.on_request_with_body(
-            &names,
+            &others,
             &path,
             &method,
             headers(2),
@@ -3983,7 +3992,7 @@ mod f329_chained_request_tests {
             }
         });
         log(&f, &["m"], &s1);
-        log(&f, &["m"], &s2);
+        log(&f, &["n"], &s2);
     }
 
     // 続けて呼ばない経路（2 つ以上のモジュール・使い回さないモジュール・要求の並びが無い）は今までどおり段ごとに呼ぶ。
@@ -4081,10 +4090,10 @@ mod f329_chained_request_tests {
         assert_eq!(f.engine.pool_generation("m"), 0);
     }
 
-    // B-299 の本文の段: 本文の段がローカル応答を決めてからトラップしたら、応答は返し、ログの段は返す前に新しい
-    // インスタンスで呼ぶ（ヘッダの段と同じ。F-336）
+    // B-299 の本文の段: 本文の段がローカル応答を決めてからトラップしたら、応答は返し、ログの段は呼ばない（ヘッダの段と
+    // 同じ。F-425）
     #[test]
-    fn body_phase_local_response_before_a_trap_is_logged_with_a_new_instance() {
+    fn body_phase_local_response_before_a_trap_is_sent_without_the_log_phase() {
         let f = build(&["m"], true, None);
         let _ = counts(&f);
         let s = RequestSessions::default();
@@ -4093,11 +4102,10 @@ mod f329_chained_request_tests {
             Some(413)
         );
         assert!(s.logged());
-        assert_eq!(f.engine.pooled_instances("m"), 1);
+        assert_eq!(f.engine.pooled_instances("m"), 0);
         log(&f, &["m"], &s);
-        // ログの段は新しいインスタンスで 1 回（その後の `counts` の要求の分は数えない）
         let now = counts(&f);
-        assert_eq!(now[3], 1, "{now:?}");
+        assert_eq!(now[3], 0, "{now:?}");
     }
 
     // `fail_reload`: 要求の段（ヘッダ・本文）の失敗はインスタンスを作り直す。ログ・削除の段の失敗は作り直さない（`on_failure`
@@ -4129,18 +4137,19 @@ mod f329_chained_request_tests {
         assert_eq!(generation(&f), 2);
     }
 
-    // `fail_open` でヘッダの段がトラップしたら、本文の段は新しいインスタンスで別に呼ぶ（今までと同じ）
+    // `fail_open` でヘッダの段がトラップしたら、そのモジュールの残りの段（本文・ログ）を飛ばして要求は続く（F-425。ヘッダの段を
+    // 終えていない context で本文の段を呼ばない）
     #[test]
-    fn fail_open_header_trap_runs_the_body_phase_separately() {
+    fn fail_open_header_trap_skips_the_remaining_phases() {
         let f = build(&["m"], true, Some(FailurePolicy::FailOpen));
         let s = RequestSessions::default();
         let body = continued_body(with_body(&f, &["m"], 3, b"hello", Some(&s)));
         assert_eq!(body.as_deref(), Some(&b"hello"[..]));
         assert!(!s.logged());
         log(&f, &["m"], &s);
-        // 新しいインスタンスで本文の段が 1 回、ログ・削除が 1 回
+        assert_eq!(f.engine.pooled_instances("m"), 0);
         let now = counts(&f);
-        assert_eq!((now[1], now[2], now[3], now[4]), (1, 1, 1, 1), "{now:?}");
+        assert_eq!((now[1], now[2], now[3], now[4]), (1, 0, 0, 0), "{now:?}");
     }
 
     // ヘッダの段が本文を待つ Pause を返したら、本文の段を続けて呼ぶ（別に呼んでいたときも本文の段へ進んだ）

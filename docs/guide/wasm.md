@@ -278,7 +278,9 @@ on HTTP/1.1 WebSocket routes, and values with control characters other than CR, 
 
 ### What `on_log` Sees
 
-`on_log` runs once for every request whose request phases have run. On every route, whatever the number of modules and
+`on_log` runs once for every request whose request phases have run, except, with
+[`instance_reuse`](#reusing-the-vm-context-instance_reuse), when the instance that held the request's context was discarded after a
+failure or the request waited too long for a busy instance. On every route, whatever the number of modules and
 `instance_reuse`, it sees:
 
 - `response.code` and the response header map's `:status`: the status of the response veil sent, or is about to send,
@@ -518,17 +520,58 @@ later requests: each request only creates an HTTP context (`proxy_on_context_cre
 and `proxy_on_delete` runs when the request is done. This is the same lifetime as Envoy. All phases of a request
 (request headers, request body, request trailers, response headers, response body, response trailers and `on_log`) use
 the same HTTP context, so
-state the filter keeps in its HTTP context carries over from one phase to the next. One instance holds the
-HTTP contexts of several requests at once, as an Envoy worker's VM does. `on_log` runs once for every request whose
+state the filter keeps in its HTTP context carries over from one phase to the next. The filter's global variables, its
+root-context state and the values of the metrics it defines persist across requests. `on_log` runs once for every request whose
 request phases have run, also when veil ends the request with its own error response (such as `413` for a chunked body
 over the limit, `400` for a malformed, incomplete or timed-out body, or `502` when a WebSocket upgrade finds no healthy
-upstream) or cannot write the response. If the request is abandoned before `on_log` instead (for example the client
-resets an HTTP/2 or HTTP/3 stream), its context is deleted the next time the instance is used. The filter's
-global variables and root-context state persist across requests. An instance that traps or returns an error
-is discarded and the next request gets a new one; later phases of the requests whose contexts lived in it
-run in a new HTTP context (the filter still runs, but state kept in the old context is lost). Each worker keeps
-configured instances per module (and per route `module_configuration`), up to half of the pooling allocator's
-`total_memories` divided among the workers and the modules with `instance_reuse`.
+upstream) or cannot write the response. The exceptions are requests whose instance was discarded ([When an Instance
+Fails](#when-an-instance-fails)) and requests that waited too long for the instance (**The wait has a limit**, below).
+
+Reuse keeps state; it does not add callbacks. With or without `instance_reuse`, veil does not call `proxy_on_tick`
+(periodic work) or `proxy_on_queue_ready` (shared-queue notifications), and the response to an HTTP or gRPC call that a
+filter makes while an instance starts (`proxy_on_vm_start`, `proxy_on_configure`) does not reach the instance that made
+the call. A filter that depends on any of these does not work. Filters that the mesh control plane configures
+(WasmPlugin) cannot turn `instance_reuse` on.
+
+Each worker keeps one instance per module and per distinct `module_configuration`, and it holds the HTTP contexts of all
+the requests that worker is processing. Routes whose configuration has the same content share the instance. The number
+of reused instances depends only on the configuration, not on the traffic.
+What follows from sharing one instance:
+
+- **Isolation.** Modules stay isolated from each other and from veil, and the memory and CPU limits are the same. The
+  requests that one worker processes with one module share the module's memory, so a bug in the filter (a value left in a
+  global variable, for example) can show one request's data to another. Leave `instance_reuse` out for a filter that must
+  not share memory between requests.
+- **Waiting.** While a callback runs, other requests on the same worker that need the same module (with the same
+  configuration) wait for it, in order of arrival. A callback that runs longer than `yield_interval_us` yields the worker in
+  between, so on a busy worker it can hold the instance longer than the CPU time that `max_execution_time_ms` limits.
+  Requests that use other modules or none do not wait. A request that waits for the response of an `http_call` does not
+  hold the instance, so other requests run in it meanwhile. The CPU limit still covers the callbacks before and after the
+  call together.
+- **The wait has a limit.** A request waits at most about one second in one phase for one module. The limit applies to
+  each phase and each module separately, and again after each `http_call` response, so a request can wait more than once.
+  A request that waited too long gets `503` whatever the `failure_policy` (if the response has already started, it is cut
+  off instead): veil does not skip a `fail_open` filter because it is busy, or anyone could switch the filter off by
+  sending enough requests. The module's remaining phases, `on_log` included, are not called for that request, and the
+  instance and the other requests in it are not affected (`queue_wait` in [Failure Handling](#failure-handling)). While a
+  new instance starts, requests wait for it without this limit and not necessarily in order of arrival, but the startup
+  itself is limited to about one minute. It follows that a steady stream of requests whose callbacks are slow can make other
+  requests for the same module and configuration on the same worker get `503`; requests that use other modules or no
+  Wasm carry on.
+- **Time limits.** The limits are those of `max_execution_time_ms` and about one second of wall time per callback, but
+  in a reused instance the second does not count the time the callback yielded to other requests: a busy worker would
+  otherwise cut off a callback that does little work, and discard the instance with every request in it. A callback
+  still cannot run forever, because it uses CPU time between two yields and that time counts against
+  `max_execution_time_ms`.
+- **Clients that disconnect.** Once a request has started, its phases run to the end, `on_log` included, even if the
+  client disconnects or resets the stream, and the instance stays in use. If a request is given up while one of its
+  callbacks is running, that callback still runs to its end, within its limits. Closing connections therefore cannot
+  reset state such as a rate limiter's counters.
+
+Changes from veil 0.11: a worker created more instances when all of its instances were busy; an `http_call` held its
+instance until the response arrived; later phases of requests whose instance was discarded ran in a new HTTP context;
+metrics defined in `on_configure` were lost after the first request; and the reused instances took their slots from
+`total_memories`.
 
 On a route with one module and `instance_reuse = true`, veil runs the callbacks of a request in as few entries into the
 module as it can (each entry has a fixed cost that matters for small requests):
@@ -546,6 +589,52 @@ module as it can (each entry has a fixed cost that matters for small requests):
 
 The order and the arguments of the callbacks are the same either way, and `on_log` sees the same values (see
 [What `on_log` Sees](#what-on_log-sees)).
+
+#### Slots and Memory for Reused Instances
+
+veil reserves the slots for reused instances when it starts, in addition to `total_memories` and `total_tables`
+([Pooling Allocator Settings](#pooling-allocator-settings)): two per worker thread for each module and
+`module_configuration` that the routes use (one in use, and one that was replaced and still serves the requests that
+started in it). Every listener (TLS, cleartext, HTTP/3) has its own workers, `threads` each. When the routes use a module
+with `instance_reuse`, `total_memories` and `total_tables` then limit only the instances of the other modules, and the
+smaller of the two applies.
+
+The linear memory of all instances is therefore at most `max_memory_size` × (`total_memories` + 2 × *configurations* ×
+*worker threads*), where *configurations* counts the distinct pairs of an `instance_reuse` module and its configuration
+that the routes use. For example, with 4 TLS workers, 4 HTTP/3 workers and one `instance_reuse` module that has two
+configurations, veil adds 2 × 2 × 8 = 32 slots.
+
+Each slot reserves about 4 GiB of address space (not memory), and a reload that loads the modules again holds the old and
+the new ones at the same time. On 64-bit Linux, keep `total_memories` + 2 × *configurations* × *worker threads* below about
+16,000; above that, startup or a reload can fail. On OpenBSD veil does not use the pooling allocator: no slots are
+reserved and these limits do not apply.
+
+#### When an Instance Fails
+
+An instance that traps or exceeds a limit is discarded, and the next request gets a new one right away; a new instance
+that fails to start is tried again by the next request. What a failure reaches:
+
+| Requests | What happens |
+|---|---|
+| Requests that worker is processing whose contexts lived in the discarded instance, including those waiting for an `http_call` response | Handled by `failure_policy` at their next phase (`instance_lost` in [Failure Handling](#failure-handling)): `fail_closed` and `fail_reload` end them, `fail_open` skips the module's remaining phases, `on_log` included |
+| Requests on that worker that have not yet run a phase of the module | Go on with the new instance |
+| Other workers, other modules and other configurations, and later requests | Not affected (`fail_reload` also replaces instances, below) |
+
+veil does not go on with a new HTTP context, because a filter that did not see the request would decide about the
+response with its default values, and a request that crashes the filter could then switch off the filter's decision for
+another request. To limit a failure to its own request, leave `instance_reuse = false`: without reuse, a failure affects
+only the request it happens in.
+
+With `fail_reload`, a failure also makes every worker use a new instance of the module for new requests. On the other
+workers, and for the other configurations of the module, the old instance did not fail: requests in progress finish in it.
+Each worker keeps at most one such replaced instance per module configuration. While requests still use it (a WebSocket or
+a long gRPC stream, for example), or while replaced instances that a reload left behind fill the room veil reserved on
+that worker, the worker does not replace the instance again: new requests keep using the current one, which has not failed,
+and the worker catches up after those requests end. A worker whose instance was discarded starts a new one right away.
+A `Pause` that veil cannot wait for does not discard the instance, so there, too, the new one comes only once the replaced
+one is free: if the filter keeps returning such a `Pause` while a long request is still on the replaced instance, requests
+for that module on that worker keep getting `503` until it ends. Apart from its own failure, only a reload that removes a
+configuration can end a replaced instance early; its remaining requests are handled as `instance_lost`.
 
 ### Answering Requests from a Filter (`Respond` + modules)
 
@@ -606,13 +695,14 @@ The `[wasm.defaults]` section allows you to configure global WASM runtime settin
 | Option | Description | Default |
 |--------|-------------|---------|
 | `max_execution_time_ms` | CPU budget of one callback in milliseconds: the CPU time it may use, not counting the time it yielded to other requests or waited for another thread (with `metering = "fuel"`, measured in fuel, about 1M per millisecond). The startup callbacks of a new instance (`_start`, `proxy_on_vm_start`, `proxy_on_configure`) get their own budget of ten times this value | 100 |
-| `yield_interval_us` | How often a running callback yields the worker to other requests (approximate microseconds). With the default `metering = "clock"` it is also the period of the thread that advances the epoch while a callback has been running for more than 5 ms, kept between 100 µs and 100 ms; until a callback runs that long the thread advances the epoch every 10 ms, so a long callback yields for the first time within about 10 ms of its start and every `yield_interval_us` after that. With `"fuel"` it is measured in fuel. Smaller values shorten the wait of other requests on the same worker behind a CPU-heavy filter, but every callback pauses more often, more `instance_reuse` instances are open at once, and each request costs more | 1000 |
+| `yield_interval_us` | How often a running callback yields the worker to other requests (approximate microseconds). With the default `metering = "clock"` it is also the period of the thread that advances the epoch while a callback has been running for more than 5 ms, kept between 100 µs and 100 ms; until a callback runs that long the thread advances the epoch every 10 ms, so a long callback yields for the first time within about 10 ms of its start and every `yield_interval_us` after that. With `"fuel"` it is measured in fuel. Smaller values shorten the wait of other requests on the same worker behind a CPU-heavy filter, but every callback pauses more often, requests wait longer for a module with `instance_reuse`, and each request costs more | 1000 |
 | `failure_policy` | What to do when a filter fails: `fail_closed`, `fail_open` or `fail_reload` (see [Failure Handling](#failure-handling)). A module's own `failure_policy` in `[[wasm.modules]]` overrides it | `fail_closed` |
 
 ### Failure Handling
 
 A filter fails when a callback traps (a panic in the SDK, `proc_exit`, `unreachable`), runs out of its CPU budget
-(`max_execution_time_ms`), runs past about one second of wall time including the time it yielded to other requests
+(`max_execution_time_ms`), runs past about one second of wall time (including the time it yielded to other requests,
+except with `instance_reuse`, where the yielded time does not count)
 (about 60 seconds for the startup callbacks of a new instance, which run once per instance and are bounded by ten
 times the CPU budget, so a module that builds large tables at startup is not rejected just because the server is busy),
 when no instance can be created (all `total_memories` slots stay busy for about 130 ms), when the startup callbacks
@@ -623,14 +713,26 @@ request:
 | `failure_policy` | Request | Instance |
 |---|---|---|
 | `fail_closed` (default) | `503` (gRPC clients see `UNAVAILABLE`) | discarded; the next request gets a new one |
-| `fail_open` | The failed module is skipped and the request continues with the next module. Header changes the module made before it failed are kept | discarded |
-| `fail_reload` | `503` | discarded, and every reused instance of the module (`instance_reuse`) is recreated before its next use |
+| `fail_open` | The failed module is skipped and the request continues with the next module. Header changes the module made before it failed are kept. With `instance_reuse`, the module's later phases are skipped too when its instance was discarded or could not be created | discarded |
+| `fail_reload` | `503` | discarded, and on every worker new requests use a new instance of the module (`instance_reuse`); requests in progress finish in the instance they started in (see [When an Instance Fails](#when-an-instance-fails) for workers with long requests) |
+
+An `unsupported_pause` failure does not discard the instance. A request that waited too long for a busy `instance_reuse`
+instance (`queue_wait`) is an exception to the table: it always gets `503`, and `fail_reload` does not replace the
+instance. `fail_open` lets anyone who can make the filter fail switch it off, with `instance_reuse` also for other requests
+in progress in the same instance. Do not use it for a filter whose job is to reject requests (authorization, a WAF).
 
 Unlike Envoy's `FAIL_CLOSED`, one failed request does not make later requests fail: veil always starts the next
 request on a healthy instance. A local response the filter set before it failed is always sent, whatever the policy.
 Each failure counts in `veil_wasm_failures_total{filter, phase, reason, action}` (`reason` is `trap`, `fuel`,
-`timeout`, `instantiate`, `lifecycle`, `http_call_resume` or `unsupported_pause`; `action` is `rejected` or
-`continued`) and is logged as a warning (rate-limited).
+`timeout`, `instantiate`, `lifecycle`, `http_call_resume`, `unsupported_pause`, `instance_lost`, `context_ended` or
+`queue_wait`; `action` is `rejected` or `continued`) and is logged as a warning (rate-limited). `instance_lost` means that
+the failure of another request discarded the instance that held this request's context (`instance_reuse`); it counts once
+per request and module. `context_ended` means that a later phase was called after the request's `on_log` had already run.
+`queue_wait` means that the request waited about one second for an `instance_reuse` instance that was busy with other
+requests. Failures that cannot change the response count too, with the action `continued`: a trap in `on_log` (phase `log`)
+or `proxy_on_delete` (phase `delete`), a `queue_wait` in the log phase, and a trap after the filter set a local response
+(the phase it happened in). With `instance_reuse` such a trap also discards the instance, so it can be the cause of `instance_lost`
+failures. The failure of a callback whose request was already abandoned counts with the phase `abandoned`.
 
 `Pause` is honored when veil can wait for what the filter waits for: a `dispatch_http_call` made in any phase
 (resolved inline, see [External Service Integration](#external-service-integration-http-calls)), or the request body
@@ -683,6 +785,13 @@ executable memory, so such a reload works as usual. With `seccomp_mode = "log"` 
 a reload that has to compile modules through and logs a warning, so the kernel log shows only the compilations that
 `filter` and `strict` would reject.
 
+Reused instances (`instance_reuse`) and their state follow the modules: a reload that loads the modules again starts new
+instances. A reload that keeps the loaded modules (the seccomp case above, and FreeBSD capability mode) keeps the
+instances of every `module_configuration` that did not change, and the instance of a configuration that no route uses
+anymore ends with the last request that uses it. `filter`, `strict` and capability mode also refuse a reload whose routes
+use more configurations of `instance_reuse` modules than at startup, because the slots are reserved when veil starts
+(replacing one configuration with another works); with `log`, veil loads the modules again and logs a warning.
+
 With `failure_policy = "fail_open"` (in `[wasm.defaults]`, or per module in `[[wasm.modules]]`) a failing module is
 skipped and processing continues; a local response it set before failing is still sent.
 
@@ -692,8 +801,8 @@ The `[wasm.defaults.pooling]` section configures the pooling allocator for high-
 
 | Option | Description | Default |
 |--------|-------------|---------|
-| `total_memories` | Total number of memory pools | 128 |
-| `total_tables` | Total number of table pools | 128 |
+| `total_memories` | Maximum number of instances at the same time, in all workers. When routes use modules with `instance_reuse`, veil adds slots for the reused instances ([Slots and Memory](#slots-and-memory-for-reused-instances)) and this limits only the other instances | 128 |
+| `total_tables` | The same for tables. When routes use modules with `instance_reuse`, the smaller of the two limits the other instances | 128 |
 | `max_memory_size` | Maximum memory size per instance (bytes) | 10MB (10485760) |
 
 ### Capability List
@@ -726,6 +835,9 @@ A host function called without its capability returns `NotAllowed`. SDKs that un
 (by default `503`). veil warns at load time when a module imports `proxy_send_local_response`, `proxy_http_call`,
 `proxy_grpc_call`/`proxy_grpc_stream`, `proxy_define_metric`, the shared data functions or `proxy_set_property`
 without the matching capability.
+
+`proxy_define_metric` returns the same ID when an instance defines the same name and type again. An instance can define
+up to 1,024 metrics, with up to 256 KiB of names in total; beyond that it returns `InternalFailure`.
 
 ### Developing Extensions with Rust
 
@@ -838,7 +950,7 @@ cp target/wasm32-wasip1/release/my_filter.wasm /etc/veil/wasm/
 For a filter that answers small requests, the entries into the module and the host calls often cost more than the
 filter's own code. What helps:
 
-- **`instance_reuse = true`.** The module is instantiated and configured once per worker; a request only creates an
+- **`instance_reuse = true`.** The module is instantiated and configured once per worker (and `module_configuration`); a request only creates an
   HTTP context. With one module on the route, a request's callbacks run in as few entries into the module as possible
   (see [Reusing the VM Context](#reusing-the-vm-context-instance_reuse)).
 - **Export only the callbacks you use.** veil does not call a callback the module does not export. A filter that keeps

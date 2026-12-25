@@ -36,13 +36,31 @@ static METRICS_RUNTIME_ENABLED: AtomicBool = AtomicBool::new(true);
 /// メトリクスのランタイム有効状態を設定する（設定読み込み時に呼ぶ）
 #[inline]
 pub fn set_metrics_runtime_enabled(enabled: bool) {
+    #[cfg(all(test, feature = "metrics", feature = "wasm"))]
+    ENABLED_ON_THIS_THREAD.with(|on| on.set(false));
     METRICS_RUNTIME_ENABLED.store(enabled, Ordering::Relaxed);
 }
 
 /// メトリクスがランタイムで有効かどうか
 #[inline]
 pub fn metrics_runtime_enabled() -> bool {
+    #[cfg(all(test, feature = "metrics", feature = "wasm"))]
+    if ENABLED_ON_THIS_THREAD.with(std::cell::Cell::get) {
+        return true;
+    }
     METRICS_RUNTIME_ENABLED.load(Ordering::Relaxed)
+}
+
+#[cfg(all(test, feature = "metrics", feature = "wasm"))]
+thread_local! {
+    static ENABLED_ON_THIS_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// テスト用: このスレッドでは、次の [`set_metrics_runtime_enabled`] まで有効とみなす（並んで走る設定の読み込みの試験が、
+/// プロセス全体のスイッチを切っても、数えを見る試験が偽に落ちない）
+#[cfg(all(test, feature = "metrics", feature = "wasm"))]
+pub(crate) fn enable_metrics_on_this_thread() {
+    ENABLED_ON_THIS_THREAD.with(|on| on.set(true));
 }
 
 // ====================
@@ -1404,7 +1422,7 @@ pub fn observe_wasm_filter_duration(_filter: &str, _phase: &str, _duration_secs:
 pub(crate) static WASM_FAILURES_TOTAL: Lazy<CounterVec> = Lazy::new(|| {
     let opts = Opts::new(
         "wasm_failures_total",
-        "Total Proxy-Wasm filter failures (trap, fuel, timeout, instantiate, lifecycle, http_call_resume, unsupported_pause) by the action taken",
+        "Total Proxy-Wasm filter failures (trap, fuel, timeout, instantiate, lifecycle, http_call_resume, unsupported_pause, instance_lost, queue_wait) by the action taken",
     )
     .namespace("veil");
     let counter = CounterVec::new(opts, &["filter", "phase", "reason", "action"]).unwrap();

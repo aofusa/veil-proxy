@@ -487,6 +487,9 @@ pub struct HttpContext {
 
     // === Metrics ===
     /// Defined metrics (id -> metric)
+    ///
+    /// Kept for compatibility: the values of `proxy_define_metric` live as long as the instance, not the request, so the
+    /// host functions do not use this table.
     pub metrics: HashMap<i32, Metric>,
     /// Next metric ID
     pub next_metric_id: i32,
@@ -581,8 +584,8 @@ fn next_unique_id() -> u32 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % (i32::MAX as u32) + 1
 }
 
-/// 要求の段の途中で context が捨てられる道（インスタンスを作る途中の失敗・プールへ戻さないインスタンス・準備の失敗・
-/// フューチャが落ちた）の全部で、始めていない呼び出しを tick のスレッドへ移す（B-959）。プールへ戻すインスタンスは、戻す前に
+/// 要求の段の途中で context が捨てられる道（インスタンスを作る途中の失敗・捨てるインスタンス・準備の失敗・
+/// フューチャが落ちた）の全部で、始めていない呼び出しを tick のスレッドへ移す（B-959）。使い回すインスタンスは、返す前に
 /// `release_http_calls` を呼ぶ
 impl Drop for HttpContext {
     fn drop(&mut self) {
@@ -688,10 +691,32 @@ impl HttpContext {
     /// 要求の終わりに、モジュールのもの（権限・shared data・プラグインの名前・ルート ID・設定・VM の設定・ファイル）を
     /// 残して、[`Self::for_module`] で作ったときと同じ空の状態へ戻す（F-318）。
     ///
-    /// プールのインスタンスの context を要求ごとに作り直すと、モジュールの `Arc` を全部複製し直して捨てる（全ワーカーが
+    /// 使い回すインスタンスの context を要求ごとに作り直すと、モジュールの `Arc` を全部複製し直して捨てる（全ワーカーが
     /// 同じ行へ書く）。
     pub(crate) fn recycle(&mut self) {
         self.reset_values(Keep::Nothing);
+    }
+
+    /// 同じモジュールの、空の context（モジュールのものだけを共有する。F-425）
+    pub(crate) fn empty_like(&self) -> Self {
+        let mut ctx = Self::with_shared_data(
+            // root
+            1,
+            Arc::clone(&self.capabilities),
+            Arc::clone(&self.shared_data),
+        );
+        ctx.plugin_name = Arc::clone(&self.plugin_name);
+        ctx.plugin_root_id = self.plugin_root_id.clone();
+        ctx.plugin_configuration = Arc::clone(&self.plugin_configuration);
+        ctx.vm_configuration = Arc::clone(&self.vm_configuration);
+        ctx.plugin_data = self.plugin_data.clone();
+        ctx
+    }
+
+    /// 要求の状態を、同じモジュールの別の context（[`Self::empty_like`]）と入れ替える（F-425。`http_call` を待つ間、
+    /// インスタンスを返す要求の状態を取り出す・戻す。モジュールのものは両方が同じものを共有している）
+    pub(crate) fn swap_request(&mut self, other: &mut Self) {
+        std::mem::swap(self, other);
     }
 
     /// モジュールのものと `keep` のものを残して空の状態へ戻す（[`Self::recycle`]・[`Self::enter_log`]・
@@ -850,7 +875,7 @@ impl HttpContext {
 
     /// メソッドとパス（クエリ文字列も）を置く
     pub fn set_request_line(&mut self, method: std::sync::Arc<str>, path: std::sync::Arc<str>) {
-        // Extract query string（プールの context の確保を使い回す。F-319）
+        // Extract query string（前の context の確保を使い回す。F-319）
         self.request_query.clear();
         if let Some(pos) = path.find('?') {
             self.request_query.push_str(&path[pos + 1..]);
@@ -1340,6 +1365,10 @@ pub struct HostState {
     pub(crate) exports: super::exports::GuestExports,
     /// CPU の上限・yield の計量（`[wasm] metering = "clock"`。F-319）
     pub(crate) meter: super::metering::Meter,
+    /// ゲストが定義したメトリクス（root のもの。インスタンスの寿命の間残る。F-425）
+    pub(crate) metrics: super::host::metrics::GuestMetrics,
+    /// 使い回さないインスタンスの枠（ストアと一緒に返る。使い回すインスタンスは `None`。F-425）
+    pub(crate) permit: Option<super::resident_set::InstancePermit>,
 }
 
 impl HostState {
@@ -1349,6 +1378,8 @@ impl HostState {
             http_ctx,
             exports: Default::default(),
             meter: Default::default(),
+            metrics: Default::default(),
+            permit: None,
         }
     }
 }

@@ -100,7 +100,7 @@ fn counting_module(upstream: &str, headers: &str, reply_at: u32, log: &str) -> S
 }
 
 /// 接続ごとに、要求の見出しを読んでから `serve`（接続と、要求のパス）を呼ぶ上流
-fn spawn_upstream(serve: impl Fn(TcpStream, &str) + Send + Sync + 'static) -> u16 {
+pub(super) fn spawn_upstream(serve: impl Fn(TcpStream, &str) + Send + Sync + 'static) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let serve = std::sync::Arc::new(serve);

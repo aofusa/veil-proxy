@@ -13,6 +13,7 @@ use wasmtime::PoolingAllocationConfig;
 use super::capabilities::ModuleCapabilities;
 use super::context::HostState;
 use super::host;
+use super::resident_set::{EngineResidents, ResidentSet};
 use super::types::{ModuleConfig, WasmConfig};
 
 /// Loaded WASM module
@@ -32,7 +33,7 @@ pub struct LoadedModule {
     /// HTTP のコールバックで VM の文脈を使い回す（F-271）
     pub instance_reuse: bool,
     /// 使い回すインスタンス（`instance_reuse` のときだけ使う）
-    pub(crate) pool: super::instance_pool::InstancePool,
+    pub(crate) pool: super::resident::ResidentPool,
     /// 起動時に読んだファイル（`data_files`。F-271）
     pub data_files: super::context::PluginData,
     /// shared data の表（同じ名前のモジュールで共有し、リロードでも引き継ぐ。B-179）
@@ -45,6 +46,10 @@ pub struct LoadedModule {
 fn root_id_value(root_id: &str) -> Option<Arc<str>> {
     (!root_id.is_empty()).then(|| Arc::from(root_id))
 }
+
+/// wasmtime のプールの、インスタンスとファイバーのスタックの数の既定（64 ビット。`InstanceLimits::default`）
+#[cfg(not(target_os = "openbsd"))]
+const DEFAULT_TOTAL_INSTANCES: u32 = 1_000;
 
 /// ゲストの呼び出し 1 回が使えるスタック（wasmtime の既定と同じ）
 const MAX_WASM_STACK: usize = 512 * 1024;
@@ -138,16 +143,30 @@ pub struct ModuleRegistry {
     /// AOT サイドカーキャッシュのファイル名をネイティブ JIT 版と分けるために使う
     /// （F-135。Pulley と Cranelift のキャッシュはバイナリ非互換）。
     pulley: bool,
-    /// `instance_reuse` のプールの 1 スレッドに持つインスタンスの上限（[`super::instance_pool::per_thread_capacity`]）
-    pool_per_thread: usize,
+    /// 使い回すインスタンスの組と、インスタンスの枠（F-425）
+    residents: Arc<EngineResidents>,
 }
 
 impl ModuleRegistry {
     /// Create a new module registry
     pub fn new(config: &WasmConfig) -> anyhow::Result<Self> {
+        Self::with_residents(config, None, 0)
+    }
+
+    /// `residents`（設定のルートが使う、使い回すモジュールの組）を `threads` 本のワーカーが持てるように枠を足して作る（F-425）
+    pub(crate) fn with_residents(
+        config: &WasmConfig,
+        residents: Option<Arc<ResidentSet>>,
+        threads: usize,
+    ) -> anyhow::Result<Self> {
+        let residents = Arc::new(EngineResidents::new(
+            &config.defaults.pooling,
+            residents,
+            threads,
+        ));
         // Create engine with pooling allocator
         // エポックを進める専用スレッドは `FilterEngine` が起こす（`metering::spawn_ticker`。B-173・F-319）
-        let engine = Self::create_engine(config)?;
+        let engine = Self::create_engine(config, &residents)?;
         // NetBSD は OpenBSD と異なり MAP_STACK 強制が無いため OnDemand アロケータや
         // openbsd_stack（下記）は使わないが、wasmtime のネイティブ JIT 実行コード自体は
         // 未検証のため、OpenBSD と同様に安全側で Pulley インタープリタへ倒す（F-140）。
@@ -156,15 +175,11 @@ impl ModuleRegistry {
         // ネイティブコードを生成しない Pulley 実行のみを前提にしているため常に Pulley。
         let pulley = uses_pulley(config);
 
-        let reuse_modules = config.modules.iter().filter(|m| m.instance_reuse).count();
         let mut registry = Self {
             engine,
             modules: std::collections::HashMap::default(),
             pulley,
-            pool_per_thread: super::instance_pool::per_thread_capacity(
-                config.defaults.pooling.total_memories,
-                reuse_modules,
-            ),
+            residents,
         };
 
         // Load all modules
@@ -189,7 +204,10 @@ impl ModuleRegistry {
     }
 
     /// Create Wasmtime engine with pooling allocator
-    fn create_engine(wasm_config: &WasmConfig) -> anyhow::Result<Engine> {
+    fn create_engine(
+        wasm_config: &WasmConfig,
+        residents: &EngineResidents,
+    ) -> anyhow::Result<Engine> {
         let pooling = &wasm_config.defaults.pooling;
         // 理由付き allow: 製品のエンジンの組み立て。OpenBSD のファイバーの設定は下で入れる。
         #[allow(clippy::disallowed_methods)]
@@ -210,9 +228,14 @@ impl ModuleRegistry {
         // 実際に効かせる。
         #[cfg(not(target_os = "openbsd"))]
         {
+            // 設定の値は使い回さないインスタンスの分。使い回すインスタンスの分を足す（F-425）
+            let memories = residents.with_reserve(pooling.total_memories);
             let mut pooling_config = PoolingAllocationConfig::default();
-            pooling_config.total_memories(pooling.total_memories);
-            pooling_config.total_tables(pooling.total_tables);
+            pooling_config.total_memories(memories);
+            pooling_config.total_tables(residents.with_reserve(pooling.total_tables));
+            // インスタンスとファイバーのスタックの枠が先に尽きないようにする（下限は wasmtime の既定）
+            pooling_config.total_core_instances(memories.max(DEFAULT_TOTAL_INSTANCES));
+            pooling_config.total_stacks(memories.max(DEFAULT_TOTAL_INSTANCES));
             pooling_config.max_memory_size(pooling.max_memory_size);
 
             config.allocation_strategy(wasmtime::InstanceAllocationStrategy::Pooling(
@@ -222,7 +245,7 @@ impl ModuleRegistry {
         #[cfg(target_os = "openbsd")]
         {
             // `pooling` の各上限は OnDemand では使わない（インスタンス単位で確保する）。
-            let _ = pooling;
+            let _ = (pooling, residents);
             config.allocation_strategy(wasmtime::InstanceAllocationStrategy::OnDemand);
         }
 
@@ -269,7 +292,19 @@ impl ModuleRegistry {
         #[cfg(target_os = "openbsd")]
         config.with_host_stack(std::sync::Arc::new(super::openbsd_stack::MapStackCreator));
 
-        Engine::new(&config)
+        Engine::new(&config).map_err(|e| {
+            let extra = residents.with_reserve(0);
+            if extra == 0 {
+                return e;
+            }
+            e.context(format!(
+                "could not reserve address space for {} instances ({} from [wasm.defaults.pooling] \
+                 total_memories and {extra} for instance_reuse modules: 2 per configuration and \
+                 worker thread)",
+                residents.with_reserve(pooling.total_memories),
+                pooling.total_memories
+            ))
+        })
     }
 
     /// 試験用: `config` から製品と同じ設定（[`Self::create_engine`]）のエンジンを作る（B-634）。素の `wasmtime::Config` で
@@ -278,7 +313,8 @@ impl ModuleRegistry {
     /// 有効なので、ゲストを呼ぶ前にストアへ締切を入れる（入れないと最初の検査でトラップする。`metering::arm` も入れる）
     #[cfg(test)]
     pub(crate) fn test_engine(config: &WasmConfig) -> Engine {
-        Self::create_engine(config).expect("engine")
+        let residents = EngineResidents::new(&config.defaults.pooling, None, 0);
+        Self::create_engine(config, &residents).expect("engine")
     }
 
     /// Load a module
@@ -333,17 +369,29 @@ impl ModuleRegistry {
         }
 
         // Store module
+        let failure_policy = config.failure_policy.unwrap_or(default_policy);
+        // ルートの設定と同じ `Arc` にする（使い回すインスタンスは設定を番地で見分ける。F-425）
+        let set = self.residents.set();
+        let configuration = match set.as_ref().and_then(|s| s.base(&config.name)) {
+            Some(base) => Arc::clone(base),
+            None => config.configuration.to_bytes(),
+        };
+        let name: Arc<str> = Arc::from(config.name.as_str());
         let loaded = LoadedModule {
-            name: Arc::from(config.name.as_str()),
+            name: Arc::clone(&name),
             instance_pre,
             capabilities: Arc::new(config.capabilities.clone()),
-            configuration: config.configuration.to_bytes(),
+            configuration,
             root_id: config.root_id.as_deref().and_then(root_id_value),
             instance_reuse: config.instance_reuse,
-            pool: super::instance_pool::InstancePool::new(self.pool_per_thread),
+            pool: super::resident::ResidentPool::new(
+                name,
+                Arc::clone(&self.residents),
+                failure_policy == super::types::FailurePolicy::FailReload,
+            ),
             data_files: Arc::new(data_files),
             shared_data: super::shared_data::for_module(&config.name),
-            failure_policy: config.failure_policy.unwrap_or(default_policy),
+            failure_policy,
         };
 
         ftlog::info!(
@@ -462,6 +510,11 @@ impl ModuleRegistry {
     /// Get the Wasmtime engine
     pub fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    /// 使い回すインスタンスの組と、インスタンスの枠
+    pub(super) fn residents(&self) -> &EngineResidents {
+        &self.residents
     }
 }
 

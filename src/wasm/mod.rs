@@ -33,13 +33,22 @@ mod openbsd_stack;
 pub mod persistent_context;
 pub mod queue_notify;
 mod registry;
+// F-425: 使い回すインスタンス（1 ワーカー・1〈モジュール, 設定〉に 1 つ）の持ち方と借り方
+mod resident;
+mod resident_set;
+// F-425: 使い回すインスタンスのコールバックのフューチャの箱
+mod runner;
 // B-404: エンジンを作った元の `[wasm]` とファイルの印
 mod source;
 // B-179: shared data の表（モジュール名ごとにプロセスで共有）
 pub(crate) mod shared_data;
 pub mod tick_manager;
 mod types;
+// F-425: 使い回すインスタンスを待つ人の列
+mod wait_list;
 
+#[cfg(test)]
+mod resident_tests;
 #[cfg(test)]
 mod tests;
 
@@ -89,6 +98,9 @@ pub use queue_notify::{
     subscribe_to_queue, unsubscribe_from_queue, QueueStats,
 };
 pub use registry::{uses_pulley, ModuleRegistry};
+// 使い回すインスタンスの組の一覧（設定の読み込みが作る。F-425）
+pub(crate) use resident::release_unused;
+pub(crate) use resident_set::{ResidentSet, ResidentSetBuilder};
 pub use tick_manager::{
     get_min_tick_period, get_tick_stats, process_ticks, register_tick, TickStats,
 };
@@ -98,12 +110,30 @@ pub(crate) use types::code_details;
 
 /// Initialize the WASM extension system
 pub fn init(config: &WasmConfig) -> anyhow::Result<FilterEngine> {
+    init_engine(config, || FilterEngine::new(config))
+}
+
+/// 設定の読み込みの [`init`]: ルートが使う、使い回すモジュールの組と、要求の段を走らせるスレッドの数の分の枠を足す（F-425）
+pub(crate) fn init_for_routes(
+    config: &WasmConfig,
+    residents: std::sync::Arc<ResidentSet>,
+    threads: usize,
+) -> anyhow::Result<FilterEngine> {
+    init_engine(config, || {
+        FilterEngine::with_residents(config, Some(residents), threads)
+    })
+}
+
+fn init_engine(
+    config: &WasmConfig,
+    build: impl FnOnce() -> anyhow::Result<FilterEngine>,
+) -> anyhow::Result<FilterEngine> {
     #[cfg(feature = "grpc")]
     host::grpc_executor::set_connect_timeout_ms(config.grpc_connect_timeout_ms);
     http_executor::set_max_timeout_ms(config.http_call_max_timeout_ms);
     http_executor::set_max_response_bytes(config.http_call_max_response_bytes);
     shared_data::set_max_keys(config.shared_data_max_keys);
-    let mut engine = FilterEngine::new(config)?;
+    let mut engine = build()?;
     engine.skipped_at_startup = engine.validate_by_failure_policy()?;
     Ok(engine)
 }

@@ -253,9 +253,16 @@ pub fn test_config_for_startup(path: &Path) -> io::Result<()> {
         .map_err(|e| io::Error::new(e.kind(), format!("[tls]: {}", e)))?;
     }
     let watch_defaults = super::loaded::WatchDefaults::from_config(&config);
-    super::loaded::resolve_routes(&mut config, super::loaded::LoadStage::Test, watch_defaults)?;
+    let resolved =
+        super::loaded::resolve_routes(&mut config, super::loaded::LoadStage::Test, watch_defaults)?;
+    #[cfg(not(feature = "wasm"))]
+    drop(resolved);
     #[cfg(feature = "wasm")]
-    if let Some(engine) = super::loaded::build_wasm_engine(config.wasm.as_ref())? {
+    if let Some(engine) = super::loaded::build_wasm_engine(
+        config.wasm.as_ref(),
+        resolved.residents,
+        super::loaded::request_threads(&config, &normalize_listeners(&config)?),
+    )? {
         // B-974: 拒否しなかった失敗（`fail_open`）の `error!` は、`-t` ではロガーの前なので出ない。標準エラーへ出す
         for message in engine.skipped_at_startup() {
             eprintln!("veil: warning: {message}");

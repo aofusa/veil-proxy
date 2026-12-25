@@ -1,258 +1,12 @@
-//! VM の文脈の使い回し（F-271、`[[wasm.modules]] instance_reuse = true`）。
+//! 1 つの要求の間の状態（要求の属性・応答の出どころ・使い回すインスタンスに持つ http context。F-271・B-177）。
 //!
-//! `_start`・`proxy_on_vm_start`・`proxy_on_configure` を済ませたインスタンス（Store + Instance）をワーカーの
-//! スレッドごとに持つ。1 つのインスタンスに複数の要求の http context が同時に住む（Envoy の 1 ワーカー 1 VM と同じ）。
-//!
-//! - 要求は最初のコールバックでインスタンスを 1 つ選び（空いているもの、無ければ新しく作る）、そこに http context を
-//!   作る。以後のフェーズ（本文・応答・`on_log`）は同じインスタンスの同じ context で呼び、要求が終わったら
-//!   `proxy_on_delete` する（B-177。[`RequestSessions`]）。
-//! - コールバックの間はインスタンスを取り出して使う（`&mut Store`）。同じインスタンスに context を持つ別の要求が
-//!   その間にフェーズを呼んだら、戻されるまで待つ（[`InstanceSlot::acquire`]。ワーカーのスレッドの中だけで、
-//!   ロックは使わない。B-177）。
-//! - トラップ・エラーのインスタンスは捨てる。そこに context を持っていた要求の以後のフェーズはエラーになる。
-//! - スレッドごとに持つ数の上限は [`per_thread_capacity`]（プーリングアロケータの `total_memories` を使い切らない）。
-//!   上限を超えて作ったインスタンスはその要求だけが使い、要求が終われば捨てる。
-//! - ルートごとにプラグインの設定（`configuration`）を上書きできるので、設定ごとに別のインスタンスにする
-//!   （`on_configure` は作ったときの設定で 1 回だけ走るため）。
+//! 使い回すインスタンスそのものの持ち方と借り方は [`super::resident`]。
 
-use std::cell::{Cell, RefCell};
-use std::future::poll_fn;
+use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::task::{Poll, Waker};
 
-use wasmtime::{Instance, Store};
-
-use super::context::HostState;
-
-/// スレッドごとに持つインスタンスの数の下限
-const MIN_PER_THREAD: usize = 2;
-
-/// ワーカーのスレッドの数の見積もり（上限の計算だけに使う）
-fn worker_threads_hint() -> usize {
-    std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-}
-
-/// 1 スレッドに持つインスタンスの数の上限。
-///
-/// B-175: 以前は 8 区画 × 2 個に固定していた。1 ワーカーで同時に開いているインスタンスが 3 個以上になると、
-/// 戻せない分を捨てて次の要求で `_start`・`on_configure` から作り直していた（プーリングアロケータの decommit の
-/// `madvise` とメモリイメージの `mprotect` も伴う）。プーリングアロケータの `total_memories` の半分を、
-/// 使い回すモジュールとワーカーの数で分けた数まで持つ（残りの半分は上限を超えたときに作る分）。
-pub(crate) fn per_thread_capacity(total_memories: u32, reuse_modules: usize) -> usize {
-    let n = total_memories as usize / (2 * worker_threads_hint() * reuse_modules.max(1));
-    n.max(MIN_PER_THREAD)
-}
-
-/// 使い回すインスタンス
-pub(crate) struct PooledInstance {
-    pub(crate) store: Store<HostState>,
-    pub(crate) instance: Instance,
-    /// 次の要求に使う http context の ID
-    pub(crate) next_context_id: i32,
-}
-
-/// 1 つのインスタンスと、そこに住む http context の管理（ワーカーのスレッドの中だけで使う）
-pub(crate) struct InstanceSlot {
-    /// コールバックの間は取り出されて `None`
-    inst: RefCell<Option<PooledInstance>>,
-    /// 取り出されている間に待つ要求
-    waiters: RefCell<Vec<Waker>>,
-    /// トラップ等で捨てた
-    dead: Cell<bool>,
-    /// 要求が `on_log` まで行かずに終わった context（次に使うときに `proxy_on_delete` する）
-    pending_delete: RefCell<Vec<i32>>,
-    /// 作ったときのプラグインの設定（同じ設定の要求にだけ使う）
-    pub(crate) configuration: Arc<[u8]>,
-}
-
-impl InstanceSlot {
-    /// 作ったばかりで最初のコールバックに使っている（取り出した状態の）インスタンスの枠
-    pub(crate) fn new_in_use(configuration: Arc<[u8]>) -> Rc<Self> {
-        Rc::new(Self {
-            inst: RefCell::new(None),
-            waiters: RefCell::new(Vec::new()),
-            dead: Cell::new(false),
-            pending_delete: RefCell::new(Vec::new()),
-            configuration,
-        })
-    }
-
-    /// 空いていれば取り出す
-    fn try_take(&self) -> Option<PooledInstance> {
-        if self.dead.get() {
-            return None;
-        }
-        self.inst.borrow_mut().take()
-    }
-
-    /// インスタンスを取り出す（他の要求のコールバックの途中なら戻されるまで待つ）。捨てられていれば `None`
-    pub(crate) async fn acquire(&self) -> Option<PooledInstance> {
-        poll_fn(|cx| {
-            if self.dead.get() {
-                return Poll::Ready(None);
-            }
-            match self.inst.borrow_mut().take() {
-                Some(i) => Poll::Ready(Some(i)),
-                None => {
-                    let mut w = self.waiters.borrow_mut();
-                    if !w.iter().any(|x| x.will_wake(cx.waker())) {
-                        w.push(cx.waker().clone());
-                    }
-                    Poll::Pending
-                }
-            }
-        })
-        .await
-    }
-
-    /// コールバックが済んだインスタンスを戻す
-    pub(crate) fn release(&self, inst: PooledInstance) {
-        *self.inst.borrow_mut() = Some(inst);
-        self.wake();
-    }
-
-    /// トラップ・エラーのインスタンスを捨てる（待っている要求はエラーになる）
-    pub(crate) fn discard(&self) {
-        self.dead.set(true);
-        self.wake();
-    }
-
-    fn wake(&self) {
-        let w = std::mem::take(&mut *self.waiters.borrow_mut());
-        for x in w {
-            x.wake();
-        }
-    }
-
-    pub(crate) fn is_dead(&self) -> bool {
-        self.dead.get()
-    }
-
-    /// 次に使うときに `proxy_on_delete` する context を取り出す
-    pub(crate) fn take_pending_deletes(&self) -> Vec<i32> {
-        if self.pending_delete.borrow().is_empty() {
-            return Vec::new();
-        }
-        std::mem::take(&mut *self.pending_delete.borrow_mut())
-    }
-}
-
-static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
-
-/// モジュールごとのプール（中身はワーカーのスレッドごと）
-pub(crate) struct InstancePool {
-    id: u64,
-    per_thread: usize,
-    /// モジュールが捨てられたら他のスレッドの持ち分も次に触ったときに捨てる
-    alive: Arc<()>,
-    /// 作り直しの世代（F-293 の `fail_reload`）。進めると各スレッドの持ち分を次に触ったときに捨てる
-    generation: AtomicU64,
-}
-
-struct LocalEntry {
-    id: u64,
-    alive: std::sync::Weak<()>,
-    generation: u64,
-    slots: Vec<Rc<InstanceSlot>>,
-}
-
-thread_local! {
-    static LOCAL: RefCell<Vec<LocalEntry>> = const { RefCell::new(Vec::new()) };
-}
-
-impl InstancePool {
-    pub(crate) fn new(per_thread: usize) -> Self {
-        Self {
-            id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
-            per_thread: per_thread.max(1),
-            alive: Arc::new(()),
-            generation: AtomicU64::new(0),
-        }
-    }
-
-    /// 全スレッドの使い回しているインスタンスを捨てて作り直させる（F-293 の `fail_reload`。使用中のものは
-    /// コールバックが済んでも戻さず、空いているものは各スレッドが次に触ったときに捨てる）
-    pub(crate) fn reload(&self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn with_local<R>(&self, f: impl FnOnce(&mut Vec<Rc<InstanceSlot>>) -> R) -> R {
-        LOCAL.with(|l| {
-            let mut l = l.borrow_mut();
-            // リロードで捨てられたモジュールの持ち分を捨てる
-            l.retain(|e| e.alive.strong_count() > 0);
-            let generation = self.generation.load(Ordering::Relaxed);
-            let i = match l.iter().position(|e| e.id == self.id) {
-                Some(i) => i,
-                None => {
-                    l.push(LocalEntry {
-                        id: self.id,
-                        alive: Arc::downgrade(&self.alive),
-                        generation,
-                        slots: Vec::new(),
-                    });
-                    l.len() - 1
-                }
-            };
-            if l[i].generation != generation {
-                for s in l[i].slots.drain(..) {
-                    s.discard();
-                }
-                l[i].generation = generation;
-            }
-            f(&mut l[i].slots)
-        })
-    }
-
-    /// 同じ設定で作った空いているインスタンスを 1 つ取り出す
-    pub(crate) fn take_free(
-        &self,
-        configuration: &Arc<[u8]>,
-    ) -> Option<(Rc<InstanceSlot>, PooledInstance)> {
-        self.with_local(|slots| {
-            slots.retain(|s| !s.is_dead());
-            for s in slots.iter() {
-                if Arc::ptr_eq(&s.configuration, configuration) {
-                    if let Some(i) = s.try_take() {
-                        return Some((s.clone(), i));
-                    }
-                }
-            }
-            None
-        })
-    }
-
-    /// 新しく作ったインスタンスを登録する（上限を超えていれば登録せず、その要求だけが使う）
-    pub(crate) fn register(&self, slot: &Rc<InstanceSlot>) {
-        self.with_local(|slots| {
-            if slots.len() < self.per_thread {
-                slots.push(slot.clone());
-            }
-        })
-    }
-
-    /// このスレッドが持っているインスタンスの数（テスト・診断用）
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.with_local(|slots| slots.iter().filter(|s| !s.is_dead()).count())
-    }
-
-    /// 使い回しのインスタンスを作り直した回数（`fail_reload`。テスト用）
-    #[cfg(test)]
-    pub(crate) fn generation(&self) -> u64 {
-        self.generation.load(Ordering::Relaxed)
-    }
-
-    /// このスレッドのインスタンスに溜まっている、消す予定の context の数（テスト用）
-    #[cfg(test)]
-    pub(crate) fn pending_deletes(&self) -> usize {
-        self.with_local(|slots| slots.iter().map(|s| s.pending_delete.borrow().len()).sum())
-    }
-}
+use super::resident::InstanceSlot;
 
 /// 1 つの要求が `instance_reuse` のモジュールに持つ http context（B-177）。
 ///
@@ -303,6 +57,8 @@ pub(crate) struct SessionEntry {
     pub(crate) module: usize,
     pub(crate) slot: Rc<InstanceSlot>,
     pub(crate) context_id: i32,
+    /// インスタンスが捨てられた失敗を数えた（1 つの要求・1 つのモジュールで 1 回だけ数える。F-425）
+    counted: bool,
 }
 
 thread_local! {
@@ -379,9 +135,7 @@ impl RequestSessions {
     /// 要求の終わり: `proxy_on_delete` していない context は、インスタンスを次に使うときに消す
     fn finish(entries: &mut Vec<SessionEntry>) {
         for e in entries.drain(..) {
-            if !e.slot.is_dead() {
-                e.slot.pending_delete.borrow_mut().push(e.context_id);
-            }
+            e.slot.end_context(e.context_id);
         }
     }
 
@@ -565,7 +319,42 @@ impl RequestSessions {
             module,
             slot,
             context_id,
+            counted: false,
         });
+    }
+
+    /// `module` の以後の段を呼ばない印（初めから死んでいる枠）を載せる。前の段の context があれば、そのインスタンスを次に
+    /// 使うときに消す
+    pub(crate) fn mark_lost(&self, module: usize, configuration: &Arc<[u8]>) {
+        let lost = InstanceSlot::lost(Arc::clone(configuration));
+        let mut entries = self.entries.borrow_mut();
+        let known = entries
+            .iter_mut()
+            .find(|e| e.module == module && Arc::ptr_eq(&e.slot.configuration, configuration));
+        let Some(e) = known else {
+            drop(entries);
+            self.insert(module, lost, 0);
+            return;
+        };
+        let slot = std::mem::replace(&mut e.slot, lost);
+        let context_id = std::mem::replace(&mut e.context_id, 0);
+        drop(entries);
+        slot.end_context(context_id);
+    }
+
+    /// `module` のインスタンスが捨てられていて、その失敗をもう数えたか。捨てられていれば数えた印を付ける（F-425）。
+    /// `failing` は、この要求自身の失敗で、これから捨てるインスタンス
+    pub(crate) fn lost_counted(&self, module: usize, failing: Option<&Rc<InstanceSlot>>) -> bool {
+        self.entries
+            .borrow_mut()
+            .iter_mut()
+            .filter(|e| {
+                e.module == module
+                    && (e.slot.is_dead() || failing.is_some_and(|s| Rc::ptr_eq(s, &e.slot)))
+            })
+            .fold(false, |counted, e| {
+                counted | std::mem::replace(&mut e.counted, true)
+            })
     }
 
     /// 終わった（`proxy_on_delete` 済み、またはインスタンスを捨てた）context を外す
@@ -678,20 +467,10 @@ mod tests {
     }
 
     #[test]
-    fn per_thread_capacity_leaves_half_of_total_memories() {
-        let n = worker_threads_hint();
-        assert_eq!(per_thread_capacity(1000 * n as u32, 1), 500);
-        assert_eq!(per_thread_capacity(1000 * n as u32, 5), 100);
-        // 小さい total_memories でも下限は持つ
-        assert_eq!(per_thread_capacity(1, 1), MIN_PER_THREAD);
-        assert_eq!(per_thread_capacity(0, 0), MIN_PER_THREAD);
-    }
-
-    #[test]
     fn dropped_sessions_queue_context_deletes_on_live_slots_only() {
         let cfg: Arc<[u8]> = Arc::from(&b""[..]);
-        let live = InstanceSlot::new_in_use(cfg.clone());
-        let dead = InstanceSlot::new_in_use(cfg.clone());
+        let live = InstanceSlot::for_test(cfg.clone());
+        let dead = InstanceSlot::for_test(cfg.clone());
         dead.discard();
         let s = RequestSessions::default();
         s.insert(1, live.clone(), 7);
@@ -701,9 +480,9 @@ mod tests {
         let other: Arc<[u8]> = Arc::from(&b"x"[..]);
         assert!(s.find(1, &other).is_none());
         drop(s);
-        assert_eq!(live.take_pending_deletes(), vec![7]);
-        assert!(live.take_pending_deletes().is_empty());
-        assert!(dead.pending_delete.borrow().is_empty());
+        assert_eq!(live.take_pending_deletes(usize::MAX), vec![7]);
+        assert!(live.take_pending_deletes(usize::MAX).is_empty());
+        assert!(dead.take_pending_deletes(usize::MAX).is_empty());
     }
 
     /// 使い回す要求の状態は、前の要求の context の片付けを済ませ、前の要求の値を持たない（F-331）
@@ -711,7 +490,7 @@ mod tests {
     fn given_back_sessions_are_reset_and_reused() {
         RequestSessions::release_free();
         let cfg: Arc<[u8]> = Arc::from(&b""[..]);
-        let slot = InstanceSlot::new_in_use(cfg.clone());
+        let slot = InstanceSlot::for_test(cfg.clone());
         let s = RequestSessions::take();
         s.insert(1, slot.clone(), 9);
         // 大きさ（B-563）と応答の出どころ（B-564）も置く（それを読めるモジュールのルートの要求）
@@ -756,9 +535,9 @@ mod tests {
         // ほかに参照があるうちは使い回さない
         let other = Rc::clone(&s);
         RequestSessions::give_back(s);
-        assert!(slot.take_pending_deletes().is_empty());
+        assert!(slot.take_pending_deletes(usize::MAX).is_empty());
         RequestSessions::give_back(other);
-        assert_eq!(slot.take_pending_deletes(), vec![9]);
+        assert_eq!(slot.take_pending_deletes(usize::MAX), vec![9]);
         let s = RequestSessions::take();
         assert_eq!(Rc::as_ptr(&s), addr);
         assert_eq!(s.len(), 0);
@@ -784,8 +563,8 @@ mod tests {
     fn the_free_list_is_bounded_and_dead_slots_are_not_queued() {
         RequestSessions::release_free();
         let cfg: Arc<[u8]> = Arc::from(&b""[..]);
-        let live = InstanceSlot::new_in_use(cfg.clone());
-        let dead = InstanceSlot::new_in_use(cfg);
+        let live = InstanceSlot::for_test(cfg.clone());
+        let dead = InstanceSlot::for_test(cfg);
         dead.discard();
         let all: Vec<_> = (0..FREE_SESSIONS_MAX + 1)
             .map(|i| {
@@ -799,10 +578,10 @@ mod tests {
             RequestSessions::give_back(s);
         }
         assert_eq!(FREE_SESSIONS.with(|f| f.borrow().len()), FREE_SESSIONS_MAX);
-        let mut ids = live.take_pending_deletes();
+        let mut ids = live.take_pending_deletes(usize::MAX);
         ids.sort_unstable();
         assert_eq!(ids, (1..=FREE_SESSIONS_MAX as i32 + 1).collect::<Vec<_>>());
-        assert!(dead.take_pending_deletes().is_empty());
+        assert!(dead.take_pending_deletes(usize::MAX).is_empty());
         assert!(FREE_SESSIONS.with(|f| f.borrow().iter().all(|s| s.len() == 0)));
         RequestSessions::release_free();
     }
@@ -810,12 +589,12 @@ mod tests {
     #[test]
     fn removed_session_is_not_queued() {
         let cfg: Arc<[u8]> = Arc::from(&b""[..]);
-        let slot = InstanceSlot::new_in_use(cfg);
+        let slot = InstanceSlot::for_test(cfg);
         let s = RequestSessions::default();
         s.insert(1, slot.clone(), 3);
         s.remove(1, &slot);
         assert_eq!(s.len(), 0);
         drop(s);
-        assert!(slot.take_pending_deletes().is_empty());
+        assert!(slot.take_pending_deletes(usize::MAX).is_empty());
     }
 }

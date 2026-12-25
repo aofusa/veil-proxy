@@ -1754,7 +1754,7 @@ watch = false
 # 5ms を超えて走り続けるコールバックがいる間にエポックを進める周期で 100µs〜100ms に収める。それまでは 10ms ごとに
 # 進めるので、長く走るコールバックの最初の yield は始めてから約 10ms 以内。"fuel" では fuel の換算）
 # 小さくすると CPU を長く使うフィルタと同じワーカーの他の要求の待ちが短くなるが、普通のコールバックも
-# 止まるので instance_reuse のインスタンスが同時に多く開き、要求ごとの費用が増える
+# 止まるので、instance_reuse のモジュールを使うほかの要求の待ちが長くなり、要求ごとの費用が増える
 # デフォルト: 1000
 # yield_interval_us = 1000
 # フィルタが失敗した（トラップ・CPU や時間の上限・インスタンスを作れない・起動時のコールバックの失敗・
@@ -1769,10 +1769,14 @@ watch = false
 
 # Poolingアロケータ設定
 # [wasm.defaults.pooling]
-# メモリプール総数
+# 同時に持てるインスタンスの数の上限（全ワーカーで合わせて）。ルートが instance_reuse = true のモジュールを使う構成では、
+# 使い回すインスタンスの枠（モジュールと module_configuration の組 × ワーカーのスレッド × 2）を veil がこの値に足し、この値は
+# ほかのモジュールのインスタンスだけを限る。メモリは最大で max_memory_size ×（この値 + 足した枠）。1 枠は約 4 GiB の
+# アドレス空間（メモリではない）を予約するので、64 ビットの Linux では この値 + 足した枠 を約 16,000 未満にする。
+# OpenBSD では使わない（上限も枠も無い）
 # デフォルト: 128
 # total_memories = 128
-# テーブルプール総数
+# 表の数の上限（同じ数え方。instance_reuse を使う構成では total_memories と少ない方がほかのモジュールの上限になる）
 # デフォルト: 128
 # total_tables = 128
 # インスタンスごとの最大メモリサイズ（バイト）
@@ -1796,8 +1800,12 @@ watch = false
 #
 # # VM の文脈を要求をまたいで使い回す（既定 false）。true なら `_start`・`proxy_on_vm_start`・
 # # `proxy_on_configure` はインスタンスを作るときに 1 回だけ走り、要求ごとは http context の作成
-# # （`proxy_on_context_create`）とコールバックだけになる（Envoy と同じ寿命。フィルタのグローバル変数・
-# # root context の状態が要求をまたいで残る）。トラップしたインスタンスは捨てて作り直す。
+# # （`proxy_on_context_create`）とコールバックだけになる（フィルタのグローバル変数・
+# # root context の状態が要求をまたいで残る）。ワーカーごと・module_configuration の内容ごとに 1 つのインスタンスを
+# # 処理中の要求で共有し、コールバックが走っている間、同じモジュールと設定を使うほかの要求は待つ（1 つの段で約 1 秒まで。
+# # 超えると failure_policy に依らず 503）。トラップしたインスタンスは捨てて作り直し、そこに context を持っていた処理中の
+# # 要求は次の段で failure_policy に従う。proxy_on_tick・proxy_on_queue_ready は true でも呼ばれない。要求の間で
+# # モジュールのメモリを共有してはならないフィルタは false のままにする。
 # instance_reuse = false
 #
 # # このモジュールが失敗したときの扱い（[wasm.defaults] の failure_policy を上書き）
