@@ -154,7 +154,7 @@ pub(super) async fn outbound(cfg: &Config, stream: TcpStream, peer: SocketAddr, 
                 Detected::Tls { sni, .. } => sni.as_deref(),
                 _ => None,
             };
-            match routes.find(sni) {
+            match routes.find(None) {
                 Some(tp) => relay(ds, tp, dst).await,
                 None => ftlog::debug!("[linkerd] no TLS route to {} for SNI {:?}", dst, sni),
             }
