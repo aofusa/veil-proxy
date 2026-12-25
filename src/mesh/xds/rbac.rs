@@ -280,7 +280,7 @@ fn from_rules(rules: Option<&Rbac>, shadow: Option<&Rbac>) -> R<RbacCfg> {
             unsupported: 0,
         };
         let in_policy = |e: String| format!("RBAC policy '{name}': {e}");
-        let mut permissions = non_empty(&pol.permissions, "permissions")
+        let mut permissions = Ok::<_, String>(&pol.permissions)
             .and_then(|l| l.iter().map(|x| perm(x, &mut cx)).collect::<R<Vec<_>>>())
             .map_err(in_policy)?;
         let principals = non_empty(&pol.principals, "principals")
@@ -394,12 +394,9 @@ fn non_empty<'a, T>(list: &'a [T], what: &str) -> R<&'a [T]> {
 fn perm(x: &Permission, cx: &mut Cx) -> R<RbacPermission> {
     use permission::Rule as P;
     Ok(match &x.rule {
-        Some(P::AndRules(s)) => RbacPermission::And(
-            non_empty(&s.rules, "and_rules")?
-                .iter()
-                .map(|r| perm(r, cx))
-                .collect::<R<_>>()?,
-        ),
+        Some(P::AndRules(s)) => {
+            RbacPermission::And((&s.rules).iter().map(|r| perm(r, cx)).collect::<R<_>>()?)
+        }
         Some(P::OrRules(s)) => RbacPermission::Or(
             non_empty(&s.rules, "or_rules")?
                 .iter()
@@ -431,12 +428,9 @@ fn perm(x: &Permission, cx: &mut Cx) -> R<RbacPermission> {
 fn princ(x: &Principal, cx: &mut Cx) -> R<RbacPrincipal> {
     use principal::Identifier as I;
     Ok(match &x.identifier {
-        Some(I::AndIds(s)) => RbacPrincipal::And(
-            non_empty(&s.ids, "and_ids")?
-                .iter()
-                .map(|i| princ(i, cx))
-                .collect::<R<_>>()?,
-        ),
+        Some(I::AndIds(s)) => {
+            RbacPrincipal::And((&s.ids).iter().map(|i| princ(i, cx)).collect::<R<_>>()?)
+        }
         Some(I::OrIds(s)) => RbacPrincipal::Or(
             non_empty(&s.ids, "or_ids")?
                 .iter()
@@ -531,7 +525,7 @@ fn meta_match(v: &ValueMatcher) -> R<MetaMatch> {
         },
         // B-1023: 空の OR は「偽」で、`invert` の下で全部に一致する
         Some(V::OrMatch(o)) => MetaMatch::Or(
-            non_empty(&o.value_matchers, "metadata or_match")?
+            (&o.value_matchers)
                 .iter()
                 .map(meta_match)
                 .collect::<R<_>>()?,

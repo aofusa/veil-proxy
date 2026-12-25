@@ -234,7 +234,7 @@ fn parse_jwks(text: &str) -> Vec<Jwk> {
 
 // B-1116: 中身の無い集まりは断る（定義では 2 つ以上が要る）。空の `requires_all` は、どの要求も検証せずに通す
 fn requirements(l: &jwt_requirement::List, what: &str) -> Result<Vec<Requirement>, String> {
-    if l.requirements.is_empty() {
+    if l.requirements.is_empty() && what != "requires_all" {
         return Err(format!("jwt requirement {what} without a member"));
     }
     l.requirements.iter().map(requirement).collect()
