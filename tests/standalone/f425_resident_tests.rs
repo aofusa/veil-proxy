@@ -122,12 +122,21 @@ const PASSED: &str = "passed";
 
 /// `(名前, instance_reuse, failure_policy)` のモジュールと、そのモジュールだけのルート `/<名前>`、上流の門
 fn start(modules: &[(&str, bool, &str)]) -> (tempfile::TempDir, Ports, Vec<Gate>, VeilProcess) {
+    start_with(modules, "")
+}
+
+/// [`start`] に、`[wasm.defaults]` へ足す行 `defaults` を渡せる形
+fn start_with(
+    modules: &[(&str, bool, &str)],
+    defaults: &str,
+) -> (tempfile::TempDir, Ports, Vec<Gate>, VeilProcess) {
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let ports = Ports::alloc();
     let mut config = listeners_toml(ports, &cert, &key);
     // `h` の要求が CPU の上限に当たらない
     config.push_str("\n[wasm]\nenabled = true\n[wasm.defaults]\nmax_execution_time_ms = 10000\n");
+    config.push_str(defaults);
     let mut rest = String::new();
     let mut gates = Vec::new();
     for (name, reuse, policy) in modules {
@@ -336,7 +345,12 @@ fn f425_an_http_call_can_reach_the_same_module() {
 #[test]
 fn b1065_a_request_that_waits_too_long_for_the_instance_gets_503() {
     let modules = [("closed", true, "fail_closed"), ("open", true, "fail_open")];
-    let (_dir, ports, _gates, veil) = start(&modules);
+    // この試験は、`h` の要求が譲りながら走ることが前提。譲らなければ、ワーカー（1 本）はほかの要求を読みもしないので、待つ
+    // 要求はインスタンスの順番でなくソケットで待ち、順に全部通る。`fuel` の計り方（インタープリタで動かす OS の既定）は、
+    // ホスト関数の中の時間を数えずに燃料の量で譲るので、時計の読みが遅い機械では、既定の間隔だと走っている間に 1 度も
+    // 譲らない。間隔を小さくして、どの OS・計り方でも譲る形にする（製品の側は B-1143。B-1143 が入ったら、既定の間隔の版を
+    // 足して退行の試験にする）
+    let (_dir, ports, _gates, veil) = start_with(&modules, "yield_interval_us = 1\n");
     for proto in [Proto::H1, Proto::H2c] {
         for (module, ..) in modules {
             let what = format!("{module} {proto:?}");
