@@ -19,6 +19,7 @@ use crate::runtime::yield_now;
 use crate::wasm_plugin_config::ModuleRef;
 
 thread_local! {
+    static INTERPRETER: Cell<bool> = const { Cell::new(false) };
     /// 立っている間、`http_call` の応答は届かない
     static HOLD_HTTP_CALLS: Cell<bool> = const { Cell::new(false) };
     /// 最後に `failure_policy` を当てた失敗の、元のトラップ
@@ -373,7 +374,7 @@ fn wasm_config(
         enabled: true,
         defaults,
         modules,
-        interpreter: false,
+        interpreter: INTERPRETER.with(Cell::get),
         grpc_connect_timeout_ms: super::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
         http_call_max_timeout_ms: super::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
         http_call_max_response_bytes: super::DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
@@ -2589,6 +2590,109 @@ fn b1065_a_resident_callback_that_keeps_running_is_still_cut() {
             }
         }
     });
+}
+
+/// 1.9 秒まで走る元のゲスト。`before` は終わりの時刻を決める前に走る
+fn until_module(before: &str) -> String {
+    with_busy(
+        r#"(import "env" "proxy_get_current_time_nanoseconds" (func $now (param i32) (result i32)))"#,
+        &format!(
+            r#"(func $time (result i64)
+    (if (call $now (i32.const 160)) (then unreachable))
+    (i64.load (i32.const 160)))
+  (func $wait (param $ns i64) (local $until i64)
+    (local.set $until (i64.add (call $time) (local.get $ns)))
+    (loop $l (br_if $l (i64.lt_u (call $time) (local.get $until)))))
+  (func $busy {before} (call $wait (i64.const 1900000000)))"#
+        ),
+    )
+}
+
+/// 2 つの形がどう起きるか（いつも落として、結果を出す）
+#[test]
+fn b1170_probe_why() {
+    use std::fmt::Write;
+    const NAME: &str = "b1170_why";
+    let report = crate::runtime::block_on(async move {
+        let mut out = String::new();
+        let pause = Duration::from_millis(1500);
+        for interp in [false, true] {
+            INTERPRETER.with(|i| i.set(interp));
+            // 1. 最初の譲りが、ゲストが回り始める前に来る割合（元の試験と同じ手順の所まで）
+            let defaults = || WasmDefaults {
+                max_execution_time_ms: 10_000,
+                ..Default::default()
+            };
+            let module = busy_until_marked();
+            let mut early = 0;
+            let n = 400;
+            for _ in 0..n {
+                let engine = with_module(&module, |path| {
+                    let policy = FailurePolicy::FailClosed;
+                    engine_metered(path, &[NAME], true, policy, defaults(), Metering::Clock)
+                });
+                counts(&engine, NAME).await;
+                mark(NAME, false);
+                let r = Request::new(&engine, NAME);
+                let mut slow = Box::pin(async move { r.request(17).await });
+                advance_in(&mut slow, 1, "why").await;
+                early += u32::from(!is_busy(NAME));
+                mark(NAME, true);
+                let _ = slow.await;
+            }
+            let _ = writeln!(
+                out,
+                "WHY interp={interp}: the first yield is before the loop {early}/{n}"
+            );
+            // 2. 終わりの時刻を決める前に 30 ms 走らせる（必ずその前に譲る）
+            let before = "(call $wait (i64.const 30000000))";
+            for dropped in [false, true] {
+                let engine = metered(&until_module(before), true, Metering::Clock, 10_000, 1_000);
+                counts(&engine, "m").await;
+                let r = Request::new(&engine, "m");
+                let mut slow = Box::pin(async move { r.request(17).await });
+                advance_in(&mut slow, 1, "why").await;
+                let mut result = None;
+                if dropped {
+                    drop(slow);
+                    stall(pause);
+                } else {
+                    stall(pause);
+                    result = Some(outcome(slow.await));
+                }
+                let c = Request::new(&engine, "m").request(1).await;
+                let c = match c {
+                    FilterResult::LocalResponse(r) => (r.status_code, r.body.to_vec()),
+                    _ => (0, Vec::new()),
+                };
+                let _ = writeln!(
+                    out,
+                    "WHY interp={interp} early yield, dropped={dropped}: {result:?} then {c:?}"
+                );
+            }
+            // 3. 使い回さないモジュール: 止まった後にエポックが進まない
+            for hold in [false, true] {
+                let engine = metered(&until_module(""), false, Metering::Clock, 10_000, 1_000);
+                let r = Request::new(&engine, "m");
+                let mut slow = Box::pin(async move { r.request(17).await });
+                let mut yields = 0;
+                let r = std::future::poll_fn(|cx| loop {
+                    if let Poll::Ready(r) = slow.as_mut().poll(cx) {
+                        return Poll::Ready(outcome(r));
+                    }
+                    yields += 1;
+                    stall(pause);
+                    if hold {
+                        engine.ticker.hold();
+                    }
+                })
+                .await;
+                let _ = writeln!(out, "WHY interp={interp} a new instance, epoch held={hold}: {r:?} after {yields} yields");
+            }
+        }
+        out
+    });
+    panic!("panicked at the probe report\n{report}");
 }
 
 /// 組の一覧と枠（[`super::resident_set`]）

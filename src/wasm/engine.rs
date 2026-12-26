@@ -254,7 +254,7 @@ pub struct FilterEngine {
     /// 実時間の上限を引き直す（B-56）。
     limits: Limits,
     /// エポックを進める専用スレッド（`clock` はコールバックの前に起こす）
-    ticker: Arc<super::metering::Ticker>,
+    pub(super) ticker: Arc<super::metering::Ticker>,
     /// 作った元の `[wasm]` とモジュール・`data_files` のファイルの印（B-404。実行可能なメモリを作れないリロードで、
     /// このエンジンを使い続けてよいかを判断する）
     source: super::source::WasmSource,
