@@ -101,6 +101,14 @@ fn counting_module(upstream: &str, headers: &str, reply_at: u32, log: &str) -> S
 
 /// 接続ごとに、要求の見出しを読んでから `serve`（接続と、要求のパス）を呼ぶ上流
 pub(super) fn spawn_upstream(serve: impl Fn(TcpStream, &str) + Send + Sync + 'static) -> u16 {
+    spawn_upstream_counted(Arc::default(), serve)
+}
+
+/// [`spawn_upstream`] と同じ上流で、受理した接続の数を `accepted` に数える（B-1167 の切り分け）
+pub(super) fn spawn_upstream_counted(
+    accepted: Arc<AtomicUsize>,
+    serve: impl Fn(TcpStream, &str) + Send + Sync + 'static,
+) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let serve = std::sync::Arc::new(serve);
@@ -108,6 +116,7 @@ pub(super) fn spawn_upstream(serve: impl Fn(TcpStream, &str) + Send + Sync + 'st
     std::thread::spawn(move || {
         for s in incoming {
             let Ok(mut s) = s else { continue };
+            accepted.fetch_add(1, Ordering::SeqCst);
             let serve = serve.clone();
             std::thread::spawn(move || {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(60)));

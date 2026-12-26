@@ -5,10 +5,13 @@
 //!
 //! veil は `threads = 1`。
 
+use super::b1167_diag::diagnose;
 use super::standalone::parity::*;
 use super::standalone::*;
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -67,14 +70,18 @@ fn module(upstream: &str) -> String {
     )
 }
 
-/// 接続ごとに、要求の見出しを読んでから `serve`（接続と、要求のパス）を呼ぶ上流
-fn spawn_upstream(serve: impl Fn(TcpStream, &str) + Send + Sync + 'static) -> u16 {
+/// 接続ごとに、要求の見出しを読んでから `serve`（接続と、要求のパス）を呼ぶ上流。受理した接続の数を `accepted` に数える
+fn spawn_upstream(
+    accepted: Arc<AtomicUsize>,
+    serve: impl Fn(TcpStream, &str) + Send + Sync + 'static,
+) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let serve = std::sync::Arc::new(serve);
     std::thread::spawn(move || {
         for s in l.incoming() {
             let Ok(mut s) = s else { continue };
+            accepted.fetch_add(1, Ordering::SeqCst);
             let serve = serve.clone();
             std::thread::spawn(move || {
                 let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
@@ -98,28 +105,54 @@ struct Gate {
     port: u16,
     asked: mpsc::Receiver<()>,
     open: Arc<(Mutex<bool>, Condvar)>,
+    /// 上流が受理した接続の数
+    accepted: Arc<AtomicUsize>,
+    /// 届いた知らせの数
+    arrived: Cell<usize>,
+    /// veil の平文のポート
+    veil_port: u16,
 }
 
 impl Gate {
-    fn new() -> Self {
+    fn new(veil_port: u16) -> Self {
         let (tx, asked) = mpsc::channel();
         let tx = Mutex::new(tx);
         let open = Arc::new((Mutex::new(false), Condvar::new()));
         let gate = Arc::clone(&open);
-        let port = spawn_upstream(move |mut s, _| {
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let port = spawn_upstream(Arc::clone(&accepted), move |mut s, _| {
             let _ = tx.lock().unwrap().send(());
             let (open, changed) = &*gate;
             let open = open.lock().unwrap();
             drop(changed.wait_while(open, |open| !*open).unwrap());
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         });
-        Self { port, asked, open }
+        Self {
+            port,
+            asked,
+            open,
+            accepted,
+            arrived: Cell::new(0),
+            veil_port,
+        }
     }
 
-    fn wait_for_call(&self, veil: &VeilProcess) {
-        self.asked
-            .recv_timeout(Duration::from_secs(30))
-            .unwrap_or_else(|e| panic!("no call reached the upstream: {e}\n{}", veil.log()));
+    fn wait_for_call(&self, veil: &VeilProcess, expected: usize) {
+        if let Err(e) = self.asked.recv_timeout(Duration::from_secs(30)) {
+            let diagnosis = diagnose(
+                &self.asked,
+                self.arrived.get(),
+                expected,
+                self.port,
+                self.veil_port,
+                &self.accepted,
+            );
+            panic!(
+                "no call reached the upstream: {e}\n{diagnosis}\n{}",
+                veil.log()
+            );
+        }
+        self.arrived.set(self.arrived.get() + 1);
     }
 
     fn open(&self) {
@@ -149,7 +182,7 @@ fn start(modules: &[&str]) -> (tempfile::TempDir, Ports, Vec<Gate>, VeilProcess)
              allow_send_local_response = true\nallow_request_headers_read = true\n",
             tp(&path)
         ));
-        let gate = Gate::new();
+        let gate = Gate::new(ports.clear);
         rest.push_str(&format!(
             "\n[upstreams.\"{name}\"]\nservers = [\"http://127.0.0.1:{}\"]\n\
              [[route]]\nmodules = [\"{name}\"]\n[route.conditions]\npath = \"/{name}\"\n\
@@ -197,7 +230,7 @@ fn wait_in_calls(
         .collect();
     // 1 つがインスタンスを占有していれば、2 つ目は届かない
     for _ in &waiting {
-        gate.wait_for_call(veil);
+        gate.wait_for_call(veil, waiting.len());
     }
     waiting
 }

@@ -171,6 +171,14 @@ mod b950_http_call_tests;
 #[path = "standalone/b1167_probe_tests.rs"]
 mod b1167_probe_tests;
 
+// B-1167 の切り分けの probe（main へ入れない）: 門へ呼び出しが届かないときの診断と、veil を使わない受け付けの再現
+#[cfg(unix)]
+#[path = "standalone/b1167_accept_probe_tests.rs"]
+mod b1167_accept_probe_tests;
+#[cfg(feature = "wasm")]
+#[path = "standalone/b1167_diag.rs"]
+mod b1167_diag;
+
 // F-425: instance_reuse のインスタンスを処理中の要求で共有する（http_call を待つ間・トラップの及ぶ範囲・切れた接続）
 #[cfg(feature = "wasm")]
 #[path = "standalone/f425_resident_tests.rs"]

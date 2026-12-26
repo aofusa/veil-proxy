@@ -3,10 +3,13 @@
 //!
 //! veil は `threads = 1`。ワーカーはリスナーごとなので、同じインスタンスを使うのは [`workers`] の組の中の要求。
 
-use super::b950_http_call_tests::{get_headers, spawn_upstream};
+use super::b1167_diag::diagnose;
+use super::b950_http_call_tests::{get_headers, spawn_upstream_counted};
 use super::standalone::parity::*;
 use super::standalone::*;
+use std::cell::Cell;
 use std::io::Write;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -91,28 +94,55 @@ struct Gate {
     port: u16,
     asked: mpsc::Receiver<()>,
     open: Arc<(Mutex<bool>, Condvar)>,
+    /// 上流が受理した接続の数（B-1167 の診断）
+    accepted: Arc<AtomicUsize>,
+    /// 届いた知らせの数
+    arrived: Cell<usize>,
+    /// veil の平文のポート
+    veil_port: u16,
 }
 
 impl Gate {
-    fn new() -> Self {
+    fn new(veil_port: u16) -> Self {
         let (tx, asked) = mpsc::channel();
         let tx = Mutex::new(tx);
         let open = Arc::new((Mutex::new(false), Condvar::new()));
         let gate = Arc::clone(&open);
-        let port = spawn_upstream(move |mut s, _| {
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let port = spawn_upstream_counted(Arc::clone(&accepted), move |mut s, _| {
             let _ = tx.lock().unwrap().send(());
             let (open, changed) = &*gate;
             let open = open.lock().unwrap();
             drop(changed.wait_while(open, |open| !*open).unwrap());
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
         });
-        Self { port, asked, open }
+        Self {
+            port,
+            asked,
+            open,
+            accepted,
+            arrived: Cell::new(0),
+            veil_port,
+        }
     }
 
-    fn wait_for_call(&self, veil: &VeilProcess) {
-        self.asked
-            .recv_timeout(Duration::from_secs(30))
-            .unwrap_or_else(|e| panic!("no call reached the upstream: {e}\n{}", veil.log()));
+    /// 呼び出しが 1 本届くまで待つ。`expected` はこの門で待っている呼び出しの数（診断の文に出す）
+    fn wait_for_call(&self, veil: &VeilProcess, expected: usize) {
+        if let Err(e) = self.asked.recv_timeout(Duration::from_secs(30)) {
+            let diagnosis = diagnose(
+                &self.asked,
+                self.arrived.get(),
+                expected,
+                self.port,
+                self.veil_port,
+                &self.accepted,
+            );
+            panic!(
+                "no call reached the upstream: {e}\n{diagnosis}\n{}",
+                veil.log()
+            );
+        }
+        self.arrived.set(self.arrived.get() + 1);
     }
 
     fn open(&self) {
@@ -152,7 +182,7 @@ fn start_with(
              allow_send_local_response = true\nallow_request_headers_read = true\n",
             tp(&path)
         ));
-        let gate = Gate::new();
+        let gate = Gate::new(ports.clear);
         // `loop` の上流は veil 自身
         let upstream = if *name == "loop" {
             ports.clear
@@ -206,7 +236,7 @@ fn wait_in_calls(
         .collect();
     // 1 つがインスタンスを占有していれば、2 つ目は届かない
     for _ in &waiting {
-        gate.wait_for_call(veil);
+        gate.wait_for_call(veil, waiting.len());
     }
     waiting
 }
@@ -295,11 +325,11 @@ fn f425_a_trap_reaches_only_requests_sharing_the_instance() {
 #[test]
 fn f425_a_request_runs_to_its_end_after_the_client_disconnects() {
     let (_dir, ports, gates, veil) = start(&[("shared", true, "fail_closed")]);
-    for _ in 0..3 {
+    for i in 0..3 {
         let mut s = connect_local(ports.clear, Duration::from_secs(5)).unwrap();
         s.write_all(b"GET /shared HTTP/1.1\r\nHost: localhost\r\nx-do: c\r\n\r\n")
             .unwrap();
-        gates[0].wait_for_call(&veil);
+        gates[0].wait_for_call(&veil, i + 1);
         drop(s);
     }
     // 切れた 3 つはまだ途中（自分を入れて 4 つ）
