@@ -2695,5 +2695,87 @@ fn b1170_probe_why() {
     panic!("panicked at the probe report\n{report}");
 }
 
+/// CPU を取り合うスレッドがいる時に、元の試験の形が自然に落ちる回数（いつも落として、結果を出す）
+#[test]
+fn b1170_probe_load() {
+    use std::fmt::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    const NAME: &str = "b1170_load";
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let mut report = String::new();
+    for per_core in [0, 4, 16] {
+        let stop = Arc::new(AtomicBool::new(false));
+        let load: Vec<_> = (0..cores * per_core)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || while !stop.load(Ordering::Relaxed) {})
+            })
+            .collect();
+        let out = crate::runtime::block_on(async move {
+            let mut out = String::new();
+            let pause = Duration::from_millis(1500);
+            INTERPRETER.with(|i| i.set(true));
+            let defaults = || WasmDefaults {
+                max_execution_time_ms: 10_000,
+                ..Default::default()
+            };
+            let module = busy_until_marked();
+            let (mut early, n) = (0, 200);
+            for _ in 0..n {
+                let engine = with_module(&module, |path| {
+                    let policy = FailurePolicy::FailClosed;
+                    engine_metered(path, &[NAME], true, policy, defaults(), Metering::Clock)
+                });
+                counts(&engine, NAME).await;
+                mark(NAME, false);
+                let r = Request::new(&engine, NAME);
+                let mut slow = Box::pin(async move { r.request(17).await });
+                advance_in(&mut slow, 1, "load").await;
+                early += u32::from(!is_busy(NAME));
+                mark(NAME, true);
+                let _ = slow.await;
+            }
+            let _ = writeln!(
+                out,
+                "LOAD {per_core}/core: the first yield is before the loop {early}/{n}"
+            );
+            let (mut again, mut uncut, n) = (Vec::new(), 0, 25);
+            for _ in 0..n {
+                let engine = metered(&until_module(""), true, Metering::Clock, 10_000, 1_000);
+                counts(&engine, "m").await;
+                let r = Request::new(&engine, "m");
+                let mut slow = Box::pin(async move { r.request(17).await });
+                advance_in(&mut slow, 1, "load").await;
+                drop(slow);
+                stall(pause);
+                match Request::new(&engine, "m").request(1).await {
+                    FilterResult::LocalResponse(r) if r.body.first() == Some(&3) => {}
+                    FilterResult::LocalResponse(r) => again.push((r.status_code, r.body.to_vec())),
+                    _ => again.push((0, Vec::new())),
+                }
+                let engine = metered(&until_module(""), false, Metering::Clock, 10_000, 1_000);
+                let r = Request::new(&engine, "m");
+                let mut slow = Box::pin(async move { r.request(17).await });
+                let r = std::future::poll_fn(|cx| loop {
+                    if let Poll::Ready(r) = slow.as_mut().poll(cx) {
+                        return Poll::Ready(outcome(r));
+                    }
+                    stall(pause);
+                })
+                .await;
+                uncut += u32::from(r == Ok(17));
+            }
+            let _ = writeln!(out, "LOAD {per_core}/core: a resident is recreated {}/{n} {again:?}, a new instance is not cut {uncut}/{n}", again.len());
+            out
+        });
+        stop.store(true, Ordering::Relaxed);
+        for t in load {
+            t.join().unwrap();
+        }
+        report.push_str(&out);
+    }
+    panic!("panicked at the probe report\n{report}");
+}
+
 /// 組の一覧と枠（[`super::resident_set`]）
 mod sets;
