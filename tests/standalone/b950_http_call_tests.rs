@@ -112,9 +112,18 @@ pub(super) fn spawn_upstream_counted(
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let serve = std::sync::Arc::new(serve);
-    let incoming = incoming_until_test_end(l);
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&l);
+    let mut incoming = incoming_until_test_end(l);
     std::thread::spawn(move || {
-        for s in incoming {
+        loop {
+            // 変異（入れない）: 4 本目は、次の接続が来るまで受理しない（待ち受けの列に残る = accept の起こしを失った形）
+            if accepted.load(Ordering::SeqCst) == 3 {
+                let deadline = Instant::now() + Duration::from_secs(120);
+                while accept_queue(fd) < 2 && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            let Some(s) = incoming.next() else { break };
             let Ok(mut s) = s else { continue };
             accepted.fetch_add(1, Ordering::SeqCst);
             let serve = serve.clone();
@@ -133,6 +142,25 @@ pub(super) fn spawn_upstream_counted(
         }
     });
     port
+}
+
+/// 変異（入れない）: 待ち受け `fd` の、受理を待つ接続の数（Linux の `TCP_INFO`）
+fn accept_queue(fd: libc::c_int) -> u32 {
+    // SAFETY: `tcp_info` は全部 0 で有効な値
+    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+    // SAFETY: `info` と `len` は呼び出しの間有効で、`len` は `info` の大きさ
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            &mut info as *mut libc::tcp_info as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    assert_eq!(rc, 0, "TCP_INFO: {}", std::io::Error::last_os_error());
+    info.tcpi_unacked
 }
 
 /// `[[wasm.modules]]` とルート（`/<name>`）を足す
