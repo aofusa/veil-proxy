@@ -1,8 +1,8 @@
 //! Linkerd の宛先・ポリシーの購読とメッシュモデルへの変換（F-223）。
 //!
-//! - outbound: 元の宛先（IP:ポート）ごとに `OutboundPolicies.Watch` を購読し、プロトコル（検出・HTTP・opaque）・
+//! - outbound: 元の宛先（IP:ポート）ごとに `OutboundPolicies.Watch` を購読し、プロトコル（検出・HTTP・opaque・TLS）・
 //!   HTTPRoute のルール（一致・フィルタ・バックエンドの重み・タイムアウト・リトライ）・failure accrual を
-//!   HTTP の接続管理（[`HttpCm`]）と L4（[`TcpProxyCfg`]）にする。バックエンドは `Destination.Get`
+//!   HTTP の接続管理（[`HttpCm`]）と L4（[`TcpProxyCfg`]。TLS のルートは SNI で選ぶ [`TlsRoutes`]）にする。バックエンドは `Destination.Get`
 //!   （サービスの authority）を購読してエンドポイント（アドレス・重み・相手の ID・HTTP/2 のヒント・
 //!   opaque transport のポート）を [`ClusterSlot`] に入れる。
 //! - inbound: ポートごとに `InboundServerPolicies.WatchPort` を購読し、プロトコルと認可（Server・
@@ -13,6 +13,7 @@
 use super::control::{self, CtlTarget, Request};
 use super::env::Config;
 use super::proto as p;
+use crate::mesh::host_routes::{HostGroup, HostPattern, HostRoutes};
 use crate::mesh::model::*;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
@@ -36,13 +37,67 @@ const WATCH_IDLE: Duration = Duration::from_secs(15 * 60);
 
 /// outbound の宛先の設定。
 pub enum OutCfg {
-    /// HTTP（`detect` なら先読みで HTTP でなければ `opaque` へ）
+    /// HTTP（`detect` なら先読みで HTTP でなければ `opaque` へ。`detect` でなければ `opaque` は無い = HTTP だけの宛先）
     Http {
         hcm: Arc<HttpCm>,
         detect: bool,
         opaque: Option<Arc<TcpProxyCfg>>,
     },
     Opaque(Arc<TcpProxyCfg>),
+    /// ClientHello の SNI でルートを選ぶ
+    Tls(TlsRoutes),
+}
+
+/// TLS のルート（SNI の条件と行き先）。`HostPattern::rank` の順に並べてあり、最初に当たった物を使う。
+pub struct TlsRoutes(Vec<(HostPattern, Arc<TcpProxyCfg>)>);
+
+impl TlsRoutes {
+    /// 接続の行き先。`sni` は小文字。空の名前・どのルートにも当たらない名前は `None` = 閉じる
+    pub fn find(&self, sni: &str) -> Option<&Arc<TcpProxyCfg>> {
+        let sni = sni.strip_suffix('.').unwrap_or(sni);
+        if sni.is_empty() {
+            return None;
+        }
+        self.0
+            .iter()
+            .find(|(p, _)| p.matches(sni))
+            .map(|(_, tp)| tp)
+    }
+}
+
+impl HostPattern {
+    /// 制御プレーンの一致の条件。種類の読めない物・名前の空の物は `None`
+    fn read(m: &p::HostMatch) -> Option<Self> {
+        let name = |s: &str| {
+            let s = s.strip_suffix('.').unwrap_or(s).to_ascii_lowercase();
+            (!s.is_empty()).then_some(s)
+        };
+        Some(match m.r#match.as_ref()? {
+            p::host_match::Match::Exact(h) => HostPattern::Exact(name(h)?),
+            p::host_match::Match::Suffix(s) => {
+                let labels: Vec<&str> = s.reverse_labels.iter().rev().map(|l| l.as_str()).collect();
+                HostPattern::Suffix(format!(".{}", name(&labels.join("."))?))
+            }
+        })
+    }
+
+    /// 優先の順（小さい方が先）: 完全一致 → 長い接尾辞 → 条件なし。同じ順位は、ルートの並びのまま
+    fn rank(&self) -> (u8, std::cmp::Reverse<usize>) {
+        match self {
+            HostPattern::Exact(_) => (0, std::cmp::Reverse(0)),
+            HostPattern::Suffix(s) => (1, std::cmp::Reverse(s.len())),
+            HostPattern::Any => (2, std::cmp::Reverse(0)),
+        }
+    }
+
+    /// `name` は小文字・末尾の `.` 無し
+    fn matches(&self, name: &str) -> bool {
+        match self {
+            HostPattern::Any => true,
+            HostPattern::Exact(p) => p == name,
+            HostPattern::Suffix(p) => name.len() > p.len() && name.ends_with(p.as_str()),
+        }
+    }
 }
 
 pub struct OutTarget {
@@ -115,6 +170,10 @@ fn backends_of(oc: &OutCfg) -> Vec<Arc<ClusterSlot>> {
             tcp(t);
             None
         }
+        OutCfg::Tls(routes) => {
+            routes.0.iter().for_each(|(_, t)| tcp(t));
+            None
+        }
     };
     if let Some(RouteRef::Inline(t)) = hcm.map(|h| &h.routes) {
         for vh in &t.vhosts {
@@ -124,6 +183,9 @@ fn backends_of(oc: &OutCfg) -> Vec<Arc<ClusterSlot>> {
                         ClusterTarget::Single(c) => v.push(c.clone()),
                         ClusterTarget::Weighted { clusters, .. } => {
                             v.extend(clusters.iter().map(|w| w.cluster.clone()))
+                        }
+                        ClusterTarget::WithFailures { targets, .. } => {
+                            v.extend(targets.iter().filter_map(|t| t.cluster.clone()))
                         }
                         ClusterTarget::Header(_) => {}
                     }
@@ -257,6 +319,7 @@ pub async fn watch_outbound(cfg: Arc<Config>, dst: SocketAddr) {
         })),
     };
     let mut backoff = Duration::from_millis(100);
+    let mut has_policy = false;
     loop {
         if crate::config::SHUTDOWN_FLAG.load(Ordering::Relaxed) {
             return;
@@ -266,10 +329,7 @@ pub async fn watch_outbound(cfg: Arc<Config>, dst: SocketAddr) {
                 match c.next::<p::OutboundPolicy>(WATCH_IDLE).await {
                     Ok(Some(pol)) => {
                         backoff = Duration::from_millis(100);
-                        match translate_outbound(&cfg, dst, &pol) {
-                            Ok(oc) => t.cfg.store(Some(Arc::new(oc))),
-                            Err(e) => ftlog::warn!("[linkerd] outbound policy for {}: {}", dst, e),
-                        }
+                        has_policy = apply_outbound(&cfg, dst, &t, &pol, has_policy);
                     }
                     Ok(None) => break,
                     Err(e) => {
@@ -290,6 +350,81 @@ pub async fn watch_outbound(cfg: Arc<Config>, dst: SocketAddr) {
     }
 }
 
+/// 届いたポリシーを宛先の設定にする。戻り値は、読めたポリシーを使っているか（`has_policy` は、これまでの戻り値）。
+fn apply_outbound(
+    cfg: &Arc<Config>,
+    dst: SocketAddr,
+    t: &OutTarget,
+    pol: &p::OutboundPolicy,
+    has_policy: bool,
+) -> bool {
+    match translate_outbound(cfg, dst, pol) {
+        Ok(oc) => {
+            t.cfg.store(Some(Arc::new(oc)));
+            true
+        }
+        Err(e) if has_policy => {
+            ftlog::warn!(
+                "[linkerd] outbound policy for {}: {}; the previous policy stays in use",
+                dst,
+                e
+            );
+            true
+        }
+        // B-1021: 読めないポリシーは拒否かもしれないので、元の宛先へ素通しにしない
+        Err(e) => {
+            ftlog::warn!(
+                "[linkerd] outbound policy for {}: {}; connections are refused until a valid policy arrives",
+                dst,
+                e
+            );
+            t.cfg.store(Some(Arc::new(OutCfg::Opaque(refuse_tcp()))));
+            false
+        }
+    }
+}
+
+/// 届いたポリシーをポートの設定にする。戻り値は、読めたポリシーを使っているか（`has_policy` は、これまでの戻り値）。
+fn apply_inbound(cfg: &Config, port: u16, t: &InPort, srv: &p::Server, has_policy: bool) -> bool {
+    match translate_inbound(cfg, port, srv) {
+        Ok(ic) => {
+            if let RouteRef::Inline(rt) = &ic.hcm.routes {
+                ftlog::debug!(
+                    "[linkerd] inbound {}: {:?} routes {:?}, {} server authorizations",
+                    port,
+                    ic.proto,
+                    rt.vhosts
+                        .iter()
+                        .flat_map(|v| v.routes.iter())
+                        .map(|r| format!("{} {:?}", r.name, r.path))
+                        .collect::<Vec<_>>(),
+                    srv.authorizations.len()
+                );
+            }
+            t.cfg.store(Some(Arc::new(ic)));
+            true
+        }
+        Err(e) if has_policy => {
+            ftlog::warn!(
+                "[linkerd] inbound policy for {}: {}; the previous policy stays in use",
+                port,
+                e
+            );
+            true
+        }
+        // B-1145: 読めないポリシーは、既定のポリシー（許可かもしれない）で代えない
+        Err(e) => {
+            ftlog::warn!(
+                "[linkerd] inbound policy for {}: {}; connections are refused until a valid policy arrives",
+                port,
+                e
+            );
+            t.cfg.store(Some(Arc::new(refuse_inbound())));
+            false
+        }
+    }
+}
+
 pub async fn watch_inbound(cfg: Arc<Config>, port: u16) {
     let Some(t) = IN.load().get(&port).cloned() else {
         return;
@@ -301,6 +436,7 @@ pub async fn watch_inbound(cfg: Arc<Config>, port: u16) {
         port: port as u32,
     };
     let mut backoff = Duration::from_millis(100);
+    let mut has_policy = false;
     loop {
         if crate::config::SHUTDOWN_FLAG.load(Ordering::Relaxed) {
             return;
@@ -310,25 +446,7 @@ pub async fn watch_inbound(cfg: Arc<Config>, port: u16) {
                 match c.next::<p::Server>(WATCH_IDLE).await {
                     Ok(Some(srv)) => {
                         backoff = Duration::from_millis(100);
-                        match translate_inbound(&cfg, port, &srv) {
-                            Ok(ic) => {
-                                if let RouteRef::Inline(rt) = &ic.hcm.routes {
-                                    ftlog::debug!(
-                                        "[linkerd] inbound {}: {:?} routes {:?}, {} server authorizations",
-                                        port,
-                                        ic.proto,
-                                        rt.vhosts
-                                            .iter()
-                                            .flat_map(|v| v.routes.iter())
-                                            .map(|r| format!("{} {:?}", r.name, r.path))
-                                            .collect::<Vec<_>>(),
-                                        srv.authorizations.len()
-                                    );
-                                }
-                                t.cfg.store(Some(Arc::new(ic)))
-                            }
-                            Err(e) => ftlog::warn!("[linkerd] inbound policy for {}: {}", port, e),
-                        }
+                        has_policy = apply_inbound(&cfg, port, &t, &srv, has_policy);
                     }
                     Ok(None) => break,
                     Err(e) => {
@@ -562,7 +680,21 @@ fn backend_slot(
     Some(slot)
 }
 
-/// 元の宛先へそのまま送る（ポリシーが無い宛先・購読の失敗）。
+/// 接続を閉じる行き先（設定もエンドポイントも持たないので、選ばれた接続は上流へ繋がらない）。無効なバックエンドの重みの分を持つ
+// B-1021: 接続の道に分岐を足さずに、その割合だけを閉じる
+static REFUSED: Lazy<Arc<ClusterSlot>> = Lazy::new(|| {
+    let s = ClusterSlot::new("refused");
+    // 購読しないので、届くのを待たせない
+    mark_resolved(&s.name);
+    Arc::new(s)
+});
+
+/// どの接続も閉じる L4 の設定（行き先が無い）。
+fn refuse_tcp() -> Arc<TcpProxyCfg> {
+    Arc::new(tcp_cfg(Vec::new()))
+}
+
+/// 元の宛先へそのまま送る（ポリシーの購読の失敗だけ。届いたポリシーの代わりには使わない）。
 fn forward_tcp(cfg: &Config, dst: SocketAddr) -> Arc<TcpProxyCfg> {
     let key = format!("forward:{}", dst);
     let mut backends = BACKENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -582,7 +714,7 @@ fn forward_tcp(cfg: &Config, dst: SocketAddr) -> Arc<TcpProxyCfg> {
 }
 
 fn tcp_cfg(clusters: Vec<(Arc<ClusterSlot>, u32)>) -> TcpProxyCfg {
-    let total_weight = clusters.iter().map(|(_, w)| *w).sum();
+    let total_weight = clusters.iter().fold(0u32, |n, (_, w)| n.saturating_add(*w));
     TcpProxyCfg {
         stat_prefix: "outbound".into(),
         clusters,
@@ -641,28 +773,121 @@ fn outlier(fa: Option<&p::FailureAccrual>) -> Option<OutlierCfg> {
     })
 }
 
-/// ルートのバックエンドの分配をクラスタの選び方にする。
-fn distribution(
+/// 失敗を返すフィルタ（HTTP と gRPC の `FailureInjector`、opaque と TLS の `Forbidden`・`Invalid`）。
+// B-1021: 拒否（`EgressNetwork` の `Deny`）と、無効なバックエンドは、制御プレーンからこの形で来る
+trait FailureFilter: prost::Message + Default {
+    /// このフィルタが返す失敗。知らない種類は、拒否かもしれないので、いつも失敗にする。失敗でない種類は `None`
+    fn failure(&self) -> Option<InjectedFailure>;
+}
+
+impl FailureFilter for p::HttpFilter {
+    fn failure(&self) -> Option<InjectedFailure> {
+        match &self.kind {
+            Some(p::http_filter::Kind::FailureInjector(f)) => {
+                let status = failure_status(f.status);
+                Some(InjectedFailure {
+                    status,
+                    grpc: crate::mesh::l7::httpcore_grpc_from_http(status),
+                    per_million: ratio_per_million(&f.ratio),
+                })
+            }
+            Some(_) => None,
+            None => Some(InjectedFailure::UNREADABLE),
+        }
+    }
+}
+
+impl FailureFilter for p::GrpcFilter {
+    fn failure(&self) -> Option<InjectedFailure> {
+        match &self.kind {
+            Some(p::grpc_filter::Kind::FailureInjector(f)) => {
+                let (status, grpc) = grpc_failure_code(f.code);
+                Some(InjectedFailure {
+                    status,
+                    grpc,
+                    per_million: ratio_per_million(&f.ratio),
+                })
+            }
+            Some(_) => None,
+            None => Some(InjectedFailure::UNREADABLE),
+        }
+    }
+}
+
+impl FailureFilter for p::OpaqueFilter {
+    /// 種類は `Forbidden` と `Invalid` だけなので、読めない物も含めて、どれも接続を閉じる（値は使わない）
+    fn failure(&self) -> Option<InjectedFailure> {
+        Some(InjectedFailure::UNREADABLE)
+    }
+}
+
+/// gRPC の `FailureInjector` の `code` → gRPC でない要求への HTTP のステータスと、gRPC の要求への `grpc-status`。
+/// gRPC の状態に無い値（制御プレーンは無効なバックエンドに 500 を入れる）は、Linkerd のアプリから見える値と同じ UNKNOWN。
+/// 0 は成功に見えるので、これも UNKNOWN にする。gRPC でない要求には、200 でなく失敗のステータスを返す
+fn grpc_failure_code(code: u32) -> (u16, u32) {
+    match code {
+        7 => (403, 7),
+        1..=16 => (500, code),
+        _ => (500, 2),
+    }
+}
+
+/// ルートの段のフィルタの失敗（要求ごとに順に見る）。
+fn rule_failures<F: FailureFilter>(route: &str, filters: &[F]) -> Vec<InjectedFailure> {
+    let failures: Vec<_> = filters.iter().filter_map(F::failure).collect();
+    if failures.contains(&InjectedFailure::UNREADABLE) {
+        ftlog::warn!(
+            "[linkerd] outbound route {:?}: every request is answered with 500 (the control plane sent a \
+             failure filter, or a filter this proxy cannot read)",
+            route
+        );
+    }
+    failures
+}
+
+/// ルートのバックエンドの分配。失敗を返すバックエンドと、送り先を読めないバックエンドも、重みの分だけ残す
+/// （黙って消すと、その割合がほかのバックエンドへ振り直される）。
+fn route_targets<F: FailureFilter>(
     cfg: &Arc<Config>,
+    route: &str,
     d: Option<&p::Distribution>,
     out: Option<OutlierCfg>,
-) -> Vec<(Arc<ClusterSlot>, u32)> {
+) -> Vec<FailableTarget> {
+    let target = |rb: Option<&p::RouteBackend>, weight: u32| {
+        let cluster = rb
+            .and_then(|rb| rb.backend.as_ref())
+            .and_then(|b| backend_slot(cfg, b, out.clone()));
+        // 読めないバイト列は、既定値 = 種類の無いフィルタ = 失敗
+        let failures: Vec<_> = rb
+            .iter()
+            .flat_map(|rb| rb.filters.iter())
+            .filter_map(|f| F::decode(f.clone()).unwrap_or_default().failure())
+            .collect();
+        if cluster.is_none() || !failures.is_empty() {
+            ftlog::warn!(
+                "[linkerd] outbound route {:?}: a backend with weight {} is invalid or cannot be read; its \
+                 share of the traffic fails",
+                route,
+                weight
+            );
+        }
+        FailableTarget {
+            cluster,
+            weight,
+            failures,
+        }
+    };
     match d.and_then(|d| d.kind.as_ref()) {
         Some(p::distribution::Kind::FirstAvailable(f)) => f
             .backends
             .iter()
-            .filter_map(|rb| rb.backend.as_ref())
-            .filter_map(|b| backend_slot(cfg, b, out.clone()))
             .take(1)
-            .map(|s| (s, 1))
+            .map(|rb| target(Some(rb), 1))
             .collect(),
         Some(p::distribution::Kind::RandomAvailable(r)) => r
             .backends
             .iter()
-            .filter_map(|wb| {
-                let b = wb.backend.as_ref()?.backend.as_ref()?;
-                Some((backend_slot(cfg, b, out.clone())?, wb.weight))
-            })
+            .map(|wb| target(wb.backend.as_ref(), wb.weight))
             .collect(),
         _ => Vec::new(),
     }
@@ -761,8 +986,11 @@ fn route_match(
     Ok((path, headers, query))
 }
 
+/// ルートの強さ（大きい方が先）
+type Precedence = (u8, usize, usize, usize);
+
 /// Gateway API の優先順（完全一致のパス → 長い接頭辞 → メソッド → ヘッダの数 → クエリの数）。
-fn precedence(r: &MeshRoute) -> (u8, usize, usize, usize) {
+fn precedence(r: &MeshRoute) -> Precedence {
     let (kind, len) = match &r.path {
         PathMatch::Exact(s) => (3, s.len()),
         PathMatch::Separated(s) | PathMatch::Prefix(s) => (2, s.len()),
@@ -770,6 +998,13 @@ fn precedence(r: &MeshRoute) -> (u8, usize, usize, usize) {
         _ => (0, 0),
     };
     (kind, len, r.headers.len(), r.query.len())
+}
+
+/// GRPCRoute の規則の優先順。[`grpc_match`] がどの規則にも足す `:method` の条件は数えない（条件の無い規則との並びを変えない）
+fn grpc_precedence(r: &MeshRoute) -> Precedence {
+    let (kind, len, headers, query) = precedence(r);
+    let method = r.headers.first().is_some_and(|h| h.name == ":method");
+    (kind, len, headers - usize::from(method), query)
 }
 
 fn base_route(name: &str, action: RouteAction) -> MeshRoute {
@@ -788,34 +1023,67 @@ fn base_route(name: &str, action: RouteAction) -> MeshRoute {
         fault: None,
         cors: None,
         rbac: None,
+        failures: Vec::new(),
+    }
+}
+
+/// 分配からクラスタの選び方を作る（行き先が 1 つも無ければ `None`）。
+fn cluster_target(targets: Vec<FailableTarget>) -> Option<ClusterTarget> {
+    let total = targets
+        .iter()
+        .fold(0u32, |n, t| n.saturating_add(t.weight))
+        .max(1);
+    if targets
+        .iter()
+        .any(|t| t.cluster.is_none() || !t.failures.is_empty())
+    {
+        return Some(ClusterTarget::WithFailures { targets, total });
+    }
+    let mut clusters: Vec<WeightedTarget> = targets
+        .into_iter()
+        .filter_map(|t| {
+            Some(WeightedTarget {
+                cluster: t.cluster?,
+                weight: t.weight,
+                request_ops: HeaderOps::default(),
+                response_ops: HeaderOps::default(),
+            })
+        })
+        .collect();
+    match clusters.len() {
+        0 => None,
+        1 => clusters.pop().map(|t| ClusterTarget::Single(t.cluster)),
+        _ => Some(ClusterTarget::Weighted { clusters, total }),
+    }
+}
+
+/// 分配をルートの動作にする（行き先の無い分配は 500）。
+fn route_action(
+    targets: Vec<FailableTarget>,
+    timeouts: Option<&p::Timeouts>,
+    request_timeout: &Option<p::Duration>,
+    retry: Option<Arc<RetryPolicy>>,
+) -> RouteAction {
+    match cluster_target(targets) {
+        Some(t) => RouteAction::Forward(Arc::new(forward_action(
+            t,
+            timeouts,
+            request_timeout,
+            retry,
+        ))),
+        None => RouteAction::Direct {
+            status: 500,
+            body: Bytes::from_static(b"no backends"),
+        },
     }
 }
 
 fn forward_action(
-    clusters: Vec<(Arc<ClusterSlot>, u32)>,
+    target: ClusterTarget,
     timeouts: Option<&p::Timeouts>,
     request_timeout: &Option<p::Duration>,
     retry: Option<Arc<RetryPolicy>>,
-) -> Option<ForwardAction> {
-    let target = match clusters.len() {
-        0 => return None,
-        1 => ClusterTarget::Single(clusters[0].0.clone()),
-        _ => {
-            let total = clusters.iter().map(|(_, w)| *w).sum::<u32>().max(1);
-            ClusterTarget::Weighted {
-                clusters: clusters
-                    .into_iter()
-                    .map(|(cluster, weight)| WeightedTarget {
-                        cluster,
-                        weight,
-                        request_ops: HeaderOps::default(),
-                        response_ops: HeaderOps::default(),
-                    })
-                    .collect(),
-                total,
-            }
-        }
-    };
+) -> ForwardAction {
     // `response` は要求を送り終えてから、`request`（と古い `request_timeout`）は要求の始まりから数える。両方在れば両方効く
     let timeout = RouteTimeout::new(
         timeouts.and_then(|t| dur(&t.response)),
@@ -823,7 +1091,7 @@ fn forward_action(
             .and_then(|t| dur(&t.request))
             .or_else(|| dur(request_timeout)),
     );
-    Some(ForwardAction {
+    ForwardAction {
         cluster_not_found: 503,
         target,
         timeout,
@@ -837,7 +1105,7 @@ fn forward_action(
         hash: Vec::new(),
         websocket: Some(true),
         connect_terminate: false,
-    })
+    }
 }
 
 fn http_retry(r: &p::HttpRetry) -> Option<Arc<RetryPolicy>> {
@@ -904,7 +1172,8 @@ fn grpc_retry(r: &p::GrpcRetry) -> Option<Arc<RetryPolicy>> {
     }))
 }
 
-/// HTTP のフィルタをルートに入れる（失敗の注入・ヘッダ・リダイレクト）。
+/// HTTP のフィルタのうち、ヘッダ・リダイレクトをルートに入れる（失敗の注入は [`rule_failures`]。制御プレーンは outbound にだけ
+/// 出すので、inbound では読まない）。
 fn apply_http_filters(r: &mut MeshRoute, filters: &[p::HttpFilter]) {
     for f in filters {
         match &f.kind {
@@ -917,14 +1186,6 @@ fn apply_http_filters(r: &mut MeshRoute, filters: &[p::HttpFilter]) {
                 let ops = header_ops(m);
                 r.response_ops.remove.extend(ops.remove);
                 r.response_ops.add.extend(ops.add);
-            }
-            Some(p::http_filter::Kind::FailureInjector(fi)) => {
-                r.fault = Some(Arc::new(FaultCfg {
-                    delay: None,
-                    abort_http: Some((failure_status(fi.status), ratio_per_million(&fi.ratio))),
-                    abort_grpc: None,
-                    headers: Vec::new(),
-                }));
             }
             Some(p::http_filter::Kind::Redirect(rd)) => {
                 r.action = RouteAction::Redirect(Arc::new(RedirectCfg {
@@ -952,7 +1213,7 @@ fn apply_http_filters(r: &mut MeshRoute, filters: &[p::HttpFilter]) {
                     },
                 }));
             }
-            None => {}
+            Some(p::http_filter::Kind::FailureInjector(_)) | None => {}
         }
     }
 }
@@ -967,9 +1228,34 @@ fn failure_status(status: u32) -> u16 {
     }
 }
 
-fn route_table(name: &str, mut routes: Vec<MeshRoute>) -> RouteTable {
-    routes.sort_by_key(|r| std::cmp::Reverse(precedence(r)));
+/// ルートのホスト名の条件。1 つでも読めなければ、ポリシー全体を読めない物にする（条件だけを落とすと広く当たり、ルートだけを
+/// 落とすと、拒否のルートに当たるはずの要求が、ほかの許可のルートへ行く）
+fn host_patterns(route: &str, hosts: &[p::HostMatch]) -> Result<Vec<HostPattern>, String> {
+    let read = |m| {
+        HostPattern::read(m)
+            .ok_or_else(|| format!("a hostname match of route {:?} cannot be read", route))
+    };
+    hosts.iter().map(read).collect()
+}
+
+/// ルートの表（`strength` の順）。ホスト名の条件が 1 つも無ければ、全部のルートを `*` で引く。在れば、名前で選ぶ表を付ける
+fn route_table(
+    name: &str,
+    mut groups: Vec<HostGroup>,
+    strength: fn(&MeshRoute) -> Precedence,
+) -> RouteTable {
+    groups.retain(|g| !g.routes.is_empty());
     let mut t = RouteTable::empty(name);
+    let routes = if groups.iter().all(|g| g.hosts.is_empty()) {
+        let mut routes: Vec<_> = groups.into_iter().flat_map(|g| g.routes).collect();
+        routes.sort_by_key(|r| std::cmp::Reverse(strength(r)));
+        t.catch_all = Some(0);
+        routes
+    } else {
+        let (by_host, routes) = HostRoutes::new(groups, strength);
+        t.by_host = Some(Box::new(by_host));
+        routes
+    };
     t.vhosts.push(VirtualHost {
         name: "*".into(),
         require_tls: false,
@@ -981,7 +1267,6 @@ fn route_table(name: &str, mut routes: Vec<MeshRoute>) -> RouteTable {
         cors: None,
         fault: None,
     });
-    t.catch_all = Some(0);
     t
 }
 
@@ -1024,24 +1309,19 @@ fn outbound_http(
     h: &p::OutboundHttp,
 ) -> Result<Arc<HttpCm>, String> {
     let out = outlier(h.failure_accrual.as_ref());
-    let mut routes = Vec::new();
+    let mut groups = Vec::new();
     for r in &h.routes {
         let rname = r.metadata.as_ref().map(|m| m.name()).unwrap_or_default();
+        let hosts = host_patterns(&rname, &r.hosts)?;
+        let mut routes = Vec::new();
         for rule in &r.rules {
-            let clusters = distribution(cfg, rule.backends.as_ref(), out.clone());
-            let retry = rule.retry.as_ref().and_then(http_retry);
-            let action = match forward_action(
-                clusters,
+            let failures = rule_failures(&rname, &rule.filters);
+            let action = route_action(
+                route_targets::<p::HttpFilter>(cfg, &rname, rule.backends.as_ref(), out.clone()),
                 rule.timeouts.as_ref(),
                 &rule.request_timeout,
-                retry,
-            ) {
-                Some(fa) => RouteAction::Forward(Arc::new(fa)),
-                None => RouteAction::Direct {
-                    status: 500,
-                    body: Bytes::from_static(b"no backends"),
-                },
-            };
+                rule.retry.as_ref().and_then(http_retry),
+            );
             let matches: Vec<Option<&p::HttpRouteMatch>> = if rule.matches.is_empty() {
                 vec![None]
             } else {
@@ -1054,13 +1334,15 @@ fn outbound_http(
                 mr.headers = headers;
                 mr.query = query;
                 apply_http_filters(&mut mr, &rule.filters);
+                mr.failures = failures.clone();
                 routes.push(mr);
             }
         }
+        groups.push(HostGroup { hosts, routes });
     }
     Ok(Arc::new(http_cm(
         &format!("outbound:{}", dst),
-        route_table(&dst.to_string(), routes),
+        route_table(&dst.to_string(), groups, precedence),
         Direction::Outbound,
         Vec::new(),
     )))
@@ -1072,24 +1354,19 @@ fn outbound_grpc(
     g: &p::OutboundGrpc,
 ) -> Result<Arc<HttpCm>, String> {
     let out = outlier(g.failure_accrual.as_ref());
-    let mut routes = Vec::new();
+    let mut groups = Vec::new();
     for r in &g.routes {
         let rname = r.metadata.as_ref().map(|m| m.name()).unwrap_or_default();
+        let hosts = host_patterns(&rname, &r.hosts)?;
+        let mut routes = Vec::new();
         for rule in &r.rules {
-            let clusters = distribution(cfg, rule.backends.as_ref(), out.clone());
-            let retry = rule.retry.as_ref().and_then(grpc_retry);
-            let action = match forward_action(
-                clusters,
+            let failures = rule_failures(&rname, &rule.filters);
+            let action = route_action(
+                route_targets::<p::GrpcFilter>(cfg, &rname, rule.backends.as_ref(), out.clone()),
                 rule.timeouts.as_ref(),
                 &rule.request_timeout,
-                retry,
-            ) {
-                Some(fa) => RouteAction::Forward(Arc::new(fa)),
-                None => RouteAction::Direct {
-                    status: 500,
-                    body: Bytes::from_static(b"no backends"),
-                },
-            };
+                rule.retry.as_ref().and_then(grpc_retry),
+            );
             let matches: Vec<Option<&p::GrpcRouteMatch>> = if rule.matches.is_empty() {
                 vec![None]
             } else {
@@ -1100,19 +1377,29 @@ fn outbound_grpc(
                 if let Some(m) = m {
                     grpc_match(&mut mr, m)?;
                 }
+                mr.failures = failures.clone();
                 routes.push(mr);
             }
         }
+        groups.push(HostGroup { hosts, routes });
     }
     Ok(Arc::new(http_cm(
         &format!("outbound:{}", dst),
-        route_table(&dst.to_string(), routes),
+        route_table(&dst.to_string(), groups, grpc_precedence),
         Direction::Outbound,
         Vec::new(),
     )))
 }
 
+/// GRPCRoute の規則の一致。gRPC の要求は必ず POST なので、ほかのメソッドには当てない（`matches` の無い規則には条件が無い）
+// B-1158: 前はパスだけで決めたので、gRPC を許可したルートに、同じパスへの `GET` などが当たった
 fn grpc_match(mr: &mut MeshRoute, m: &p::GrpcRouteMatch) -> Result<(), String> {
+    mr.headers.push(HeaderMatch {
+        name: ":method".into(),
+        kind: HeaderMatchKind::Str(StringMatcher::exact("POST")),
+        invert: false,
+        treat_missing_as_empty: false,
+    });
     if let Some(rpc) = &m.rpc {
         mr.path = match (rpc.service.is_empty(), rpc.method.is_empty()) {
             (false, false) => PathMatch::Exact(format!("/{}/{}", rpc.service, rpc.method)),
@@ -1157,18 +1444,87 @@ fn clone_action(a: &RouteAction) -> RouteAction {
     }
 }
 
-fn outbound_opaque(cfg: &Arc<Config>, dst: SocketAddr, o: &p::OutboundOpaque) -> Arc<TcpProxyCfg> {
-    let clusters = o
-        .routes
-        .iter()
-        .flat_map(|r| r.rules.iter())
-        .map(|rule| distribution(cfg, rule.backends.as_ref(), None))
-        .find(|c| !c.is_empty())
-        .unwrap_or_default();
-    if clusters.is_empty() {
-        return forward_tcp(cfg, dst);
+/// opaque・TLS のルートの行き先。閉じる物: 規則のフィルタ（`Forbidden`・`Invalid`・読めない物）の在るルート、送り先の無い分配、
+/// 使えないバックエンドに当たった割合（使えるバックエンドへ振り直さない）。
+fn l4_target(cfg: &Arc<Config>, route: &str, rules: &[p::OpaqueRule]) -> Arc<TcpProxyCfg> {
+    // 規則には一致の条件が無いので、1 つでなければ、どれを使うか決まらない（linkerd2-proxy も受け付けない）
+    let [rule] = rules else {
+        ftlog::warn!(
+            "[linkerd] outbound route {:?}: expected one rule, got {}; its connections are refused",
+            route,
+            rules.len()
+        );
+        return refuse_tcp();
+    };
+    if !rule.filters.is_empty() {
+        if rule.filters.iter().any(|f| f.kind.is_none()) {
+            ftlog::warn!(
+                "[linkerd] outbound route {:?}: a filter cannot be read; its connections are refused",
+                route
+            );
+        }
+        return refuse_tcp();
     }
-    Arc::new(tcp_cfg(clusters))
+    let mut refused = false;
+    let clusters = route_targets::<p::OpaqueFilter>(cfg, route, rule.backends.as_ref(), None)
+        .into_iter()
+        .map(|t| match t.cluster {
+            Some(c) if t.failures.is_empty() => (c, t.weight),
+            _ => {
+                refused = true;
+                (REFUSED.clone(), t.weight)
+            }
+        })
+        .collect();
+    let tp = tcp_cfg(clusters);
+    // 重みが全部 0 だと先頭を使うので、使えないバックエンドが在るなら閉じる
+    if refused && tp.total_weight == 0 {
+        return refuse_tcp();
+    }
+    Arc::new(tp)
+}
+
+fn route_name(m: &Option<p::Metadata>) -> String {
+    m.as_ref().map(|m| m.name()).unwrap_or_default()
+}
+
+fn outbound_opaque(cfg: &Arc<Config>, dst: SocketAddr, o: &p::OutboundOpaque) -> Arc<TcpProxyCfg> {
+    // ルートにも一致の条件が無い（制御プレーンが送るのは 1 つだけ。linkerd2-proxy は 2 つ以上を受け付けない）
+    let [r] = &o.routes[..] else {
+        ftlog::warn!(
+            "[linkerd] outbound policy for {}: expected one opaque route, got {}; connections are refused",
+            dst,
+            o.routes.len()
+        );
+        return refuse_tcp();
+    };
+    l4_target(cfg, &route_name(&r.metadata), &r.rules)
+}
+
+fn outbound_tls(cfg: &Arc<Config>, dst: SocketAddr, t: &p::OutboundTls) -> TlsRoutes {
+    let mut routes = Vec::new();
+    for r in &t.routes {
+        let name = route_name(&r.metadata);
+        let target = l4_target(cfg, &name, &r.rules);
+        if r.snis.is_empty() {
+            routes.push((HostPattern::Any, target));
+            continue;
+        }
+        for m in &r.snis {
+            let Some(p) = HostPattern::read(m) else {
+                // この条件を飛ばすと、当たるはずの接続がほかのルート（許可かもしれない）へ行く
+                ftlog::warn!(
+                    "[linkerd] outbound route {:?}: an SNI match cannot be read; TLS connections to {} are refused",
+                    name,
+                    dst
+                );
+                return TlsRoutes(Vec::new());
+            };
+            routes.push((p, target.clone()));
+        }
+    }
+    routes.sort_by_key(|(p, _)| p.rank());
+    TlsRoutes(routes)
 }
 
 fn translate_outbound(
@@ -1180,16 +1536,18 @@ fn translate_outbound(
     match pol.protocol.as_ref().and_then(|p| p.kind.as_ref()) {
         Some(K::Detect(d)) => {
             let http = d.http1.as_ref().or(d.http2.as_ref());
-            let opaque = d.opaque.as_ref().map(|o| outbound_opaque(cfg, dst, o));
+            // opaque が無ければ、HTTP でない接続の行き先は決まっていない
+            let opaque = d
+                .opaque
+                .as_ref()
+                .map_or_else(refuse_tcp, |o| outbound_opaque(cfg, dst, o));
             match http {
                 Some(h) => Ok(OutCfg::Http {
                     hcm: outbound_http(cfg, dst, h)?,
                     detect: true,
-                    opaque,
+                    opaque: Some(opaque),
                 }),
-                None => Ok(OutCfg::Opaque(
-                    opaque.unwrap_or_else(|| forward_tcp(cfg, dst)),
-                )),
+                None => Ok(OutCfg::Opaque(opaque)),
             }
         }
         Some(K::Http1(h)) | Some(K::Http2(h)) => Ok(OutCfg::Http {
@@ -1203,20 +1561,14 @@ fn translate_outbound(
             opaque: None,
         }),
         Some(K::Opaque(o)) => Ok(OutCfg::Opaque(outbound_opaque(cfg, dst, o))),
-        Some(K::Tls(t)) => {
-            let o = p::OutboundOpaque {
-                routes: t
-                    .routes
-                    .iter()
-                    .map(|r| p::OpaqueRoute {
-                        metadata: r.metadata.clone(),
-                        rules: r.rules.clone(),
-                    })
-                    .collect(),
-            };
-            Ok(OutCfg::Opaque(outbound_opaque(cfg, dst, &o)))
+        Some(K::Tls(t)) => Ok(OutCfg::Tls(outbound_tls(cfg, dst, t))),
+        None => {
+            ftlog::warn!(
+                "[linkerd] outbound policy for {}: the protocol cannot be read; connections are refused",
+                dst
+            );
+            Ok(OutCfg::Opaque(refuse_tcp()))
         }
-        None => Ok(OutCfg::Opaque(forward_tcp(cfg, dst))),
     }
 }
 
@@ -1342,17 +1694,25 @@ fn app_action(cfg: &Config) -> RouteAction {
     }))
 }
 
+/// 全部の要求に当たり、Server の認可だけで判定するルート
+fn inbound_default_route(cfg: &Config, server: &[p::Authz]) -> HostGroup {
+    let mut r = base_route("default", app_action(cfg));
+    r.rbac = Some(rbac(&server.iter().collect::<Vec<_>>()));
+    HostGroup {
+        hosts: Vec::new(),
+        routes: vec![r],
+    }
+}
+
 fn inbound_http_routes(
     cfg: &Config,
     routes: &[p::InboundHttpRoute],
     server: &[p::Authz],
-) -> Result<Vec<MeshRoute>, String> {
+) -> Result<Vec<HostGroup>, String> {
     let mut out = Vec::new();
     if routes.is_empty() {
         // 古い制御プレーン: 全部に一致する既定のルート（Server の認可）
-        let mut r = base_route("default", app_action(cfg));
-        r.rbac = Some(rbac(&server.iter().collect::<Vec<_>>()));
-        out.push(r);
+        out.push(inbound_default_route(cfg, server));
         return Ok(out);
     }
     for route in routes {
@@ -1361,6 +1721,8 @@ fn inbound_http_routes(
             .as_ref()
             .map(|m| m.name())
             .unwrap_or_default();
+        let hosts = host_patterns(&name, &route.hosts)?;
+        let mut routes = Vec::new();
         let authzs: Vec<&p::Authz> = route.authorizations.iter().chain(server.iter()).collect();
         let rb = rbac(&authzs);
         for rule in &route.rules {
@@ -1377,9 +1739,10 @@ fn inbound_http_routes(
                 mr.query = query;
                 mr.rbac = Some(rb.clone());
                 apply_http_filters(&mut mr, &rule.filters);
-                out.push(mr);
+                routes.push(mr);
             }
         }
+        out.push(HostGroup { hosts, routes });
     }
     Ok(out)
 }
@@ -1388,7 +1751,7 @@ fn inbound_grpc_routes(
     cfg: &Config,
     routes: &[p::InboundGrpcRoute],
     server: &[p::Authz],
-) -> Result<Vec<MeshRoute>, String> {
+) -> Result<Vec<HostGroup>, String> {
     let mut out = Vec::new();
     for route in routes {
         let name = route
@@ -1396,6 +1759,8 @@ fn inbound_grpc_routes(
             .as_ref()
             .map(|m| m.name())
             .unwrap_or_default();
+        let hosts = host_patterns(&name, &route.hosts)?;
+        let mut routes = Vec::new();
         let authzs: Vec<&p::Authz> = route.authorizations.iter().chain(server.iter()).collect();
         let rb = rbac(&authzs);
         for rule in &route.rules {
@@ -1410,20 +1775,20 @@ fn inbound_grpc_routes(
                     grpc_match(&mut mr, m)?;
                 }
                 mr.rbac = Some(rb.clone());
-                out.push(mr);
+                routes.push(mr);
             }
         }
+        out.push(HostGroup { hosts, routes });
     }
-    if out.is_empty() {
-        let mut r = base_route("default", app_action(cfg));
-        r.rbac = Some(rbac(&server.iter().collect::<Vec<_>>()));
-        out.push(r);
+    if out.iter().all(|g| g.routes.is_empty()) {
+        out.push(inbound_default_route(cfg, server));
     }
     Ok(out)
 }
 
 fn translate_inbound(cfg: &Config, port: u16, srv: &p::Server) -> Result<InCfg, String> {
     use p::inbound_protocol::Kind as K;
+    let mut strength: fn(&MeshRoute) -> Precedence = precedence;
     let (proto, routes) = match srv.protocol.as_ref().and_then(|p| p.kind.as_ref()) {
         Some(K::Detect(d)) => (
             InProto::Detect,
@@ -1437,10 +1802,13 @@ fn translate_inbound(cfg: &Config, port: u16, srv: &p::Server) -> Result<InCfg, 
             InProto::Http2,
             inbound_http_routes(cfg, &h.routes, &srv.authorizations)?,
         ),
-        Some(K::Grpc(g)) => (
-            InProto::Http2,
-            inbound_grpc_routes(cfg, &g.routes, &srv.authorizations)?,
-        ),
+        Some(K::Grpc(g)) => {
+            strength = grpc_precedence;
+            (
+                InProto::Http2,
+                inbound_grpc_routes(cfg, &g.routes, &srv.authorizations)?,
+            )
+        }
         Some(K::Opaque(_)) => (InProto::Opaque, Vec::new()),
         Some(K::Tls(_)) => (InProto::Tls, Vec::new()),
         None => (
@@ -1452,7 +1820,7 @@ fn translate_inbound(cfg: &Config, port: u16, srv: &p::Server) -> Result<InCfg, 
         proto,
         hcm: Arc::new(http_cm(
             &format!("inbound:{}", port),
-            route_table(&format!("inbound:{}", port), routes),
+            route_table(&format!("inbound:{}", port), routes, strength),
             Direction::Inbound,
             Vec::new(),
         )),
@@ -1507,7 +1875,12 @@ pub(super) fn default_inbound(cfg: &Config, port: u16) -> InCfg {
         authorizations: authzs,
         labels: HashMap::new(),
     };
-    translate_inbound(cfg, port, &srv).unwrap_or_else(|_| InCfg {
+    translate_inbound(cfg, port, &srv).unwrap_or_else(|_| refuse_inbound())
+}
+
+/// 全部の接続を断る inbound の設定
+fn refuse_inbound() -> InCfg {
+    InCfg {
         proto: InProto::Opaque,
         hcm: Arc::new(http_cm(
             "inbound",
@@ -1516,7 +1889,7 @@ pub(super) fn default_inbound(cfg: &Config, port: u16) -> InCfg {
             Vec::new(),
         )),
         tcp_rbac: rbac(&[]),
-    })
+    }
 }
 
 /// inbound の L4 のクラスタ（元の宛先へ）。
@@ -1530,6 +1903,16 @@ pub fn app_tcp(cfg: &Config) -> Arc<TcpProxyCfg> {
     })
     .clone()
 }
+
+// 失敗の注入と無効なバックエンド（制御プレーンが送る形から要求まで）
+#[cfg(test)]
+#[path = "failure_tests.rs"]
+mod failure_tests;
+
+// ホスト名の条件の在るルート（制御プレーンが送る形から要求まで）
+#[cfg(test)]
+#[path = "route_hosts_tests.rs"]
+mod route_hosts_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1568,8 +1951,7 @@ mod tests {
                 idle: None,
             };
             let slot = Arc::new(ClusterSlot::new("c"));
-            forward_action(vec![(slot, 1)], Some(&t), &old.map(d), None)
-                .unwrap()
+            forward_action(ClusterTarget::Single(slot), Some(&t), &old.map(d), None)
                 .timeout
                 .map(|t| {
                     (
@@ -1651,7 +2033,7 @@ mod tests {
             }))
         };
         let slot = Arc::new(ClusterSlot::new("c"));
-        let action = forward_action(vec![(slot, 1)], None, &None, None).unwrap();
+        let action = forward_action(ClusterTarget::Single(slot), None, &None, None);
         let mut r = base_route("r", RouteAction::Forward(Arc::new(action)));
         (r.path, r.headers, r.query) = read("/a|/a/x|(?m)^/m$").unwrap();
         for (v, want) in [
@@ -1679,10 +2061,10 @@ mod tests {
             headers: Vec::new(),
         };
         grpc_match(&mut grpc, &rpc).unwrap();
-        let none = |_: &str| None;
-        assert_eq!(grpc.matches(b"/svc/Get", b"", &none, true, &[]), Ok(true));
+        let post = |n: &str| (n == ":method").then(|| Bytes::from_static(b"POST"));
+        assert_eq!(grpc.matches(b"/svc/Get", b"", &post, true, &[]), Ok(true));
         assert_eq!(
-            grpc.matches(b"/svc/GetAll", b"", &none, true, &[]),
+            grpc.matches(b"/svc/GetAll", b"", &post, true, &[]),
             Ok(false)
         );
         for re in ["(", "/a)|(?:/b", "(?x)/a # note"] {
@@ -1752,7 +2134,11 @@ mod tests {
         };
         grpc_match(&mut r, &m).unwrap();
         for (v, want) in B1024_VALUES {
-            let h = |n: &str| (n == "x").then(|| Bytes::copy_from_slice(v.as_bytes()));
+            let h = |n: &str| match n {
+                "x" => Some(Bytes::copy_from_slice(v.as_bytes())),
+                ":method" => Some(Bytes::from_static(b"POST")),
+                _ => None,
+            };
             assert_eq!(r.matches(b"/svc/Get", b"", &h, true, &[]), Ok(want), "{v}");
         }
     }
@@ -1765,7 +2151,14 @@ mod tests {
         };
         let mut r = base_route("strict", direct(403));
         strict(&mut r);
-        let table = route_table("t", vec![base_route("default", direct(200)), r]);
+        let table = route_table(
+            "t",
+            vec![HostGroup {
+                hosts: Vec::new(),
+                routes: vec![base_route("default", direct(200)), r],
+            }],
+            precedence,
+        );
         super::super::conn::ctx(
             Arc::new(http_cm("t", table, Direction::Inbound, Vec::new())),
             Direction::Inbound,

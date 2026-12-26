@@ -54,7 +54,7 @@ pub async fn serve(cfg: &super::env::Config, stream: TcpStream, peer: SocketAddr
         dst,
         client_id,
     });
-    let (det, acc) = super::conn::read_classify(&mut ds, acc).await;
+    let (det, acc) = super::conn::read_classify(&mut ds, acc, super::conn::DETECT_TIMEOUT).await;
     match det {
         Detected::H2c => serve_h2(ds, acc, who).await,
         Detected::Http1 => serve_h1(ds, acc, &who).await,

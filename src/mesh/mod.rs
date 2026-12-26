@@ -24,6 +24,7 @@ pub mod detect;
 pub mod envoy;
 pub mod h2;
 pub mod hbone;
+pub mod host_routes;
 pub mod http1;
 pub mod httpcore;
 pub mod identity;

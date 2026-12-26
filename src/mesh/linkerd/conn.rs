@@ -1,7 +1,8 @@
 //! Linkerd の inbound（4143）と outbound（4140）の接続の処理（F-223）。
 //!
 //! - outbound: 元の宛先のポリシー（[`super::discovery::outbound`]）で HTTP なら HTTP の処理（ルート・
-//!   バックエンドの選択・相手のプロキシへの mTLS・HTTP/2 への昇格）、それ以外は L4 で転送する。
+//!   バックエンドの選択・相手のプロキシへの mTLS・HTTP/2 への昇格）、それ以外は L4 で転送する（TLS のルートは
+//!   ClientHello の SNI で選び、TLS でない接続・SNI の無い接続は閉じる）。ポリシーが拒否する接続・当たるルートの無い接続は、上流へ繋がずに閉じる。
 //! - inbound: 自分の ID を SNI にした TLS は終端し（相手の ID は `l5d-client-id`）、ALPN が
 //!   `transport.l5d.io/v1` なら最初の transport header で本来のポートを知る。ポートのポリシーの認可を
 //!   見て、アプリ（元の宛先）へ送る。それ以外（平文・アプリ自身の TLS）はそのまま。
@@ -19,12 +20,12 @@ use crate::runtime::tcp::TcpStream;
 use once_cell::sync::OnceCell;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub static CONFIG: OnceCell<Arc<Config>> = OnceCell::new();
 
 /// プロトコルの検出の待ち（本家の既定と同じ 10 秒。サーバが先に話すプロトコルは opaque に倒す）
-const DETECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const DETECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// ワーカーが受けた接続（`laddr` で inbound / outbound を分ける）。
 pub async fn handle(stream: TcpStream, peer: SocketAddr, laddr: SocketAddr) {
@@ -83,11 +84,15 @@ async fn serve_http(ds: DownStream, initial: Vec<u8>, h2: bool, c: Arc<ConnCtx>)
 /// L4 で転送する（`dst` は元の宛先。ORIGINAL_DST のクラスタはそこへ、それ以外はバックエンドへ）。
 async fn relay(mut ds: DownStream, tp: &TcpProxyCfg, dst: SocketAddr) {
     let Some(slot) = tp.pick().cloned() else {
+        ftlog::debug!("[linkerd] tcp to {} refused by the policy", dst);
         return;
     };
     let picked = match crate::mesh::upstream::pick(&slot, Some(dst), None, &[]) {
         Ok(p) => p,
-        Err(_) => return,
+        Err(_) => {
+            ftlog::debug!("[linkerd] tcp to {}: no endpoint in {}", dst, slot.name);
+            return;
+        }
     };
     picked.begin();
     let mut up =
@@ -103,14 +108,16 @@ async fn relay(mut ds: DownStream, tp: &TcpProxyCfg, dst: SocketAddr) {
     picked.end(false, false);
 }
 
-async fn outbound(cfg: &Config, stream: TcpStream, peer: SocketAddr, dst: SocketAddr) {
+pub(super) async fn outbound(cfg: &Config, stream: TcpStream, peer: SocketAddr, dst: SocketAddr) {
     // 自分自身への接続（ループ）は受けない
     if dst.port() == cfg.outbound_addr.port() && dst.ip().is_loopback() {
         return;
     }
     let oc = discovery::outbound(dst).await;
     let (det, initial) = match oc.as_deref() {
-        Some(OutCfg::Http { .. }) => detect::sniff(&stream, Some(DETECT_TIMEOUT)).await,
+        Some(OutCfg::Http { .. } | OutCfg::Tls(_)) => {
+            detect::sniff(&stream, Some(DETECT_TIMEOUT)).await
+        }
         _ => (Detected::Other, Vec::new()),
     };
     if det == Detected::Closed {
@@ -129,19 +136,43 @@ async fn outbound(cfg: &Config, stream: TcpStream, peer: SocketAddr, dst: Socket
                 let c = ctx(hcm.clone(), Direction::Outbound, dst, peer, None);
                 serve_http(ds, Vec::new(), det == Detected::H2c, c).await;
             }
-            _ => {
-                let tp = opaque.clone().unwrap_or_else(|| discovery::app_tcp(cfg));
-                relay(ds, &tp, dst).await;
-            }
+            _ => match opaque {
+                Some(tp) => relay(ds, tp, dst).await,
+                // HTTP だけの宛先。ポリシーに無い L4 の素通しにしない（B-1021）
+                None if det.is_tls() => {
+                    ftlog::debug!("[linkerd] TLS from {} to HTTP-only {} refused", peer, dst);
+                }
+                // HTTP と見分けられない接続。HTTP の処理が 400 で断る
+                None => {
+                    let c = ctx(hcm.clone(), Direction::Outbound, dst, peer, None);
+                    serve_http(ds, Vec::new(), false, c).await;
+                }
+            },
         },
+        Some(OutCfg::Tls(routes)) => {
+            // 許可は TLS の接続へのもの。TLS でない接続・SNI の無い接続は、条件の無いルートにも当てない（B-1021）
+            let tp = match &det {
+                Detected::Tls { sni: Some(sni), .. } => routes.find(sni),
+                _ => None,
+            };
+            match tp {
+                Some(tp) => relay(ds, tp, dst).await,
+                None => ftlog::debug!("[linkerd] no TLS route to {} for {:?}", dst, det),
+            }
+        }
         Some(OutCfg::Opaque(tp)) => relay(ds, tp, dst).await,
         // ポリシーが届かなかった: 元の宛先へそのまま
         None => relay(ds, &discovery::app_tcp(cfg), dst).await,
     }
 }
 
-/// TLS を終端した後の先頭を読んで分類する。
-pub(super) async fn read_classify(ds: &mut DownStream, mut acc: Vec<u8>) -> (Detected, Vec<u8>) {
+/// TLS を終端した後の先頭を読んで分類する。`timeout` は検出の全体の期限（[`detect::sniff`] と同じ。B-1159）。
+pub(super) async fn read_classify(
+    ds: &mut DownStream,
+    mut acc: Vec<u8>,
+    timeout: Duration,
+) -> (Detected, Vec<u8>) {
+    let deadline = Instant::now() + timeout;
     loop {
         if let Some(d) = detect::classify(&acc) {
             return (d, acc);
@@ -149,10 +180,14 @@ pub(super) async fn read_classify(ds: &mut DownStream, mut acc: Vec<u8>) -> (Det
         if acc.len() > 64 * 1024 {
             return (Detected::Other, acc);
         }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return (detect::undecided(&acc), acc);
+        }
         let buf: Vec<u8> = Vec::with_capacity(4096);
-        let (r, buf) = match crate::runtime::timeout(DETECT_TIMEOUT, ds.read(buf)).await {
+        let (r, buf) = match crate::runtime::timeout(left, ds.read(buf)).await {
             Ok(r) => r,
-            Err(_) => return (Detected::Other, acc),
+            Err(_) => return (detect::undecided(&acc), acc),
         };
         match r {
             Ok(0) | Err(_) => {
@@ -271,7 +306,7 @@ fn transport_target_port(proxy_ports: &[u16], port: i32) -> Option<u16> {
         .filter(|p| *p != 0 && !proxy_ports.contains(p))
 }
 
-async fn inbound(cfg: &Config, stream: TcpStream, peer: SocketAddr, dst: SocketAddr) {
+pub(super) async fn inbound(cfg: &Config, stream: TcpStream, peer: SocketAddr, dst: SocketAddr) {
     // B-445: 中継先をプロキシ自身のポートにしない。以前は直接来た接続（宛先が inbound のポート）や transport のヘッダの
     // ポートが自分のポートでも中継し、入れ子の接続の送信元が Pod 自身の IP になってネットワークでの認可を外せた。
     // 直接来た接続は、ID のある mTLS で transport のヘッダを付けたものだけを受ける（linkerd2-proxy の direct と同じ）
@@ -358,7 +393,7 @@ async fn serve_port(
     let detect_http =
         http_ok && matches!(ic.proto, InProto::Detect | InProto::Http1 | InProto::Http2);
     if detect_http {
-        let (det, acc) = read_classify(&mut ds, initial).await;
+        let (det, acc) = read_classify(&mut ds, initial, DETECT_TIMEOUT).await;
         match det {
             Detected::Closed => {}
             Detected::Http1 | Detected::H2c => {
@@ -436,5 +471,23 @@ mod tests {
         for bad in [4143, 4140, 4191, 4190, 0, -1, 65536 + 4143, i32::MAX] {
             assert_eq!(transport_target_port(&ports, bad), None, "{bad}");
         }
+    }
+
+    /// B-1159: TLS を終端した後の検出の期限も、全体で 1 つ
+    #[test]
+    fn b1159_the_deadline_covers_the_detection_after_tls() {
+        use crate::mesh::detect::tests::{drip, long_request_line, DRIP_LIMIT};
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
+            let read = |s: TcpStream| async move {
+                let mut ds = crate::mesh::server::plain(s, Vec::new()).await.unwrap();
+                read_classify(&mut ds, Vec::new(), DRIP_LIMIT).await
+            };
+            assert_eq!(drip(long_request_line(), read).await, Detected::Http1);
+        });
     }
 }

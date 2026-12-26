@@ -796,15 +796,70 @@ fn select_route(
     Ok(None)
 }
 
+/// ホスト名の条件の在る表（Linkerd）から、要求の仮想ホストとルートを選ぶ。条件の無い表・読めない名前なら、どのルートにも当てない。
+// B-1145: `hosts` の条件を読まず、条件に合わない名前の要求も、そのルートで許していた
+fn select_by_host<'t>(
+    table: &'t RouteTable,
+    req: &ReqView<'_>,
+    is_grpc: bool,
+    jwt: &[super::jwt::Verified],
+) -> Result<Option<(&'t VirtualHost, usize)>, Unevaluable> {
+    let (Some(by_host), Some(vh)) = (&table.by_host, table.vhosts.first()) else {
+        return Ok(None);
+    };
+    let Some(name) = request_host(req) else {
+        return Ok(None);
+    };
+    let (path, query) = req.path_and_query();
+    let header = |n: &str| req.header(n);
+    let ri = by_host.find(&vh.routes, name, |r| {
+        r.matches(path, query, &header, is_grpc, jwt)
+    })?;
+    Ok(ri.map(|ri| (vh, ri)))
+}
+
+/// 条件と比べる要求の名前（port と末尾の `.` を外す。名前の無い要求は空）。読み方が受け手で分かれる名前（`user@host`・数字でない
+/// port・空のラベルで始まるか終わる物など）と、`:authority` と違う `Host` の在る要求は `None`: 上流が別の名前の要求として扱うと、
+/// 条件を外れられる（RFC 9112 §3.2・RFC 9113 §8.3.1 は、どちらも不正な要求とする）
+fn request_host<'a>(req: &ReqView<'a>) -> Option<&'a [u8]> {
+    let name = host_name(req.authority)?;
+    req.headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case(b"host"))
+        .all(|(_, v)| host_name(v).is_some_and(|h| h.eq_ignore_ascii_case(name)))
+        .then_some(name)
+}
+
+/// `host[:port]` の名前（末尾の `.` を 1 つ外す）。空なら空、読めなければ `None`
+fn host_name(authority: &[u8]) -> Option<&[u8]> {
+    if authority.is_empty() {
+        return Some(authority);
+    }
+    if !is_host_and_port(authority) {
+        return None;
+    }
+    if authority[0] == b'[' {
+        let end = memchr::memchr(b']', authority)?;
+        return Some(&authority[..=end]);
+    }
+    let end = memchr::memchr(b':', authority).unwrap_or(authority.len());
+    let name = &authority[..end];
+    let name = name.strip_suffix(b".").unwrap_or(name);
+    let outer_dot = name.starts_with(b".") || name.ends_with(b".");
+    (!name.is_empty() && !outer_dot).then_some(name)
+}
+
 /// ルートを選び、その認可だけを見る（行き先は使わない）。ルートが無い・評価できない値に依るなら断る。
 // B-446: Linkerd の管理ポートの要求を、そのポートの Server・HTTPRoute・AuthorizationPolicy で認可する
 // JWT の payload は空を渡す（呼び出し元は Linkerd の管理ポートだけ。xDS のルートに使うと、`invert` の claim の条件が全員に当たる）
 pub fn route_authorized(ctx: &ConnCtx, req: &ReqView<'_>) -> bool {
     let table = ctx.hcm.routes.load();
-    let Some(vh) = table.select_vhost(req.authority) else {
-        return false;
+    let is_grpc = req.is_grpc();
+    let selected = match table.select_vhost(req.authority) {
+        Some(vh) => select_route(vh, req, is_grpc, &[]).map(|ri| ri.map(|ri| (vh, ri))),
+        None => select_by_host(&table, req, is_grpc, &[]),
     };
-    let Ok(Some(ri)) = select_route(vh, req, req.is_grpc(), &[]) else {
+    let Ok(Some((vh, ri))) = selected else {
         return false;
     };
     vh.routes[ri]
@@ -824,29 +879,38 @@ pub fn decide(
 ) -> Decision {
     let is_grpc = req.is_grpc();
     let table = ctx.hcm.routes.load();
-    let Some(vh) = table.select_vhost(req.authority) else {
-        return Decision::Local(LocalReply::new(404, ResponseFlag::NoRoute));
+    let selected = match table.select_vhost(req.authority) {
+        Some(vh) => {
+            // B-1022: ルートの照合より前（どのルートにも当たらない要求・ルートの無い仮想ホストも回す）
+            if vh.require_tls && !arrived_over_tls(ctx, req.headers) {
+                return Decision::Local(https_redirect(req, is_grpc));
+            }
+            select_route(vh, req, is_grpc, &jwt.payloads).map(|ri| ri.map(|ri| (vh, ri)))
+        }
+        None => select_by_host(&table, req, is_grpc, &jwt.payloads),
+    };
+    let (vh, ri) = match selected {
+        Ok(Some(found)) => found,
+        Ok(None) => return Decision::Local(LocalReply::new(404, ResponseFlag::NoRoute)),
+        Err(Unevaluable) => return Decision::Local(unevaluable_route(ctx, is_grpc)),
     };
     let vh_idx = table
         .vhosts
         .iter()
         .position(|v| std::ptr::eq(v, vh))
         .unwrap_or(0);
-    // B-1022: ルートの照合より前（どのルートにも当たらない要求・ルートの無い仮想ホストも回す）
-    if vh.require_tls && !arrived_over_tls(ctx, req.headers) {
-        return Decision::Local(https_redirect(req, is_grpc));
-    }
-    let ri = match select_route(vh, req, is_grpc, &jwt.payloads) {
-        Ok(Some(ri)) => ri,
-        Ok(None) => return Decision::Local(LocalReply::new(404, ResponseFlag::NoRoute)),
-        Err(Unevaluable) => return Decision::Local(unevaluable_route(ctx, is_grpc)),
-    };
     let route = &vh.routes[ri];
     // ルート単位の認可（Linkerd の HTTPRoute を対象にした AuthorizationPolicy）
     if let Some(r) = &route.rbac {
         let allowed = rbac_allows(ctx, req, r, &jwt.payloads);
         if allowed != Ok(true) {
             return Decision::Local(rbac_denied(ctx, req, allowed));
+        }
+    }
+    // B-1021: Linkerd のルートの失敗（ほかのルートは空）
+    if !route.failures.is_empty() {
+        if let Some(lr) = injected_failure(&route.failures, is_grpc) {
+            return Decision::Local(lr);
         }
     }
     // CORS（プリフライト）
@@ -984,6 +1048,12 @@ pub fn decide(
                     }
                     (clusters[idx].cluster.clone(), Some(idx))
                 }
+                ClusterTarget::WithFailures { targets, total } => {
+                    match pick_failable(targets, *total, is_grpc) {
+                        Ok(c) => (c, None),
+                        Err(lr) => return Decision::Local(lr),
+                    }
+                }
                 ClusterTarget::Header(h) => {
                     let Some(name) = req.header(h) else {
                         return Decision::Local(LocalReply::new(
@@ -1039,7 +1109,49 @@ pub fn decide(
     }
 }
 
-fn httpcore_grpc_from_http(status: u16) -> u32 {
+/// 決まった失敗の応答（どれにも当たらなければ `None`）。
+#[cold]
+fn injected_failure(failures: &[InjectedFailure], is_grpc: bool) -> Option<LocalReply> {
+    let f = failures.iter().find(|f| chance(f.per_million))?;
+    let mut lr = LocalReply::new(f.status, ResponseFlag::FaultInjected);
+    if is_grpc {
+        lr.grpc_status = Some(f.grpc);
+    }
+    Some(lr)
+}
+
+/// 失敗を返す項目の在る分配から、重みで 1 つ選ぶ。失敗の項目に当たった要求を、ほかの行き先へ振り直さない。送り先の無い項目と、
+/// 重みが全部 0 の分配は失敗。
+#[cold]
+fn pick_failable(
+    targets: &[FailableTarget],
+    total: u32,
+    is_grpc: bool,
+) -> Result<Arc<ClusterSlot>, LocalReply> {
+    let mut r = httpcore::rand_u32() % total.max(1);
+    for t in targets {
+        if r >= t.weight {
+            r -= t.weight;
+            continue;
+        }
+        if let Some(lr) = injected_failure(&t.failures, is_grpc) {
+            return Err(lr);
+        }
+        if let Some(c) = &t.cluster {
+            return Ok(c.clone());
+        }
+        break;
+    }
+    let f = InjectedFailure::UNREADABLE;
+    let mut lr = LocalReply::new(f.status, ResponseFlag::NoCluster);
+    if is_grpc {
+        lr.grpc_status = Some(f.grpc);
+    }
+    Err(lr)
+}
+
+/// HTTP のステータスに対応する gRPC の状態（gRPC の「HTTP to gRPC Status Code Mapping」）。
+pub(crate) fn httpcore_grpc_from_http(status: u16) -> u32 {
     match status {
         400 => 13,
         401 => 16,
@@ -1702,6 +1814,36 @@ pub fn finish_span(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-1021: Istio のルートの fault は、今までどおり、HCM に fault のフィルタが在る時だけ効く
+    #[test]
+    fn b1021_route_fault_needs_the_filter_outside_linkerd() {
+        use crate::mesh::testing;
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        let m = |with_filter: bool| {
+            let mut m = testing::mesh(testing::Opts {
+                direct: Some((200, b"ok")),
+                abort: Some(403),
+                ..Default::default()
+            });
+            if !with_filter {
+                let hcm = &mut Arc::get_mut(&mut m.ctx).unwrap().hcm;
+                Arc::get_mut(hcm).unwrap().filters.clear();
+            }
+            m
+        };
+        crate::runtime::block_on(async move {
+            for (with_filter, want) in [(true, 403), (false, 200)] {
+                let m = m(with_filter);
+                let r = testing::h2_request(&m.ctx, b"GET", false).await;
+                assert_eq!(r.status, want, "filter: {with_filter}");
+            }
+        });
+    }
 
     /// B-1022: 直に受けるゲートウェイの回しの判定は、`x-forwarded-proto` を見ない。上流へ送るヘッダの置き換えを通さずに
     /// 確かめる（置き換えはフィルタの前なので、JWT の出力ヘッダや Wasm のフィルタが後で値を付け替えても、回しは外せない）

@@ -1580,6 +1580,7 @@ fn route(r: &p::Route, reg: &mut Registry) -> R<MeshRoute> {
         fault: per_filter_fault(&r.typed_per_filter_config)?,
         cors: per_filter_cors(&r.typed_per_filter_config, cors_legacy)?,
         rbac: None,
+        failures: Vec::new(),
     })
 }
 

@@ -183,6 +183,7 @@ pub(crate) fn mesh(o: Opts) -> Mesh {
             fault,
             cors: None,
             rbac: None,
+            failures: Vec::new(),
         }],
         request_ops: HeaderOps::default(),
         response_ops: HeaderOps::default(),
@@ -540,7 +541,7 @@ pub(crate) fn values<'a>(headers: &'a [(Bytes, Bytes)], name: &str) -> Vec<&'a [
         .collect()
 }
 
-fn rt(s: std::net::TcpStream) -> crate::runtime::tcp::TcpStream {
+pub(crate) fn rt(s: std::net::TcpStream) -> crate::runtime::tcp::TcpStream {
     use std::os::fd::IntoRawFd;
     s.set_nonblocking(true).unwrap();
     // SAFETY: 所有権を移す
@@ -827,19 +828,46 @@ pub(crate) async fn h2_request_to(
     path: &'static [u8],
     headers: &[(&[u8], &[u8])],
 ) -> H2Resp {
+    h2_request_as(ctx, method, path, b"svc", headers).await
+}
+
+/// [`h2_request_to`] の、`:authority` も選べる版
+pub(crate) async fn h2_request_as(
+    ctx: &Arc<ConnCtx>,
+    method: &'static [u8],
+    path: &'static [u8],
+    authority: &[u8],
+    headers: &[(&[u8], &[u8])],
+) -> H2Resp {
+    let ctx = ctx.clone();
+    let serve = move |s: crate::runtime::tcp::TcpStream| async move {
+        super::h2::serve(s, Vec::new(), ctx).await
+    };
+    h2_request_with(serve, method, path, authority, headers).await
+}
+
+/// [`h2_request_as`] の、接続を `serve` に渡す版（検出から通す試験）。`host` を渡せば、そのまま送る
+pub(crate) async fn h2_request_with<F: std::future::Future<Output = ()> + 'static>(
+    serve: impl FnOnce(crate::runtime::tcp::TcpStream) -> F + 'static,
+    method: &'static [u8],
+    path: &'static [u8],
+    authority: &[u8],
+    headers: &[(&[u8], &[u8])],
+) -> H2Resp {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
     let (s, _) = l.accept().unwrap();
     let closer = c.try_clone().unwrap();
     let done = std::rc::Rc::new(std::cell::Cell::new(false));
-    let (d, ctx) = (done.clone(), ctx.clone());
+    let d = done.clone();
     crate::runtime::spawn(async move {
-        super::h2::serve(rt(s), Vec::new(), ctx).await;
+        serve(rt(s)).await;
         d.set(true);
     });
     let mux = H2Mux::start(rt(c), false, Duration::from_secs(60));
+    mux.set_keep_host();
     let st = mux
-        .open(method, path, b"svc", headers.iter().copied(), true)
+        .open(method, path, authority, headers.iter().copied(), true)
         .expect("a stream");
     let mut head = None;
     let mut body = Vec::new();

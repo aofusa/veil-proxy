@@ -155,6 +155,7 @@ mod tests {
                 fault: None,
                 cors: None,
                 rbac: None,
+                failures: Vec::new(),
             }],
             request_ops: HeaderOps::default(),
             response_ops: HeaderOps::default(),

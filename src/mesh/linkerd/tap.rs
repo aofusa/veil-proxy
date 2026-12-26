@@ -254,7 +254,7 @@ pub async fn serve(cfg: &super::env::Config, stream: TcpStream, peer: SocketAddr
     } else {
         Vec::new()
     };
-    let (det, acc) = super::conn::read_classify(&mut ds, rest).await;
+    let (det, acc) = super::conn::read_classify(&mut ds, rest, super::conn::DETECT_TIMEOUT).await;
     if det != Detected::H2c {
         return;
     }
