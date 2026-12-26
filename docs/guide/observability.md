@@ -62,7 +62,7 @@ included.
 | `veil_circuit_breaker_open_total` | Counter | upstream | Times a server's breaker opened, per upstream group |
 | `veil_circuit_breaker_state` | Gauge | upstream | Group state: 1 if any server's breaker is Open, 2 if any is HalfOpen, otherwise 0 |
 | `veil_retry_total` | Counter | upstream, result | Retries of idempotent requests whose pooled upstream connection closed before the response (`upstream` = server address, `result` = `stale_connection`) |
-| `veil_outlier_ejected` | Gauge | upstream, server | Server ejection status (1 while ejected, 0 after the ejection ends) |
+| `veil_outlier_ejected` | Gauge | upstream, server | Server ejection status (1 while ejected; after the ejection period expires, back to 0 when the first result for that server is recorded, so it stays 1 while no request reaches the server) |
 | `veil_connection_pool_size` | Gauge | upstream | Current connection pool size |
 | `veil_connection_pool_hits_total` | Counter | upstream | Connection pool hit count |
 | `veil_connection_pool_misses_total` | Counter | upstream | Connection pool miss count |

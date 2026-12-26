@@ -71,6 +71,7 @@ B-932 で、64 KiB 超〜256 KiB（1 単位）は、ワーカーごとの枠（2
   ファイルシステム）での往復の数は計測で判断する。
 - 許しの後に SETTINGS で窓を縮めたストリームは、送れない状態の期限（約 30 秒）まで 2 枠の 1 つを握る（自分の接続だけ）。
 - 上の E2E は Linux だけで走る（`/proc` を読む）。Linux 以外の offload の道を通る E2E は無い。
+- （2026-12-26）kqueue で、大きいダウンロードの間のほかの応答の進み: FreeBSD・main（433b29cc）の E2E の全部 ×6 の 1 回で、`f408_other_responses_progress_during_a_large_download` が落ちた（「tls=false: a small response was 26738688 bytes behind」）。p31 の先頭の ×6 では 0。
 
 ### 試験
 

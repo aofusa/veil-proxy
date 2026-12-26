@@ -233,7 +233,7 @@ Health status changes are logged:
 
 ## Circuit Breaker & Resilience
 
-Per-server circuit breaker, outlier detection, and EWMA latency tracking protect upstream servers from cascading failures.
+Per-server circuit breaker and outlier detection protect upstream servers from cascading failures.
 
 ### Circuit Breaker State Machine
 
@@ -317,4 +317,4 @@ In addition to the circuit breaker, individual servers can be passively ejected 
 | `veil_circuit_breaker_open_total` | Counter | Number of times a server's breaker opened, per upstream group |
 | `veil_circuit_breaker_state` | Gauge | State of the upstream group: 1 if any server's breaker is Open, 2 if any is HalfOpen, otherwise 0 |
 | `veil_retry_total` | Counter | Retries of idempotent requests whose pooled connection closed before the response (`upstream` = server address, `result="stale_connection"`) |
-| `veil_outlier_ejected` | Gauge | 1 while the server is ejected, back to 0 when the ejection ends |
+| `veil_outlier_ejected` | Gauge | 1 while the server is ejected. After the ejection period expires, it returns to 0 when the first result for that server is recorded (it stays 1 while no request reaches the server) |

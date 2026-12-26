@@ -19,7 +19,7 @@
 - **ロードバランシング**: 複数バックエンドへのリクエスト分散（Round Robin/Least Connections/IP Hash/Weighted/Consistent Hash）
 - **ヘルスチェック**: HTTP/TCP/gRPCによるアクティブヘルスチェックと自動フェイルオーバー（HTTP: ステータスコード検証、TCP: 接続確認のみ、gRPC: Health Checking Protocol）
 - **L4ストリームプロキシ**: TCP/UDPのロードバランシング（RoundRobin/LeastConn）、TLSパススルー（TCPのみ）、`splice(2)` によるカーネル内ゼロコピー転送（TCP、ユーザースペースバッファなし）、UDPはセッションテーブル方式＋アイドルタイムアウト退去、接続数/セッション数制限（`l4-proxy` feature が必要）
-- **サーキットブレーカー**: サーバー単位のサーキットブレーカー（Closed→Open→HalfOpen）、Outlier Detection/排除、EWMAレイテンシ追跡（`metrics` feature が必要。リクエストリトライは未実装）
+- **サーキットブレーカー**: サーバー単位のサーキットブレーカー（Closed→Open→HalfOpen）、Outlier Detection/排除（`metrics` feature が必要。リクエストリトライは未実装）
 - **プロキシキャッシュ**: HTTP/1.1・HTTP/2・HTTP/3 のクライアントで共有するメモリのレスポンスキャッシュ（ETag/304、stale-while-revalidate、stale-if-error）。ルートの `max_memory_size` がそのストアの上限で（同じ値のルートは 1 つのストアを分け合います。既定は 100 MB）、保存するときに守ります。ディスクのキャッシュはまだ使えません
 - **キャッシュPurge管理API**: HTTPでキャッシュ無効化（`PURGE`メソッド または `POST /__admin/cache/purge`）、exact/prefix/glob/all モードとBearerトークン認証
 - **バッファリング制御**: 低速クライアントによるバックエンド占有防止のためのレスポンスバッファリング（Streaming/Full/Adaptiveモード）

@@ -315,4 +315,4 @@ servers = ["http://api1:8080", "http://api2:8080"]
 | `veil_circuit_breaker_open_total` | Counter | サーバーのCBがOpenになった回数（upstream グループのラベル） |
 | `veil_circuit_breaker_state` | Gauge | upstream グループの状態: どれかのサーバーがOpenなら1、どれかがHalfOpenなら2、ほかは0 |
 | `veil_retry_total` | Counter | プールの接続が応答の前に切れた冪等な要求の再送（`upstream` はサーバーのアドレス、`result="stale_connection"`） |
-| `veil_outlier_ejected` | Gauge | サーバー排除状態（排除中は1、排除が解けたら0。upstream, serverラベル） |
+| `veil_outlier_ejected` | Gauge | サーバー排除状態（排除中は1。排除の期限の後、そのサーバの最初の結果を記録した時に0へ戻る。要求が来ない間は1のまま。upstream, serverラベル） |

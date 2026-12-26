@@ -198,6 +198,12 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
   リダイレクト、失敗の注入、重み付きのバックエンド、タイムアウト、リトライ、failure accrual）、`Destination.Get`
   （エンドポイント・ID・HTTP/2 のヒント・opaque transport）、`InboundServerPolicies.WatchPort`（`Server`・
   `AuthorizationPolicy`・`MeshTLSAuthentication`・ルート単位の認可・inbound の既定のポリシー）。
+  - 拒否と無効なルート: `trafficPolicy: Deny` の `EgressNetwork` は、HTTP の要求に 403、gRPC の要求に `PERMISSION_DENIED` を返し、TCP と TLS の接続を閉じます。無効な `backendRef`（Service が無いなど）は、その重みの割合が失敗します（HTTP は 500、gRPC は `UNKNOWN`、TCP と TLS は接続を閉じます）。ほかのバックエンドへは振り直しません。veil が読めないフィルタの付いたルートとバックエンドも同じです（Linkerd が対応しない、`GRPCRoute` の `ResponseHeaderModifier` を含みます）。
+  - ポリシーの変更の限界: 制御プレーンからポリシーが届かない間は、送る側の通信を元の宛先へ送るので、`Deny` はまだ効きません。既に繋がっている TCP・TLS・WebSocket の接続は、`Deny` に替えても続きます。更新でポリシーの種類が HTTP から TLS か TCP に変わる時（`HTTPRoute` を消して `TLSRoute` だけが残るなど）、既に繋がっている HTTP の接続は、閉じるまで古いルートを使い続けます。
+  - `TLSRoute`: 接続の SNI でルートを選びます。完全一致がワイルドカードより先、長いワイルドカードが短い物より先です。`*.example.com` は `a.example.com` と `a.b.example.com` に一致し、`example.com` には一致しません。どのルートにも一致しない接続は閉じます（`EgressNetwork` では `trafficPolicy` に従います）。`TLSRoute` の効く宛先では、TLS でない接続と SNI の無い TLS の接続は、ルートに `hostnames` が無くても閉じます。
+  - ホスト名: `hostnames` の在る `HTTPRoute`・`GRPCRoute` は、そのホストへの要求にだけ効きます（送る側と受ける側の両方）。port・大文字と小文字・末尾の . 1 つは区別しません。完全一致がワイルドカードより先、長いワイルドカードが短い物より先、`hostnames` の無いルートが最後です。ルートの規則が 1 つも合わなければ、次のルートを見ます。どのルートにも合わない要求には 404 を返します（`EgressNetwork` では `trafficPolicy` に従います）。`hostnames` の在るルートが有る宛先では、`Host` の形が正しくない要求と、`Host` が `:authority` と違う要求にも 404 を返します。
+  - `GRPCRoute`: `matches` の在る規則は、`POST` の要求にだけ効きます。`matches` の無い規則は、どの要求にも効きます。
+  - 変換できない受ける側のポリシー: ポートに最初に届いたポリシーを veil が変換できない時（対応しない正規表現など）は、変換できるポリシーが届くまで、そのポートへの接続を断ります（kubelet のプローブも断ります）。
 - プロキシ同士の取り決め（本家と混在させるのに要る）: DNS の SAN の ID で ALPN なしの mTLS、`l5d-orig-proto` による
   HTTP/1.1 → HTTP/2 の昇格、opaque transport（ALPN `transport.l5d.io/v1` と transport header）、アプリへの
   `l5d-client-id`、プロキシが作った応答の `l5d-proxy-error`。

@@ -61,7 +61,7 @@ GET /__metrics
 | `veil_circuit_breaker_open_total` | Counter | upstream | サーバーのCBがOpenになった回数（upstream グループごと） |
 | `veil_circuit_breaker_state` | Gauge | upstream | グループの状態: どれかのサーバーがOpenなら1、どれかがHalfOpenなら2、ほかは0 |
 | `veil_retry_total` | Counter | upstream, result | プールの上流の接続が応答の前に切れた冪等な要求の再送（`upstream` はサーバーのアドレス、`result` は `stale_connection`） |
-| `veil_outlier_ejected` | Gauge | upstream, server | サーバー排除状態（排除中は1、解けたら0） |
+| `veil_outlier_ejected` | Gauge | upstream, server | サーバー排除状態（排除中は1。排除の期限の後、そのサーバの最初の結果を記録した時に0へ戻る。要求が来ない間は1のまま） |
 | `veil_connection_pool_size` | Gauge | upstream | コネクションプールサイズ |
 | `veil_connection_pool_hits_total` | Counter | upstream | コネクションプールヒット数 |
 | `veil_connection_pool_misses_total` | Counter | upstream | コネクションプールミス数 |
