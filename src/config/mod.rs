@@ -2855,9 +2855,7 @@ mod advanced_lb_integration_tests {
         assert!(first.is_some(), "Should select a server in normal state");
 
         // 1台をunhealthyにしても選択できること
-        group.servers[0]
-            .healthy
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        group.servers[0].record_failure(1);
         let after = group.select("192.168.1.100");
         assert!(
             after.is_some(),

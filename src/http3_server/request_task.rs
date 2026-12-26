@@ -1662,8 +1662,9 @@ impl H3BufferedTask {
         if buffering_full {
             crate::metrics::record_buffering_used(&server.target.host);
         }
-        // F-06・B-272: サーキットブレーカー・外れ値の排除へ結果を記録する（HTTP/1.1・HTTP/2 と同じ）
-        let resilience_start = crate::runtime::time::coarse_now();
+        // gRPC のストリームの時間（メトリクス）の開始
+        #[cfg(feature = "grpc")]
+        let grpc_started = crate::runtime::time::coarse_now();
         let target = &server.target;
 
         // リクエストパス構築
@@ -1891,9 +1892,9 @@ impl H3BufferedTask {
             debug!("[HTTP/3] the client left; the backend request was cancelled");
             return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
         }
-        upstream_group.record_request(
+        // F-06・B-272: サーキットブレーカー・外れ値の排除へ結果を記録する（HTTP/1.1・HTTP/2 と同じ）
+        upstream_group.record_result(
             server,
-            resilience_start,
             matches!(&proxy_result, Ok(r) if r.status_code < 500),
         );
 
@@ -2128,7 +2129,7 @@ impl H3BufferedTask {
                         std::str::from_utf8(req_path).unwrap_or(""),
                         code_buf.format(grpc_status),
                         &target.host,
-                        resilience_start,
+                        grpc_started,
                     );
                     // ヘッダにマージ済み + ボディ送信。status 200 で trailers も送る。
                     self.send_grpc_response(
