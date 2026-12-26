@@ -2522,7 +2522,7 @@ fn b1065_time_spent_yielding_does_not_end_a_resident_callback() {
         // `fuel` はホスト関数の中の時間を数えない: 遅い機械では、既定の間隔（1M の燃料）で 1 度も譲らないまま 1 秒を超えるので、
         // 数十回まわるごとに譲らせる
         for (metering, yield_us) in [(Metering::Clock, 1_000), (Metering::Fuel, 1)] {
-            for dropped in [false, true] {
+            for dropped in [true, false] {
                 let what = format!("{metering:?}, dropped: {dropped}");
                 let engine = engine(true, metering, yield_us);
                 counts(&engine, NAME).await;
