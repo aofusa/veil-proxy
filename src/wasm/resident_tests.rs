@@ -2591,5 +2591,26 @@ fn b1065_a_resident_callback_that_keeps_running_is_still_cut() {
     });
 }
 
+/// 変異ごとに、試験が赤になるか（いつも落として、結果を出す）
+#[test]
+fn b1170_probe_mutations() {
+    let mut out = String::new();
+    for m in 0..=4u8 {
+        super::metering::MUT.with(|c| c.set(m));
+        let r =
+            std::panic::catch_unwind(b1065_time_spent_yielding_does_not_end_a_resident_callback);
+        super::metering::MUT.with(|c| c.set(0));
+        let what = match r {
+            Ok(()) => "PASSED".to_string(),
+            Err(p) => format!(
+                "RED: {}",
+                p.downcast_ref::<String>().cloned().unwrap_or_default()
+            ),
+        };
+        out.push_str(&format!("MUT {m}: {}\n", what.replace('\n', " ")));
+    }
+    panic!("panicked at the probe report\n{out}");
+}
+
 /// 組の一覧と枠（[`super::resident_set`]）
 mod sets;

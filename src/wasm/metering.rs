@@ -55,6 +55,11 @@ pub(crate) fn resolve(config: &WasmConfig) -> Metering {
         })
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static MUT: Cell<u8> = const { Cell::new(0) };
+}
+
 /// `fuel` の方式でエポックを進める間隔（B-173。`Window::fuel_ticks` と合わせて実時間の上限になる）
 pub(crate) const FUEL_EPOCH_TICK: Duration = Duration::from_millis(100);
 
@@ -379,6 +384,10 @@ pub(crate) fn arm(
             ctx.fuel_async_yield_interval(Some(limits.fuel_yield))?;
             SEGMENT.with(|c| c.set(None));
             ctx.set_epoch_deadline(window.fuel_ticks());
+            #[cfg(test)]
+            if MUT.with(Cell::get) == 4 {
+                ctx.set_epoch_deadline(600);
+            }
         }
         Metering::Clock => {
             let meter = &mut ctx.data_mut().meter;
@@ -466,6 +475,10 @@ pub(crate) fn install(store: &mut Store<HostState>, limits: &Limits, ticker: &Ar
     }
     let limits = *limits;
     store.data_mut().meter.ticker = Some(Arc::clone(ticker));
+    #[cfg(test)]
+    if MUT.with(Cell::get) == 3 {
+        store.data_mut().meter.excludes_yields = true;
+    }
     let ticker = Arc::clone(ticker);
     store.epoch_deadline_callback(move |mut ctx| {
         let meter = &mut ctx.data_mut().meter;
@@ -486,6 +499,11 @@ pub(crate) fn install(store: &mut Store<HostState>, limits: &Limits, ticker: &Ar
 /// 使い回すインスタンスで切ると、処理中の全部の要求と root の状態を失い、作り直しが負荷を足す。待つ要求は
 /// `super::resident::QueueWait` で抜ける。CPU の上限と、譲らずに止まった時間の上限は変わらない
 pub(crate) fn exclude_yields(store: &mut Store<HostState>, limits: &Limits) {
+    #[cfg(test)]
+    match (MUT.with(Cell::get), limits.metering) {
+        (1, Metering::Clock) | (2, Metering::Fuel) => return,
+        _ => {}
+    }
     match limits.metering {
         Metering::Clock => store.data_mut().meter.excludes_yields = true,
         // エポックは譲っている間も進む: 締切に届いたら、譲っていた間を除いた時間（[`YieldClock`]）で決め直す
