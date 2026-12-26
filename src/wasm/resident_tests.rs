@@ -267,22 +267,48 @@ fn with_busy(imports: &str, busy: &str) -> String {
     module.replacen("(module", &format!("(module\n  {imports}"), 1)
 }
 
-/// 17 が、`module` の印（[`mark`]）が立つまで回るモジュール: 機械の速さによらず、立てるまでは終わらず、立てればすぐに終わる
+/// 17 が、`module` の印（[`mark`]）が立つまで回るモジュール: 機械の速さによらず、立てるまでは終わらず、立てればすぐに終わる。
+/// 回っている間、下りた印を見たら、見たことを残す（[`is_busy`]）
 fn busy_until_marked() -> String {
     with_busy(
         r#"(import "env" "proxy_get_shared_data"
-    (func $shared (param i32 i32 i32 i32 i32) (result i32)))"#,
-        r#"(func $busy
+    (func $shared (param i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_set_shared_data"
+    (func $set_shared (param i32 i32 i32 i32 i32) (result i32)))"#,
+        r#"(func $busy (local $mark i32)
     (loop $l
       (if (call $shared (i32.const 64) (i32.const 8) (i32.const 160) (i32.const 164) (i32.const 168))
         (then unreachable))
-      (br_if $l (i32.eqz (i32.load8_u (i32.load (i32.const 160)))))))"#,
+      (local.set $mark (i32.load8_u (i32.load (i32.const 160))))
+      (if (i32.eqz (local.get $mark))
+        (then
+          (if (call $set_shared (i32.const 64) (i32.const 8) (i32.const 64) (i32.const 1) (i32.const 0))
+            (then unreachable))))
+      (br_if $l (i32.ne (local.get $mark) (i32.const 1)))))"#,
     )
 }
 
 /// [`busy_until_marked`] の印（shared data）
 fn mark(module: &str, on: bool) {
     super::shared_data::for_module(module).set("requests", &[u8::from(on)], 0);
+}
+
+/// 印を下ろしてから、[`busy_until_marked`] が回ったか（ゲストは同じスレッドで走るので、真なら回った後に譲っている）
+fn is_busy(module: &str) -> bool {
+    let mark = super::shared_data::for_module(module).get("requests");
+    mark.is_some_and(|(mark, _)| mark[..] == b"r"[..])
+}
+
+/// 印を下ろし、[`busy_until_marked`] が回って譲るまで `future` を進める（始まる前に譲ることもある）
+async fn advance_until_busy<F: Future>(
+    future: &mut std::pin::Pin<Box<F>>,
+    module: &str,
+    what: &str,
+) {
+    mark(module, false);
+    while !is_busy(module) {
+        advance_in(future, 1, what).await;
+    }
 }
 
 fn engine(
@@ -2467,57 +2493,77 @@ fn metered(
 
 /// 譲っている間に実時間の上限（約 1 秒）を超えても、使い回すインスタンスのコールバックは切らない（混んだワーカーで、処理中の
 /// 全部の要求を失わない。要求が落ちて、ワーカーのタスクが引き継いだものも）。使い回さないモジュールは今までどおり切る
+///
+/// ゲストの走る量を時間で決めない（B-1170）: 始めてからの時間で終わるゲストは、回り始める前に譲ると、止まった後に上限より長く
+/// 走って正しく切られ、エポックの検査が残りの間に来なければ、切られずに終わる。ゲストが回っていることと、止まった後に検査を
+/// 越えたことを確かめてから進む
 #[test]
 fn b1065_time_spent_yielding_does_not_end_a_resident_callback() {
     if !runtime_available() {
         eprintln!("io_uring unavailable; skipping");
         return;
     }
-    // 1 回目に譲ったところでワーカーを 1.5 秒止める。ゲストは始めてから 1.9 秒まで走る（走るのは約 0.4 秒。止まっている間に
-    // 100 ms ごとへ戻ったエポックの検査が、残りの間に必ず来る）
+    const NAME: &str = "b1065_yielding";
+    // 譲ったところでワーカーを止める時間（上限より長い）
     let pause = Duration::from_millis(1500);
-    let module = with_busy(
-        r#"(import "env" "proxy_get_current_time_nanoseconds" (func $now (param i32) (result i32)))"#,
-        r#"(func $time (result i64)
-    (if (call $now (i32.const 160)) (then unreachable))
-    (i64.load (i32.const 160)))
-  (func $busy (local $until i64)
-    (local.set $until (i64.add (call $time) (i64.const 1900000000)))
-    (loop $l (br_if $l (i64.lt_u (call $time) (local.get $until)))))"#,
-    );
+    let module = busy_until_marked();
+    let engine = move |reuse, metering, yield_us| {
+        let defaults = WasmDefaults {
+            max_execution_time_ms: 10_000,
+            yield_interval_us: yield_us,
+            ..Default::default()
+        };
+        with_module(&module, |path| {
+            let policy = FailurePolicy::FailClosed;
+            engine_metered(path, &[NAME], reuse, policy, defaults, metering)
+        })
+    };
     crate::runtime::block_on(async move {
-        // `fuel` はホスト関数の中の時間を数えない: 時計の読みが遅い機械では、既定の間隔（1M の燃料）で 1 度も譲らないまま
-        // 1 秒を超えるので、数十回の読みごとに譲らせる
+        // `fuel` はホスト関数の中の時間を数えない: 遅い機械では、既定の間隔（1M の燃料）で 1 度も譲らないまま 1 秒を超えるので、
+        // 数十回まわるごとに譲らせる
         for (metering, yield_us) in [(Metering::Clock, 1_000), (Metering::Fuel, 1)] {
             for dropped in [false, true] {
                 let what = format!("{metering:?}, dropped: {dropped}");
-                let engine = metered(&module, true, metering, 10_000, yield_us);
-                counts(&engine, "m").await;
-                let r = Request::new(&engine, "m");
+                let engine = engine(true, metering, yield_us);
+                counts(&engine, NAME).await;
+                let r = Request::new(&engine, NAME);
                 let mut slow = Box::pin(async move { r.request(17).await });
-                advance_in(&mut slow, 1, &what).await;
+                advance_until_busy(&mut slow, NAME, &what).await;
+                // 止まった後、もう 1 度譲る（検査が、切らずに続けると決めた）まで回してから終わらせる
                 if dropped {
                     drop(slow);
                     stall(pause);
+                    mark(NAME, false);
+                    turns(2).await;
+                    assert!(is_busy(NAME), "the callback must go on: {what}");
+                    mark(NAME, true);
                 } else {
                     stall(pause);
+                    advance_until_busy(&mut slow, NAME, &what).await;
+                    mark(NAME, true);
                     assert_eq!(outcome(slow.await), Ok(17), "{what}");
                 }
-                let c = counts(&engine, "m").await;
+                let c = counts(&engine, NAME).await;
                 assert_eq!((c.created, c.requests, c.configured), (3, 3, 1), "{what}");
             }
-            // 使い回さないモジュール（作るときに譲ることもあるので、譲るたびに止める）
-            let r = Request::new(&metered(&module, false, metering, 10_000, yield_us), "m");
+            // 使い回さないモジュール: 印は立てないので、切られなければ終わらない。走る時間は合わせても上限に届かない（止まるたびに
+            // 1 度譲るまで。`fuel` のエポックが遅れて 1 回で足りないときのために、3 回まで止める）
+            let what = format!("{metering:?}, a new instance");
+            let r = Request::new(&engine(false, metering, yield_us), NAME);
             let mut slow = Box::pin(async move { r.request(17).await });
-            let r = std::future::poll_fn(|cx| loop {
-                if let std::task::Poll::Ready(r) = slow.as_mut().poll(cx) {
-                    return std::task::Poll::Ready(outcome(r));
-                }
+            advance_until_busy(&mut slow, NAME, &what).await;
+            let mut cut = None;
+            for _ in 0..3 {
                 stall(pause);
-            });
-            assert_eq!(r.await, Err(503), "{metering:?}");
+                let polled = std::future::poll_fn(|cx| Poll::Ready(slow.as_mut().poll(cx))).await;
+                if let Poll::Ready(r) = polled {
+                    cut = Some(outcome(r));
+                    break;
+                }
+            }
+            assert_eq!(cut, Some(Err(503)), "{what}");
             let trap = LAST_TRAP.with(Cell::take);
-            assert_eq!(trap, Some(wasmtime::Trap::Interrupt), "{metering:?}");
+            assert_eq!(trap, Some(wasmtime::Trap::Interrupt), "{what}");
         }
     });
 }

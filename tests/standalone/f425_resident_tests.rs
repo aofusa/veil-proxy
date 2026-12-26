@@ -458,7 +458,11 @@ fn f425_a_reload_under_seccomp_keeps_the_instances() {
         &config(&[("a", "base"), ("b", "base"), ("c", "c")]),
     );
     let log = || veil.log();
-    assert!(log().contains("seccomp: mode=Filter"), "{}", log());
+    // ログは非同期に書かれるので、起動の直後にはまだ無いことがある（B-1168）
+    let filtered = wait_until(Duration::from_secs(30), || {
+        log().contains("seccomp: mode=Filter")
+    });
+    assert!(filtered, "{}", log());
     let seen = |path: &str| ask(Proto::H1, ports, path, "r");
     assert_eq!(
         ["a", "b", "c"].map(seen),
