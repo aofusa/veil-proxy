@@ -375,7 +375,10 @@ fn b966_probe_root_call_is_delivered_when_the_first_request_waits() {
             p.log_count("invalid token_id"),
         ));
         assert_eq!(first.status, 200);
-        assert_eq!(h(&first, "x-shared-rootresp"), "1");
+        assert_eq!(
+            h(&first, "x-shared-rootresp"),
+            if reuse { "3" } else { "1" }
+        );
         assert!(h(&first, "x-root-value").starts_with('v'));
     }
 }
