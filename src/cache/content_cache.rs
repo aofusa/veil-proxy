@@ -724,7 +724,10 @@ impl ContentCache {
             self.entries.get(k).map(|r| {
                 let cur = r.value();
                 cur.same_file(version)
-                    .then(|| (cur.data.clone(), cur.current(now, cfg)))
+                    .then(|| {
+                        cur.renew(now, cfg);
+                        (cur.data.clone(), true)
+                    })
             })
         });
         match found {
@@ -794,9 +797,6 @@ impl ContentCache {
         }
         // B-621 の 2 回目: 入れた後にハンドルが退いていたら除く（読んでいる間に切り替え・リロードが退かせて掃除を済ませて
         // いた。掃除は退かせた後に走るので、入れた後に退いていなければ、残ったエントリは掃除が除く）。ミスの経路だけ
-        if !at.root.is_current() {
-            self.invalidate(at);
-        }
         Ok(body)
     }
 
