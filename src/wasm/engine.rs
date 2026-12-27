@@ -40,21 +40,13 @@ fn resolve_effective_modules<'a>(
     })
 }
 
-/// 起動の検査の失敗のエラー。`place` は設定を上書きしている所（[`override_place`]）
+/// 起動の検査の失敗のエラー。`place` は設定を上書きしている所（[`ConfigurationUse::override_place`]）
 fn startup_error(module: &LoadedModule, place: &str, e: &anyhow::Error) -> anyhow::Error {
     anyhow::anyhow!(
         "wasm module '{}' failed to start{place}: {:#}",
         module.name,
         e
     )
-}
-
-/// 起動の検査の文に足す、設定を上書きしている所。モジュールの基本の設定なら空。設定の中身は秘密を含み得るので出さない
-fn override_place(module: &LoadedModule, used: &ConfigurationUse) -> String {
-    if *used.configuration == *module.configuration {
-        return String::new();
-    }
-    format!(" with the module_configuration of {}", used.place)
 }
 
 /// 起動時のコールバックの間に、root の context（プラグイン）が後のコールバックを頼んだか
@@ -802,7 +794,7 @@ impl FilterEngine {
     ) -> anyhow::Result<()> {
         let mut root = RootRequests::default();
         for used in uses {
-            let place = override_place(module, used);
+            let place = used.override_place(&module.configuration);
             match self.check_startup(module, &used.configuration) {
                 Ok((Ok(()), asked)) => root.add(asked),
                 Ok((Err(e), _)) if e.is::<ConfigStage>() && !module.failure_policy.rejects() => {
@@ -840,13 +832,29 @@ impl FilterEngine {
     ) -> anyhow::Result<(anyhow::Result<()>, RootRequests)> {
         let mut store = self.validation_store(module, configuration)?;
         super::host::take_registered_queue();
+        // エンジンを引き継ぐリロードでは、要求が枠を全部使っていることがある（作ったばかりのエンジンでは起こらない）: 枠と
+        // プールを合わせて約 1 秒まで待つ
+        let mut tries = 0;
+        // 使い回さないインスタンスの枠を使う: 使い回すインスタンスのために足した枠を減らさない（F-425）。設定の値が 0 なら
+        // 使い回さないインスタンスの枠はそもそも無いので、足した枠で検査する（使い回すモジュールだけの構成）
+        if let Some(quota) = self.residents().quota.as_ref().filter(|q| q.limit() > 0) {
+            let permit = loop {
+                match quota.take() {
+                    Some(permit) => break permit,
+                    None if tries < CHECK_SLOT_TRIES => {
+                        tries += 1;
+                        crate::runtime::cap_safe_sleep(CHECK_SLOT_WAIT);
+                    }
+                    None => return Err(quota.exhausted()),
+                }
+            };
+            store.data_mut().permit = Some(permit);
+        }
         // 起動・リロードのスレッドで 1 回だけ（ワーカーのランタイムの外）
         futures::executor::block_on(async {
-            let mut tries = 0;
             let instance = loop {
                 match module.instance_pre.instantiate_async(&mut store).await {
                     Ok(instance) => break instance,
-                    // エンジンを引き継ぐリロードでは、要求が枠を全部使っていることがある（作ったばかりのエンジンでは起こらない）
                     Err(e)
                         if tries < CHECK_SLOT_TRIES
                             && e.is::<wasmtime::PoolConcurrencyLimitError>() =>
@@ -4097,14 +4105,7 @@ impl Rig<'_> {
                             .await;
                         backoff_ms *= 2;
                     }
-                    None => {
-                        let e = anyhow::anyhow!(
-                            "all {} instances are in use ([wasm.defaults.pooling] total_memories, \
-                             total_tables)",
-                            quota.limit()
-                        );
-                        return Err(e.context(FailKind("instantiate")));
-                    }
+                    None => return Err(quota.exhausted().context(FailKind("instantiate"))),
                 }
             };
             store.data_mut().permit = Some(permit);

@@ -76,6 +76,68 @@ fn b986_a_reload_that_keeps_the_engine_checks_new_configurations() {
     }
 }
 
+/// エンジンを引き継ぐリロードの検査は、使い回さないインスタンスの枠を使う。それが埋まっていれば、使い回すインスタンスのために
+/// 足した枠を使わずに断り、使い回すインスタンスは作り直せる。検査が終われば枠は返る
+#[test]
+// OpenBSD はプールを使わず、枠も数えも無い
+#[cfg(not(target_os = "openbsd"))]
+fn f425_a_reload_check_does_not_take_the_slots_of_a_resident() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        let modules = [("m", true), ("fresh", false)];
+        let routes = [("m", None), ("fresh", None)];
+        let (site, resolved) = Site::start(MODULE, &modules, CLOSED, 2, 1, &routes);
+        assert_eq!(counts_on(&site.engine, &resolved[0]).await.created, 1);
+        let quota = site.engine.residents().quota.as_ref().expect("quota");
+        let check = || {
+            let routes = [("m", Some("b")), ("fresh", None)];
+            let (_, next) = resolve(&site.config, Some(&site.engine), &routes);
+            let r = site.engine.validate_new_configurations(&next);
+            r.map_err(|e| format!("{e:#}"))
+        };
+        assert_eq!(check(), Ok(()));
+        assert_eq!(quota.used(), 0);
+
+        let held = hold(&site.engine, &resolved[1], 2, 0).await;
+        while quota.used() < 2 {
+            yield_now().await;
+        }
+        let e = check().expect_err("a slot of the reused instances was taken");
+        assert!(e.contains("route[0]: all 2 instances are in use"), "{e}");
+        let trap = Request::on(&site.engine, &resolved[0]).request(3).await;
+        assert_eq!(outcome(trap), Err(503));
+        let c = counts_on(&site.engine, &resolved[0]).await;
+        assert_eq!((c.created, c.configured), (1, 1), "recreated");
+        assert_eq!(release(held, 2).await, [Ok(5); 2]);
+        turns(3).await;
+        assert_eq!(check(), Ok(()));
+        assert_eq!(quota.used(), 0);
+    });
+}
+
+/// `total_memories = 0`（使い回すモジュールだけの構成）でも、起動の検査はできる
+#[test]
+fn f425_the_startup_check_works_without_configured_slots() {
+    let (site, _) = Site::start(MODULE, &[("m", true)], CLOSED, 0, 1, &[("m", None)]);
+    let skipped = site.engine.validate_by_failure_policy().unwrap();
+    assert!(skipped.is_empty(), "{skipped:?}");
+}
+
+/// 組の失敗の文は、設定を上書きしているルートを示す（基本の設定なら何も足さない。設定の中身は出さない）
+#[test]
+fn f425_a_failed_configuration_names_its_route() {
+    let routes = [("m", None), ("m", Some("secret")), ("m", Some("secret"))];
+    let (site, _) = Site::start(MODULE, &[("m", true)], CLOSED, 0, 1, &routes);
+    let set = site.engine.residents().set().unwrap();
+    let place = set.override_place("m", b"secret");
+    assert_eq!(place, " with the module_configuration of route[1]");
+    assert_eq!(set.override_place("m", b"base"), "");
+    assert_eq!(set.override_place("n", b"secret"), "");
+}
+
 /// 番地の空間に収まる一番多い枠は通り、1 つ多いと断る（B-1107）
 #[cfg(all(target_arch = "x86_64", not(target_os = "openbsd")))]
 #[test]

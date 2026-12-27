@@ -935,7 +935,7 @@ pub fn find_backend_preview(
 /// ワーカーのルートの表（F-321）: ルートの添字 → そのルートの値。ワーカーがそのルートを初めて引いたときに作る
 /// （ルートの値の `Arc` を複製するのはこのときだけ。要求ごとの複製は `Rc` でワーカーの中に閉じる）。ルートの照合の
 /// 索引の世代（[`routing::OptimizedRouter::generation`]。設定ごと・ルートのキャッシュを消すたびに変わる）が
-/// 変わったら空にする。古い世代の値はワーカーのアイドル点（[`release_worker_routes`]）でも手放す。
+/// 変わったら空にする。古い世代の値はワーカーのアイドル点（[`release_stale_worker_routes`]）でも手放す。
 struct WorkerRoutes {
     gen: u64,
     targets: Vec<Option<std::rc::Rc<RouteTarget>>>,
@@ -953,6 +953,15 @@ thread_local! {
 /// このスレッドのルートの表を手放す（ワーカーのスレッドの終わりで、ランタイムが生きているうちに呼ぶ。
 /// スレッドローカルの破棄の中で Backend を落とさない。B-118 と同じ）
 pub fn release_worker_routes() {
+    release_route_table();
+    // 表の外の静的配信のルートのハンドルの写しも同じ時点で手放す（B-621）
+    crate::cache::root::release_local_pins(true);
+    // Wasm のエンジンのワーカーの写しも同じ時点で手放す（B-501）
+    #[cfg(feature = "wasm")]
+    crate::wasm::release_worker_engine();
+}
+
+fn release_route_table() {
     let _ = WORKER_ROUTES.try_with(|w| {
         let old = {
             let mut w = w.borrow_mut();
@@ -961,11 +970,6 @@ pub fn release_worker_routes() {
         };
         drop(old);
     });
-    // 表の外の静的配信のルートのハンドルの写しも同じ時点で手放す（B-621）
-    crate::cache::root::release_local_pins(true);
-    // Wasm のエンジンのワーカーの写しも同じ時点で手放す（B-501）
-    #[cfg(feature = "wasm")]
-    crate::wasm::release_worker_engine();
 }
 
 /// このスレッドのルートの表から、静的配信のルートのスロット `slot` を使う値を外す（B-621。スロットに新しいハンドルが
@@ -997,37 +1001,51 @@ pub(crate) fn forget_worker_routes_with_slot(slot: &crate::cache::RootSlot) {
 /// このスレッドのルートの表が今の設定のものでなければ手放す（ワーカーのアイドル点で呼ぶ。リロードの後に要求の
 /// 来ないワーカーが古い設定の値〈上流のグループ・Wasm のエンジン〉を持ち続けない）
 pub fn release_stale_worker_routes() {
-    let config = CURRENT_CONFIG.load();
-    let stale = WORKER_ROUTES
-        .try_with(|w| {
-            let w = w.borrow();
-            w.gen != u64::MAX && w.gen != config.optimized_router.generation()
-        })
-        .unwrap_or(false);
-    #[cfg(feature = "wasm")]
-    {
-        crate::wasm::release_stale_worker_engine(config.wasm_filter_engine.as_ref());
-        // F-425: 使い回す組が替わっていたら（番号の比べだけ）、要求を待たずに作っておく
-        crate::wasm::keep_residents(config.wasm_filter_engine.as_ref());
-    }
-    drop(config);
-    if stale {
-        release_worker_routes();
-    } else {
-        // 表の外の静的配信のルートのハンドルの写しのうち、落ちたスロット・置き換えられたハンドルのものを手放す（B-621）
-        crate::cache::root::release_local_pins(false);
-    }
+    release_routes_not_of(&CURRENT_CONFIG.load());
     // F-361: 静的配信のキャッシュの共有の表が除いたエントリへの、このワーカーの参照を手放す（何も除かれていなければ
     // 原子変数の読み取り 1 回）
     #[cfg(feature = "cache")]
     crate::cache::local::release_dead();
 }
 
-/// ワーカーが受け付けを始める前に、使い回す Wasm のインスタンスを作り始める（ワーカーのタスクが作るので、受け付けは待たない。
-/// F-425）
-#[cfg(feature = "wasm")]
-pub(crate) fn start_worker_instances() {
-    crate::wasm::keep_residents(CURRENT_CONFIG.load().wasm_filter_engine.as_ref());
+/// `config`（今の設定）のものでない、このスレッドのルートの表と、その外の写しを手放す。
+///
+/// ワーカーのスレッドの終わり用の [`release_worker_routes`] は呼ばない: 使い回す Wasm のインスタンスは、エンジンを引き継ぐ
+/// リロードでは、どのルートも使わなくなった組のものだけを手放す（全部捨てると、変わらない組の root の状態が消え、処理中の
+/// 要求が使うインスタンスが枠の数えから漏れる。B-1179）
+pub(crate) fn release_routes_not_of(config: &RuntimeConfig) {
+    let stale = WORKER_ROUTES
+        .try_with(|w| {
+            let w = w.borrow();
+            w.gen != u64::MAX && w.gen != config.optimized_router.generation()
+        })
+        .unwrap_or(false);
+    if stale {
+        release_route_table();
+    }
+    // 表の外の静的配信のルートのハンドルの写し。表が今のものなら、落ちたスロット・置き換えられたハンドルのものだけ（B-621）
+    crate::cache::root::release_local_pins(stale);
+    #[cfg(feature = "wasm")]
+    crate::wasm::release_stale_worker_engine(config.wasm_filter_engine.as_ref());
+}
+
+/// 使い回す Wasm のインスタンスを、要求を待たずに作っておく（F-425）。受け付けを始める前と、アイドル点で
+/// [`release_stale_worker_routes`] の後に呼ぶ。使い回す組が替わっていなければ番号の比べだけで、作るのはワーカーのタスクなので、
+/// 受け付けは待たない。
+///
+/// `cleartext`: 平文のリスナーのワーカーなら、そのリスナーの id。受けた要求を全部 https へ返すリスナーは Wasm の段を通らないので
+/// 作らない（この方針はリロードで替わる。替わった後のアイドル点で作る）
+pub(crate) fn keep_worker_instances(cleartext: Option<usize>) {
+    #[cfg(feature = "wasm")]
+    {
+        let config = CURRENT_CONFIG.load();
+        let policy = cleartext.and_then(|id| config.cleartext.get(id));
+        if !policy.is_some_and(|p| p.secure_redirect) {
+            crate::wasm::keep_residents(config.wasm_filter_engine.as_ref());
+        }
+    }
+    #[cfg(not(feature = "wasm"))]
+    let _ = cleartext;
 }
 
 /// ルートのパスの前置き（解決済みなら `Arc` の複製のみ。F-159）

@@ -27,6 +27,17 @@ thread_local! {
     static POOL_EXHAUSTED: Cell<usize> = const { Cell::new(0) };
     /// インスタンスの列で待つ時間の上限（`None` は製品の値）
     static QUEUE_WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
+    /// メトリクスのホスト関数（定義・加算）が、次から panic する回数
+    static METRIC_PANICS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// [`METRIC_PANICS`] が残っていれば、1 つ減らして panic する（ホスト関数の中で呼ぶ）
+pub(super) fn panic_in_metric() {
+    let left = METRIC_PANICS.with(Cell::get);
+    if left > 0 {
+        METRIC_PANICS.with(|p| p.set(left - 1));
+        panic!("a host function fails (expected by this test)");
+    }
 }
 
 /// 列で待つ時間の上限を替えているか

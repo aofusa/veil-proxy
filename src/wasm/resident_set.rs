@@ -46,6 +46,16 @@ pub(crate) struct ConfigurationUse {
     pub(crate) place: Arc<str>,
 }
 
+impl ConfigurationUse {
+    /// ログと誤りの文に足す、設定を上書きしている所（モジュールの基本の設定 `base` のままなら空）
+    pub(crate) fn override_place(&self, base: &[u8]) -> String {
+        if *self.configuration == *base {
+            return String::new();
+        }
+        format!(" with the module_configuration of {}", self.place)
+    }
+}
+
 /// 1 回の設定の読み込みの、使い回すモジュールの組の一覧（作った後は変えない）
 pub struct ResidentSet {
     /// 一覧ごとに違う番号（ワーカーが、一覧が替わったことを見分ける。0 は使わない）
@@ -75,6 +85,14 @@ impl ResidentSet {
     /// 設定に現れる、`module` の設定（どこも使わなければ空）
     pub(crate) fn uses(&self, module: &str) -> &[ConfigurationUse] {
         self.uses.get(module).map_or(&[], Vec::as_slice)
+    }
+
+    /// 組の [`ConfigurationUse::override_place`]
+    pub(crate) fn override_place(&self, module: &str, configuration: &[u8]) -> String {
+        let mut uses = self.uses(module).iter();
+        let used = uses.find(|u| *u.configuration == *configuration);
+        used.zip(self.base(module))
+            .map_or_else(String::new, |(u, base)| u.override_place(base))
     }
 
     /// `threads` 本のスレッドのために足す枠の数
@@ -279,6 +297,14 @@ impl InstanceQuota {
     /// 上限
     pub(crate) fn limit(&self) -> usize {
         self.limit
+    }
+
+    /// 待っても枠が空かなかった（[`Self::take`]）
+    pub(crate) fn exhausted(&self) -> anyhow::Error {
+        anyhow::anyhow!(
+            "all {} instances are in use ([wasm.defaults.pooling] total_memories, total_tables)",
+            self.limit
+        )
     }
 
     /// 使っている数

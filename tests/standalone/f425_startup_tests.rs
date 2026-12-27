@@ -90,13 +90,20 @@ struct Site {
 
 impl Site {
     fn start(base: &str, extra: &str, routes: &[(&str, &str, &str)]) -> Self {
+        Self::start_as(base, extra, routes, |c| c)
+    }
+
+    /// 設定の全文を `edit` で直して起動する
+    fn start_as(
+        base: &str,
+        extra: &str,
+        routes: &[(&str, &str, &str)],
+        edit: impl FnOnce(String) -> String,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let ports = Ports::alloc();
-        let veil = spawn_config(
-            dir.path(),
-            ports,
-            &config(dir.path(), ports, base, extra, routes),
-        );
+        let config = edit(config(dir.path(), ports, base, extra, routes));
+        let veil = spawn_config(dir.path(), ports, &config);
         Self { dir, ports, veil }
     }
 
@@ -168,11 +175,87 @@ fn f425_every_worker_configures_before_the_first_request() {
     }
 }
 
+/// 受けた要求を全部 https へ返す平文のリスナーのワーカーは、Wasm の段を通らないので作らない。リロードで返さなくなれば作る
+#[test]
+fn f425_a_redirecting_listener_starts_no_instances() {
+    const OFF: &str = "enable_secure_redirect = false";
+    let routes = [("a", "m", "a")];
+    let s = Site::start_as("a", "", &routes, |c| {
+        assert!(c.contains(OFF));
+        c.replace(OFF, "enable_secure_redirect = true")
+    });
+    s.wait("conf=[a]", WORKERS);
+    // アイドル点（1 秒ごと）でも作らない
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    s.wait("conf=[a]", WORKERS);
+    let r = fetch(Proto::H1, s.ports, "GET", "/a", &[], b"");
+    assert_eq!(r.status, 301, "{}", s.veil.log());
+    #[cfg(unix)]
+    {
+        s.reload("a", "", &routes);
+        s.wait("conf=[a]", WORKERS + 1 + WORKERS);
+        assert_eq!(s.body(Proto::H1, "a"), "1");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const SECCOMP: &str = "\n[security]\nenable_seccomp = true\nseccomp_mode = \"filter\"\n";
+
+/// B-1179: 要求を処理したワーカーも、エンジンを引き継ぐリロード（seccomp）の後、要求が来なくても新しい組を作り、変わらない組の
+/// インスタンスと root の状態（見た要求の数）を残す
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn b1179_a_reload_keeps_the_instances_of_workers_that_served_requests() {
+    let s = Site::start("a", SECCOMP, &[("a", "m", "a"), ("b", "m", "b")]);
+    s.wait("conf=[a]", 1 + WORKERS);
+    s.wait("conf=[b]", 1 + WORKERS);
+    let ask = |round: usize| {
+        for proto in all_protos() {
+            // 平文のリスナーの 2 つのプロトコルは、同じワーカーが受ける
+            let (per_round, nth) = match proto {
+                Proto::H1 => (2, 1),
+                Proto::H2c => (2, 2),
+                _ => (1, 1),
+            };
+            let want = (round * per_round + nth).to_string();
+            let log = || s.veil.log();
+            assert_eq!(s.body(proto, "a"), want, "{proto:?} {round}\n{}", log());
+        }
+    };
+    ask(0);
+    for (round, conf) in [(1, "c"), (2, "d")] {
+        s.reload("a", SECCOMP, &[("a", "m", "a"), ("x", "m", conf)]);
+        s.wait(&format!("conf=[{conf}]"), 1 + WORKERS);
+        ask(round);
+    }
+    s.wait("conf=[a]", 1 + WORKERS);
+}
+
+/// 受け付けの途切れない（アイドル点を通らない）ワーカーも、エンジンを引き継ぐリロードの後の最初の要求で新しい組を作り始め、
+/// 変わらない組を残す
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn f425_a_busy_worker_starts_new_configurations() {
+    let routes = |conf| [("a", "m", "a"), ("x", "m", conf), ("n", "n", "n")];
+    let s = Site::start("a", SECCOMP, &routes("c"));
+    s.wait("conf=[a]", 1 + WORKERS);
+    assert_eq!(s.body(Proto::H1, "a"), "1");
+    s.reload("a", SECCOMP, &routes("b"));
+    let since = std::time::Instant::now();
+    while s.lines("conf=[b]") < 1 + WORKERS && since.elapsed() < WASM_STARTUP {
+        // 接続ごとに、受け付けの 1 秒の待ちが始めからになる
+        assert_eq!(s.body(Proto::H1, "n"), "1");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    s.wait("conf=[b]", 1 + WORKERS);
+    s.wait("conf=[a]", 1 + WORKERS);
+    assert_eq!(s.body(Proto::H1, "a"), "2");
+}
+
 /// エンジンを引き継ぐリロード（seccomp）は、新しい組だけを検査して作る。断られる設定のリロードは拒否し、前の設定のまま動く
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[test]
 fn f425_a_reload_under_seccomp_starts_only_new_configurations() {
-    const SECCOMP: &str = "\n[security]\nenable_seccomp = true\nseccomp_mode = \"filter\"\n";
     let s = Site::start("a", SECCOMP, &[("a", "m", "a"), ("b", "m", "b")]);
     s.wait("seccomp: mode=Filter", 1);
     s.wait("conf=[b]", 1 + WORKERS);

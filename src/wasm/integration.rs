@@ -224,9 +224,10 @@ pub fn release_stale_worker_engine(current: Option<&Arc<FilterEngine>>) {
         .unwrap_or(false);
     if stale {
         drop_worker_engine();
-        // 使い回すインスタンスは、もう誰も使わないエンジンのものだけを手放す（F-425）
-        super::resident::release_unloaded();
     }
+    // 使い回すインスタンスは、もう誰も使わないエンジンのものを手放す（F-425。最後の参照をほかのワーカーが後から手放した
+    // エンジンのものも、次のアイドル点で）
+    super::resident::release_unloaded();
     // リロードで、どのルートも使わなくなった組のインスタンスも手放す（替わったエンジンのものは全部。Wasm の要求の来ない
     // ワーカーは、先に作ったインスタンスだけを持ち、エンジンの写しを持たない）
     super::resident::release_unused();

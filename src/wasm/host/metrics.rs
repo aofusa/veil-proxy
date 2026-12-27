@@ -91,6 +91,8 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
          name_size: i32,
          return_metric_id: i32|
          -> i32 {
+            #[cfg(test)]
+            crate::wasm::resident_tests::panic_in_metric();
             // Check capability
             {
                 let state = caller.data();
@@ -134,6 +136,8 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
         "env",
         "proxy_increment_metric",
         |mut caller: Caller<'_, HostState>, metric_id: i32, offset: i64| -> i32 {
+            #[cfg(test)]
+            crate::wasm::resident_tests::panic_in_metric();
             // Check capability
             {
                 let state = caller.data();

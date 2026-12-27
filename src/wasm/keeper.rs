@@ -10,6 +10,8 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 
 use super::engine::FilterEngine;
+use super::resident_set::ResidentSet;
+use crate::system::CatchUnwindFuture;
 
 struct Keeper {
     /// 前に見た組の一覧の番号（無ければ 0）
@@ -95,22 +97,36 @@ pub(super) fn is_running() -> bool {
 }
 
 /// `engine` の今の組を 1 つずつ作る。途中でリロードが一覧を替えたらやめる（次の一覧は、ワーカーが見つけたときに始める）
-async fn start_all(engine: &FilterEngine) {
+async fn start_all(engine: &Arc<FilterEngine>) {
     let residents = engine.residents();
     let Some(set) = residents.set() else { return };
     for (module, configuration) in set.pairs() {
         if residents.set_id() != set.id() {
             return;
         }
-        if let Err(e) = engine.start_resident(module, configuration).await {
-            crate::logging::log_throttled!(
-                warn,
-                "[wasm:{}] could not start an instance before the first request; the next request \
-                 of this worker that uses the module tries again: {:#}",
-                module,
-                e
-            );
-        }
+        let (engine, set) = (Arc::clone(engine), Arc::clone(&set));
+        let (module, configuration) = (module.to_string(), Arc::clone(configuration));
+        // B-1180: 接続の外のタスクの panic は、ワーカーのスレッドを（全部の接続ごと）止める。接続のタスクと同じに受けて、残りの
+        // 組へ進む（作りかけは捨てられ、待っている要求は失敗する。`resident::Resident::interrupted`）
+        CatchUnwindFuture::new(start_one(engine, set, module, configuration)).await;
         crate::runtime::yield_now().await;
+    }
+}
+
+async fn start_one(
+    engine: Arc<FilterEngine>,
+    set: Arc<ResidentSet>,
+    module: String,
+    configuration: Arc<[u8]>,
+) {
+    if let Err(e) = engine.start_resident(&module, &configuration).await {
+        crate::logging::log_throttled!(
+            warn,
+            "[wasm:{}] could not start an instance{} before the first request; the next request of \
+             this worker that uses the module tries again: {:#}",
+            module,
+            set.override_place(&module, &configuration),
+            e
+        );
     }
 }

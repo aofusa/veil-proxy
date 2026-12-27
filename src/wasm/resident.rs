@@ -44,6 +44,7 @@ use super::resident_set::EngineResidents;
 use super::runner::{Guest, Job, Runner};
 use super::types::PendingHttpCall;
 use super::wait_list::WaitList;
+use crate::system::CatchUnwindFuture;
 
 /// 新しいインスタンスの最初の http context の ID（1 は root）
 const FIRST_CONTEXT_ID: i32 = 2;
@@ -371,8 +372,8 @@ impl Future for WaitStart {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let attempt = Rc::clone(&self.attempt);
         if attempt.result.borrow().is_none() {
-            // 進めている間は取り出しておく。進めている途中で panic したら、フューチャも結果も無くなる（次に見た人が
-            // 失敗にする）
+            // 進めている間は取り出しておく。進めている途中で panic したら、フューチャも結果も無くなる（[`Drop`] が失敗に
+            // する）
             let start = attempt.start.borrow_mut().take();
             let done = match start {
                 Some(mut start) => match start.as_mut().poll(cx) {
@@ -387,7 +388,7 @@ impl Future for WaitStart {
                         return Poll::Pending;
                     }
                 },
-                None => Err(anyhow::anyhow!("the instance start was interrupted")),
+                None => Err(interrupted()),
             };
             // 待っている要求がいない（表・この人が試みを持ち、もう 1 つは上の写し）
             let unwanted = self.settled && Rc::strong_count(&attempt) <= 3;
@@ -414,12 +415,12 @@ impl Drop for WaitStart {
         if let Some(seat) = self.seat {
             attempt.waiters.leave(seat);
         }
-        if self.settled {
+        // B-1180: ワーカーのタスク（`settled`）の panic でも、待っている要求を起こす
+        if std::thread::panicking() {
+            self.resident.interrupted(attempt);
             return;
         }
-        if std::thread::panicking() {
-            // 作るフューチャは失われた: ほかに待っている人が、次に見たときに失敗にする
-            attempt.waiters.wake_all();
+        if self.settled {
             return;
         }
         if attempt.result.borrow().is_some() {
@@ -445,11 +446,16 @@ impl Drop for WaitStart {
                 settled: true,
             };
             // スレッドの終わりの破棄の中では、ドライバが残っていても渡せないことがある（B-1152。作りかけは捨てる）
-            crate::runtime::spawn_or_drop(async move {
+            // panic は、ワーカーのスレッドまで届かせない（B-1180）
+            crate::runtime::spawn_or_drop(CatchUnwindFuture::new(async move {
                 let _ = rest.await;
-            });
+            }));
         }
     }
+}
+
+fn interrupted() -> anyhow::Error {
+    anyhow::anyhow!("the instance start was interrupted")
 }
 
 /// (ワーカー, モジュール, 設定) に 1 つ。インスタンスを作り直しても同じものが残る
@@ -608,6 +614,16 @@ impl Resident {
                 Err(Rc::new(e))
             }
         }
+    }
+
+    /// `attempt` を待つ人が panic で落ちた。作るフューチャを失っていたら（それを進めている間の panic）、この試みを失敗にする:
+    /// 待っている全員が失敗を受け取り、次に使う要求が作り直す。残っていれば、待っている人が続ける
+    fn interrupted(self: &Rc<Self>, attempt: &Rc<Attempt>) {
+        if attempt.result.borrow().is_none() && attempt.start.borrow().is_none() {
+            let r = self.started(attempt, Err(interrupted()), false);
+            *attempt.result.borrow_mut() = Some(r);
+        }
+        attempt.waiters.wake_all();
     }
 
     /// [`Self::checkout`] の普通の道: 今のインスタンスが空いていて、すぐに新しい context を作れるなら借りる。先にすることが
@@ -1108,7 +1124,8 @@ impl Drop for Running {
         if std::thread::panicking() || !crate::runtime::has_driver() {
             return;
         }
-        crate::runtime::spawn_or_drop(job.finish());
+        // panic したら、枠を捨てる（トラップと同じ。[`SlotGuard`]）。ワーカーのスレッドまでは届かせない（B-1180）
+        crate::runtime::spawn_or_drop(CatchUnwindFuture::new(job.finish()));
     }
 }
 
