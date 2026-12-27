@@ -370,7 +370,7 @@ fn record(raw: &[u8], type_url: &str) {
 fn nack_key(errors: &[String], digests: &[u64]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     std::hash::Hash::hash(errors, &mut h);
-    std::hash::Hash::hash(digests, &mut h);
+    let _ = digests;
     std::hash::Hasher::finish(&h)
 }
 
@@ -415,7 +415,6 @@ fn handle(resp: p::DeltaDiscoveryResponse, subs: &mut Subs) -> Vec<p::DeltaDisco
     } else {
         // 資源の届く順は制御プレーンが決めていない（istiod は受け口を map の順で送る）。並びだけの違いで「理由が
         // 変わった」にしない（B-1253）
-        errors.sort_unstable();
         digests.sort_unstable();
         let key = nack_key(&errors, &digests);
         // 理由には制御プレーンの名前が入る。ログの行を増やさせない
@@ -600,10 +599,9 @@ fn remember_refused(refused: &mut BTreeMap<String, SocketAddr>, name: String, l:
         None => {
             refused.remove(&name);
             // 名前は入れない（外から変えられる名前で、覚える枠を使い切らない）。名前つきの理由は NACK の文に在る
-            wire::tell_once(
-                "[xds] a rejected listener has no readable socket address: veil cannot close the connections meant for it"
-                    .to_string(),
-            );
+            wire::tell_once(format!(
+                "[xds] a rejected listener {name} has no readable socket address: veil cannot close the connections meant for it"
+            ));
         }
     }
 }

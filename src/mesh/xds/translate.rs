@@ -1079,7 +1079,7 @@ fn filter_chain_or_closed(
             matched = format!(" ({matched})");
         }
         note_closed(format!(
-            "{what} \"{}\"{matched}: {e}; connections that match it are closed",
+            "filter chain \"{}\": {e}; connections that match it are closed",
             crate::config::bounded_line(&fc.name, crate::config::MAX_PART_BYTES)
         ));
         FilterChain {
@@ -1096,7 +1096,7 @@ fn filter_chain_or_closed(
 /// 変えられ、覚える枠（[`wire::tell_once`]）を使い切ると以後の警告が止まるので、警告の行には入れず `debug!` に出す
 // B-1253・B-1254
 fn skipped(filter: &str, at: &str, why: &str) {
-    wire::tell_once(format!("[mesh] ignoring filter {filter} ({why})"));
+    wire::tell_once(format!("[mesh] \"{at}\": ignoring filter {filter} ({why})"));
     ftlog::debug!(
         "[mesh] \"{}\": ignoring filter {filter}",
         crate::config::bounded_line(at, crate::config::MAX_PART_BYTES)

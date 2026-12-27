@@ -86,7 +86,7 @@ impl Registry {
 
     pub fn route_slot(&mut self, name: &str) -> Arc<RouteSlot> {
         if let Some(added) = &mut self.added {
-            if !self.routes.contains_key(name) {
+            if !name.is_empty() || !self.routes.contains_key(name) {
                 added.push(Added::Route(name.to_string()));
             }
         }
@@ -98,7 +98,7 @@ impl Registry {
 
     pub fn ecds_slot(&mut self, name: &str) -> Arc<EcdsSlot> {
         if let Some(added) = &mut self.added {
-            if !self.ecds.contains_key(name) {
+            if !name.is_empty() || !self.ecds.contains_key(name) {
                 added.push(Added::Ecds(name.to_string()));
             }
         }
@@ -115,7 +115,7 @@ impl Registry {
 
     pub fn cluster_slot(&mut self, name: &str) -> Arc<ClusterSlot> {
         if let Some(added) = &mut self.added {
-            if !self.clusters.contains_key(name) {
+            if !name.is_empty() || !self.clusters.contains_key(name) {
                 added.push(Added::Cluster(name.to_string()));
             }
         }
