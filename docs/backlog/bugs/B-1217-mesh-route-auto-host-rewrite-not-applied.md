@@ -1,12 +1,12 @@
 # B-1217: メッシュ: ルートの `auto_host_rewrite` を読まない
 
-**状態: 次の版（2026-12-27 起票）**。優先度 P3（バグ・**次の版**）。
+**状態: 次の版（2026-12-27 起票。F-431 の U3b で欄を `warn` と宣言した。読む実装は未）**。優先度 P3（バグ・**次の版**）。
 
 - 場所・領域: メッシュ
 
 ## 事実
 
-ルートの `auto_host_rewrite` を変換するが、データプレーンに読む所が無い（`ForwardAction.auto_host_rewrite`）= 指定しても Host が書き換わらない。Istio の VirtualService からは出ない見込み（未確認）。実装するまで、欄の宣言を「読まない = 警告」にする直しだけを F-431 の U3b に入れる。
+ルートの `auto_host_rewrite` を読む所が無い = 指定しても Host が書き換わらない（変換だけして読まれなかった `ForwardAction.auto_host_rewrite` は、F-431 の U3b で消した）。Istio の VirtualService からは出ない見込み（未確認）。欄の宣言は「読まない = 警告」にした（F-431 の U3b）。
 
 ## 仕分け
 
