@@ -240,8 +240,9 @@ pub(crate) struct CachedContent {
     /// 同じ版の入れ直し（B-496）が延ばした分（`cached_at` からのナノ秒）。書くのは有効期限の切れた後の同じ版の入れ直しだけ
     /// （有効期間に 1 回まで）で、当たりは読むだけ（F-361 の見直し 1・2）
     renewed_ns: AtomicU64,
-    /// 設定の有効期間に掛ける上限（秒。[`max_age_secs`]。B-1220）
-    max_age_secs: u64,
+    /// 設定の有効期間に掛ける上限（秒。[`max_age_secs`]。`u32::MAX` は上限なし。B-1220）
+    // `u32` にすると `dead` の後ろの詰め物に入り、エントリが大きくならない
+    max_age_secs: u32,
     /// 読み込む前に読んだ監視の世代（F-272）
     stamp: Option<super::watch::Stamp>,
     /// どの版のファイルから読んだか（B-349）
@@ -275,7 +276,8 @@ impl CachedContent {
         const NANOS: u64 = 1_000_000_000;
         let age = now.saturating_duration_since(self.cached_at);
         let age = age.as_secs() * NANOS + u64::from(age.subsec_nanos());
-        let limit = cfg.valid_duration_secs.min(self.max_age_secs);
+        // 上限なし（`u32::MAX`）は、`u32` の秒（約 136 年）より長い設定をそこへ丸める（経過は届かないので期限なしのまま）
+        let limit = cfg.valid_duration_secs.min(u64::from(self.max_age_secs));
         age.saturating_sub(self.renewed_ns.load(Ordering::Relaxed)) < limit.saturating_mul(NANOS)
     }
 
@@ -313,21 +315,21 @@ impl CachedContent {
 /// 大きさを変えない上書きの途中で読むと、書き終わったファイルも同じ版（大きさ・更新時刻・変更時刻）になり得る: 時刻はカーネルの
 /// 刻み（数 ms）か、ファイルシステムの刻み（粗いもので 1〜2 秒）でしか進まない。版の時刻から刻みの分だけ過ぎた後に読んだ本体なら、
 /// その後の書き込みは版を変える。それより早く読んだ本体は、この秒数で読み直して比べる
-const RECENT_SECS: u64 = 2;
+const RECENT_SECS: u32 = 2;
 
 /// 版 `version` の本体を今から読む時の、有効期間の上限（秒）。版の時刻（更新時刻と変更時刻の新しい方）が今から
 /// [`RECENT_SECS`] より前なら上限なし
 // 今の時刻は、読む前のもの（読むのに時間が掛かっても、読んだ中身がその版で落ち着いたものとみなさない）
-fn max_age_secs(version: super::FileVersion) -> u64 {
+fn max_age_secs(version: super::FileVersion) -> u32 {
     let settled = match version.modified.max(version.id.changed_at()) {
         Some(at) => wall_clock()
             .duration_since(at)
-            .is_ok_and(|age| age >= Duration::from_secs(RECENT_SECS)),
+            .is_ok_and(|age| age >= Duration::from_secs(u64::from(RECENT_SECS))),
         // 時刻の分からない版は同じ版とみなされないので、当たらなくなれば必ず読み直す
         None => true,
     };
     if settled {
-        u64::MAX
+        u32::MAX
     } else {
         RECENT_SECS
     }
@@ -397,7 +399,7 @@ pub(crate) struct Stale<'c> {
     body: Bytes,
     /// 見つけた時刻と、その時に決めた有効期間の上限（どちらもファイルを読む前）
     found: Instant,
-    max_age_secs: u64,
+    max_age_secs: u32,
 }
 
 impl<'c> Stale<'c> {
@@ -407,8 +409,8 @@ impl<'c> Stale<'c> {
         &self.body
     }
 
-    /// 比べた答え `same` で決める: 同じなら期限を延ばして使い、違えば表から（圧縮結果も）除いて、読む場所を取る。
-    /// `stamp` はファイルを開く前に読んだ監視の世代
+    /// 比べた答え `same` で決める: 同じなら期限を延ばして使い、違えば表から（圧縮結果も）除いて、読む場所を取る
+    /// （読み直した本体は、版の時刻に依らず [`RECENT_SECS`] 秒で確かめ直す）。`stamp` はファイルを開く前に読んだ監視の世代
     pub(super) fn settle(
         self,
         same: bool,
@@ -428,7 +430,13 @@ impl<'c> Stale<'c> {
         at.with_key(|k| cache.remove(k, same_body));
         // 前の本体の数えを（ほかに持つ者が居なければ）戻してから、場所を取る
         drop(self.body);
-        cache.reserve(version, cfg)
+        let mut room = cache.reserve(version, cfg);
+        // 同じ版で中身が違うのは、書き換わっている最中の印。開いたファイルのキャッシュの古い版で読むと時刻は落ち着いて
+        // 見えるので、版の時刻で決めずに短くする（もう 1 度比べて同じなら、設定の期限に戻る）
+        if let Room::Reserved(place) = &mut room {
+            place.max_age_secs = RECENT_SECS;
+        }
+        room
     }
 }
 
@@ -485,7 +493,7 @@ pub(crate) struct Place<'c> {
     cache: &'c ContentCache,
     slot: Slot<'c>,
     charge: Charge,
-    max_age_secs: u64,
+    max_age_secs: u32,
 }
 
 impl Place<'_> {
@@ -622,7 +630,7 @@ impl ContentCache {
         cfg: &StaticContentCacheConfig,
         stamp: Option<super::watch::Stamp>,
         now: Instant,
-        max_age_secs: u64,
+        max_age_secs: u32,
         same_body: impl Fn(&CachedContent) -> bool,
     ) {
         // 監視の世代も有効期間の上限も同じなら、期限を延ばすだけ（B-496・F-361 の見直し 1・2: 鍵もエントリも作らない）
@@ -1042,7 +1050,7 @@ fn restamp(
     mut o: dashmap::mapref::entry::OccupiedEntry<'_, Arc<[u8]>, Arc<CachedContent>>,
     stamp: Option<super::watch::Stamp>,
     now: Instant,
-    max_age_secs: u64,
+    max_age_secs: u32,
 ) {
     let cur = o.get();
     let refreshed = CachedContent {
@@ -1112,7 +1120,7 @@ impl CachedContent {
             mtime: version.modified,
             cached_at: clock(),
             renewed_ns: AtomicU64::new(0),
-            max_age_secs: u64::MAX,
+            max_age_secs: u32::MAX,
             stamp: None,
             version: Some(version),
             key: None,
@@ -1937,7 +1945,7 @@ mod tests {
                                 mtime: None,
                                 cached_at: Instant::now(),
                                 renewed_ns: AtomicU64::new(0),
-                                max_age_secs: u64::MAX,
+                                max_age_secs: u32::MAX,
                                 stamp: None,
                                 version: None,
                                 key: None,
@@ -2658,7 +2666,7 @@ mod tests {
             id: crate::cache::FileId::default(),
         };
         let old = at(now - Duration::from_secs(3600));
-        assert_eq!(max_age_secs(old), u64::MAX);
+        assert_eq!(max_age_secs(old), u32::MAX);
         assert_eq!(max_age_secs(at(now)), RECENT_SECS);
         let future = at(now + Duration::from_secs(3600));
         assert_eq!(max_age_secs(future), RECENT_SECS);
@@ -2672,7 +2680,7 @@ mod tests {
             let touched = crate::cache::FileVersion { id, ..old };
             assert_eq!(max_age_secs(touched), RECENT_SECS);
             advance_clock(Duration::from_secs(60));
-            assert_eq!(max_age_secs(touched), u64::MAX);
+            assert_eq!(max_age_secs(touched), u32::MAX);
         }
 
         let content = |max_age_secs| CachedContent {
@@ -2691,9 +2699,62 @@ mod tests {
             assert!(alive(&recent, valid, 1999) && !alive(&recent, valid, 2000));
         }
         assert!(alive(&recent, 1, 999) && !alive(&recent, 1, 1000));
-        let settled = content(u64::MAX);
+        let settled = content(u32::MAX);
         assert!(alive(&settled, 60, 59_999) && !alive(&settled, 60, 60_000));
         assert!(alive(&settled, u64::MAX, 1 << 40) && !alive(&settled, 0, 0));
+    }
+
+    /// B-1220: 同じ版で中身の違った本体を読み直したら、版の時刻が古くても 2 秒で比べ直す（開いたファイルのキャッシュの古い版で
+    /// 書きかけを読んだ形）。比べて同じなら、設定の期限に戻る
+    #[test]
+    fn b1220_a_body_that_differed_is_compared_again_after_two_seconds() {
+        let dir = tempdir().unwrap();
+        let root = StaticRoot::open_dir_for_test(dir.path());
+        let cache = ContentCache::new();
+        let cfg = test_cfg();
+        let at = At::new(&root, "page.html");
+        let v = dated_version(4, 1);
+        advance_clock(Duration::ZERO);
+        assert_eq!(max_age_secs(v), u32::MAX, "the version has settled");
+        cache.put(at, Bytes::from_static(b"old!"), &cfg, None, v);
+        advance_clock(Duration::from_secs(cfg.valid_duration_secs));
+        // 期限の切れた本体と中身が違ったので、読み直して入れる
+        cache.put(at, Bytes::from_static(b"half"), &cfg, None, v);
+        let valid = || matches!(cache.room(at, &cfg, v, true), Ok(Room::Stored(_)));
+        advance_clock(Duration::from_millis(1999));
+        assert!(valid(), "within two seconds the body is reused");
+        advance_clock(Duration::from_millis(1));
+        let Err(stale) = cache.room(at, &cfg, v, true) else {
+            panic!("compared again after two seconds");
+        };
+        assert!(matches!(
+            stale.settle(true, at, &cfg, None, v),
+            Room::Stored(_)
+        ));
+        advance_clock(Duration::from_secs(cfg.valid_duration_secs - 1));
+        assert!(valid(), "the configured lifetime again");
+        advance_clock(Duration::from_secs(1));
+        assert!(cache.room(at, &cfg, v, true).is_err());
+    }
+
+    /// B-1220: 有効期間の上限の欄は `dead` の後ろの詰め物に入り、エントリは欄が無い形より大きくならない
+    // `SystemTime` が 8 バイトに揃わない OS（Windows）では詰め物の形が違うので見ない
+    #[cfg(unix)]
+    #[test]
+    fn b1220_the_lifetime_cap_does_not_grow_the_entry() {
+        // `CachedContent` から `max_age_secs` を除いた欄（大きさだけを比べる）
+        let without = std::mem::size_of::<(
+            Bytes,
+            u64,
+            Option<SystemTime>,
+            Instant,
+            AtomicU64,
+            Option<crate::cache::watch::Stamp>,
+            Option<crate::cache::FileVersion>,
+            Option<Arc<[u8]>>,
+            Dead,
+        )>();
+        assert_eq!(std::mem::size_of::<CachedContent>(), without);
     }
 
     /// B-1198: 入れられなかった本体は、送り終えるまで（最後の複製が落ちるまで）取った場所を持つ。64 KiB までは持たない

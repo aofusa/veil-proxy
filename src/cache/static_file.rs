@@ -912,7 +912,10 @@ mod tests {
                 assert!(new == done, "{name}: the finished file is served");
                 assert_eq!(&compress(b"of done")[..], b"of done", "{name}");
 
-                // もう落ち着いているので、次は設定の 60 秒。その後も同じ中身なら、本体も圧縮結果もそのまま
+                // 中身が違ったので、版が落ち着いていても 2 秒でもう 1 度比べる。同じなら、次は設定の 60 秒。その後も同じ中身なら、
+                // 本体も圧縮結果もそのまま
+                content_cache::advance_clock(Duration::from_secs(2));
+                assert_eq!(get().as_ptr(), new.as_ptr(), "{name}: compared again");
                 content_cache::advance_clock(Duration::from_secs(59));
                 assert_eq!(get().as_ptr(), new.as_ptr(), "{name}: still valid");
                 content_cache::advance_clock(Duration::from_secs(2));

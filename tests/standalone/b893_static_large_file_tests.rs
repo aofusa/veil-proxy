@@ -731,16 +731,7 @@ fn b1220_a_change_that_keeps_the_file_version_is_served_after_the_entry_expires(
         assert_eq!((r.status, r.body.len()), (200, LEN), "{}", veil.log());
         r.body[..].to_vec()
     };
-    fill(b'b');
-    let version = times();
-    assert!(get(Proto::H2Tls) == vec![b'b'; LEN]);
-    // どのプロトコルも、自分で期限切れを見つけて読み直す
-    for (proto, byte) in all_protos().into_iter().zip(b'c'..) {
-        fill(byte);
-        note(format!(
-            "B-1220 {proto:?}: the version of the file is the same: {}",
-            times() == version
-        ));
+    let wait = |proto: Proto, byte: u8| {
         let since = Instant::now();
         while get(proto) != vec![byte; LEN] {
             assert!(
@@ -749,6 +740,30 @@ fn b1220_a_change_that_keeps_the_file_version_is_served_after_the_entry_expires(
                 veil.log()
             );
             std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    fill(b'b');
+    assert!(get(Proto::H2Tls) == vec![b'b'; LEN]);
+    // どのプロトコルも、自分で期限切れを見つけて読み直す
+    let mut bytes = b'c'..;
+    for proto in all_protos() {
+        // 版が同じままの置き換えだけがこの試験の形。書き戻しが挟まると次の書き込みが時刻を進めるので、その回は今の版の本体を
+        // キャッシュに入れ直してからやり直す
+        let mut changed = 0;
+        loop {
+            let version = times();
+            let byte = bytes.next().unwrap();
+            fill(byte);
+            let same_version = times() == version;
+            wait(proto, byte);
+            if same_version {
+                break;
+            }
+            changed += 1;
+            assert!(
+                changed < 5,
+                "{proto:?}: the version of the file keeps changing"
+            );
         }
     }
     // SAFETY: 上の写像を 1 回だけ外す（この後は触らない）

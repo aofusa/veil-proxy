@@ -352,8 +352,9 @@ again and compares it with the cached body: the body stays when the content is t
 its compressed results when it is not, even if the size and the times of the file did not change. A file that changed
 less than 2 seconds ago is checked again after 2 seconds, however long `valid_duration_secs` is. So when a request
 reads a file while it is being overwritten in place, the half-written body is served from this cache for about
-2 seconds, and a result compressed from it at most `valid_duration_secs` longer. Replacing a file with `mv` avoids
-serving half-written content at all.
+2 seconds, and a result compressed from it at most `valid_duration_secs` longer. On a route that also enables
+`open_file_cache`, the half-written body can stay as long as the entry of the open file (60 seconds by default).
+Replacing a file with `mv` avoids serving half-written content at all.
 
 Every static cache entry (open file, body, compressed result, which precompressed siblings exist) belongs to the
 directory it was opened through. Two routes whose directories overlap (`/` → `/var/www` and `/app/` →
@@ -362,9 +363,9 @@ a directory opened after a link switch or a reload starts with no entries.
 
 The limits (`[static_file_cache]` `max_entries` and `max_total_bytes`, `open_file_cache_max_entries` and the route
 settings) hold for the whole process and are not exceeded when many workers fill a cache at the same time. A body
-that left the cache counts toward `max_total_bytes` until the last response sending it is done, so clients that do not
-read their responses cannot make replaced bodies pile up beyond the limit; until there is room again, files that do not
-fit are sent as if the cache were off. A route's
+that left the cache counts toward `max_total_bytes` until the last response sending it is done and every worker that
+used it has let it go (see below), so clients that do not read their responses cannot make replaced bodies pile up
+beyond the limit; until there is room again, files that do not fit are sent as if the cache were off. A route's
 `[route.open_file_cache] max_entries` above `open_file_cache_max_entries` counts as `open_file_cache_max_entries`, for
 the record of precompressed siblings too. Each worker
 keeps its own index of the entries it has used, so a hit takes no lock. The index holds references, not copies: the
@@ -372,7 +373,8 @@ bodies and compressed results are stored once, and each worker adds roughly 160 
 again after it expired, dropped at the limit, or dropped because its route's directory changed) keeps its memory, and
 for `open_file_cache` its file descriptor, until each worker that used it lets it go: when the worker next asks for
 that name, within about a second while it serves static requests, and when it is idle (an HTTP/1.1 and HTTP/2 worker
-that has had no new connection for a second, an HTTP/3 worker that has had no packet to read). The worker hands the
+that has had no new connection for a second, an HTTP/3 worker that has had no packet to read). A body kept this way
+still counts toward `max_total_bytes`. The worker hands the
 last reference to a background thread, which closes the descriptor and frees the memory. A worker that stops serving
 static files but never goes idle keeps what it holds, at most the largest limit of each cache (for bodies and
 compressed results, the largest `max_entries` and `max_total_bytes` among `[static_file_cache]` and the routes'
