@@ -1,12 +1,12 @@
 # B-1195: メッシュ: 合わない preflight を渡さない指定を実行していない
 
-**状態: 未完了（2026-12-27 起票。直しは別の枝に在り、次の統合で入る）**。優先度 P2（バグ）。
+**状態: 完了（2026-12-27。`forward_not_matching_preflights: false` の合わない preflight は 403）**。優先度 P2（バグ）。
 
 - 場所・領域: メッシュ
 
 ## 事実
 
-下は、別の枝で実装済みの直しの形（この版の木にはまだ入っていない）。
+下は、直しの形。
 
 `forward_not_matching_preflights: false`（`unmatchedPreflights: IGNORE`）の合わない preflight は、許可のヘッダの無い 403 で veil が答える
 
