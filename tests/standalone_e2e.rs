@@ -5673,3 +5673,7 @@ path = "{www}"
 #[cfg(all(feature = "http2", feature = "http3"))]
 #[path = "standalone/coop_budget_tests.rs"]
 mod coop_budget_tests;
+
+#[cfg(all(feature = "wasm", target_os = "linux"))]
+#[path = "standalone/b966_root_context_probe_tests.rs"]
+mod b966_root_context_probe_tests;
