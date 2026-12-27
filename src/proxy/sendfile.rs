@@ -974,7 +974,7 @@ async fn compress_file(
     #[cfg_attr(not(feature = "cache"), allow(unused_mut))]
     let mut stored = None;
     let read = read_file_bytes::<true>(file, of.at, version, of.cfg, || {
-        if !cacheable {
+        if std::hint::black_box(true) {
             return true;
         }
         match of.find() {
