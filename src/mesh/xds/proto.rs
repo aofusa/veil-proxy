@@ -732,7 +732,7 @@ pub struct Cluster {
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse, ignore(1, "name", "the filter is identified by its type URL"))]
 pub struct UpstreamFilter {
-    #[prost(message, optional, tag = "2")]
+    #[prost(message, optional, tag = "4")]
     pub typed_config: Option<Any>,
 }
 
@@ -1419,7 +1419,7 @@ pub struct ConnectConfig {}
 #[wire(warn(10, "shadow_enabled"))]
 #[wire(warn(12, "allow_private_network_access"))]
 pub struct CorsPolicy {
-    #[prost(message, repeated, tag = "11")]
+    #[prost(message, repeated, tag = "1")]
     pub allow_origin_string_match: Vec<StringMatcher>,
     #[prost(string, tag = "2")]
     pub allow_methods: String,
@@ -1443,7 +1443,7 @@ pub struct CorsPolicy {
 #[wire(warn(8, "shadow_enabled"))]
 #[wire(warn(9, "allow_private_network_access"))]
 pub struct CorsFilterPolicy {
-    #[prost(message, repeated, tag = "1")]
+    #[prost(message, repeated, tag = "11")]
     pub allow_origin_string_match: Vec<StringMatcher>,
     #[prost(string, tag = "2")]
     pub allow_methods: String,
@@ -1564,9 +1564,9 @@ pub struct HcmUpgradeConfig {
     #[prost(string, tag = "1")]
     pub upgrade_type: String,
     /// upgrade の種類ごとのフィルタの鎖。veil は扱えないので、在れば設定を断る（在る事だけを見る）
-    #[prost(message, repeated, tag = "2")]
+    #[prost(message, repeated, tag = "4")]
     pub filters: Vec<Unparsed>,
-    #[prost(message, optional, tag = "3")]
+    #[prost(message, optional, tag = "2")]
     pub enabled: Option<BoolValue>,
 }
 
