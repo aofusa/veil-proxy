@@ -319,3 +319,77 @@ fn compare_mappings(site: &Site, instances: usize, [before, built, filled]: [u64
     assert!(engine - 2 <= built - before, "{real}");
     assert!(all - engine <= filled.saturating_sub(built), "{real}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn b1107_probe_sdk_mappings() {
+    const CHILD: &str = "VEIL_B1107_PROBE_CHILD";
+    if let Some(shape) = std::env::var_os(CHILD) {
+        probe(shape.to_str().unwrap());
+        return;
+    }
+    let module = module_path!()
+        .split_once("::")
+        .expect("a module of the crate");
+    let name = format!("{}::b1107_probe_sdk_mappings", module.1);
+    let mut all = String::new();
+    for shape in ["low", "sdk"] {
+        let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, shape)
+            .output()
+            .expect("spawn child");
+        all.push_str(&String::from_utf8_lossy(&out.stdout));
+        all.push_str(&String::from_utf8_lossy(&out.stderr));
+    }
+    panic!("PROBE\n{all}");
+}
+
+#[cfg(target_os = "linux")]
+fn probe(shape: &str) {
+    const N: usize = 200;
+    #[allow(clippy::disallowed_methods)]
+    let maps = || {
+        std::fs::read_to_string("/proc/self/maps")
+            .map(|m| m.lines().count())
+            .unwrap()
+    };
+    let module: String = if shape == "sdk" {
+        MODULE
+            .replace(
+                "(memory (export \"memory\") 2)",
+                "(memory (export \"memory\") 17) (table 8 funcref) (elem (i32.const 1) $busy)",
+            )
+            .replace("(data (i32.const 32)", "(data (i32.const 1048608)")
+            .replace("(data (i32.const 64)", "(data (i32.const 1048640)")
+            .replace(
+                "(i32.const 64) (i32.const 8) (i32.const 128)",
+                "(i32.const 1048640) (i32.const 8) (i32.const 128)",
+            )
+    } else {
+        MODULE.to_string()
+    };
+    let module: &'static str = Box::leak(module.into_boxed_str());
+    crate::runtime::block_on(async move {
+        let routes: Vec<Route> = (0..N)
+            .map(|i| ("m", Some(&*Box::leak(format!("c{i}").into_boxed_str()))))
+            .collect();
+        let before = maps();
+        let (site, resolved) = Site::start(module, &[("m", true)], CLOSED, 8, 1, &routes);
+        let built = maps();
+        for m in &resolved {
+            assert_eq!(counts_on(&site.engine, m).await.created, 1);
+        }
+        let filled = maps();
+        for m in &resolved {
+            counts_on(&site.engine, m).await;
+        }
+        println!(
+            "MEASURE {shape} engine={} instances={} again={} n={}",
+            built - before,
+            filled - built,
+            maps() as i64 - filled as i64,
+            site.instances().0
+        );
+    });
+}

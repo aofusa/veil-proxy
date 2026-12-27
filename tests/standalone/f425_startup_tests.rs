@@ -520,3 +520,56 @@ fn f425_a_reload_checks_the_running_l4_listeners() {
         1,
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn b1107_probe_process_mappings() {
+    let mut out = String::new();
+    let maps = |pid: i32| {
+        std::fs::read_to_string(format!("/proc/{pid}/maps"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let threads_of = |pid: i32| {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .unwrap()
+            .lines()
+            .find(|l| l.starts_with("Threads:"))
+            .unwrap()
+            .to_string()
+    };
+    for threads in [1usize, 2, 8, 32, 64] {
+        for wasm in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let ports = Ports::alloc();
+            let t = format!("threads = {threads}");
+            let c = if wasm {
+                config(dir.path(), ports, "a", "", &[("a", "m", "a")]).replace("threads = 1", &t)
+            } else {
+                let (cert, key) = write_self_signed(dir.path());
+                listeners_toml(ports, &cert, &key).replace("threads = 1", &t)
+                    + "\n[[route]]\n[route.conditions]\npath = \"/a\"\n[route.action]\ntype = \"Respond\"\nbody = \"ok\"\n"
+            };
+            let veil = spawn_config(dir.path(), ports, &c);
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let idle = maps(veil.pid());
+            std::thread::scope(|s| {
+                for _ in 0..32 {
+                    s.spawn(|| {
+                        for i in 0..40 {
+                            let proto = all_protos()[i % all_protos().len()];
+                            let _ = fetch(proto, ports, "GET", "/a", &[], b"");
+                        }
+                    });
+                }
+            });
+            out.push_str(&format!(
+                "MEASURE threads={threads} wasm={wasm} idle={idle} loaded={} {}\n",
+                maps(veil.pid()),
+                threads_of(veil.pid())
+            ));
+        }
+    }
+    panic!("PROBE\n{out}");
+}
