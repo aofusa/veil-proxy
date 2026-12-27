@@ -322,7 +322,7 @@ fn max_age_secs(version: super::FileVersion) -> u64 {
     let settled = match version.modified.max(version.id.changed_at()) {
         Some(at) => wall_clock()
             .duration_since(at)
-            .is_ok_and(|age| age >= Duration::from_secs(RECENT_SECS)),
+            .map_or(true, |age| age >= Duration::ZERO),
         // 時刻の分からない版は同じ版とみなされないので、当たらなくなれば必ず読み直す
         None => true,
     };
@@ -505,7 +505,7 @@ impl Place<'_> {
         match cache.fill(self, at, data, cfg, stamp, version) {
             Ok(shared) => shared,
             Err((data, _)) if data.len() as u64 <= super::inflight::WHOLE_READ_MAX => data,
-            Err((data, charge)) => charge.on(data),
+            Err((data, _)) => data,
         }
     }
 }
