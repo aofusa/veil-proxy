@@ -121,7 +121,7 @@ thread_local! {
 }
 
 /// 変換（`translate::common_tls`）が参照した秘密: 購読に足し（[`want`]）、[`collect_refs`] の中なら参照として集める。
-/// [`tentative`] の中では、成功するまで預かる。
+/// `tentative` の中では、成功するまで預かる。
 pub fn reference(sc: &p::SdsSecretConfig) {
     let r = (sc.name.clone(), wait_bound(sc));
     let kept = TENTATIVE.with(|t| match t.borrow_mut().as_mut() {
