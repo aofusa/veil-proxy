@@ -1758,10 +1758,6 @@ fn route(r: &p::Route, reg: &mut Registry) -> R<MeshRoute> {
 
 /// `redirect`。`location` に書く値を調べる
 fn redirect_cfg(rd: &p::RedirectAction) -> R<RedirectCfg> {
-    config_host("redirect.host_redirect", &rd.host_redirect)?;
-    config_value("redirect.scheme_redirect", rd.scheme_redirect.as_bytes())?;
-    config_path("redirect.path_redirect", &rd.path_redirect)?;
-    config_path("redirect.prefix_rewrite", &rd.prefix_rewrite)?;
     Ok(RedirectCfg {
         host: (!rd.host_redirect.is_empty()).then(|| rd.host_redirect.clone()),
         port: (rd.port_redirect != 0).then_some(rd.port_redirect as u16),
