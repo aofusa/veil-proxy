@@ -5646,16 +5646,21 @@ async fn h2_send_file_chunks(
         // `StaticFileOutcome::Open` は必ず fd を持つ
         return h2_emit_error(resp_tx, notify, 500, b"Internal Server Error").await;
     };
-    let plan = crate::static_response::plan(sreq, size, mime, Some(validators), compression);
+    let mut plan = crate::static_response::plan(sreq, size, mime, Some(validators), compression);
     let whole = match plan {
         // その場の圧縮（`MAX_STATIC_COMPRESS_SIZE` まで）は全体が要る。読む量の枠は圧縮し終えるまでだけ持つ
         // （送る間は圧縮した本文だけを持つ）
-        Plan::Full { encoding: Some(_) } => cache::read_whole_file(file, size).await.map(Some),
+        Plan::Full { encoding: Some(_) } => cache::read_whole_file(file, size).await,
         Plan::Full { encoding: None } if !sreq.head => cache::read_midsize_file(file, size).await,
         _ => Ok(None),
     };
     match whole {
-        Ok(None) => {}
+        // 圧縮のための枠が尽きていれば、圧縮せずに塊で送る（B-1206。`Vary` は付けたまま）
+        Ok(None) => {
+            if let Plan::Full { encoding } = &mut plan {
+                *encoding = None;
+            }
+        }
         Ok(Some(data)) => {
             let resp = build_h2_static_response(
                 sreq,
@@ -5670,10 +5675,7 @@ async fn h2_send_file_chunks(
             );
             return route.emit_whole(resp).await;
         }
-        Err(cache::WholeReadError::Busy) => {
-            return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
-        }
-        Err(cache::WholeReadError::Failed) => {
+        Err(_) => {
             return h2_emit_error(resp_tx, notify, 500, b"Internal Server Error").await;
         }
     }

@@ -39,6 +39,10 @@ struct Setup {
     /// `RWF_NOWAIT` を使えないことにする（Linux。ほかの OS はいつもワーカーの上で読まない）
     #[cfg(feature = "cache")]
     no_nowait: bool,
+    /// 応答を 1 つしか積めない相手（見出しの後、本文の送りが待つ）
+    stalled: bool,
+    /// その場の圧縮のための読みの枠（プロセス全体）を使い切っておく
+    no_compress_budget: bool,
 }
 
 /// 1 つの応答のためにしたこと（最初の要求で埋まるスレッドごとの覚えを除くため、同じスレッドの 2 回目を数える）
@@ -107,8 +111,14 @@ fn get_with(
         let precompressed = crate::config::Precompressed::parse(precompressed).unwrap();
         #[cfg(feature = "wasm")]
         let wasm_modules = crate::wasm_plugin_config::WasmModules::default();
-        let (tx, rx) = crate::stream_channel::channel::<H2RespMsg>(H2_RESP_CHANNEL_CAP);
+        let cap = if setup.stalled {
+            1
+        } else {
+            H2_RESP_CHANNEL_CAP
+        };
+        let (tx, rx) = crate::stream_channel::channel::<H2RespMsg>(cap);
         let notify = crate::stream_channel::Notify::new();
+        let mut msgs = Vec::new();
         #[cfg(feature = "cache")]
         crate::runtime::offload::reset_offload_call_count();
         let sibling_opens = cache::test_hooks::sibling_opens();
@@ -116,7 +126,7 @@ fn get_with(
         let worker_reads = cache::test_hooks::worker_reads();
         #[cfg(feature = "alloc-stats")]
         let allocs = crate::alloc_stats::allocs_here();
-        {
+        let cost = {
             let mut task = std::pin::pin!(h2_sendfile(
                 &ctx,
                 &root,
@@ -135,21 +145,32 @@ fn get_with(
             ));
             use std::future::Future;
             let waker = futures::task::noop_waker();
-            let _ = task
-                .as_mut()
-                .poll(&mut std::task::Context::from_waker(&waker));
-        }
-        let cost = Cost {
-            sibling_opens: cache::test_hooks::sibling_opens() - sibling_opens,
-            #[cfg(feature = "cache")]
-            worker_reads: cache::test_hooks::worker_reads() - worker_reads,
-            #[cfg(feature = "cache")]
-            hops: crate::runtime::offload::offload_call_count(),
-            #[cfg(feature = "alloc-stats")]
-            allocs: crate::alloc_stats::allocs_here() - allocs,
+            let mut cx = std::task::Context::from_waker(&waker);
+            let mut waits = task.as_mut().poll(&mut cx).is_pending();
+            let cost = Cost {
+                sibling_opens: cache::test_hooks::sibling_opens() - sibling_opens,
+                #[cfg(feature = "cache")]
+                worker_reads: cache::test_hooks::worker_reads() - worker_reads,
+                #[cfg(feature = "cache")]
+                hops: crate::runtime::offload::offload_call_count(),
+                #[cfg(feature = "alloc-stats")]
+                allocs: crate::alloc_stats::allocs_here() - allocs,
+            };
+            // B-1209: タスクが生きているうちに見る（`stalled` なら、本文の送りを待っている間）
+            if !setup.no_compress_budget {
+                cache::assert_compress_budget_is_released();
+            }
+            if setup.stalled {
+                assert!(waits, "the body waits for the peer");
+                while waits {
+                    while let crate::stream_channel::TryRecv::Item(m) = rx.try_recv() {
+                        msgs.push(m);
+                    }
+                    waits = task.as_mut().poll(&mut cx).is_pending();
+                }
+            }
+            cost
         };
-        cache::assert_compress_budget_is_released();
-        let mut msgs = Vec::new();
         while let crate::stream_channel::TryRecv::Item(m) = rx.try_recv() {
             msgs.push(m);
         }
@@ -178,6 +199,9 @@ fn get_with(
             crate::runtime::io::assume_nowait_unsupported();
         }
         let _held = setup.exhausted.then(cache::exhaust_worker_stream_budget);
+        let _compress = setup
+            .no_compress_budget
+            .then(cache::exhaust_compress_budget);
         run_once();
         run_once()
     };
@@ -474,25 +498,60 @@ fn b948_h2_an_exhausted_budget_still_answers() {
     }
 }
 
-/// F-408: その場で圧縮する応答は、ファイルを読む枠（プロセス全体。尽きると 503）を圧縮し終えるまでしか持たない。まだ受け取られて
-/// いない本文は枠を持たない = 読まないクライアントは握れない（確かめは `get_with` の中。ワーカーの枠を使い切って、読みをその枠へ回す）
+/// F-408: その場で圧縮する応答は、ファイルを読む枠（プロセス全体）を圧縮し終えるまでしか持たない。まだ受け取られていない本文も、
+/// 送りを待っているタスク（B-1209）も枠を持たない = 読まないクライアントは握れない（確かめは `get_with` の中。ワーカーの枠を
+/// 使い切って、読みをその枠へ回す）
 #[cfg(feature = "compression")]
 #[test]
+#[serial_test::serial(compress_budget)]
 // 理由付き allow: テストのフィクスチャ作成（ホットパス外）
 #[allow(clippy::disallowed_methods)]
 fn f408_h2_a_compressed_answer_does_not_hold_the_read_budget() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("app.js"), vec![b'd'; 100 * 1024]).unwrap();
     let slot = cache::RootSlot::opened_for_test(dir.path(), cache::RootKind::Dir);
-    let setup = Setup {
-        exhausted: true,
-        gzip: true,
-        ..Default::default()
-    };
     let ae = [("accept-encoding", "gzip")];
-    let (status, _, sent, _) = get_with(&slot, "GET", "app.js", &ae, &[], setup);
-    assert_eq!(status, 200);
-    assert!(matches!(sent, Sent::Whole(b) if b[..2] == [0x1f, 0x8b]));
+    for stalled in [false, true] {
+        let setup = Setup {
+            exhausted: true,
+            gzip: true,
+            stalled,
+            ..Default::default()
+        };
+        let (status, _, sent, _) = get_with(&slot, "GET", "app.js", &ae, &[], setup);
+        assert_eq!(status, 200);
+        assert!(matches!(sent, Sent::Whole(b) if b[..2] == [0x1f, 0x8b]));
+    }
+}
+
+/// B-1206: その場の圧縮のための読みの枠が尽きていれば、503 でなく、圧縮せずに塊で送る（`Vary` は付く）
+#[cfg(feature = "compression")]
+#[test]
+#[serial_test::serial(compress_budget)]
+// 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+#[allow(clippy::disallowed_methods)]
+fn b1206_h2_without_the_compress_budget_the_file_is_sent_uncompressed() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("app.js"), vec![b'd'; 300 * 1024]).unwrap();
+    let slot = cache::RootSlot::opened_for_test(dir.path(), cache::RootKind::Dir);
+    let ae = [("accept-encoding", "gzip")];
+    for (no_compress_budget, encoded, length) in [(true, false, "307200"), (false, true, "")] {
+        let setup = Setup {
+            gzip: true,
+            no_compress_budget,
+            ..Default::default()
+        };
+        let (status, headers, sent, _) = get_with(&slot, "GET", "app.js", &ae, &[], setup);
+        assert_eq!(status, 200);
+        let value = |name: &[u8]| headers.iter().find(|(n, _)| &n[..] == name);
+        assert!(value(b"vary").is_some());
+        assert_eq!(value(b"content-encoding").is_some(), encoded);
+        assert_eq!(sent == Sent::Pulled, !encoded);
+        if !encoded {
+            let sent = value(b"content-length").map(|(_, v)| &v[..]);
+            assert_eq!(sent, Some(length.as_bytes()));
+        }
+    }
 }
 
 /// B-948: 兄弟を開けたのに読めなければ、元のファイルを返す。元のファイルが読めなければ、事前圧縮の無いルートと同じ 404
