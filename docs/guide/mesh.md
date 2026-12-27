@@ -283,13 +283,24 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
 
 ## Differences and limitations
 
-- Envoy filters veil does not implement are rejected (NACK) unless the filter is marked optional; the previous
-  configuration stays in effect, as with Envoy. `config_dump` contains what istioctl reads, not every field.
-- When an outbound listener that receives connections by original destination (`bindToPort: false`) is rejected (NACK)
-  the first time it arrives, veil closes connections to its destination until a valid version arrives or the listener is
-  removed; it does not pass them through, even with `ALLOW_ANY`. For a `0.0.0.0` listener, this covers every destination
-  on that port that has no listener of its own. The reason is in the NACK and in a `warn` log, and `config_dump` lists
-  the rejected listener under `error_state`.
+- An Envoy filter that veil does not implement, unless marked optional, closes only the filter chain that has it.
+  veil replaces a filter chain that it cannot read with one that closes the connections matching it, applies the
+  listener, and answers NACK with the reason. The other chains take effect. This is also true for an update on a
+  running sidecar: a chain that worked with the previous version closes when a version that veil cannot read arrives.
+  `config_dump` lists the applied listener and the reason (`error_state`); it contains what istioctl reads, not every
+  field. Where this page says that a setting inside a listener (an HTTP filter, the downstream TLS context, inline
+  routes) is rejected, veil closes that filter chain in the same way; the previous version does not stay.
+- veil rejects (NACK) a whole listener only when it cannot read the address, the `filter_chain_matcher`, or the match
+  condition of a chain. If an earlier version was applied, that version stays in effect. When an outbound listener that
+  receives connections by original destination (`bindToPort: false`) is rejected the first time it arrives, veil closes
+  connections to its destination until a valid version arrives or the listener is removed; it does not pass them
+  through, even with `ALLOW_ANY`. For a `0.0.0.0` listener, this covers every destination on that port that has no
+  listener of its own. The reason is in the NACK and in a `warn` log, and `config_dump` lists the rejected listener
+  under `error_state`.
+- veil skips the following filters with a warning: `mongo_proxy`, which only observes traffic (with `delay` or
+  `emit_dynamic_metadata`, the chain is closed instead), and the HTTP filters `grpc_web` and `dynamic_forward_proxy`.
+  veil does not translate gRPC-Web; requests are forwarded to the upstream as they are. Clusters that resolve names per
+  request (`envoy.clusters.dynamic_forward_proxy`) are rejected, and routes to them answer 503.
 - A rejected SDS secret counts as not arrived for readiness: the proxy keeps waiting for an accepted version under the
   same `initial_fetch_timeout` (with `0s`, until one is accepted) and logs one error naming the secret and the reason.
   Envoy ends the wait when it rejects a secret and becomes ready without it. veil differs on purpose: when the
@@ -403,10 +414,9 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   - A failure in a match condition, or in a value on the route configuration itself (only possible with an
     EnvoyFilter), rejects the whole route table (NACK) and the previous one stays in effect. Right after veil is
     upgraded or restarted there is no previous configuration, so every host on that port answers 404. When the route
-    table is part of the listener (a waypoint), the listener is rejected instead; right after an upgrade or restart
-    there is no previous listener, so all traffic through that waypoint fails (503).
-  - A failure in a value of the listener itself (`server_name`, the Zipkin collector, the HBONE tunnel host name)
-    rejects the listener (NACK).
+    table is part of the listener (a waypoint), the filter chain that holds it is closed instead.
+  - A failure in a value of a filter chain (`server_name`, the Zipkin collector, the HBONE tunnel host name) closes
+    that filter chain.
 - With Linkerd, a configuration that fails a check leaves the previous policy in use, and without one, connections are
   refused.
 - Validation settings that veil cannot read or does not check are rejected (NACK), and the previous configuration stays
@@ -441,7 +451,7 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
 - Linkerd: when the inbound port policy has not arrived within 3 seconds, the connection is authorized with the
   default policy (`LINKERD2_PROXY_INBOUND_DEFAULT_POLICY`), never relayed without a policy.
 - Tap events are emitted when a request completes (the three events of a request carry the same timing).
-- `ext_authz` (Istio's `CUSTOM` AuthorizationPolicy action) is not implemented; a listener that needs it is rejected.
+- `ext_authz` (Istio's `CUSTOM` AuthorizationPolicy action) is not implemented; a filter chain that needs it is closed.
 - The ambient waypoint was tested with whoami workloads, not with bookinfo. Transparent interception was tested inside
   kind pods (istio-init / linkerd-init iptables), not in a local network namespace.
 - The per-route request timeout, conditional retries, mirroring and fault delay exist in the mesh only; plain TOML
