@@ -292,7 +292,7 @@ pub fn select_chain<'a>(l: &'a MeshListener, f: &ConnFacts<'_>) -> Option<&'a Ar
             match cands.iter().filter_map(|c| matched(c)).max() {
                 Some(len) => cands
                     .into_iter()
-                    .filter(|c| matched(c) == Some(len))
+                    .filter(|c| matched(c).is_some_and(|n| n <= len))
                     .collect(),
                 None => cands
                     .into_iter()
