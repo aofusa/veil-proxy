@@ -3,13 +3,18 @@
 //! 1 周 = ノンブロッキングの connect を 4 本ほぼ同時に張り、確立したものから 40 バイトを送る。受け付けは偽の上流と同じ形
 //! （1 本のスレッドが受理し、接続ごとのスレッドが読む）。2 秒で 4 本がそろわなければ、もう 1 本つないで（突いて）、残りが
 //! 来るかを見る。`blocking` は期限なしのブロッキングの `accept`、`polling` は対照の `poll(2)`（1 秒）+ ノンブロッキングの
-//! `accept`。周の数は環境変数 `B1167_ROUNDS`（既定 2000）。
+//! `accept`。`kqueue`（BSD・macOS だけ）は製品の reactor と同じ形（ノンブロッキングの `accept` を先に試し、`WouldBlock` なら
+//! `EVFILT_READ` を `EV_ADD|EV_ONESHOT` で登録して `kevent` で 1 秒まで待つ）。周の数は環境変数 `B1167_ROUNDS`（既定 2000）。
+//!
+//! クライアントは既定では 1 本のスレッドが 4 本を続けて張る（`serial`）。環境変数 `B1167_CLIENTS=parallel` か、名前が
+//! `_parallel` で終わる試験は、使い回す 4 本のスレッドが周ごとに barrier でそろえて同時に張る。終わりの行の `late` は、
+//! `poll`・`kevent` が期限切れになった後の `accept` で受理した数（起こされていれば 0 のはず）。
 
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Barrier};
 use std::time::{Duration, Instant};
 
 /// 1 周の接続の数
@@ -26,6 +31,83 @@ const REPORT: usize = 20;
 enum Mode {
     Blocking,
     Polling,
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    Kqueue,
+}
+
+/// クライアントの張り方
+#[derive(Clone, Copy)]
+enum Clients {
+    /// 1 本のスレッドが続けて張る
+    Serial,
+    /// 4 本のスレッドが同時に張る
+    Parallel,
+}
+
+impl Clients {
+    fn from_env() -> Self {
+        match std::env::var("B1167_CLIENTS").as_deref() {
+            Err(_) | Ok("serial") => Clients::Serial,
+            Ok("parallel") => Clients::Parallel,
+            Ok(v) => panic!("B1167_CLIENTS must be serial or parallel: {v}"),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Clients::Serial => "serial",
+            Clients::Parallel => "parallel",
+        }
+    }
+}
+
+/// 同時に張るスレッドの列。周ごとに作らず、使い回す
+struct Connectors {
+    jobs: Vec<mpsc::Sender<(u16, [u8; MSG])>>,
+    done: mpsc::Receiver<std::io::Result<Vec<TcpStream>>>,
+}
+
+impl Connectors {
+    fn start() -> Self {
+        let barrier = Arc::new(Barrier::new(CONNS));
+        let (done_tx, done) = mpsc::channel();
+        let jobs = (0..CONNS)
+            .map(|_| {
+                let (tx, rx) = mpsc::channel::<(u16, [u8; MSG])>();
+                let (barrier, done_tx) = (Arc::clone(&barrier), done_tx.clone());
+                std::thread::spawn(move || {
+                    for (port, msg) in rx {
+                        barrier.wait();
+                        if done_tx.send(connect_all(port, 1, &msg)).is_err() {
+                            break;
+                        }
+                    }
+                });
+                tx
+            })
+            .collect();
+        Self { jobs, done }
+    }
+
+    /// 各スレッドが 1 本ずつ張る。全部の結果を受け取ってから返す
+    fn connect(&self, port: u16, msg: [u8; MSG]) -> std::io::Result<Vec<TcpStream>> {
+        for job in &self.jobs {
+            job.send((port, msg)).expect("a connector thread ended");
+        }
+        let results: Vec<_> = (0..CONNS)
+            .map(|_| self.done.recv().expect("a connector thread ended"))
+            .collect();
+        let mut conns = Vec::with_capacity(CONNS);
+        for r in results {
+            conns.extend(r?);
+        }
+        Ok(conns)
+    }
 }
 
 /// 受け付ける側
@@ -35,7 +117,7 @@ struct Server {
     got: mpsc::Receiver<u32>,
     /// 受理した接続の数
     accepted: Arc<AtomicUsize>,
-    /// `poll` が期限切れになった後の `accept` で受理した数（`polling` だけ）
+    /// `poll`・`kevent` が期限切れになった後の `accept` で受理した数（`polling`・`kqueue` だけ）
     late: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
 }
@@ -86,6 +168,36 @@ impl Server {
                     }
                 });
             }
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd"
+            ))]
+            Mode::Kqueue => {
+                l.set_nonblocking(true).unwrap();
+                std::thread::spawn(move || {
+                    let kq = Kqueue::new();
+                    let mut timed_out = false;
+                    while !stopped.load(Ordering::SeqCst) {
+                        match l.accept() {
+                            Ok((s, _)) => {
+                                s.set_nonblocking(false).expect("set_nonblocking(false)");
+                                if timed_out {
+                                    late_count.fetch_add(1, Ordering::SeqCst);
+                                }
+                                count.fetch_add(1, Ordering::SeqCst);
+                                hand_off(s, tx.clone());
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                timed_out =
+                                    !kq.wait_readable(l.as_raw_fd(), Duration::from_secs(1));
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                });
+            }
         }
         Self {
             port,
@@ -117,6 +229,58 @@ impl Drop for Server {
         self.stop.store(true, Ordering::SeqCst);
         // 待っている `accept` を起こす
         let _ = connect_all(self.port, 1, &[]);
+    }
+}
+
+/// 製品の reactor（`src/runtime/reactor/kqueue.rs`）と同じ登録: `EV_ADD|EV_ONESHOT` の変更と待ちを 1 回の `kevent` で渡す
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+struct Kqueue(std::os::fd::OwnedFd);
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+impl Kqueue {
+    fn new() -> Self {
+        // SAFETY: 引数は無い
+        let kq = unsafe { libc::kqueue() };
+        assert!(kq >= 0, "kqueue: {}", std::io::Error::last_os_error());
+        // SAFETY: 上で作った記述子で、ほかに持ち主は無い
+        Self(unsafe { std::os::fd::OwnedFd::from_raw_fd(kq) })
+    }
+
+    /// `fd` が読めるまで `timeout` まで待つ。期限切れなら `false`
+    fn wait_readable(&self, fd: std::os::fd::RawFd, timeout: Duration) -> bool {
+        // SAFETY: `kevent` は全部 0 で有効な値
+        let mut change: libc::kevent = unsafe { std::mem::zeroed() };
+        change.ident = fd as libc::uintptr_t;
+        change.filter = libc::EVFILT_READ as _;
+        change.flags = (libc::EV_ADD | libc::EV_ONESHOT) as _;
+        // SAFETY: 同上
+        let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+        let ts = libc::timespec {
+            tv_sec: timeout.as_secs() as libc::time_t,
+            tv_nsec: timeout.subsec_nanos() as libc::c_long,
+        };
+        // SAFETY: 変更・受け取りの列はそれぞれ 1 要素で、呼び出しの間有効（個数の型は OS ごとに違う）
+        let n = unsafe { libc::kevent(self.0.as_raw_fd(), &change, 1, &mut event, 1, &ts) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            assert!(e.kind() == std::io::ErrorKind::Interrupted, "kevent: {e}");
+            return true;
+        }
+        assert!(
+            n == 0 || (event.flags & libc::EV_ERROR) == 0,
+            "kevent reported EV_ERROR for the listener"
+        );
+        n > 0
     }
 }
 
@@ -249,11 +413,15 @@ fn report(name: &str, line: &str) {
     );
 }
 
-fn run(mode: Mode, name: &str) {
+fn run(mode: Mode, name: &str, clients: Clients) {
     let rounds: usize = std::env::var("B1167_ROUNDS").map_or(DEFAULT_ROUNDS, |v| {
         v.parse().expect("B1167_ROUNDS must be a number")
     });
     let server = Server::start(mode);
+    let connectors = match clients {
+        Clients::Serial => None,
+        Clients::Parallel => Some(Connectors::start()),
+    };
     let (mut stuck, mut recovered, mut connect_errors) = (0usize, 0usize, 0usize);
     let mut max_wait = Duration::ZERO;
     for round in 0..rounds as u32 {
@@ -261,7 +429,11 @@ fn run(mode: Mode, name: &str) {
         msg[..4].copy_from_slice(&round.to_le_bytes());
         let base = server.accepted.load(Ordering::SeqCst);
         let started = Instant::now();
-        let conns = match connect_all(server.port, CONNS, &msg) {
+        let connected = match &connectors {
+            None => connect_all(server.port, CONNS, &msg),
+            Some(c) => c.connect(server.port, msg),
+        };
+        let conns = match connected {
             Ok(c) => c,
             Err(e) => {
                 connect_errors += 1;
@@ -299,13 +471,14 @@ fn run(mode: Mode, name: &str) {
     }
     let late = server.late.load(Ordering::SeqCst);
     if late > 0 {
-        report(name, &format!("accepted after a poll timeout: {late}"));
+        report(name, &format!("accepted after a wait timeout: {late}"));
     }
     let _ = writeln!(
         std::io::stderr().lock(),
         "B1167 accept probe [{name}]: rounds={rounds} stuck={stuck} recovered_by_poke={recovered} \
-         max_wait_ms={}",
-        max_wait.as_millis()
+         max_wait_ms={} clients={} late={late}",
+        max_wait.as_millis(),
+        clients.name()
     );
     assert!(
         stuck == 0 && connect_errors == 0,
@@ -315,10 +488,42 @@ fn run(mode: Mode, name: &str) {
 
 #[test]
 fn b1167_accept_probe_blocking() {
-    run(Mode::Blocking, "blocking");
+    run(Mode::Blocking, "blocking", Clients::from_env());
+}
+
+#[test]
+fn b1167_accept_probe_blocking_parallel() {
+    run(Mode::Blocking, "blocking", Clients::Parallel);
 }
 
 #[test]
 fn b1167_accept_probe_polling() {
-    run(Mode::Polling, "polling");
+    run(Mode::Polling, "polling", Clients::from_env());
+}
+
+#[test]
+fn b1167_accept_probe_polling_parallel() {
+    run(Mode::Polling, "polling", Clients::Parallel);
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+#[test]
+fn b1167_accept_probe_kqueue() {
+    run(Mode::Kqueue, "kqueue", Clients::from_env());
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+#[test]
+fn b1167_accept_probe_kqueue_parallel() {
+    run(Mode::Kqueue, "kqueue", Clients::Parallel);
 }
