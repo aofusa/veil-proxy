@@ -630,10 +630,11 @@ takes effect after a restart. The counts differ on purpose:
 - **Refusing to start** uses a low count (two for each slot, at least 1,000 slots, plus two for each reused instance), so a
   configuration that can run is not refused. With the kernel default of 65530 and `total_memories = 128`, startup is
   refused above about 10,800 *configurations* × *worker threads*.
-- **Warnings and refusing reloads** use a high count: two for each slot, four for each instance that can be alive (reused
-  instances and the `total_memories` of the other modules), and about 500 plus 32 per worker thread for the rest of the
-  process. With the same defaults, a reload is refused above about 3,700 to 4,000 *configurations* × *worker threads*
-  (lower with more threads), and startup warns that some instances may fail to be created above about 7,500 to 8,000.
+- **Warnings and refusing reloads** use a high count: two for each slot (at least 1,000 slots), four more for every slot,
+  and about 500 plus 32 per worker thread for the rest of the process. All slots count, not only those with a live
+  instance: a slot that has held an instance can keep its mappings after the instance is gone, and over time every slot can
+  be used. With the same defaults, a reload is refused above about 2,500 to 2,600 *configurations* × *worker threads*
+  (lower with more threads), and startup warns that some instances may fail to be created above about 5,000 to 5,300.
 
 With a high enough `vm.max_map_count` (some distributions set 1048576), the 64-bit address space sets the limits on
 x86-64: veil refuses reloads above about 8,000 and startup above about 16,000 before it loads the modules. The kernel
