@@ -8259,6 +8259,7 @@ client_body_timeout_secs = {limit}
 #[cfg(unix)]
 #[test]
 fn b707_upstream_that_stops_reading_the_body_is_an_upstream_failure() {
+    use std::sync::atomic::{AtomicU64, Ordering};
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let ports = Ports::alloc();
@@ -8301,7 +8302,14 @@ servers = ["https://127.0.0.1:{tls_up}"]
 tls_ca = "{ca}"
 {guard}
 {sp}{su}{sb}{st}"#,
-        listeners = listeners_toml(ports, &cert, &key),
+        // B-909 の probe: この試験の veil だけログを debug にする
+        listeners = listeners_toml(ports, &cert, &key).replace(
+            &format!(
+                "level = \"{}\"",
+                std::env::var("PARITY_LOG").unwrap_or_else(|_| "warn".to_string())
+            ),
+            "level = \"debug\"",
+        ),
         ca = tp(&ca),
         sp = route("sp", ""),
         su = route(
@@ -8312,13 +8320,17 @@ tls_ca = "{ca}"
         st = route("st", ""),
     );
     let veil = spawn_config(dir.path(), ports, &config);
+    eprintln!(
+        "b909-probe: start unix={}",
+        std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()
+    );
     let runs: Vec<_> = ["sp", "su", "sb", "st"]
         .into_iter()
         .map(|group| {
             std::thread::spawn(move || {
                 let s = connect(ports.clear).unwrap();
                 // 書き始める前に設定する（B-935）
-                s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(300))).unwrap();
                 let extra = if group == "su" {
                     "Accept-Encoding: gzip\r\n"
                 } else {
@@ -8330,14 +8342,42 @@ tls_ca = "{ca}"
                 );
                 // 書き手: 書けなくなるまで全速で送り続ける（veil が上流を待つ間は書き込みが止まる）
                 let mut w = s.try_clone().unwrap();
+                let started = std::time::Instant::now();
+                // B-909 の probe: 書けたバイトの合計と、最後に書けた時刻（始まりからのミリ秒）
+                let wrote = Arc::new(AtomicU64::new(0));
+                let last_write_ms = Arc::new(AtomicU64::new(0));
+                let (count, last) = (wrote.clone(), last_write_ms.clone());
                 let writer = std::thread::spawn(move || {
+                    let record = |n: usize| {
+                        count.fetch_add(n as u64, Ordering::Relaxed);
+                        last.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    };
                     if w.write_all(head.as_bytes()).is_err() {
                         return;
                     }
+                    record(head.len());
+                    // 中身は全部同じなので、部分的な書き込みの後も先頭から書けばよい
                     let block = vec![b'a'; 64 * 1024];
-                    while w.write_all(&block).is_ok() {}
+                    loop {
+                        match w.write(&block) {
+                            Ok(n) if n > 0 => record(n),
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                            _ => break,
+                        }
+                    }
                 });
-                let started = std::time::Instant::now();
+                // B-909 の probe: 5 秒ごとに（経過秒, 書けたバイト）を控える（読み手が終わったら止まる）
+                let (stop, stopped) = std::sync::mpsc::channel::<()>();
+                let count = wrote.clone();
+                let watcher = std::thread::spawn(move || {
+                    let mut progress = Vec::new();
+                    while stopped.recv_timeout(Duration::from_secs(5))
+                        == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    {
+                        progress.push((started.elapsed().as_secs(), count.load(Ordering::Relaxed)));
+                    }
+                    progress
+                });
                 let mut s = s;
                 let (mut raw, mut tmp) = (Vec::new(), [0u8; 4096]);
                 loop {
@@ -8352,21 +8392,36 @@ tls_ca = "{ca}"
                     }
                 }
                 let took = started.elapsed();
+                drop(stop);
+                let progress = watcher.join().unwrap();
+                // 読み終えた時点の値（`shutdown` の後の書き込みを含めない）
+                let bytes = wrote.load(Ordering::Relaxed);
+                let last_write_at = Duration::from_millis(last_write_ms.load(Ordering::Relaxed));
                 let _ = s.shutdown(std::net::Shutdown::Both);
                 let _ = writer.join();
-                (group, raw, took)
+                (group, raw, took, (bytes, last_write_at, progress))
             })
         })
         .collect();
     let mut failures = Vec::new();
+    let mut slow = false;
     for run in runs {
-        let (group, raw, took) = run.join().unwrap();
+        let (group, raw, took, (bytes, last_write_at, progress)) = run.join().unwrap();
         let statuses = b599_statuses(&raw);
+        eprintln!(
+            "b909-probe: /{group}: statuses={statuses:?} took={took:?} wrote={bytes} last_write_at={last_write_at:?} progress={progress:?}"
+        );
+        slow |= took > Duration::from_secs(45);
         if statuses != [502] {
             failures.push(format!(
                 "/{group}: {statuses:?} after {took:?}: {:?}",
                 String::from_utf8_lossy(&raw[..raw.len().min(300)])
             ));
+        }
+    }
+    if slow {
+        for line in veil.log().lines() {
+            eprintln!("b909-probe-log: {line}");
         }
     }
     assert!(failures.is_empty(), "{failures:#?}\n{}", veil.log());
