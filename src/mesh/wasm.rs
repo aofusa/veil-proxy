@@ -835,6 +835,11 @@ pub(crate) mod fixture {
     (drop (call $del (i32.const 0) (i32.const 368) (i32.const 7)))
     (i32.const 0)";
 
+    /// 要求ヘッダの段で `upgrade` の値を `h2c` に替える（B-746）
+    pub(crate) const UPGRADE_TO_H2C: &str = "
+    (drop (call $rep (i32.const 0) (i32.const 368) (i32.const 7) (i32.const 424) (i32.const 3)))
+    (i32.const 0)";
+
     /// 要求ヘッダの段で `te: trailers` を足す（gRPC の要求に直すフィルタの形。B-746）
     pub(crate) const ADD_TE_TRAILERS: &str = "
     (drop (call $rep (i32.const 0) (i32.const 400) (i32.const 2) (i32.const 404) (i32.const 8)))
@@ -929,6 +934,7 @@ pub(crate) mod fixture {
   (data (i32.const 392) "close")
   (data (i32.const 400) "te")
   (data (i32.const 404) "trailers, deflate")
+  (data (i32.const 424) "h2c")
   (data (i32.const 2048) "{map}")
   (data (i32.const 2560) "{bad}")
   (data (i32.const 3072) "{close}")

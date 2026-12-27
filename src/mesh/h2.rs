@@ -443,7 +443,8 @@ async fn task(
             if let Some(d) = f.delay {
                 crate::runtime::time::sleep(d).await;
             }
-            let origin = view.header("origin");
+            // `origin` を引くのは、応答のヘッダに使う CORS の指定が在る時だけ（B-1223）
+            let origin = f.cors.as_ref().and_then(|_| view.header("origin"));
             let o = forward(
                 &c,
                 &f,
@@ -574,7 +575,7 @@ async fn forward(
     let max_attempts = 1 + retry.as_ref().map_or(0, |r| r.num_retries);
     let new_path = l7::rewritten_path(f, &rq.path);
     let path: &[u8] = new_path.as_deref().unwrap_or(&rq.path);
-    let authority: &Bytes = f.host_rewrite.as_ref().unwrap_or(&rq.authority);
+    let authority: &Bytes = f.host_rewrite().unwrap_or(&rq.authority);
     // タスクは HEADERS を受けた所で始まるので、本文の在る要求（`content-length: 0` でも、終わりを後から送るものを含む）は、
     // 続きが同じ読み取りで届いていても、まだクライアントが送っているとみなす（すぐ送り終えたかは `Limits::sent` が見る）
     let mut limits = f

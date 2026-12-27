@@ -1271,10 +1271,12 @@ fn http_cm(
                 hcm.path_with_escaped_slashes_action,
             ),
         },
-        websocket: hcm.upgrade_configs.iter().any(|u| {
-            u.upgrade_type.eq_ignore_ascii_case("websocket")
-                && u.enabled.as_ref().map(|b| b.value).unwrap_or(true)
-        }),
+        websocket: websocket_setting(
+            hcm.upgrade_configs
+                .iter()
+                .map(|u| (u.upgrade_type.as_str(), u.enabled.as_ref().map(|b| b.value))),
+        )
+        .unwrap_or(false),
         filters,
         peer_metadata,
         istio_alpn,
@@ -1285,6 +1287,15 @@ fn http_cm(
         tracer,
         linkerd: false,
     })
+}
+
+/// `upgrade_configs`（種類と `enabled`。指定の無い `enabled` は有効）の websocket の値。指定が無ければ `None`。同じ種類が
+/// 複数在って食い違えば、無効に倒す
+fn websocket_setting<'a>(configs: impl Iterator<Item = (&'a str, Option<bool>)>) -> Option<bool> {
+    configs
+        .filter(|(kind, _)| kind.eq_ignore_ascii_case("websocket"))
+        .map(|(_, enabled)| enabled.unwrap_or(true))
+        .reduce(|a, b| a && b)
 }
 
 fn fault_cfg(f: &p::HttpFault) -> R<FaultCfg> {
@@ -1438,8 +1449,8 @@ fn per_filter_cors(
         Some(any) if any.type_url == T_CORS => {
             let c = decode_any::<p::CorsFilterPolicy>(any, T_CORS)
                 .map_err(|e| format!("envoy.filters.http.cors: {e}"))?;
-            check_cors_values::<p::CorsFilterPolicy>(7, c.filter_enabled.as_ref());
-            cors_cfg(&p::CorsPolicy {
+            let enabled = check_cors_values::<p::CorsFilterPolicy>(7, c.filter_enabled.as_ref());
+            let cfg = cors_cfg(&p::CorsPolicy {
                 allow_origin_string_match: c.allow_origin_string_match,
                 allow_methods: c.allow_methods,
                 allow_headers: c.allow_headers,
@@ -1448,8 +1459,8 @@ fn per_filter_cors(
                 allow_credentials: c.allow_credentials,
                 filter_enabled: c.filter_enabled,
                 forward_not_matching_preflights: c.forward_not_matching_preflights,
-            })
-            .map(Some)
+            })?;
+            Ok(Some(if enabled { cfg } else { inert_cors() }))
         }
         Some(any) => {
             ignored_type("envoy.filters.http.cors", any);
@@ -1457,24 +1468,42 @@ fn per_filter_cors(
         }
         None => legacy
             .map(|c| {
-                check_cors_values::<p::CorsPolicy>(9, c.filter_enabled.as_ref());
-                cors_cfg(c)
+                let enabled = check_cors_values::<p::CorsPolicy>(9, c.filter_enabled.as_ref());
+                let cfg = cors_cfg(c)?;
+                Ok(if enabled { cfg } else { inert_cors() })
             })
             .transpose(),
     }
 }
 
-/// veil は CORS の指定を常に効かせる。それより緩くなる指定（一部の要求にだけ効かせる = 残りに許可のヘッダを付けない）は
-/// 指摘する。`tag` は `filter_enabled` の欄の番号
+/// veil は CORS の指定を、要求の全部に効かせるか、全く効かせないかのどちらかにする。一部の要求にだけ効かせる指定
+/// （`filter_enabled` が 100% 未満。0% を含む）は指摘して、効かせない（許可を足さない側）。戻り値は効かせるか。`tag` は
+/// `filter_enabled` の欄の番号
 fn check_cors_values<M: wire::WireKnown>(
     tag: u32,
     filter_enabled: Option<&p::RuntimeFractionalPercent>,
-) {
-    if let Some(f) = filter_enabled {
-        if f.default_value.as_ref().map_or(0, |v| v.per_million()) < 1_000_000 {
-            wire::refuse_value::<M>(tag);
-        }
+) -> bool {
+    let enabled = filter_enabled
+        .is_none_or(|f| f.default_value.as_ref().map_or(0, |v| v.per_million()) >= 1_000_000);
+    if !enabled {
+        wire::refuse_value::<M>(tag);
     }
+    enabled
+}
+
+/// 効かせない CORS の指定: どの origin も許さず、合わない preflight は上流へ渡す。指定を「無し」（`None`）にすると、ルートで
+/// 切った指定の代わりに仮想ホストの指定が効くので、何も足さない指定として残す
+fn inert_cors() -> Arc<CorsCfg> {
+    Arc::new(CorsCfg {
+        allow_origins: Vec::new(),
+        allow_any_origin: false,
+        allow_methods: Bytes::new(),
+        allow_headers: Bytes::new(),
+        expose_headers: Bytes::new(),
+        max_age: Bytes::new(),
+        allow_credentials: false,
+        forward_unmatched_preflights: true,
+    })
 }
 
 fn cors_cfg(c: &p::CorsPolicy) -> R<Arc<CorsCfg>> {
@@ -1740,11 +1769,11 @@ fn forward(ra: &p::RouteAction, reg: &mut Registry) -> R<ForwardAction> {
             )
         })
         .collect();
-    let websocket = ra
-        .upgrade_configs
-        .iter()
-        .find(|u| u.upgrade_type.eq_ignore_ascii_case("websocket"))
-        .map(|u| u.enabled.as_ref().map(|b| b.value).unwrap_or(true));
+    let websocket = websocket_setting(
+        ra.upgrade_configs
+            .iter()
+            .map(|u| (u.upgrade_type.as_str(), u.enabled.as_ref().map(|b| b.value))),
+    );
     let connect_terminate = ra
         .upgrade_configs
         .iter()
@@ -3039,7 +3068,6 @@ mod tests {
             route: 0,
             cluster: Arc::new(ClusterSlot::new("c")),
             weighted: None,
-            host_rewrite: None,
             hash: None,
             delay: None,
             cors: None,
@@ -3060,6 +3088,41 @@ mod tests {
         assert!(found.is_empty(), "{found:?}");
         let mut reg = Registry::default();
         http_cm(&hcm, &mut reg, Direction::Inbound, Vec::new()).map(|h| h.websocket)
+    }
+
+    /// 同じ種類の `upgrade_configs` が 2 つ在って `enabled` が食い違えば、HCM もルートも無効
+    #[test]
+    fn b1193_conflicting_websocket_upgrade_configs_disable_websocket() {
+        let entry = |on: bool| f(23, cat(&[f(1, "websocket"), f(3, n(1, i64::from(on)))]));
+        for (a, b, want) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            let bytes = cat(&[f(2, "hcm"), f(4, f(1, "rc")), entry(a), entry(b)]);
+            let (hcm, _) = wire::decode_lossy::<p::HttpConnectionManager>(&bytes).unwrap();
+            let got = http_cm(
+                &hcm,
+                &mut Registry::default(),
+                Direction::Inbound,
+                Vec::new(),
+            )
+            .map(|h| h.websocket);
+            assert_eq!(got, Ok(want), "hcm {a} {b}");
+            let route = |on: bool| p::UpgradeConfig {
+                upgrade_type: "websocket".into(),
+                enabled: Some(p::BoolValue { value: on }),
+                connect_config: None,
+            };
+            let ra = p::RouteAction {
+                cluster_specifier: Some(p::route_action::ClusterSpecifier::Cluster("c".into())),
+                upgrade_configs: vec![route(a), route(b)],
+                ..Default::default()
+            };
+            let got = forward(&ra, &mut Registry::default()).map(|f| f.websocket);
+            assert_eq!(got, Ok(Some(want)), "route {a} {b}");
+        }
     }
 
     /// B-1184: HCM の `UpgradeConfig` は `filters` = 2・`enabled` = 3（ルートの型は `enabled` = 2）
@@ -3136,6 +3199,73 @@ mod tests {
         assert!(c.allow_credentials);
     }
 
+    fn assert_inert_cors(c: &CorsCfg) {
+        assert!(!c.allows(b"https://a.example"), "{c:?}");
+        assert!(
+            c.forward_unmatched_preflights && !c.allow_credentials,
+            "{c:?}"
+        );
+    }
+
+    /// B-1174: `filter_enabled` が 0% の指定は、応答にも preflight にも許可のヘッダを足さない。ルートで 0% なら、仮想ホストの
+    /// 100% の指定も効かない（実際の要求で見る）
+    #[test]
+    fn b1174_filter_enabled_zero_percent_adds_no_permission() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        use crate::mesh::testing::{self, values, Opts};
+        let body = |percent: i64| {
+            cat(&[
+                f(11, f(1, "https://a.example")),
+                cors_common(),
+                f(9, f(1, n(1, percent))),
+                f(13, n(1, 1)),
+            ])
+        };
+        let upstream = testing::upstream(
+            8,
+            Some(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
+        );
+        for (vhost, route) in [(None, 0), (Some(100), 0), (Some(0), 0), (None, 50)] {
+            let mut m = testing::mesh(Opts {
+                filters: vec![HttpFilterCfg::Cors],
+                upstream: Some(upstream),
+                ..Opts::default()
+            });
+            {
+                let ctx = Arc::get_mut(&mut m.ctx).unwrap();
+                let hcm = Arc::get_mut(&mut ctx.hcm).unwrap();
+                let RouteRef::Inline(t) = &mut hcm.routes else {
+                    unreachable!()
+                };
+                let vh = &mut Arc::get_mut(t).unwrap().vhosts[0];
+                vh.cors = vhost.map(|p| route_cors(body(p)).0);
+                vh.routes[0].cors = Some(route_cors(body(route)).0);
+            }
+            let case = format!("vhost {vhost:?}, route {route}");
+            crate::runtime::block_on(async move {
+                for req in [
+                    &b"GET / HTTP/1.1\r\nhost: svc\r\norigin: https://a.example\r\n\r\n"[..],
+                    b"OPTIONS / HTTP/1.1\r\nhost: svc\r\norigin: https://a.example\r\n\
+                      access-control-request-method: GET\r\n\r\n",
+                ] {
+                    let r = testing::h1_exchange(&m.ctx, &[req]).await.remove(0);
+                    assert_eq!(r.status, 200, "{case} {r:?}");
+                    for name in [
+                        "access-control-allow-origin",
+                        "access-control-allow-credentials",
+                        "access-control-allow-methods",
+                    ] {
+                        assert!(values(&r.headers, name).is_empty(), "{case} {name} {r:?}");
+                    }
+                }
+            });
+        }
+    }
+
     /// B-1174: `filters.http.cors.v3.CorsPolicy` は `allow_origin_string_match` = 1・`filter_enabled` = 7・
     /// `forward_not_matching_preflights` = 10
     #[test]
@@ -3147,11 +3277,13 @@ mod tests {
         assert_cors(&c);
         assert_eq!((refused, warned), (Vec::new(), Vec::new()));
         assert!(c.forward_unmatched_preflights && !c.allow_any_origin);
-        // veil の動き（常に効かせる）より厳しい指定は断る側。合わない preflight を渡さない指定は読む（B-1195）
+        // 合わない preflight を渡さない指定は読む（B-1195）
+        let (c, ..) = filter_cors(body(cat(&[f(7, f(1, n(1, 100))), f(10, [])])));
+        assert!(!c.forward_unmatched_preflights, "{c:?}");
+        // 一部の要求にだけ効かせる指定は断る側の指摘で、効かせない
         let strict = cat(&[f(7, f(1, n(1, 50))), f(8, []), f(9, n(1, 1)), f(10, [])]);
         let (c, refused, warned) = filter_cors(body(strict));
-        assert_cors(&c);
-        assert!(!c.forward_unmatched_preflights, "{c:?}");
+        assert_inert_cors(&c);
         assert_eq!(refused, ["CorsFilterPolicy.filter_enabled (7)"]);
         assert_eq!(
             warned,
@@ -3172,11 +3304,12 @@ mod tests {
         assert_cors(&c);
         assert_eq!((refused, warned), (Vec::new(), Vec::new()));
         assert!(c.forward_unmatched_preflights);
+        let (c, ..) = route_cors(body(cat(&[f(9, f(1, n(1, 100))), f(13, [])])));
+        assert!(!c.forward_unmatched_preflights, "{c:?}");
         // `filter_enabled` が在って割合が無ければ 0%
         let strict = cat(&[f(9, []), f(10, []), f(12, n(1, 1)), f(13, [])]);
         let (c, refused, warned) = route_cors(body(strict));
-        assert_cors(&c);
-        assert!(!c.forward_unmatched_preflights, "{c:?}");
+        assert_inert_cors(&c);
         assert_eq!(refused, ["CorsPolicy.filter_enabled (9)"]);
         assert_eq!(
             warned,

@@ -980,14 +980,17 @@ mod tests {
         if skip() {
             return;
         }
-        let mut kinds: Vec<fn(ClientTls) -> UpIo> = vec![|s| UpIo::Tls(Box::new(s))];
-        #[cfg(feature = "mesh-linkerd")]
-        kinds.push(|s| {
-            let target = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
-            let guard = super::super::linkerd::metrics::TcpGuard::outbound(target, "b869", None);
-            UpIo::Tracked(Box::new(s), guard)
-        });
-        for (i, kind) in kinds.into_iter().enumerate() {
+        let kinds: &[fn(ClientTls) -> UpIo] = &[
+            |s| UpIo::Tls(Box::new(s)),
+            #[cfg(feature = "mesh-linkerd")]
+            |s| {
+                let target = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
+                let guard =
+                    super::super::linkerd::metrics::TcpGuard::outbound(target, "b869", None);
+                UpIo::Tracked(Box::new(s), guard)
+            },
+        ];
+        for (i, kind) in kinds.iter().enumerate() {
             let (client, server, _) = util::handshake(0);
             let (a_ours, app) = util::plain_pair();
             let (b_ours, up_sock) = util::plain_pair();

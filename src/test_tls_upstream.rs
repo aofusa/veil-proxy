@@ -12,7 +12,17 @@ pub(crate) fn upstream(
     reply: &'static [u8],
     close_notify: bool,
 ) -> (SocketAddr, rustls::pki_types::CertificateDer<'static>) {
-    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    upstream_named("localhost", n, reply, close_notify)
+}
+
+/// [`upstream`] の、証明書の名前（DNS 名）を選べる版
+pub(crate) fn upstream_named(
+    name: &str,
+    n: usize,
+    reply: &'static [u8],
+    close_notify: bool,
+) -> (SocketAddr, rustls::pki_types::CertificateDer<'static>) {
+    let ck = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
     let cert = ck.cert.der().clone();
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
         ck.signing_key.serialize_der(),

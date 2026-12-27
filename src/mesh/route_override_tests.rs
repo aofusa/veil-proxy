@@ -1,8 +1,9 @@
 //! ルートを決めた後に効く指定の試験（B-1193: ルートの `upgrade_configs` の websocket。B-1187: 重みつき宛先の Host の
-//! 書き換え）。どれも実際の要求を送り、上流が受けた要求のヘッダで見る
+//! 書き換え。B-1216: 通していない要求への上流の 101）。どれも実際の要求を送り、上流・クライアントが受けたもので見る
 
 use super::model::*;
 use super::testing::{self, Mesh, Opts};
+use crate::runtime::io::AsyncWriteRentExt;
 use bytes::Bytes;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
@@ -320,6 +321,186 @@ fn b1187_retry_and_mirror_send_the_same_host() {
                 let head = received(&seen);
                 assert_eq!(lines(&head, "host"), [want], "attempt {attempt}: {case}");
             }
+        }
+    }
+}
+
+/// 通していないアップグレードの要求の後ろに、2 つ目の要求を続けて送る
+const PLAIN_THEN_NEXT: &[u8] =
+    b"GET /ws HTTP/1.1\r\nhost: svc\r\n\r\nGET /next HTTP/1.1\r\nhost: svc\r\n\r\n";
+const WS_THEN_NEXT: &[u8] = b"GET /ws HTTP/1.1\r\nhost: svc\r\nconnection: Upgrade\r\nupgrade: websocket\r\n\r\nGET /next HTTP/1.1\r\nhost: svc\r\n\r\n";
+
+/// 要求の先頭を読んで 101 を返す上流。返り値は (要求の先頭, 101 の後に届いたバイト)。後のバイトが届けば、そこで閉じる
+/// （中継してしまう実装でも試験が止まらない）
+fn switching_upstream() -> (SocketAddr, Receiver<(String, String)>) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok((mut s, _)) = l.accept() else { return };
+        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut buf = Vec::new();
+        let mut b = [0u8; 4096];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            match s.read(&mut b) {
+                Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                _ => return,
+            }
+        }
+        let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let _ = s.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n\r\n",
+        );
+        let mut after = buf.split_off(end);
+        while after.is_empty() {
+            match s.read(&mut b) {
+                Ok(n) if n > 0 => after.extend_from_slice(&b[..n]),
+                _ => break,
+            }
+        }
+        let _ = tx.send((
+            String::from_utf8_lossy(&buf).to_ascii_lowercase(),
+            String::from_utf8_lossy(&after).into_owned(),
+        ));
+    });
+    (addr, rx)
+}
+
+/// B-1216: 通していない要求（アップグレードを求めない・ルートで禁じた・ヘッダの足し込みが `upgrade` を付けた）への上流の
+/// 101 は中継せず 502。上流は後ろの要求のバイトを受けない
+#[test]
+fn b1216_unrequested_101_is_not_relayed() {
+    if no_runtime() {
+        return;
+    }
+    let cases: [(&str, &'static [u8], Option<bool>, bool); 3] = [
+        ("no upgrade requested", PLAIN_THEN_NEXT, None, false),
+        ("forbidden by the route", WS_THEN_NEXT, Some(false), false),
+        ("upgrade added by the route", PLAIN_THEN_NEXT, None, true),
+    ];
+    for (name, req, websocket, add_upgrade) in cases {
+        let (addr, seen) = switching_upstream();
+        let mut m = testing::mesh(Opts {
+            upstream: Some(addr),
+            ..Opts::default()
+        });
+        hcm_websocket(&mut m, true);
+        edit(&mut m, |a| a.websocket = websocket);
+        if add_upgrade {
+            let ctx = Arc::get_mut(&mut m.ctx).unwrap();
+            let hcm = Arc::get_mut(&mut ctx.hcm).unwrap();
+            let RouteRef::Inline(t) = &mut hcm.routes else {
+                unreachable!()
+            };
+            Arc::get_mut(t).unwrap().vhosts[0].routes[0].request_ops.add =
+                [("upgrade", "websocket"), ("connection", "upgrade")]
+                    .into_iter()
+                    .map(|(name, value)| HeaderAdd {
+                        name: Bytes::from_static(name.as_bytes()),
+                        value: Bytes::from_static(value.as_bytes()),
+                        action: AppendAction::Append,
+                    })
+                    .collect();
+        }
+        let got = crate::runtime::block_on(async move { testing::h1_raw(&m.ctx, req).await });
+        let got = String::from_utf8_lossy(&got);
+        assert!(got.starts_with("HTTP/1.1 502 "), "{name}: {got:?}");
+        assert_eq!(got.matches("HTTP/1.1 ").count(), 1, "{name}: {got:?}");
+        let (head, after) = seen.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(
+            !lines(&head, "upgrade").is_empty(),
+            add_upgrade,
+            "{name}: {head}"
+        );
+        assert_eq!(after, "", "{name}");
+    }
+}
+
+/// B-1216: 通した要求への 101 は、両方向に中継する（1 往復）
+#[test]
+fn b1216_accepted_upgrade_is_relayed_both_ways() {
+    if no_runtime() {
+        return;
+    }
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let Ok((mut s, _)) = l.accept() else { return };
+        let _ = s.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut buf = Vec::new();
+        let mut b = [0u8; 4096];
+        while !buf.ends_with(b"\r\n\r\n") {
+            match s.read(&mut b) {
+                Ok(n) if n > 0 => buf.extend_from_slice(&b[..n]),
+                _ => return,
+            }
+        }
+        let _ = s.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n\r\n",
+        );
+        let mut ping = [0u8; 4];
+        if s.read_exact(&mut ping).is_ok() && &ping == b"ping" {
+            let _ = s.write_all(b"pong");
+        }
+        while matches!(s.read(&mut b), Ok(1..)) {}
+    });
+    let mut m = testing::mesh(Opts {
+        upstream: Some(addr),
+        ..Opts::default()
+    });
+    hcm_websocket(&mut m, true);
+    crate::runtime::block_on(async move {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        let done = std::rc::Rc::new(std::cell::Cell::new(false));
+        let (d, ctx) = (done.clone(), m.ctx.clone());
+        crate::runtime::spawn(async move {
+            super::http1::serve(testing::rt(s), Vec::new(), ctx).await;
+            d.set(true);
+        });
+        let mut c = testing::rt(c);
+        assert!(c.write_all(Bytes::from_static(WS)).await.0.is_ok());
+        let mut buf = Vec::new();
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            assert!(!testing::read_more(&mut c, &mut buf).await, "{buf:?}");
+        }
+        assert!(buf.starts_with(b"HTTP/1.1 101 "), "{buf:?}");
+        assert!(c.write_all(Bytes::from_static(b"ping")).await.0.is_ok());
+        while !buf.ends_with(b"pong") {
+            assert!(!testing::read_more(&mut c, &mut buf).await, "{buf:?}");
+        }
+        drop(c);
+        testing::wait_done(&done).await;
+    });
+}
+
+/// 重みつき宛先の Host の書き換えは、`auto_sni` の上流の証明書を検査する名前にもなる（客の Host では検査しない）
+#[test]
+fn b1187_weighted_host_rewrite_is_the_auto_sni_name() {
+    if no_runtime() {
+        return;
+    }
+    for down_h2 in [false, true] {
+        for (cert_name, want) in [(DEST, 200), ("svc", 503)] {
+            let (addr, cert) = crate::test_tls_upstream::upstream_named(cert_name, 1, OK, true);
+            let mut m = testing::mesh(Opts {
+                upstream: Some(addr),
+                tls: Some(testing::upstream_tls(cert)),
+                auto_sni: true,
+                ..Opts::default()
+            });
+            edit(&mut m, |a| weighted(a, &[(1, Some(DEST))]));
+            let status = crate::runtime::block_on(async move {
+                if down_h2 {
+                    testing::h2_request_as(&m.ctx, b"GET", b"/", b"svc", &[])
+                        .await
+                        .status
+                } else {
+                    testing::h1_exchange(&m.ctx, &[PLAIN]).await[0].status
+                }
+            });
+            assert_eq!(status, want, "down h2 {down_h2}, certificate {cert_name}");
         }
     }
 }
