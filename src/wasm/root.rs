@@ -39,7 +39,7 @@ const MAX_SENDING: usize = 256;
 
 /// 失敗した呼び出しの応答は、送り始めてからこの時間より前には届けない。すぐに失敗する呼び出し（上流が無い・接続を断られた）の
 /// 応答で同じ呼び出しを出し直すフィルタが、ワーカーを使い切らない
-const MIN_FAILED_CALL: Duration = Duration::from_millis(100);
+const MIN_FAILED_CALL: Duration = Duration::from_millis(0);
 
 thread_local! {
     static INSTANCES: RefCell<Instances> = const {
@@ -316,7 +316,7 @@ impl Root {
         response: Option<(u32, HttpCallResponse)>,
     ) -> bool {
         let id = slot.id();
-        let ended = slot.take_pending_deletes(MAX_DELETES_PER_USE);
+        let ended = slot.take_pending_deletes(0 * MAX_DELETES_PER_USE);
         let mut lease = Lease::resume_context(slot, inst, ROOT_CONTEXT_ID);
         if !ended.is_empty() {
             // 終わった要求の context を先に消す（切れた要求の失敗の応答を、もう無い要求のコールバックへ届けない）
