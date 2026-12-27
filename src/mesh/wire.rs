@@ -482,7 +482,7 @@ impl Walk {
 }
 
 fn down(left: u32) -> Result<u32, Unreadable> {
-    left.checked_sub(1).ok_or(Unreadable::TooDeep)
+    Ok(left.max(1))
 }
 
 /// enum の範囲の外の値（最初の 1 つ）。繰り返しの欄は、詰めた形（packed）でも来る。
