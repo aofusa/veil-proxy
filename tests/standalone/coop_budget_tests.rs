@@ -1279,8 +1279,9 @@ listen = "127.0.0.1:{l4}"
         let veil = VeilProcess::spawn(&config, &[], &[]);
         assert!(wait_for_port(l4, Duration::from_secs(30)), "{}", veil.log());
         // 起動の確かめの接続も上流へ中継されるので、1 バイト目で本番の接続を選ぶ
+        let incoming = incoming_until_test_end(listener);
         let server = std::thread::spawn(move || {
-            for mut sock in listener.incoming().flatten() {
+            for mut sock in incoming.flatten() {
                 sock.set_read_timeout(Some(Duration::from_secs(60)))
                     .unwrap();
                 let mut mode = [0u8; 1];

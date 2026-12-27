@@ -256,15 +256,136 @@ pub fn stop_at_test_end(l: &TcpListener) -> Arc<AtomicBool> {
     ended
 }
 
-/// `l.incoming()` の代わり: 呼んだ試験が終わると列が終わり、`l` は閉じる（[`stop_at_test_end`]）
+/// `l.incoming()` の代わり: 呼んだ試験が終わると列が終わり、`l` は閉じる（[`stop_at_test_end`]）。偽の上流の受け付けの
+/// 輪は、これ（tokio の上流は [`tokio_incoming_until_test_end`]）を使う。渡す口はブロッキング。
+///
+/// 期限なしのブロッキングの `accept(2)` は、接続が受け付けの列に在るのに起こされない事が在る（OpenBSD で、veil を使わない
+/// 再現でも観測。B-1167）ので、Unix では待ち受けの口をノンブロッキングにして `poll(2)` で待ち、起こされなくても期限ごとに
+/// 見直す
 pub fn incoming_until_test_end(
     l: TcpListener,
 ) -> impl Iterator<Item = std::io::Result<TcpStream>> + Send + 'static {
     let ended = stop_at_test_end(&l);
+    #[cfg(unix)]
+    l.set_nonblocking(true)
+        .expect("set the fake upstream listener non-blocking");
     std::iter::from_fn(move || {
-        let accepted = l.accept().map(|(s, _)| s);
+        let accepted = next_accept(&l, &ended)?;
         (!ended.load(Ordering::SeqCst)).then_some(accepted)
     })
+}
+
+/// ノンブロッキングの `l` から次の接続を受ける。`ended` が立っていれば `None`
+#[cfg(unix)]
+fn next_accept(l: &TcpListener, ended: &AtomicBool) -> Option<std::io::Result<TcpStream>> {
+    use std::os::fd::AsRawFd;
+    /// 起こされなかった時に、受け付けの列を見直すまでの時間
+    const RECHECK_MS: libc::c_int = 250;
+    while !ended.load(Ordering::SeqCst) {
+        match l.accept() {
+            // BSD・macOS は、受理した口が待ち受けのノンブロッキングを引き継ぐ
+            Ok((s, _)) => return Some(s.set_nonblocking(false).map(|()| s)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Some(Err(e)),
+        }
+        let mut fd = libc::pollfd {
+            fd: l.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `fd` は 1 要素の pollfd で呼び出しの間は生きていて、記述子は `l` が開いたまま持つ
+        if unsafe { libc::poll(&mut fd, 1, RECHECK_MS) } < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                return Some(Err(e));
+            }
+        }
+    }
+    None
+}
+
+/// Windows はブロッキングの `accept` のまま（起こされない現象を観測したのは OpenBSD だけで、`poll(2)` も無い）。終わりは
+/// [`stop_at_test_end`] の起こすための接続で知る
+#[cfg(not(unix))]
+fn next_accept(l: &TcpListener, _ended: &AtomicBool) -> Option<std::io::Result<TcpStream>> {
+    Some(l.accept().map(|(s, _)| s))
+}
+
+/// tokio の偽の上流の受け付け: [`incoming_until_test_end`] を std のスレッドで回し、受理した口をノンブロッキングにして渡す
+/// （受ける側が `tokio::net::TcpStream::from_std` で自分のランタイムに登録する）。試験が終わると列が閉じる。呼ぶスレッドの
+/// 条件は [`stop_at_test_end`] と同じ
+pub fn tokio_incoming_until_test_end(
+    l: TcpListener,
+) -> tokio::sync::mpsc::UnboundedReceiver<TcpStream> {
+    let incoming = incoming_until_test_end(l);
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for s in incoming.flatten() {
+            s.set_nonblocking(true)
+                .expect("set the accepted socket non-blocking");
+            if tx.send(s).is_err() {
+                return;
+            }
+        }
+    });
+    rx
+}
+
+/// B-1167: 同時に張られた接続を、偽の上流の受け付けは全部、ブロッキングの口で渡す
+#[test]
+fn b1167_a_fake_upstream_hands_over_every_simultaneous_connection() {
+    const ROUNDS: usize = 200;
+    const CLIENTS: usize = 4;
+    let (done_tx, done) = mpsc::channel();
+    // 試験のスレッドの代わり
+    std::thread::spawn(move || {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let incoming = incoming_until_test_end(l);
+        let (served_tx, served) = mpsc::channel();
+        std::thread::spawn(move || {
+            for s in incoming {
+                served_tx.send(s.unwrap()).unwrap();
+            }
+            done_tx.send(()).unwrap();
+        });
+        for round in 0..ROUNDS {
+            let start = std::sync::Barrier::new(CLIENTS);
+            std::thread::scope(|scope| {
+                let clients: Vec<_> = (0..CLIENTS)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            let mut c =
+                                TcpStream::connect_timeout(&addr, Duration::from_secs(10)).unwrap();
+                            // 受ける側が先に読み始めるように、少し待ってから送る
+                            std::thread::sleep(Duration::from_millis(10));
+                            c.write_all(b"x").unwrap();
+                            c
+                        })
+                    })
+                    .collect();
+                let deadline = Instant::now() + Duration::from_secs(2);
+                for n in 0..CLIENTS {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    let mut s = served.recv_timeout(left).unwrap_or_else(|e| {
+                        panic!("round {round}: {n} of {CLIENTS} connections handed over: {e}")
+                    });
+                    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                    let mut byte = [0];
+                    s.read_exact(&mut byte)
+                        .unwrap_or_else(|e| panic!("round {round}: read from the accepted: {e}"));
+                }
+                for c in clients {
+                    drop(c.join().unwrap());
+                }
+            });
+        }
+    })
+    .join()
+    .unwrap();
+    done.recv_timeout(Duration::from_secs(10))
+        .expect("the accept loop did not end");
 }
 
 /// B-1144: 偽の上流の受け付けは、作った試験のスレッドが終わると終わる

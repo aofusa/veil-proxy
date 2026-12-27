@@ -1395,23 +1395,16 @@ const GRPC_EMPTY_MESSAGE: &[u8] = &[0, 0, 0, 0, 0];
 #[cfg(all(feature = "wasm", feature = "grpc"))]
 fn spawn_grpc_trailers_upstream() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.set_nonblocking(true).unwrap();
     let port = l.local_addr().unwrap().port();
-    let ended = stop_at_test_end(&l);
+    let mut incoming = tokio_incoming_until_test_end(l);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         rt.block_on(async move {
-            let l = tokio::net::TcpListener::from_std(l).unwrap();
-            loop {
-                let Ok((tcp, _)) = l.accept().await else {
-                    continue;
-                };
-                if ended.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
-                }
+            while let Some(tcp) = incoming.recv().await {
+                let tcp = tokio::net::TcpStream::from_std(tcp).unwrap();
                 tokio::spawn(async move {
                     let Ok(mut conn) = h2::server::handshake(tcp).await else {
                         return;
@@ -2472,25 +2465,18 @@ fn spawn_cache_upstream(state: Arc<CacheUpstream>) -> u16 {
 /// 本文が `h2c {パス} v{そのパスを受けた回数}` の h2c の上流（`server: upstream`・`cache-control: max-age=60`）
 fn spawn_counting_h2c_upstream() -> (u16, Arc<Mutex<Vec<String>>>) {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.set_nonblocking(true).unwrap();
     let port = l.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen2 = seen.clone();
-    let ended = stop_at_test_end(&l);
+    let mut incoming = tokio_incoming_until_test_end(l);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         rt.block_on(async move {
-            let l = tokio::net::TcpListener::from_std(l).unwrap();
-            loop {
-                let Ok((tcp, _)) = l.accept().await else {
-                    continue;
-                };
-                if ended.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
-                }
+            while let Some(tcp) = incoming.recv().await {
+                let tcp = tokio::net::TcpStream::from_std(tcp).unwrap();
                 let seen = seen2.clone();
                 tokio::spawn(async move {
                     let Ok(mut conn) = h2::server::handshake(tcp).await else {

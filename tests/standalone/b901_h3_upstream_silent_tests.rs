@@ -541,17 +541,13 @@ type H2Seen = Arc<Mutex<HashMap<String, (usize, Option<Instant>)>>>;
 /// h2c の偽の上流: `/ok` にはすぐ応え、ほかの要求は応えずに取り消しを待つ
 fn spawn_silent_h2c_upstream(seen: H2Seen) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.set_nonblocking(true).unwrap();
     let port = l.local_addr().unwrap().port();
-    let ended = stop_at_test_end(&l);
+    let mut incoming = tokio_incoming_until_test_end(l);
     std::thread::spawn(move || {
         runtime().block_on(async move {
-            let l = tokio::net::TcpListener::from_std(l).unwrap();
             let mut n = 0;
-            while let Ok((tcp, _)) = l.accept().await {
-                if ended.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
-                }
+            while let Some(tcp) = incoming.recv().await {
+                let tcp = tokio::net::TcpStream::from_std(tcp).unwrap();
                 n += 1;
                 let (seen, conn_no) = (seen.clone(), n);
                 tokio::spawn(async move {

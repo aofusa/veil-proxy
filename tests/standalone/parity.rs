@@ -1086,25 +1086,18 @@ pub struct H2UpstreamSeen {
 /// 受けた要求を記録する h2c の上流（本文の終わりまで届いたものに 200 を返す）
 pub fn spawn_recording_h2c_upstream() -> (u16, Arc<std::sync::Mutex<Vec<H2UpstreamSeen>>>) {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.set_nonblocking(true).unwrap();
     let port = l.local_addr().unwrap().port();
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen2 = seen.clone();
-    let ended = stop_at_test_end(&l);
+    let mut incoming = tokio_incoming_until_test_end(l);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         rt.block_on(async move {
-            let l = tokio::net::TcpListener::from_std(l).unwrap();
-            loop {
-                let Ok((tcp, _)) = l.accept().await else {
-                    continue;
-                };
-                if ended.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
-                }
+            while let Some(tcp) = incoming.recv().await {
+                let tcp = tokio::net::TcpStream::from_std(tcp).unwrap();
                 let seen = seen2.clone();
                 tokio::spawn(async move {
                     let Ok(mut conn) = h2::server::handshake(tcp).await else {

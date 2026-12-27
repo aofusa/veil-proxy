@@ -952,24 +952,17 @@ fn b851_h2c_upstream_early_response_is_relayed() {
     let ports = Ports::alloc();
     let flags: Flags = Arc::default();
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    l.set_nonblocking(true).unwrap();
     let up = l.local_addr().unwrap().port();
     let up_flags = flags.clone();
-    let ended = stop_at_test_end(&l);
+    let mut incoming = tokio_incoming_until_test_end(l);
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
         rt.block_on(async move {
-            let l = tokio::net::TcpListener::from_std(l).unwrap();
-            loop {
-                let Ok((tcp, _)) = l.accept().await else {
-                    continue;
-                };
-                if ended.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
-                }
+            while let Some(tcp) = incoming.recv().await {
+                let tcp = tokio::net::TcpStream::from_std(tcp).unwrap();
                 let _ = tcp.set_nodelay(true);
                 let flags = up_flags.clone();
                 tokio::spawn(async move {
