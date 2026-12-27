@@ -9,7 +9,7 @@ use std::io::Write;
 use veil::mesh::xds::{proto as p, rbac};
 use veil::mesh::{accesslog, jwt, tracing};
 
-macro_rules! out { ($($t:tt)*) => { let _ = writeln!(std::io::stderr().lock(), $($t)*); } }
+macro_rules! out { ($($t:tt)*) => {{ let _ = writeln!(std::io::stderr().lock(), $($t)*); }} }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum V<'a> {
