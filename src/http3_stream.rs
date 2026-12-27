@@ -1604,6 +1604,26 @@ async fn relay_h2_stream(
     }
 }
 
+/// Rewrites the upstream headers of a relayed response that went through the compressor: drops the length and the
+/// coding, adds `Content-Encoding` (`None` when the compressor failed and the body is sent as it is) and
+/// `Vary: Accept-Encoding`.
+// B-1240: `Vary` は圧縮に失敗した時も付ける（`proxy/forward.rs` と同じ。B-1235）。上流の `Vary` は残し、別の行で足す
+fn set_compressed_headers(headers: &mut RespHeaders, enc: Option<AcceptedEncoding>) {
+    headers.retain(|(n, _)| {
+        !n.eq_ignore_ascii_case(b"content-length") && !n.eq_ignore_ascii_case(b"content-encoding")
+    });
+    if let Some(enc) = enc {
+        headers.push((
+            Bytes::from_static(b"content-encoding"),
+            Bytes::from_static(enc.as_header_value()),
+        ));
+    }
+    headers.push((
+        Bytes::from_static(b"vary"),
+        Bytes::from_static(b"Accept-Encoding"),
+    ));
+}
+
 /// F-171: 圧縮対象の h2 応答を最後まで集めて圧縮し、head + 本文として送る。
 #[cfg(feature = "http2")]
 async fn h2_relay_compressed(
@@ -1638,15 +1658,7 @@ async fn h2_relay_compressed(
         Some(out) => (out, true),
         None => (body, false),
     };
-    headers.retain(|(n, _)| {
-        !n.eq_ignore_ascii_case(b"content-length") && !n.eq_ignore_ascii_case(b"content-encoding")
-    });
-    if encoded {
-        headers.push((
-            Bytes::from_static(b"content-encoding"),
-            Bytes::from_static(enc.as_header_value()),
-        ));
-    }
+    set_compressed_headers(&mut headers, encoded.then_some(enc));
     if resp_tx
         .send(RespMsg::Head {
             status,
@@ -2430,17 +2442,8 @@ async fn stream_response_compressed(
         None => (body, false),
     };
 
-    // ヘッダ調整: content-length / content-encoding を差し替え。
     let mut headers = parsed.headers;
-    headers.retain(|(n, _)| {
-        !n.eq_ignore_ascii_case(b"content-length") && !n.eq_ignore_ascii_case(b"content-encoding")
-    });
-    if encoded {
-        headers.push((
-            Bytes::from_static(b"content-encoding"),
-            Bytes::from_static(enc.as_header_value()),
-        ));
-    }
+    set_compressed_headers(&mut headers, encoded.then_some(enc));
 
     if resp_tx
         .send(RespMsg::Head {
@@ -3064,6 +3067,26 @@ mod tests {
     use super::*;
 
     // NOTE: channel / Notify の単体テストは抽出先の [`crate::stream_channel`] に移設した（F-116）。
+
+    #[test]
+    fn b1240_compressed_relay_headers_carry_vary() {
+        let h =
+            |n: &'static str, v: &'static str| (Bytes::from_static(n.as_bytes()), Bytes::from(v));
+        for enc in [Some(AcceptedEncoding::Gzip), None] {
+            let mut headers = vec![
+                h("content-length", "10"),
+                h("content-encoding", "identity"),
+                h("vary", "Origin"),
+            ];
+            set_compressed_headers(&mut headers, enc);
+            let mut want = vec![h("vary", "Origin")];
+            if enc.is_some() {
+                want.push(h("content-encoding", "gzip"));
+            }
+            want.push(h("vary", "Accept-Encoding"));
+            assert_eq!(headers, want, "{enc:?}");
+        }
+    }
 
     #[test]
     fn b104_keep_alive_detection() {

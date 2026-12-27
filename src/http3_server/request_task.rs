@@ -352,6 +352,16 @@ pub(super) async fn h3_api_respond(
     (status, sent)
 }
 
+/// Whether a `Vary` line already lists `Accept-Encoding` (or is `*`).
+fn vary_covers_accept_encoding(headers: &[(Vec<u8>, Vec<u8>)]) -> bool {
+    headers
+        .iter()
+        .filter(|(n, _)| n.eq_ignore_ascii_case(b"vary"))
+        .flat_map(|(_, v)| v.split(|&b| b == b','))
+        .map(<[u8]>::trim_ascii)
+        .any(|t| t == b"*" || t.eq_ignore_ascii_case(b"accept-encoding"))
+}
+
 pub(super) fn pack_resp_headers(
     headers: &[(&[u8], &[u8])],
     content_length: Option<usize>,
@@ -2092,10 +2102,8 @@ impl H3BufferedTask {
                         owned_headers
                             .push((b"content-encoding".to_vec(), enc.as_header_value().to_vec()));
                     }
-                    if !owned_headers
-                        .iter()
-                        .any(|(n, _)| n.eq_ignore_ascii_case(b"vary"))
-                    {
+                    // B-1240: 上流の `Vary: Origin` などが在るだけでは足りない
+                    if !vary_covers_accept_encoding(&owned_headers) {
                         owned_headers.push((b"vary".to_vec(), b"Accept-Encoding".to_vec()));
                     }
                 }
@@ -3103,6 +3111,24 @@ fn h3_route_request(
 mod static_tests {
     use super::*;
     use crate::http3_stream::{RespMsg, TryRecv};
+
+    #[test]
+    fn b1240_only_a_vary_that_lists_accept_encoding_is_enough() {
+        let covered = |values: &[&str]| {
+            let headers: Vec<_> = values
+                .iter()
+                .map(|v| (b"Vary".to_vec(), v.as_bytes().to_vec()))
+                .collect();
+            vary_covers_accept_encoding(&headers)
+        };
+        assert!(!covered(&[]));
+        assert!(!covered(&["Origin"]));
+        assert!(!covered(&["X-Accept-Encoding, Accept-Encodings"]));
+        assert!(covered(&["Accept-Encoding"]));
+        assert!(covered(&["Origin ,ACCEPT-ENCODING"]));
+        assert!(covered(&["Origin", "accept-encoding"]));
+        assert!(covered(&["*"]));
+    }
 
     /// 応答の本文の渡し方
     #[derive(Debug, PartialEq)]
