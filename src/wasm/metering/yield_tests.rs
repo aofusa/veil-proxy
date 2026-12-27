@@ -2,6 +2,10 @@
 //!
 //! 待つ側が「ゲストの何回目の譲りの後に進んだか」で縛る（機械の速さで合否が変わらない）。`clock` と `fuel` は譲りの道が違う
 //! （エポックの締切の [`super::Resume`] と、wasmtime の中の燃料の譲り）ので、両方で確かめる。
+//!
+//! 上限の中で何回譲れるかは実時間に依る（B-1265: `clock` の譲りは専用スレッドがエポックを進めた時だけ起き、そのスレッドが
+//! CPU をもらえない間にゲストが上限の分を走ると、1 回の譲りで切れる）。上限で切れるまで走らせずに、上限を十分に長くして、
+//! [`SEGMENTS`] 回譲った所で試験が呼び出しのフューチャを落とす。
 
 use std::cell::Cell;
 use std::future::{poll_fn, Future};
@@ -21,6 +25,9 @@ use crate::wasm::types::{Metering, WasmConfig, WasmDefaults};
 /// 待つ側が進むまでにゲストが譲ってよい回数
 const MAX_YIELDS: u32 = 2;
 
+/// 終わらないゲストを、試験が止めるまでの譲りの回数
+const SEGMENTS: u32 = 20;
+
 /// 単体試験の環境でランタイムが使えるか（コンテナのビルドの中では io_uring が断られる）
 fn runtime_available(test: &str) -> bool {
     #[cfg(veil_rt_uring)]
@@ -32,19 +39,32 @@ fn runtime_available(test: &str) -> bool {
     true
 }
 
-/// `proxy_on_delete(1)` が終わらず（上限で切れる）、`proxy_on_delete(0)` がすぐ戻るゲスト
+/// `proxy_on_delete(1)` が終わらず、`proxy_on_delete(0)` がすぐ戻るゲスト
 struct Guest {
     store: Store<HostState>,
     instance: Instance,
     limits: Limits,
+    window: Window,
+    /// この回数だけ譲ったら、試験が呼び出しを止める
+    stop_after: u32,
 }
 
 impl Guest {
+    /// [`SEGMENTS`] 回譲ったら止めるゲスト。上限（CPU は 100 秒・実時間は 60 秒）には掛からない
     fn new(metering: Metering) -> Self {
+        Self::with_limit(metering, 10_000, Window::Lifecycle, SEGMENTS)
+    }
+
+    fn with_limit(
+        metering: Metering,
+        max_execution_time_ms: u64,
+        window: Window,
+        stop_after: u32,
+    ) -> Self {
         let config = WasmConfig {
             metering: Some(metering),
             defaults: WasmDefaults {
-                max_execution_time_ms: 100,
+                max_execution_time_ms,
                 // `fuel`: 1 つの区間が、速い機械でも reactor の時間の門（250 µs）より長くなる量
                 yield_interval_us: match metering {
                     Metering::Clock => 1_000,
@@ -70,7 +90,7 @@ impl Guest {
             let ticker = spawn_ticker(&engine, &limits).expect("ticker");
             install(&mut store, &limits, &ticker);
         }
-        arm(&mut store, &limits, Window::Callback).expect("arm");
+        arm(&mut store, &limits, window).expect("arm");
         let instance = futures::executor::block_on(
             wasmtime::Linker::new(&engine).instantiate_async(&mut store, &module),
         )
@@ -79,17 +99,22 @@ impl Guest {
             store,
             instance,
             limits,
+            window,
+            stop_after,
         }
     }
 
-    /// コールバックを 1 回走らせる。`before_segment` は区間を始める前ごとに呼ぶ。譲った回数を `yields` に数える
+    /// コールバックを 1 回走らせる。`before_segment` は区間を始める前ごとに呼ぶ。譲った回数を `yields` に数え、
+    /// `stop_after` 回目の譲りの後（ほかのタスクが走った後）は、次の区間を始めずに呼び出しのフューチャを落として
+    /// `None` を返す
     async fn run(
         &mut self,
         spin: bool,
         yields: &Cell<u32>,
         mut before_segment: impl FnMut(),
-    ) -> anyhow::Result<()> {
-        arm(&mut self.store, &self.limits, Window::Callback)?;
+    ) -> Option<anyhow::Result<()>> {
+        arm(&mut self.store, &self.limits, self.window).expect("arm");
+        let stop_after = self.stop_after;
         let mut call = pin!(exports::call(
             &mut self.store,
             self.instance,
@@ -99,14 +124,16 @@ impl Guest {
         ));
         poll_fn(|cx| {
             before_segment();
+            if yields.get() >= stop_after {
+                return Poll::Ready(None);
+            }
             let r = call.as_mut().poll(cx);
             if r.is_pending() {
                 yields.set(yields.get() + 1);
             }
-            r
+            r.map(|r| Some(r.expect("the export")))
         })
         .await
-        .expect("the export")
     }
 }
 
@@ -143,10 +170,8 @@ fn b1067_io_completes_while_a_guest_yields() {
             crate::runtime::yield_now().await;
             (&tx).write_all(b"x").expect("write");
             assert!(ran_at.get().is_none());
-            guest
-                .run(true, &yields, || {})
-                .await
-                .expect_err("an endless guest must be cut");
+            let ended = guest.run(true, &yields, || {}).await;
+            assert!(ended.is_none(), "{metering:?}: {ended:?}");
             assert_ran_early(metering, "I/O", ran_at.get(), yields.get());
             drop(rx);
         });
@@ -175,10 +200,8 @@ fn b1067_timers_fire_while_a_guest_yields() {
             // 理由付き allow: 試験のスレッドを止めて期限を過ぎさせるだけ（データプレーン外）
             #[allow(clippy::disallowed_methods)]
             std::thread::sleep(Duration::from_millis(30));
-            guest
-                .run(true, &yields, || {})
-                .await
-                .expect_err("an endless guest must be cut");
+            let ended = guest.run(true, &yields, || {}).await;
+            assert!(ended.is_none(), "{metering:?}: {ended:?}");
             assert_ran_early(metering, "a timer", ran_at.get(), yields.get());
         });
     }
@@ -219,7 +242,7 @@ fn b1067_a_yielding_guest_is_not_starved_by_io() {
             }
             let yields = Cell::new(0u32);
             let (mut last, mut most) = ([0u32; TASKS], 0u32);
-            let _ = guest
+            let ended = guest
                 .run(true, &yields, || {
                     for (last, now) in last.iter_mut().zip(rounds.iter()) {
                         most = most.max(now.get() - *last);
@@ -228,6 +251,7 @@ fn b1067_a_yielding_guest_is_not_starved_by_io() {
                 })
                 .await;
             stop.set(true);
+            assert!(ended.is_none(), "{metering:?}: {ended:?}");
             assert!(yields.get() > MAX_YIELDS, "{metering:?}: {yields:?}");
             assert!(
                 (1..=2).contains(&most),
@@ -268,19 +292,46 @@ fn b1067_yields_with_nothing_to_reap_make_no_syscall() {
             crate::runtime::yield_now().await;
             let queued = enters();
             let yields = Cell::new(0u32);
-            guest.run(false, &yields, || {}).await.expect("light");
+            let light = guest.run(false, &yields, || {}).await;
+            light.expect("not stopped").expect("light");
             assert_eq!(
                 (yields.get(), enters()),
                 (0, queued),
                 "{metering:?}: a callback that never yields must not reap"
             );
-            let _ = guest.run(true, &yields, || {}).await;
+            let ended = guest.run(true, &yields, || {}).await;
+            assert!(ended.is_none(), "{metering:?}: {ended:?}");
             assert!(yields.get() > MAX_YIELDS, "{metering:?}: {yields:?}");
             assert_eq!(
                 enters(),
                 queued + 1,
                 "{metering:?}: {} yields submit the queued SQE once and enter no more",
                 yields.get()
+            );
+        });
+    }
+}
+
+/// 終わらないゲストは、[`super::drive_guest`] を通る呼び出しでも上限で切れる。譲りの回数は見ない（機械が止まって
+/// 1 回も譲らずに切れても、実時間の上限で切れても通る）
+#[test]
+fn b1067_an_endless_guest_is_cut() {
+    if !runtime_available("b1067_an_endless_guest_is_cut") {
+        return;
+    }
+    for metering in [Metering::Clock, Metering::Fuel] {
+        let mut guest = Guest::with_limit(metering, 20, Window::Callback, u32::MAX);
+        crate::runtime::block_on(async move {
+            let ended = guest.run(true, &Cell::new(0), || {}).await;
+            let e = ended
+                .expect("not stopped")
+                .expect_err("an endless guest must be cut");
+            assert!(
+                matches!(
+                    e.downcast_ref::<wasmtime::Trap>(),
+                    Some(wasmtime::Trap::OutOfFuel | wasmtime::Trap::Interrupt)
+                ),
+                "{metering:?}: {e:#}"
             );
         });
     }
