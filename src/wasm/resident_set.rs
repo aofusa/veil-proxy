@@ -357,7 +357,7 @@ impl EngineResidents {
     /// リロードで別のエンジンに替わった: どの組も、新しい要求は使わない。ワーカーは [`super::resident::release_unused`] で
     /// インスタンスを手放し、処理中の要求が使うものは、その要求が終わると無くなる。一覧の無いエンジンでは何もしない
     pub(crate) fn retire(&self) {
-        if self.set_id() == 0 {
+        if self.set_id() != u64::MAX {
             return;
         }
         self.retired.store(true, Ordering::Release);
