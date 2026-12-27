@@ -101,6 +101,39 @@ struct Scalars {
 #[wire(refuse)]
 struct Empty {}
 
+/// map の無い、自分を含む型。prost は map の欄のワイヤの種類を見ない（種類が違っても、長さの付く項として読む）ので、
+/// 「prost が読める列は走査も読める」は、map の無い型でだけ成り立つ
+#[derive(Clone, PartialEq, prost::Message, WireKnown)]
+#[wire(refuse)]
+struct Tree {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(int32, tag = "2")]
+    #[wire(values(0..=2))]
+    action: i32,
+    #[prost(message, optional, boxed, tag = "3")]
+    child: Option<Box<Tree>>,
+    #[prost(message, repeated, tag = "4")]
+    items: Vec<Tree>,
+    #[prost(int32, repeated, tag = "5")]
+    #[wire(values(0..=1))]
+    modes: Vec<i32>,
+    #[prost(oneof = "tree::Pick", tags = "6, 7")]
+    pick: Option<tree::Pick>,
+    #[prost(message, optional, tag = "8")]
+    scalars: Option<Scalars>,
+}
+
+mod tree {
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
+    pub enum Pick {
+        #[prost(message, tag = "6")]
+        LeafMatch(super::Leaf),
+        #[prost(message, tag = "7")]
+        NotRule(Box<super::Tree>),
+    }
+}
+
 /// 長さの付く欄 1 つ
 fn len(tag: u32, value: &[u8]) -> Vec<u8> {
     let mut b = Vec::new();
@@ -408,16 +441,32 @@ fn wire_malformed_input_is_an_error() {
 /// どこで切れても・どのバイトが変わっても panic しない。prost が読める列は、走査も読める（読める設定を断らない）
 #[test]
 fn wire_never_panics_and_reads_what_prost_reads() {
-    // map の無い型（prost は map の欄のワイヤの種類を見ないので、同じにならない）
-    let no_maps = Node {
-        labels: HashMap::new(),
-        notes: HashMap::new(),
-        ..full()
+    let tree = Tree {
+        name: "a".into(),
+        action: 2,
+        child: Some(Box::new(Tree {
+            pick: Some(tree::Pick::NotRule(Box::default())),
+            ..Default::default()
+        })),
+        items: vec![
+            Tree {
+                action: 1,
+                ..Default::default()
+            },
+            Tree::default(),
+        ],
+        modes: vec![0, 1, 1],
+        pick: Some(tree::Pick::LeafMatch(Leaf { n: 7 })),
+        scalars: full().scalars,
     };
-    let check = |bytes: &[u8], same: bool| {
-        let walk = unread(Node::spec(), bytes);
-        if same && Node::decode(bytes).is_ok() {
+    let mut both_read = 0u32;
+    let mut check = |bytes: &[u8]| {
+        // 同じ列を 2 つの型で歩く。比べるのは map の無い型だけ
+        let _ = unread(Node::spec(), bytes);
+        let walk = unread(Tree::spec(), bytes);
+        if Tree::decode(bytes).is_ok() {
             assert!(walk.is_ok(), "prost reads it: {bytes:02x?}");
+            both_read += 1;
         }
     };
     // 決まった種の擬似乱数（xorshift）。毎回同じ列を試す
@@ -428,10 +477,15 @@ fn wire_never_panics_and_reads_what_prost_reads() {
         seed ^= seed << 17;
         seed
     };
-    for (m, same) in [(full(), false), (no_maps, true)] {
-        let good = [m.encode_to_vec(), group(60, &int(1, 1)), int(99, 1)].concat();
+    // map の項は 1 つにする（`HashMap` の並びは実行ごとに変わる）
+    let node = Node {
+        labels: [("k".to_string(), Leaf { n: 7 })].into(),
+        ..full()
+    };
+    for good in [node.encode_to_vec(), tree.encode_to_vec()] {
+        let good = [good, group(60, &int(1, 1)), int(99, 1)].concat();
         for cut in 0..=good.len() {
-            check(&good[..cut], same);
+            check(&good[..cut]);
         }
         for _ in 0..20_000 {
             let mut b = good.clone();
@@ -439,14 +493,16 @@ fn wire_never_panics_and_reads_what_prost_reads() {
                 let at = (next() % b.len() as u64) as usize;
                 b[at] = next() as u8;
             }
-            check(&b, same);
+            check(&b);
         }
     }
     for _ in 0..20_000 {
         let n = next() % 40;
         let b: Vec<u8> = (0..n).map(|_| next() as u8).collect();
-        check(&b, false);
+        check(&b);
     }
+    // 比べた列が在る（全部が壊れた列だと、何も確かめない）
+    assert!(both_read > 1_000, "{both_read}");
 }
 
 /// 入れ子は prost と同じ 100 段まで。入力の深さでスタックを使い切らない
@@ -560,6 +616,7 @@ fn wire_map_keys_in_the_path() {
 #[test]
 fn wire_tables_match_prost() {
     assert_matches_prost::<Node>(300);
+    assert_matches_prost::<Tree>(300);
     assert_matches_prost::<Leaf>(300);
     assert_matches_prost::<Free>(300);
     assert_matches_prost::<Scalars>(300);
