@@ -591,7 +591,7 @@ async fn forward(
         let replayable = req_rx.is_none();
         let picked = match upstream::pick(&f.cluster, c.orig_dst, f.hash, &tried) {
             // B-375: auto_sni のクラスタは上流へ送る Host を TLS の名前にする
-            Ok(p) => p.with_request_host(authority),
+            Ok(p) => p.with_request_host(&rq.authority),
             Err(flag) => {
                 out.status = 503;
                 out.flag = flag;

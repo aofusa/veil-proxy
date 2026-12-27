@@ -1182,7 +1182,7 @@ where
         attempt += 1;
         let picked = match upstream::pick(&f.cluster, ctx.orig_dst, f.hash, &tried) {
             // B-375: auto_sni のクラスタは上流へ送る Host を TLS の名前にする
-            Ok(p) => p.with_request_host(host_rw.unwrap_or(authority)),
+            Ok(p) => p.with_request_host(authority),
             Err(flag) => {
                 out.flag = flag;
                 // B-646: 要求の段を通った Wasm のフィルタの応答ヘッダの段に通す（以下の転送の段のローカル応答も同じ）
