@@ -14,10 +14,9 @@ use bytes::{Buf, Bytes};
 use h3::error::StreamError;
 use std::cell::Cell;
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-#[cfg(target_os = "linux")]
 use std::time::Instant;
 
 type H3Send = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
@@ -577,8 +576,90 @@ path = "{www}"
     );
 }
 
+/// B-1239: 落ちた時に、受け側と偽の上流のどちらが止まっていたかを分ける記録。1 MiB ごとに、そこまで進んだ時刻
+/// （基準からのミリ秒。0 = 届いていない）を固定の大きさの配列に持つ。通る時は何も出さない
+#[derive(Default)]
+struct Series {
+    at_ms: [AtomicU32; LONG / MIB],
+    /// 1 回の書き込みで待った最長のミリ秒（上流だけ）
+    longest_write_ms: AtomicU32,
+}
+
+impl Series {
+    fn reach(&self, bytes: usize, epoch: Instant) {
+        let now = (epoch.elapsed().as_millis() as u32).max(1);
+        for slot in self.at_ms[..bytes / MIB].iter().rev() {
+            let first = slot.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+            if first.is_err() {
+                break;
+            }
+        }
+    }
+
+    /// `n` 個目が、`n` MiB まで進んだ時刻。`-` は届いていない
+    fn times(&self) -> String {
+        let at: Vec<String> = self
+            .at_ms
+            .iter()
+            .map(|a| match a.load(Ordering::Relaxed) {
+                0 => "-".to_string(),
+                ms => ms.to_string(),
+            })
+            .collect();
+        at.join(" ")
+    }
+}
+
+/// 偽の上流が、接続ごとに書いた量の時系列
+struct UpstreamTrace {
+    epoch: Instant,
+    conns: Mutex<Vec<(&'static str, Arc<Series>)>>,
+}
+
+impl UpstreamTrace {
+    fn open(&self, path: &'static str) -> Arc<Series> {
+        let series = Arc::new(Series::default());
+        let mut conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        conns.push((path, series.clone()));
+        series
+    }
+
+    fn count(&self) -> usize {
+        self.conns.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// `from` 番目からの接続と、下流の 2 本の時系列
+    fn report(&self, from: usize, pair: [&str; 2], received: &[Series; 2]) -> String {
+        let mut out = format!(
+            "now {} ms; the n-th value is when n MiB was reached (ms)\n",
+            self.epoch.elapsed().as_millis()
+        );
+        for (path, series) in pair.iter().zip(received) {
+            out += &format!("received {path}: {}\n", series.times());
+        }
+        let conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        for (path, series) in conns.iter().skip(from) {
+            out += &format!(
+                "upstream wrote {path} (longest write {} ms): {}\n",
+                series.longest_write_ms.load(Ordering::Relaxed),
+                series.times()
+            );
+        }
+        out
+    }
+}
+
+/// [`receive_all`] と同じで、進みを `series` にも残す
+async fn receive_traced(stream: &mut H3Stream, got: &Cell<usize>, series: &Series, epoch: Instant) {
+    assert_eq!(stream.recv_response().await.unwrap().status(), 200);
+    while let Some(b) = chunk(stream).await.unwrap() {
+        got.set(got.get() + b.len());
+        series.reach(got.get().min(LONG), epoch);
+    }
+}
+
 /// `/sized`（`Content-Length` 付き）・それ以外（chunked）で、[`LONG`] バイトを返す上流
-fn long_upstream() -> u16 {
+fn long_upstream(trace: Arc<UpstreamTrace>) -> u16 {
     use std::io::{Read, Write};
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
@@ -586,6 +667,7 @@ fn long_upstream() -> u16 {
     std::thread::spawn(move || {
         for s in incoming {
             let Ok(mut s) = s else { continue };
+            let trace = trace.clone();
             std::thread::spawn(move || {
                 let mut req = [0u8; 4096];
                 let n = s.read(&mut req).unwrap_or(0);
@@ -600,14 +682,19 @@ fn long_upstream() -> u16 {
                 };
                 let head = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n{framing}\r\n\r\n");
                 let _ = s.write_all(head.as_bytes());
+                let series = trace.open(if sized { "/sized" } else { "/chunked" });
                 piece.resize(piece.len() + 64 * KIB, b'x');
                 if !sized {
                     piece.extend_from_slice(b"\r\n");
                 }
-                for _ in 0..LONG / (64 * KIB) {
+                for i in 0..LONG / (64 * KIB) {
+                    let asked = Instant::now();
                     if s.write_all(&piece).is_err() {
                         return;
                     }
+                    let waited = asked.elapsed().as_millis() as u32;
+                    series.longest_write_ms.fetch_max(waited, Ordering::Relaxed);
+                    series.reach((i + 1) * 64 * KIB, trace.epoch);
                 }
                 if !sized {
                     let _ = s.write_all(b"0\r\n\r\n");
@@ -621,14 +708,18 @@ fn long_upstream() -> u16 {
 const LONG: usize = 32 * MIB;
 
 /// 中継の `/sized`・`/chunked` と、静的配信の `/plain/`（`big.bin`・`small.bin`）
-fn spawn_long(dir: &std::path::Path) -> (VeilProcess, Ports) {
+fn spawn_long(dir: &std::path::Path) -> (VeilProcess, Ports, Arc<UpstreamTrace>) {
     let (cert, key) = write_self_signed(dir);
     let www = dir.join("www");
     put(&www, "big.bin", &noise(LONG, 51));
     put(&www, "small.bin", b"small");
     let ports = Ports::alloc();
     let mut config = listeners_toml(ports, &cert, &key);
-    let up = long_upstream();
+    let trace = Arc::new(UpstreamTrace {
+        epoch: Instant::now(),
+        conns: Mutex::new(Vec::new()),
+    });
+    let up = long_upstream(trace.clone());
     for path in ["/sized", "/chunked"] {
         config.push_str(&format!(
             "[[route]]\n[route.conditions]\npath = \"{path}\"\n[route.action]\ntype = \"Proxy\"\n\
@@ -639,7 +730,7 @@ fn spawn_long(dir: &std::path::Path) -> (VeilProcess, Ports) {
         "[[route]]\n[route.conditions]\npath = \"/plain/*\"\n[route.action]\ntype = \"File\"\npath = \"{}\"\n",
         tp(&www)
     ));
-    (spawn_config(dir, ports, &config), ports)
+    (spawn_config(dir, ports, &config), ports, trace)
 }
 
 /// 途中でパケットが落ちても、同じ接続の小さい応答は、長い中継の終わりを待たない（長さの分かる中継・分からない中継）
@@ -647,7 +738,7 @@ fn spawn_long(dir: &std::path::Path) -> (VeilProcess, Ports) {
 fn b938_h3_small_responses_pass_a_long_relay_after_a_packet_loss() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let (veil, ports) = spawn_long(dir.path());
+    let (veil, ports, _) = spawn_long(dir.path());
     for big in ["/sized", "/chunked"] {
         run(small_responses_next_to(&veil, ports, big, LONG));
     }
@@ -658,7 +749,7 @@ fn b938_h3_small_responses_pass_a_long_relay_after_a_packet_loss() {
 fn b938_h3_long_responses_progress_together() {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
-    let (veil, ports) = spawn_long(dir.path());
+    let (veil, ports, trace) = spawn_long(dir.path());
     for pair in [
         ["/sized", "/sized"],
         ["/chunked", "/sized"],
@@ -672,16 +763,19 @@ fn b938_h3_long_responses_progress_together() {
                 .0;
             let (_endpoint, _conn, mut send) = open(path, 4 * MIB, 64 * MIB).await;
             let got = [Cell::new(0usize), Cell::new(0usize)];
+            let received = [Series::default(), Series::default()];
+            let conns = trace.count();
             let mut a = ask(&mut send, ports, pair[0]).await;
             let mut b = ask(&mut send, ports, pair[1]).await;
             tokio::select! {
-                () = receive_all(&mut a, &got[0]) => {}
-                () = receive_all(&mut b, &got[1]) => {}
+                () = receive_traced(&mut a, &got[0], &received[0], trace.epoch) => {}
+                () = receive_traced(&mut b, &got[1], &received[1], trace.epoch) => {}
             }
             note(format!("B-938 h3 {pair:?} together: {got:?} bytes"));
             assert!(
                 got.iter().all(|n| n.get() > LONG / 4),
-                "{pair:?}: {got:?}\n{}",
+                "{pair:?}: {got:?}\n{}{}",
+                trace.report(conns, pair, &received),
                 veil.log()
             );
         });
