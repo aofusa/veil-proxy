@@ -109,7 +109,7 @@ impl StaticRoot {
     }
 
     /// 試験用: このハンドルを退かせる
-    #[cfg(test)]
+    #[cfg(all(test, feature = "cache"))]
     pub(crate) fn retire_for_test(&self) {
         self.retire();
     }
