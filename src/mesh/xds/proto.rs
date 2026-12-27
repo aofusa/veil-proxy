@@ -471,7 +471,6 @@ pub struct RuntimeFractionalPercent {
     "connection_balance_config",
     "only how accepted connections are spread over workers"
 ))]
-#[wire(warn(22, "access_log"))]
 #[wire(ignore(
     34,
     "max_connections_to_accept_per_socket_event",

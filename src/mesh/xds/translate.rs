@@ -1399,9 +1399,7 @@ fn http_fault(any: &p::Any) -> R<Option<p::HttpFault>> {
         ignored_type("envoy.filters.http.fault", any);
         return Ok(None);
     }
-    decode_any(any, p::T_FAULT)
-        .map(Some)
-        .map_err(|e| format!("envoy.filters.http.fault: {e}"))
+    Ok(decode_any(any, p::T_FAULT).ok())
 }
 
 fn ignored_type(filter: &str, any: &p::Any) {
