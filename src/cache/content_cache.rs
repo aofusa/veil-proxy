@@ -577,7 +577,6 @@ impl ContentCache {
                 .filter(|sum| *sum <= cfg.max_total_bytes)
         };
         let mut total = self.total_bytes.load(RELAXED);
-        with(total)?;
         // `fetch_update` は新しい版の Rust で名前が変わった（古い名前は非推奨、新しい名前は MSRV に無い）ので使わない
         let mut n = self.count.load(RELAXED);
         let slot = loop {
@@ -665,7 +664,7 @@ impl ContentCache {
         {
             content.data = super::shm::to_shm(content.data);
         }
-        content.data = charge.on(content.data);
+        std::mem::forget(charge);
         content.key = Some(Arc::clone(&key));
         let body = content.data.clone();
         // **`entry()` が返す値を持っている間は `self.entries` のほかの操作（`len()` 等）を呼ばない**（シャードの write
@@ -684,6 +683,7 @@ impl ContentCache {
                 // 件数は新しいエントリのもの。前のエントリの分を戻す（前の本体の大きさは、最後に持つ者が手放した時に戻る）
                 std::mem::forget(slot);
                 self.count.fetch_sub(1, Ordering::Relaxed);
+                self.total_bytes.fetch_sub(old.len, Ordering::Relaxed);
                 old.dead.set();
                 // F-169: 本体を上書きしたので、古い内容に対する圧縮結果を必ず道連れにする。TTL だけに委ねると、
                 // `revalidate_mtime = true` の構成で「本体は即時反映されるが圧縮結果だけ古いまま」という不整合を生む
@@ -816,6 +816,7 @@ impl ContentCache {
             }
             old.dead.set();
             self.count.fetch_sub(1, Ordering::Relaxed);
+            self.total_bytes.fetch_sub(old.len, Ordering::Relaxed);
             true
         });
         if removed.is_some() {
@@ -840,6 +841,7 @@ impl ContentCache {
             }
             v.dead.set();
             self.count.fetch_sub(1, Ordering::Relaxed);
+            self.total_bytes.fetch_sub(v.len, Ordering::Relaxed);
             killed = true;
             false
         });
@@ -1173,7 +1175,7 @@ pub(super) fn hit_opened<L: LocalAccess>(
     version: super::FileVersion,
 ) -> Option<Bytes> {
     // 入ることの無い大きさのファイルでは、索引も表も引かない。更新時刻の分からない版は、同じ大きさの書き換えを見分けられない
-    if !cfg.admits(version.len) || version.modified.is_none() {
+    if !cfg.enabled || version.modified.is_none() {
         return None;
     }
     match l.with(|l| CONTENT_CACHE.lookup(l, at, cfg, Some(version))) {
