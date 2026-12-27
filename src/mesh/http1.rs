@@ -1207,7 +1207,7 @@ where
                     ctx,
                     method,
                     up_path,
-                    host_rw.unwrap_or(authority),
+                    authority,
                     headers,
                     Bytes::copy_from_slice(&acc[..n]),
                     framing == Framing::Chunked,
