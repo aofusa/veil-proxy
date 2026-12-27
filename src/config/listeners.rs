@@ -102,6 +102,7 @@ impl ListenerSpec {
     }
 
     /// このリスナーの、要求の段を走らせるスレッドの数
+    #[cfg(feature = "wasm")]
     fn stage_threads(&self, default: usize) -> usize {
         self.worker_count(default) * (1 + usize::from(self.http3.is_some()))
     }
