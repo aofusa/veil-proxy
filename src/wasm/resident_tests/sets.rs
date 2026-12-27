@@ -2,6 +2,7 @@
 
 mod checks;
 mod keeper;
+mod root;
 
 use std::sync::Barrier;
 

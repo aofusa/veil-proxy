@@ -1747,14 +1747,16 @@ fn f425_requests_can_be_abandoned_after_the_http_call_response() {
             advance(&mut waiting, 5).await;
             drop(waiting);
             assert_eq!(done(&order, 1).await, ["slow"]);
+            // 落ちた要求の呼び出しに、失敗の応答が届く
+            turns(10).await;
             // 応答のコールバックが長く走っている
             abandon(request(14), 3).await;
             counts(&engine, "m").await;
             let c = counts(&engine, "m").await;
-            // 受け取った応答は、コールバックを始めた 1 つだけ（終わりまで走った）
+            // 応答のコールバックは、要求 1 つに 1 回ずつ（始めたものは終わりまで走った）
             assert_eq!(
                 (c.created, c.deleted, c.configured, c.later),
-                (6, 5, 1, 1),
+                (6, 5, 1, 2),
                 "scoped: {scoped}"
             );
         }
@@ -2343,6 +2345,8 @@ fn b1065_a_request_that_waits_too_long_is_rejected_whatever_the_policy() {
                 }
                 drop(r);
                 assert_eq!(outcome(slow.await), Ok(4), "{what}");
+                // 諦めた要求の呼び出しに、失敗の応答が届く
+                turns(10).await;
                 let c = counts(&engine, name).await;
                 assert_eq!((c.configured, engine.pool_generation(name)), (1, 0));
                 assert_eq!(c.deleted + 1, c.created, "{what}");
@@ -2350,7 +2354,8 @@ fn b1065_a_request_that_waits_too_long_is_rejected_whatever_the_policy() {
                 let created = 2 + u8::from(wait != Wait::New);
                 assert_eq!(c.created, before.created + created, "{what}");
                 assert_eq!(c.requests, c.created, "{what}");
-                assert_eq!(c.later, before.later, "{what}");
+                let ended = u8::from(matches!(wait, Wait::Call(_)));
+                assert_eq!(c.later, before.later + ended, "{what}");
                 // 前に数を読んだ要求のログだけ
                 assert_eq!(c.logged, before.logged + 1, "{what}");
                 before = c;

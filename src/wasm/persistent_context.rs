@@ -279,16 +279,16 @@ static GLOBAL_PENDING_CALLS: RwLock<GlobalPendingCalls> = RwLock::new(GlobalPend
 /// Most calls the global registry holds
 // B-971: tick のスレッドは 1 件ずつ（1 件に最大 `http_call_max_timeout_ms`）行うので、遅い上流では要求の数だけ溜まる。gRPC の
 // 側（`grpc_executor::MAX_PENDING_GRPC`）と同じ数
-const MAX_GLOBAL_PENDING_CALLS: usize = 4096;
+pub(super) const MAX_GLOBAL_PENDING_CALLS: usize = 4096;
 
 /// Most bytes (headers, bodies and trailers) the calls in the global registry hold together. A single larger call is
 /// accepted while the registry is empty
-const MAX_GLOBAL_PENDING_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const MAX_GLOBAL_PENDING_BYTES: usize = 64 * 1024 * 1024;
 
 /// The calls waiting for the tick thread, bounded by count and by bytes
 struct GlobalPendingCalls {
     calls: Vec<GlobalPendingCall>,
-    /// `calls` の [`held_bytes`] の合計
+    /// `calls` の [`call_bytes`] の合計
     bytes: usize,
 }
 
@@ -300,7 +300,7 @@ impl GlobalPendingCalls {
         }
     }
 
-    /// 積む（`size` はその [`held_bytes`]）。件数かバイトの上限を超えるなら、積まずに返す（ロックの外で捨てられるように）
+    /// 積む（`size` はその [`call_bytes`]）。件数かバイトの上限を超えるなら、積まずに返す（ロックの外で捨てられるように）
     fn push(&mut self, call: GlobalPendingCall, size: usize) -> Option<GlobalPendingCall> {
         let bytes = self.bytes.saturating_add(size);
         // 1 件だけで上限を超える呼び出しは、ほかに無い時に受ける（その大きさはゲストのメモリの上限で決まる）
@@ -321,13 +321,16 @@ impl GlobalPendingCalls {
 }
 
 /// 呼び出し 1 件が溜める量。中身の無い見出しを並べても数えに入るように、組の入れ物も数える
-fn held_bytes(call: &GlobalPendingCall) -> usize {
-    let c = &call.call;
+pub(super) fn call_bytes(module_name: &str, c: &PendingHttpCall) -> usize {
     let pairs = c.headers.iter().chain(&c.trailers);
     let fields: usize = pairs
         .map(|p| std::mem::size_of_val(p) + p.0.len() + p.1.len())
         .sum();
-    std::mem::size_of_val(call) + call.module_name.len() + c.upstream.len() + c.body.len() + fields
+    std::mem::size_of::<GlobalPendingCall>()
+        + module_name.len()
+        + c.upstream.len()
+        + c.body.len()
+        + fields
 }
 
 /// A globally registered pending HTTP call
@@ -349,12 +352,12 @@ pub struct GlobalPendingCall {
 /// Returns `false`, and drops the call, when the registry is full (4096 calls, or 64 MiB together; B-971).
 #[must_use]
 pub fn register_global_pending_call(module_name: &str, token: u32, call: PendingHttpCall) -> bool {
+    let size = call_bytes(module_name, &call);
     let call = GlobalPendingCall {
         module_name: module_name.to_string(),
         token,
         call,
     };
-    let size = held_bytes(&call);
     let refused = match GLOBAL_PENDING_CALLS.write() {
         Ok(mut registry) => registry.push(call, size),
         Err(_) => Some(call),
@@ -366,14 +369,19 @@ pub fn register_global_pending_call(module_name: &str, token: u32, call: Pending
             token
         );
     } else {
-        crate::metrics::inc_wasm_http_call_dropped();
-        crate::logging::log_throttled!(
-            warn,
-            "[wasm:{}] HTTP call dropped: too many calls wait to be sent in the background",
-            module_name
-        );
+        note_dropped_call(module_name);
     }
     refused.is_none()
+}
+
+/// 上限を超えて捨てた呼び出しを数えて警告する
+pub(super) fn note_dropped_call(module_name: &str) {
+    crate::metrics::inc_wasm_http_call_dropped();
+    crate::logging::log_throttled!(
+        warn,
+        "[wasm:{}] HTTP call dropped: too many calls wait to be sent in the background",
+        module_name
+    );
 }
 
 /// 試験用: `module_name` の登録済みの呼び出しの token（登録は取り出さない。ほかの試験のものに触らない）

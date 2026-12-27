@@ -8,6 +8,8 @@
 //!   間の呼び出しは上流へ出ない。`fail_open` のモジュールは、断っても起動し（`error!` が 1 回）、要求はそのモジュールを飛ばす。
 //!   設定を見る前の失敗（`_start` 等）は `fail_open` でも拒否する。`veil -t` は起動と同じ結果を返し、拒否しなかった失敗を
 //!   標準エラーへ出す
+//! - `instance_reuse = true`（F-425）: root の `http_call`（起動・tick・待たない要求の段）の応答と `on_tick`（B-967）は、要求と
+//!   同じインスタンスの root に届き、root が書いた値を要求が読む。起動の呼び出しは、要求を待たずにワーカーごとに 1 回出る
 //! - B-971: tick のスレッドを待つ呼び出しは 4096 件まで。出した時に登録する道では、ゲストに失敗を返す
 
 use super::b950_http_call_tests::get_headers;
@@ -75,6 +77,9 @@ fn filter() -> Option<&'static Path> {
         }
     }
 }
+
+/// [`module_toml`] の設定のワーカー（TLS・平文・HTTP/3）
+const WORKERS: usize = 3;
 
 /// 上流が受けた要求のパス（受けた順）
 pub(super) type Calls = Arc<Mutex<Vec<String>>>;
@@ -210,7 +215,8 @@ fn h<'a>(r: &'a HttpResponse, name: &str) -> &'a str {
     r.header(name).unwrap_or("")
 }
 
-/// `on_configure` の `http_call` は、要求の段のために作ったインスタンスの数 × 件数だけ上流へ届き、その後は増えない
+/// `on_configure` の `http_call` は、要求の段のために作ったインスタンスの数 × 件数だけ上流へ届き、その後は増えない。使い回す
+/// モジュールは、要求が来る前にワーカーごとに 1 つ作り、応答は同じ root へ届く
 #[test]
 fn b966_calls_from_on_configure_do_not_multiply() {
     let shapes = [(1, 1), (2, 1), (2, 0)];
@@ -221,12 +227,14 @@ fn b966_calls_from_on_configure_do_not_multiply() {
                 scope.spawn(move || {
                     let name = format!("calls={n} cont={cont} reuse={reuse}");
                     let s = start(wasm, &format!("calls={n} cont={cont}"), reuse);
-                    // 要求が来るまでは、起動時の検査を含めて 1 件も出ない
+                    // 使い回さないモジュールは、要求が来るまで、起動時の検査を含めて 1 件も出ない
                     std::thread::sleep(Duration::from_secs(1));
-                    assert_eq!(count(&s.calls, "/cfg"), 0, "{name}");
+                    if !reuse {
+                        assert_eq!(count(&s.calls, "/cfg"), 0, "{name}");
+                    }
                     assert_eq!(s.get().status, 200, "{name}\n{}", s.veil.log());
                     // 使い回さないモジュールは、要求ヘッダの段と on_log の段に 1 つずつインスタンスを作る
-                    let want = n * if reuse { 1 } else { 2 };
+                    let want = n * if reuse { WORKERS } else { 2 };
                     assert!(
                         wait_until(Duration::from_secs(20), || count(&s.calls, "/cfg") >= want),
                         "{name}: {} of {want}\n{}",
@@ -236,14 +244,51 @@ fn b966_calls_from_on_configure_do_not_multiply() {
                     // tick のスレッドは約 100 ms ごとに回る（以前はこの間に、1 件なら約 100 件、2 件なら約 8,000 件）
                     std::thread::sleep(Duration::from_secs(10));
                     assert_eq!(count(&s.calls, "/cfg"), want, "{name}\n{}", s.veil.log());
-                    assert_eq!(s.get().status, 200, "{name}\n{}", s.veil.log());
+                    let r = s.get();
+                    assert_eq!(r.status, 200, "{name}\n{}", s.veil.log());
+                    if reuse {
+                        assert_eq!(h(&r, "x-shared-rootresp"), want.to_string(), "{name}");
+                        assert_eq!(h(&r, "x-shared-configure"), (WORKERS + 1).to_string());
+                        assert!(h(&r, "x-root-value").starts_with('v'), "{name}");
+                    }
                 });
             }
         }
     });
 }
 
-/// 要求の段が待つなら、同じインスタンスの `on_configure` が出した呼び出しもワーカーが行い、応答は root へ 1 回届く
+/// `on_tick` は、使い回すモジュールでは要求と同じインスタンスの root で周期ごとに呼ばれ、そこから出した呼び出しの応答も同じ
+/// root へ届く（どちらの値も、要求が root から読む）。使い回さないモジュールでは呼ばれない
+#[test]
+fn b967_ticks_and_their_calls_reach_the_root_of_the_requests() {
+    let Some(wasm) = filter() else { return };
+    for conf in ["tick=50 tickcall=1", "vmtick=50 tickcall=1"] {
+        let s = start(wasm, conf, true);
+        let first = s.get();
+        let seen = |r: &HttpResponse| {
+            let ticks: u32 = h(r, "x-root-ticks").parse().unwrap_or(0);
+            ticks >= 5 && h(r, "x-root-value").starts_with('v')
+        };
+        assert!(
+            wait_until(Duration::from_secs(60), || seen(&s.get())),
+            "{conf}: {:?}\n{}",
+            s.get(),
+            s.veil.log()
+        );
+        let last = s.get();
+        assert_eq!(h(&last, "x-root-born"), h(&first, "x-root-born"), "{conf}");
+        assert!(count(&s.calls, "/tick") >= 3, "{conf}");
+        assert!(!s.veil.log().contains("plugin (root) context failed"));
+    }
+    let s = start(wasm, "tick=50 tickcall=1", false);
+    assert_eq!(s.get().status, 200);
+    std::thread::sleep(Duration::from_secs(1));
+    let r = s.get();
+    assert_eq!((h(&r, "x-shared-tick"), count(&s.calls, "/tick")), ("0", 0));
+}
+
+/// 要求の段が待つなら、使い回さないモジュールでは、同じインスタンスの `on_configure` が出した呼び出しもワーカーが行い、応答は
+/// root へ 1 回届く。使い回すモジュールでは、要求の段によらず root へ届く
 #[test]
 fn b966_a_root_call_is_delivered_while_the_first_request_waits() {
     let Some(wasm) = filter() else { return };
@@ -251,8 +296,17 @@ fn b966_a_root_call_is_delivered_while_the_first_request_waits() {
         let s = start(wasm, "calls=1 own=1", reuse);
         let r = s.get();
         assert_eq!(r.status, 200, "reuse={reuse}\n{}", s.veil.log());
-        assert_eq!(h(&r, "x-shared-rootresp"), "1", "reuse={reuse}");
-        assert!(h(&r, "x-root-value").starts_with('v'), "reuse={reuse}");
+        if reuse {
+            let root = || h(&s.get(), "x-root-value").starts_with('v');
+            assert!(
+                wait_until(Duration::from_secs(60), root),
+                "{}",
+                s.veil.log()
+            );
+            continue;
+        }
+        assert_eq!(h(&r, "x-shared-rootresp"), "1");
+        assert!(h(&r, "x-root-value").starts_with('v'));
     }
 }
 
@@ -339,6 +393,9 @@ fn b974_a_rejected_configuration_fails_the_startup() {
 fn b974_a_rejected_configuration_keeps_the_previous_one_on_reload() {
     let Some(wasm) = filter() else { return };
     let s = start(wasm, "calls=2 cont=1 mark=first", true);
+    // 起動の呼び出しは、ワーカーごとに 1 回出る（検査からは出ない）
+    let started = || count(&s.calls, "/cfg") == 2 * WORKERS;
+    assert!(wait_until(WASM_STARTUP, started), "{}", s.veil.log());
     let write = |conf: &str| {
         let config = module_toml(s.dir.path(), s.ports, wasm, conf, true, s.up);
         std::fs::write(s.dir.path().join("config.toml"), config).unwrap();
@@ -361,9 +418,9 @@ fn b974_a_rejected_configuration_keeps_the_previous_one_on_reload() {
         "{}",
         s.veil.log()
     );
-    // 起動とリロードの検査は呼び出しを出さない（tick のスレッドが回る時間を待つ）
+    // リロードの検査は呼び出しを出さない
     std::thread::sleep(Duration::from_secs(1));
-    assert_eq!(count(&s.calls, "/cfg"), 0, "{}", s.veil.log());
+    assert_eq!(count(&s.calls, "/cfg"), 2 * WORKERS, "{}", s.veil.log());
     let r = s.get();
     assert_eq!((r.status, h(&r, "x-mark")), (200, "first"));
     // 検査も要求の段も、設定の中身を読めた

@@ -214,6 +214,7 @@ pub(crate) enum Callback {
     HttpCallResponse(i32, i32, i32, i32, i32),
     Log(i32),
     Delete(i32),
+    Tick(i32),
 }
 
 /// `callback` のエクスポートを呼ぶ。無ければ `None`、戻り値の無いものは 0
@@ -306,6 +307,12 @@ pub(crate) async fn call_one(
         Callback::Log(c) => unit(call(store, instance, |e| &mut e.on_log, "proxy_on_log", c).await),
         Callback::Delete(c) => {
             unit(call(store, instance, |e| &mut e.on_delete, "proxy_on_delete", c).await)
+        }
+        // 周期に 1 回だけなので、覚えずに毎回引く（使わないモジュールのストアに場所を足さない）
+        Callback::Tick(root) => {
+            let tick = instance.get_typed_func::<i32, ()>(&mut *store, "proxy_on_tick");
+            let tick = tick.ok()?;
+            unit(Some(tick.call_async(&mut *store, root).await))
         }
     }
 }

@@ -11,12 +11,12 @@ use wasmtime::Store;
 
 use super::capabilities::attr_group;
 use super::constants::{ACTION_CONTINUE, ACTION_PAUSE};
-use super::context::{HostState, HttpContext};
+use super::context::{HostState, HttpCalls, HttpContext};
 use super::exports::{self, Callback};
 use super::instance_pool::RequestSessions;
 use super::metering::{Limits, Window};
 use super::registry::{LoadedModule, ModuleRegistry};
-use super::resident::{Lease, NoInstance, PooledInstance, QueueWait, Start};
+use super::resident::{Lease, NoInstance, PooledInstance, QueueWait, Resident, Start, Starter};
 use super::resident_set::{
     ConfigurationUse, EngineResidents, InstanceQuota, PoolFootprint, ResidentSet, LIVE_POOLS,
 };
@@ -131,10 +131,17 @@ impl RootRequests {
         .into_iter()
         .filter_map(|(asked, what)| asked.then_some(what))
         .collect();
+        // 使い回すモジュールでも、キューの通知は届かない（B-976）
+        let hint = if now.tick || now.http_call {
+            " (timers and HTTP calls of that context work with instance_reuse = true)"
+        } else {
+            ""
+        };
         (!asked.is_empty()).then(|| {
             format!(
                 "[wasm:{}] the module {} while it starts, but these callbacks do not reach the plugin \
-                 (root) context that asked for them: this module runs each callback in a new instance",
+                 (root) context that asked for them: this module runs each callback in a new \
+                 instance{hint}",
                 module.name,
                 asked.join(", ")
             )
@@ -345,13 +352,13 @@ impl After {
 
 /// 終わった要求の context を、1 回の利用で消す数の上限（切れた要求の片付けを、次の 1 つの要求に全部払わせない）。
 /// 1 回の利用で増える context は 1 つなので、溜まり続けない
-const MAX_DELETES_PER_USE: usize = 8;
+pub(super) const MAX_DELETES_PER_USE: usize = 8;
 
 /// 新しい要求が、ほかの要求の片付け（`proxy_on_delete`）のトラップで捨てられたインスタンスを作り直す回数の上限
 const MAX_PREPARE_RETRIES: usize = 2;
 
 /// root（プラグイン）のコンテキストの ID
-const ROOT_CONTEXT_ID: i32 = 1;
+pub(super) const ROOT_CONTEXT_ID: i32 = 1;
 
 /// 新しいインスタンスで最初に作る HTTP のコンテキストの ID
 const HTTP_CONTEXT_ID: i32 = 2;
@@ -1053,32 +1060,52 @@ impl FilterEngine {
         let Some(module) = self.registry.loaded_module(module) else {
             return Ok(());
         };
-        module
-            .pool
-            .resident(configuration)
-            .prepare(|| self.resident_start(module, configuration))
+        let resident = module.pool.resident(configuration);
+        resident
+            .prepare(|| self.resident_start(module, configuration, &resident))
             .await
     }
 
     /// 使い回すインスタンスを作るフューチャ（何も借りない。作っている途中で要求が落ちても、ほかの要求かワーカーのタスクが
     /// 終わりまで進める）
-    fn resident_start(&self, module: &LoadedModule, configuration: &Arc<[u8]>) -> Start {
+    fn resident_start(
+        &self,
+        module: &LoadedModule,
+        configuration: &Arc<[u8]>,
+        resident: &Resident,
+    ) -> Start {
+        resident.start_with(|| self.resident_starter(module, configuration))
+    }
+
+    /// [`Self::resident_start`] を、エンジンを借りずに何度でも作るもの（要求の外で作り直すタスクも使う。[`super::root`]）
+    fn resident_starter(&self, module: &LoadedModule, configuration: &Arc<[u8]>) -> Starter {
         let engine = self.registry.engine().clone();
         let (limits, ticker) = (self.limits, Arc::clone(&self.ticker));
         let instance_pre = module.instance_pre.clone();
         let configuration = Arc::clone(configuration);
-        let store = self.new_store(HostState::new(Self::module_ctx(module, &configuration)));
-        Box::pin(async move {
+        let empty = Self::module_ctx(module, &configuration);
+        Box::new(move || {
+            let (engine, ticker) = (engine.clone(), Arc::clone(&ticker));
+            let instance_pre = instance_pre.clone();
+            let configuration = Arc::clone(&configuration);
             let rig = Rig {
                 engine: &engine,
                 limits,
                 ticker: &ticker,
             };
-            // 使い回すインスタンスは枠を足してあるので数えない（使い回さないものに埋められても作れる）
-            let (store, instance) = rig
-                .configured_instance(store, &instance_pre, &configuration, None)
-                .await?;
-            Ok(PooledInstance::new(store, instance, &limits))
+            let store = rig.new_store(HostState::new(empty.empty_like()));
+            Box::pin(async move {
+                let rig = Rig {
+                    engine: &engine,
+                    limits,
+                    ticker: &ticker,
+                };
+                // 使い回すインスタンスは枠を足してあるので数えない（使い回さないものに埋められても作れる）
+                let (store, instance) = rig
+                    .configured_instance(store, &instance_pre, &configuration, None)
+                    .await?;
+                Ok(PooledInstance::new(store, instance, &limits))
+            })
         })
     }
 
@@ -1123,7 +1150,7 @@ impl FilterEngine {
     fn module_ctx(module: &LoadedModule, configuration: &Arc<[u8]>) -> HttpContext {
         let mut http_ctx = Self::plugin_ctx(module, configuration);
         // B-959: [`Lease`] のインスタンスになる（起動時のコールバックの呼び出しも、最初の段の終わりまで溜める）
-        http_ctx.http_calls_held = true;
+        http_ctx.http_calls = HttpCalls::Held;
         http_ctx
     }
 
@@ -1383,11 +1410,13 @@ impl FilterEngine {
         let mut retries = 0;
         let mut wait = QueueWait::new();
         let mut lease = loop {
-            let borrowed = module
-                .pool
-                .resident(configuration)
-                .checkout(&mut wait, || self.resident_start(module, configuration))
+            let resident = module.pool.resident(configuration);
+            let borrowed = resident
+                .checkout(&mut wait, || {
+                    self.resident_start(module, configuration, &resident)
+                })
                 .await;
+            drop(resident);
             let (slot, inst) = match borrowed {
                 Ok(b) => b,
                 Err(e) => {
@@ -1882,7 +1911,7 @@ impl FilterEngine {
 
     /// F-62: 上流を解決し、HTTP コールをワーカーのランタイムの上で実行する（B-950）。
     /// エラー時は tick スレッド経路と同一規約のエラー応答（502/503/504）を返す。
-    async fn execute_http_call_inline(
+    pub(super) async fn execute_http_call_inline(
         module_name: &str,
         call: super::types::PendingHttpCall,
     ) -> super::types::HttpCallResponse {
@@ -5305,13 +5334,20 @@ mod exec_smoke_tests {
         }
     }
 
-    /// B-966: 要求の段のインスタンスの起動の間の呼び出しは、今までどおり 1 回送る（待たない段なら tick のスレッド、Pause した段
-    /// なら同じインスタンスのままワーカー）
+    /// B-966: 要求の段のインスタンスの起動の間の呼び出しは 1 回送る（待たない段なら tick のスレッド、Pause した段なら同じ
+    /// インスタンスのままワーカー）。使い回すインスタンスの起動の間の呼び出しは root のもので、要求の段は待たない（自分の
+    /// 呼び出しの無い Pause は失敗）。この試験にはワーカーのランタイムが無いので、tick のスレッドの登録へ入る
     #[test]
     fn b966_calls_from_on_configure_are_sent_once_for_a_request_instance() {
         use crate::wasm::persistent_context::global_pending_tokens;
         for (action, status, left) in [(0, None, 2), (1, Some(202), 0)] {
             for reuse in [false, true] {
+                let waits = action == 1 && !reuse;
+                let (status, left) = if waits || action == 0 {
+                    (status, left)
+                } else {
+                    (Some(503), 2)
+                };
                 let name = format!("b966_request_{action}_{reuse}");
                 let engine = b959_engine(
                     &name,
