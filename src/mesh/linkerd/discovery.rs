@@ -28,9 +28,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const OUTBOUND_WATCH: &str = "/io.linkerd.proxy.outbound.OutboundPolicies/Watch";
-const INBOUND_WATCH: &str = "/io.linkerd.proxy.inbound.InboundServerPolicies/WatchPort";
-const DST_GET: &str = "/io.linkerd.proxy.destination.Destination/Get";
+pub(super) const OUTBOUND_WATCH: &str = "/io.linkerd.proxy.outbound.OutboundPolicies/Watch";
+pub(super) const INBOUND_WATCH: &str = "/io.linkerd.proxy.inbound.InboundServerPolicies/WatchPort";
+pub(super) const DST_GET: &str = "/io.linkerd.proxy.destination.Destination/Get";
 
 /// 制御プレーンの購読が黙っていてよい時間（本家の `CONTROL_STREAM_IDLE_TIMEOUT` より長め）
 const WATCH_IDLE: Duration = Duration::from_secs(15 * 60);
