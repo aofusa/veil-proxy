@@ -49,7 +49,7 @@
 | `[static_file_cache]` | `enabled` | `false` | 静的ファイル本体キャッシュ（対象は HTTP/2・HTTP/3、ユーザー空間 TLS の HTTP/1.1、FreeBSD 以外の平文の HTTP/1.1）を有効化 |
 | `[static_file_cache]` | `valid_duration_secs` | `60` | キャッシュ有効期間（秒） |
 | `[static_file_cache]` | `max_entries` | `1024` | 最大キャッシュエントリ数 |
-| `[static_file_cache]` | `max_file_size_bytes` | `1048576` | キャッシュ対象の最大ファイルサイズ（バイト） |
+| `[static_file_cache]` | `max_file_size_bytes` | `1048576` | キャッシュ対象の最大ファイルサイズ（バイト）。`max_total_bytes` より大きいファイルはキャッシュしません |
 | `[static_file_cache]` | `max_total_bytes` | `67108864` | キャッシュ全体の最大バイト数 |
 | `[static_file_cache]` | `revalidate_mtime` | `false` | ヒット時に mtime を再検証するか（true でホットパスに syscall が復活） |
 | `[static_file_cache]` | `watch` | `false` | ディスクの変更を通知で追従する（ヒット時は原子変数の読み取り 1 回。ルートの既定値） |
@@ -296,8 +296,9 @@ enabled = true
 valid_duration_secs = 300
 max_file_size_bytes = 2097152  # 2 MiB
 watch = true
-# HTTP/2・HTTP/3 は静的ファイルを丸ごと読む。max_file_size_bytes を超えるファイル（キャッシュが無効・`cache` feature の無いビルドなら全部）は、
-# プロセス全体でそうした読み込みが 256 MiB 未満のときだけ読み（大きさに関わらず 1 つは読む）、超えると 503 を返す。
+# HTTP/2・HTTP/3 は、このキャッシュに入らないファイル（max_file_size_bytes か max_total_bytes を超えるもの。キャッシュが無効・`cache` feature の
+# 無いビルドなら全部）を分けて送る。クライアントが受け取れる分だけを読むので、大きいファイルや遅いダウンロードがファイルを
+# メモリに抱えない。256 KiB までのファイルは一度に読むことがある。
 
 # ディレクトリ配信（末尾スラッシュなし - 同じ動作、リダイレクトなし）
 [[route]]
