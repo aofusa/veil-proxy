@@ -833,3 +833,230 @@ fn linkerd_fixtures_are_present() {
         assert_eq!(n, responses, "{app}");
     }
 }
+
+// ---- 場面ごとの中身（今の変換の事実。直した時はここを合わせる） ----
+
+/// 経路表のうち、名前が `prefix` で始まる仮想ホストのルート
+fn routes_of<'a>(tables: &'a [Arc<RouteTable>], prefix: &str) -> Vec<&'a MeshRoute> {
+    tables
+        .iter()
+        .flat_map(|t| t.vhosts.iter())
+        .filter(|v| v.name.starts_with(prefix))
+        .flat_map(|v| v.routes.iter())
+        .collect()
+}
+
+#[test]
+fn istio_sidecar_client_routes() {
+    for v in VERSIONS {
+        let tables = route_tables(&apply(v, "sidecar-client"));
+        let routes = routes_of(&tables, "fortio.xds-policy.");
+        assert!(
+            routes.iter().any(|r| matches!(&r.action,
+                RouteAction::Redirect(x) if x.status == 301 && x.path.as_deref() == Some("/new"))),
+            "{v}: redirect"
+        );
+        assert!(
+            routes.iter().any(|r| matches!(&r.action,
+                RouteAction::Direct { status: 200, body } if &body[..] == b"veil-t9-direct")),
+            "{v}: direct response"
+        );
+        // B-1187: 重み付きの宛先ごとの authority の書き換え
+        assert!(
+            routes.iter().any(|r| {
+                let RouteAction::Forward(f) = &r.action else {
+                    return false;
+                };
+                let ClusterTarget::Weighted { clusters, .. } = &f.target else {
+                    return false;
+                };
+                let got: Vec<(u32, Option<&[u8]>)> = clusters
+                    .iter()
+                    .map(|c| (c.weight, c.host_rewrite.as_deref()))
+                    .collect();
+                got == [
+                    (50, Some(&b"v1.example"[..])),
+                    (50, Some(&b"v2.example"[..])),
+                ]
+            }),
+            "{v}: authority per weighted destination"
+        );
+    }
+}
+
+/// PeerAuthentication の 3 つのモード（ポートごと）と、AuthorizationPolicy・RequestAuthentication
+#[test]
+fn istio_sidecar_server_inbound() {
+    for v in VERSIONS {
+        let a = apply(v, "sidecar-server");
+        let inbound = &a.listeners["virtualInbound"];
+        let tls_of = |port: u16| -> Vec<Option<bool>> {
+            inbound
+                .chains
+                .iter()
+                .filter(|c| c.m.dst_port == Some(port))
+                .map(|c| c.tls.as_ref().map(|t| t.require_client_cert))
+                .collect()
+        };
+        let disable = tls_of(8078);
+        assert!(
+            !disable.is_empty() && disable.iter().all(Option::is_none),
+            "{v}: DISABLE: {disable:?}"
+        );
+        let permissive = tls_of(8079);
+        assert!(
+            permissive.contains(&None) && permissive.contains(&Some(true)),
+            "{v}: PERMISSIVE: {permissive:?}"
+        );
+        let strict = tls_of(8080);
+        assert!(
+            !strict.is_empty() && strict.iter().all(|t| *t == Some(true)),
+            "{v}: STRICT: {strict:?}"
+        );
+        // dry-run の DENY は実効の DENY と同じフィルタで届き（`rules` と `shadow_rules`）、実効の分だけを持つ
+        let chain = inbound
+            .chains
+            .iter()
+            .find(|c| c.m.dst_port == Some(8080))
+            .unwrap();
+        let ChainAction::Http(h) = &chain.action else {
+            panic!("{v}: not HTTP")
+        };
+        let rbac: Vec<(bool, bool, usize)> = h
+            .filters
+            .iter()
+            .filter_map(|f| match f {
+                HttpFilterCfg::Rbac(r) => {
+                    Some((r.action == RbacAction::Deny, r.shadow, r.policies.len()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rbac, [(true, false, 1), (false, false, 3)], "{v}: RBAC");
+        assert!(
+            h.filters.iter().any(|f| matches!(f, HttpFilterCfg::Jwt(_))),
+            "{v}: JWT"
+        );
+    }
+}
+
+#[test]
+fn istio_gateway_api_listeners_and_routes() {
+    for v in VERSIONS {
+        let a = apply(v, "gapi-gateway");
+        let tls = a.listeners["0.0.0.0_443"]
+            .chains
+            .iter()
+            .find_map(|c| c.tls.clone())
+            .unwrap_or_else(|| panic!("{v}: no TLS on 443"));
+        assert!(!tls.require_client_cert, "{v}");
+        assert_eq!(
+            tls.cert_name, "kubernetes-gateway://xds-gapi/gw-cert",
+            "{v}"
+        );
+        let tables = route_tables(&a);
+        let routes = routes_of(&tables, "gw.example.com:");
+        assert!(
+            routes.iter().any(|r| matches!(&r.action,
+                RouteAction::Redirect(x) if x.status == 301 && x.scheme.as_deref() == Some("https"))),
+            "{v}: HTTP to HTTPS redirect"
+        );
+        assert!(
+            routes.iter().any(|r| matches!(&r.action,
+                RouteAction::Forward(f) if f.host_rewrite.as_deref() == Some(&b"rewritten.example"[..]))),
+            "{v}: URLRewrite hostname"
+        );
+        assert!(
+            routes.iter().any(|r| matches!(&r.action,
+                RouteAction::Forward(f) if f.mirrors.len() == 1)),
+            "{v}: request mirror"
+        );
+    }
+}
+
+#[test]
+fn istio_ingress_gateway_tls_modes_and_cors() {
+    for v in VERSIONS {
+        let a = apply(v, "ingress-gateway");
+        let tls = |name: &str| a.listeners[name].chains[0].tls.clone();
+        let simple = tls("0.0.0.0_8443").unwrap_or_else(|| panic!("{v}: SIMPLE"));
+        assert_eq!(
+            (simple.require_client_cert, simple.cert_name.as_str()),
+            (false, "kubernetes://gw-cert"),
+            "{v}"
+        );
+        let mutual = tls("0.0.0.0_8444").unwrap_or_else(|| panic!("{v}: MUTUAL"));
+        assert_eq!(
+            (
+                mutual.require_client_cert,
+                mutual.validation_name.as_deref()
+            ),
+            (true, Some("kubernetes://gw-mtls-cacert")),
+            "{v}"
+        );
+        assert!(tls("0.0.0.0_8445").is_none(), "{v}: PASSTHROUGH");
+        assert!(
+            matches!(
+                a.listeners["0.0.0.0_8445"].chains[0].action,
+                ChainAction::Tcp(_)
+            ),
+            "{v}: PASSTHROUGH"
+        );
+        let tables = route_tables(&a);
+        let routes = routes_of(&tables, "gw.example.com:");
+        assert!(
+            routes.iter().any(|r| r.cors.as_ref().is_some_and(|c| {
+                c.allow_credentials && &c.max_age[..] == b"600" && c.allow_origins.len() == 3
+            })),
+            "{v}: corsPolicy"
+        );
+    }
+}
+
+/// waypoint: HBONE の CONNECT を受け口 15008 で終端し、内部の受け口で経路を引く
+#[test]
+fn istio_waypoint_terminates_connect() {
+    for v in VERSIONS {
+        let a = apply(v, "waypoint");
+        let outer = &a.listeners["connect_terminate"];
+        assert_eq!(outer.addr.port(), 15008, "{v}");
+        assert!(
+            outer
+                .chains
+                .iter()
+                .chain(outer.default_chain.iter())
+                .any(|c| c.tls.as_ref().is_some_and(|t| t.require_client_cert)),
+            "{v}: mTLS on HBONE"
+        );
+        let inner = &a.listeners["main_internal"];
+        assert!(!inner.bind_to_port, "{v}: internal listener");
+        let tables: Vec<Arc<RouteTable>> = inner
+            .chains
+            .iter()
+            .filter(|c| c.name.starts_with("inbound-vip|80|http|whoami."))
+            .filter_map(|c| match &c.action {
+                ChainAction::Http(h) => Some(h.routes.load()),
+                _ => None,
+            })
+            .collect();
+        let routes = routes_of(&tables, "");
+        assert!(
+            routes
+                .iter()
+                .any(|r| r.headers.iter().any(|h| h.name == "x-canary")),
+            "{v}: HTTPRoute header match"
+        );
+        assert!(
+            routes.iter().any(|r| {
+                let RouteAction::Forward(f) = &r.action else {
+                    return false;
+                };
+                let ClusterTarget::Weighted { clusters, .. } = &f.target else {
+                    return false;
+                };
+                clusters.iter().map(|c| c.weight).collect::<Vec<_>>() == [90, 10]
+            }),
+            "{v}: HTTPRoute weights"
+        );
+    }
+}
