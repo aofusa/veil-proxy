@@ -7,12 +7,13 @@
 //!   前の版のまま残す（認可のフィルタを含むリスナーを部分的に適用しない）。
 //! - 切れたら指数バックオフで張り直す。張り直しでは既知の版（`initial_resource_versions`）を伝える。
 
-use super::proto::{self as p, decode_any};
+use super::proto as p;
 use super::translate;
 use crate::grpc::framing::GrpcFrameDecoder;
 use crate::mesh::envoy::sds;
 use crate::mesh::model::*;
 use crate::mesh::state::{state, ListenerTable};
+use crate::mesh::wire::{self, Report, Unreads, WireKnown};
 use bytes::{BufMut, Bytes, BytesMut};
 use ftlog::{debug, info, warn};
 use prost::Message;
@@ -262,8 +263,10 @@ async fn session(
                         Ok(None) => break,
                         Err(e) => return Err(format!("bad gRPC frame: {}", e)),
                     };
-                    let resp = p::DeltaDiscoveryResponse::decode(&f.data[..])
-                        .map_err(|e| format!("invalid DeltaDiscoveryResponse: {}", e))?;
+                    let (resp, found) =
+                        wire::decode_lossy::<p::DeltaDiscoveryResponse>(&f.data[..])
+                            .map_err(|e| format!("invalid DeltaDiscoveryResponse: {}", e))?;
+                    wire::note(found);
                     *got = true;
                     record(&f.data[..], &resp.type_url);
                     for req in handle(resp, subs) {
@@ -341,19 +344,23 @@ fn handle(resp: p::DeltaDiscoveryResponse, subs: &mut Subs) -> Vec<p::DeltaDisco
     let ty = resp.type_url.clone();
     let mut errors: Vec<String> = Vec::new();
     let mut out = Vec::new();
+    // F-431: 読まない欄は、応答ごとに種類でまとめて警告する
+    let mut report = Report::default();
+    let r = &mut report;
     match ty.as_str() {
-        p::TYPE_CLUSTER => apply_clusters(&resp, subs, &mut errors, &mut out),
-        p::TYPE_LISTENER => apply_listeners(&resp, subs, &mut errors, &mut out),
-        p::TYPE_ROUTE => apply_routes(&resp, &mut errors),
-        p::TYPE_ENDPOINT => apply_endpoints(&resp, subs, &mut errors),
-        p::TYPE_SECRET => apply_secrets(&resp, &mut errors),
-        p::TYPE_ECDS => apply_ecds(&resp, &mut errors),
-        p::TYPE_WORKLOAD => apply_workloads(&resp),
+        p::TYPE_CLUSTER => apply_clusters(&resp, subs, &mut errors, &mut out, r),
+        p::TYPE_LISTENER => apply_listeners(&resp, subs, &mut errors, &mut out, r),
+        p::TYPE_ROUTE => apply_routes(&resp, &mut errors, r),
+        p::TYPE_ENDPOINT => apply_endpoints(&resp, subs, &mut errors, r),
+        p::TYPE_SECRET => apply_secrets(&resp, &mut errors, r),
+        p::TYPE_ECDS => apply_ecds(&resp, &mut errors, r),
+        p::TYPE_WORKLOAD => apply_workloads(&resp, r),
         other => {
             // 購読していない型（Istio の拡張等）。ACK だけ返す
             debug!("[xds] ignoring resources of type {}", other);
         }
     }
+    report.emit("[xds]");
     // F-377: どの設定も使わなくなったインラインの信頼アンカー（失効リストの中身の印を名前に持つので、失効リストが
     // 出し直されるたびに増える）を消す。置き換えた設定をまだ持つ接続があれば、次の適用で消える
     if ty == p::TYPE_CLUSTER || ty == p::TYPE_LISTENER {
@@ -409,16 +416,20 @@ fn handle(resp: p::DeltaDiscoveryResponse, subs: &mut Subs) -> Vec<p::DeltaDisco
     out
 }
 
-fn decode_resources<M: Message + Default>(
+/// 資源を復号する。4 つ目は、資源の型の読まない欄（中の `Any` の分は、変換を [`wire::collect`] で囲んで足す）。
+fn decode_resources<M: Message + Default + WireKnown>(
     resp: &p::DeltaDiscoveryResponse,
     type_url: &str,
     errors: &mut Vec<String>,
-) -> Vec<(String, String, M)> {
+) -> Vec<(String, String, M, Unreads)> {
     let mut v = Vec::with_capacity(resp.resources.len());
     for r in &resp.resources {
         let Some(any) = &r.resource else { continue };
-        match decode_any::<M>(any, type_url) {
-            Some(m) => v.push((r.name.clone(), r.version.clone(), m)),
+        let decoded = (any.type_url == type_url)
+            .then(|| wire::decode_lossy::<M>(&any.value).ok())
+            .flatten();
+        match decoded {
+            Some((m, found)) => v.push((r.name.clone(), r.version.clone(), m, found)),
             None => errors.push(format!("cannot decode {} ({})", r.name, any.type_url)),
         }
     }
@@ -430,12 +441,15 @@ fn apply_clusters(
     subs: &mut Subs,
     errors: &mut Vec<String>,
     out: &mut Vec<p::DeltaDiscoveryRequest>,
+    report: &mut Report,
 ) {
-    let items: Vec<(String, String, p::Cluster)> = decode_resources(resp, p::TYPE_CLUSTER, errors);
+    let items = decode_resources::<p::Cluster>(resp, p::TYPE_CLUSTER, errors);
     let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
     let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
-    for (name, version, c) in items {
-        let (res, refs) = sds::collect_refs(|| translate::cluster(&c));
+    for (name, version, c, mut found) in items {
+        let ((res, refs), inner) = wire::collect(|| sds::collect_refs(|| translate::cluster(&c)));
+        found.absorb(inner);
+        report.add(&name, found);
         match res {
             Ok(cfg) => {
                 sds::set_refs(sds::RefOwner::Cluster(name.clone()), refs);
@@ -519,13 +533,16 @@ fn apply_listeners(
     subs: &mut Subs,
     errors: &mut Vec<String>,
     out: &mut Vec<p::DeltaDiscoveryRequest>,
+    report: &mut Report,
 ) {
-    let items: Vec<(String, String, p::Listener)> =
-        decode_resources(resp, p::TYPE_LISTENER, errors);
+    let items = decode_resources::<p::Listener>(resp, p::TYPE_LISTENER, errors);
     let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
     let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
-    for (name, version, l) in items {
-        let (res, refs) = sds::collect_refs(|| translate::listener(&l, &mut reg));
+    for (name, version, l, mut found) in items {
+        let ((res, refs), inner) =
+            wire::collect(|| sds::collect_refs(|| translate::listener(&l, &mut reg)));
+        found.absorb(inner);
+        report.add(&name, found);
         match res {
             Ok(ml) => {
                 sds::set_refs(sds::RefOwner::Listener(name.clone()), refs);
@@ -621,13 +638,15 @@ fn apply_listeners(
     st.lds_ready.store(true, Ordering::Relaxed);
 }
 
-fn apply_routes(resp: &p::DeltaDiscoveryResponse, errors: &mut Vec<String>) {
-    let items: Vec<(String, String, p::RouteConfiguration)> =
-        decode_resources(resp, p::TYPE_ROUTE, errors);
+fn apply_routes(resp: &p::DeltaDiscoveryResponse, errors: &mut Vec<String>, report: &mut Report) {
+    let items = decode_resources::<p::RouteConfiguration>(resp, p::TYPE_ROUTE, errors);
     let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
     let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
-    for (name, version, rc) in items {
-        match translate::route_table(&rc, &mut reg) {
+    for (name, version, rc, mut found) in items {
+        let (res, inner) = wire::collect(|| translate::route_table(&rc, &mut reg));
+        found.absorb(inner);
+        report.add(&name, found);
+        match res {
             Ok(t) => {
                 let slot = reg.route_slot(&name);
                 slot.table.store(Arc::new(t));
@@ -646,11 +665,16 @@ fn apply_routes(resp: &p::DeltaDiscoveryResponse, errors: &mut Vec<String>) {
     state().rds_updates.fetch_add(1, Ordering::Relaxed);
 }
 
-fn apply_endpoints(resp: &p::DeltaDiscoveryResponse, subs: &mut Subs, errors: &mut Vec<String>) {
-    let items: Vec<(String, String, p::ClusterLoadAssignment)> =
-        decode_resources(resp, p::TYPE_ENDPOINT, errors);
+fn apply_endpoints(
+    resp: &p::DeltaDiscoveryResponse,
+    subs: &mut Subs,
+    errors: &mut Vec<String>,
+    report: &mut Report,
+) {
+    let items = decode_resources::<p::ClusterLoadAssignment>(resp, p::TYPE_ENDPOINT, errors);
     let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
-    for (name, version, la) in items {
+    for (name, version, la, found) in items {
+        report.add(&name, found);
         let set = translate::endpoint_set(&la, false);
         // 受け側の送信元の特定（ヘッダの無い相手。Envoy の workload_discovery の代わり）
         let wl: Vec<(std::net::IpAddr, Arc<crate::mesh::peer::Workload>)> = set
@@ -689,12 +713,13 @@ fn apply_endpoints(resp: &p::DeltaDiscoveryResponse, subs: &mut Subs, errors: &m
 }
 
 /// WDS: 送信元の IP → ワークロード（受け側の観測のラベル。Envoy の workload_discovery と同じ使い方）。
-fn apply_workloads(resp: &p::DeltaDiscoveryResponse) {
+fn apply_workloads(resp: &p::DeltaDiscoveryResponse, report: &mut Report) {
     for r in &resp.resources {
         let Some(any) = &r.resource else { continue };
-        let Ok(w) = p::WdsWorkload::decode(any.value.as_slice()) else {
+        let Ok((w, found)) = wire::decode_lossy::<p::WdsWorkload>(&any.value) else {
             continue;
         };
+        report.add(&r.name, found);
         let wl = Arc::new(crate::mesh::peer::Workload {
             name: if w.workload_name.is_empty() {
                 w.name.clone()
@@ -744,9 +769,10 @@ fn apply_workloads(resp: &p::DeltaDiscoveryResponse) {
     crate::mesh::peer::publish_endpoint_workloads();
 }
 
-fn apply_secrets(resp: &p::DeltaDiscoveryResponse, errors: &mut Vec<String>) {
-    let items: Vec<(String, String, p::Secret)> = decode_resources(resp, p::TYPE_SECRET, errors);
-    for (name, _version, mut sec) in items {
+fn apply_secrets(resp: &p::DeltaDiscoveryResponse, errors: &mut Vec<String>, report: &mut Report) {
+    let items = decode_resources::<p::Secret>(resp, p::TYPE_SECRET, errors);
+    for (name, _version, mut sec, found) in items {
+        report.add(&name, found);
         if sec.name.is_empty() {
             sec.name = name.clone();
         }
@@ -757,20 +783,23 @@ fn apply_secrets(resp: &p::DeltaDiscoveryResponse, errors: &mut Vec<String>) {
 }
 
 /// ECDS（Istio の WasmPlugin）。Wasm のモジュールはここで読み込む（コンパイルは xDS のスレッドで済ませる）。
-fn apply_ecds(resp: &p::DeltaDiscoveryResponse, errors: &mut Vec<String>) {
-    let items: Vec<(String, String, p::TypedExtensionConfig)> =
-        decode_resources(resp, p::TYPE_ECDS, errors);
-    for (name, version, tc) in items {
+fn apply_ecds(resp: &p::DeltaDiscoveryResponse, errors: &mut Vec<String>, report: &mut Report) {
+    let items = decode_resources::<p::TypedExtensionConfig>(resp, p::TYPE_ECDS, errors);
+    for (name, version, tc, mut found) in items {
         let name = if tc.name.is_empty() {
             name
         } else {
             tc.name.clone()
         };
         let Some(any) = &tc.typed_config else {
+            report.add(&name, found);
             errors.push(format!("ECDS {} without typed_config", name));
             continue;
         };
-        match translate::ecds_filter(&name, any) {
+        let (res, inner) = wire::collect(|| translate::ecds_filter(&name, any));
+        found.absorb(inner);
+        report.add(&name, found);
+        match res {
             Ok(f) => {
                 let slot = state()
                     .registry
@@ -844,7 +873,6 @@ mod tests {
                     type_url: p::TYPE_CLUSTER.into(),
                     value: c.encode_to_vec(),
                 }),
-                ..Default::default()
             }],
             type_url: p::TYPE_CLUSTER.into(),
             nonce: "n".into(),
@@ -1008,7 +1036,7 @@ mod tests {
                 name: "admin".into(),
                 r#match: Some(p::RouteMatch {
                     path_specifier: Some(p::route_match::PathSpecifier::Prefix("/".into())),
-                    tls_context: (!readable).then_some(p::Empty {}),
+                    tls_context: (!readable).then_some(p::Unparsed {}),
                     ..Default::default()
                 }),
                 action: Some(p::route::Action::NonForwardingAction(p::Empty {})),
@@ -1032,7 +1060,6 @@ mod tests {
                         type_url: p::TYPE_ROUTE.into(),
                         value: rc.encode_to_vec(),
                     }),
-                    ..Default::default()
                 }],
                 type_url: p::TYPE_ROUTE.into(),
                 ..Default::default()
@@ -1046,10 +1073,11 @@ mod tests {
         let vhost = |s: &RouteSlot| s.table.load().select_vhost(b"svc").map(|v| v.name.clone());
         let (known, new) = (slot("b1023-known"), slot("b1023-new"));
         let mut errors = Vec::new();
-        apply_routes(&rds("b1023-known", "first", true), &mut errors);
+        let mut report = Report::default();
+        apply_routes(&rds("b1023-known", "first", true), &mut errors, &mut report);
         assert!(errors.is_empty(), "{errors:?}");
         for name in ["b1023-known", "b1023-new"] {
-            apply_routes(&rds(name, "second", false), &mut errors);
+            apply_routes(&rds(name, "second", false), &mut errors, &mut report);
             let e = errors.pop().expect("rejected");
             assert!(
                 [name, "vhost second", "route admin", "tls_context"]
@@ -1108,7 +1136,6 @@ mod tests {
                         type_url: p::TYPE_CLUSTER.into(),
                         value: c.encode_to_vec(),
                     }),
-                    ..Default::default()
                 }],
                 type_url: p::TYPE_CLUSTER.into(),
                 nonce: "n".into(),
@@ -1137,5 +1164,156 @@ mod tests {
             &mut subs,
         );
         assert_eq!(refs_of(&owner), None);
+    }
+
+    /// 中を読まずに飛ばす `Any` の型（型 URL の `type.googleapis.com/` の後ろ）と、その理由（F-431）
+    const IGNORED_ANY: &[(&str, &str)] = &[
+        (
+            "envoy.extensions.filters.http.cors.v3.Cors",
+            "the policy comes with each route",
+        ),
+        (
+            "envoy.extensions.filters.http.grpc_stats.v3.FilterConfig",
+            "statistics only",
+        ),
+        (
+            "envoy.extensions.filters.http.router.v3.Router",
+            "veil is the router (suppress_envoy_headers is B-1034)",
+        ),
+        (
+            "envoy.extensions.filters.http.set_filter_state.v3.Config",
+            "veil has no filter state; RBAC on a key it does not know is refused",
+        ),
+        (
+            "envoy.extensions.filters.listener.http_inspector.v3.HttpInspector",
+            "veil detects the protocol itself",
+        ),
+        (
+            "envoy.extensions.filters.listener.original_dst.v3.OriginalDst",
+            "veil always reads the original destination",
+        ),
+        (
+            "envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector",
+            "veil reads the ClientHello itself",
+        ),
+        (
+            "envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer",
+            "plain TCP, the default",
+        ),
+        (
+            "istio.envoy.config.filter.http.alpn.v2alpha1.FilterConfig",
+            "veil sets the ALPN of mesh connections itself",
+        ),
+        ("stats.PluginConfig", "veil emits the istio metrics itself"),
+        (
+            "envoy.extensions.network.dns_resolver.cares.v3.CaresDnsResolverConfig",
+            "veil does its own DNS resolution",
+        ),
+        (
+            "envoy.extensions.request_id.uuid.v3.UuidRequestIdConfig",
+            "veil generates x-request-id itself",
+        ),
+        (
+            "envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate",
+            "veil avoids the hosts it has already tried",
+        ),
+        (
+            "envoy.tcp.metadataexchange.config.MetadataExchange",
+            "veil does the istio metadata exchange itself",
+        ),
+        (
+            "io.istio.http.peer_metadata.Config",
+            "veil does the istio metadata exchange itself",
+        ),
+    ];
+
+    /// veil が中を読む `Any` の型
+    const DECODED_ANY: &[&str] = &[
+        "envoy.config.cluster.v3.Cluster",
+        "envoy.config.endpoint.v3.ClusterLoadAssignment",
+        "envoy.config.listener.v3.Listener",
+        "envoy.config.route.v3.RouteConfiguration",
+        "envoy.extensions.access_loggers.file.v3.FileAccessLog",
+        "envoy.extensions.filters.http.cors.v3.CorsPolicy",
+        "envoy.extensions.filters.http.fault.v3.HTTPFault",
+        "envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication",
+        "envoy.extensions.filters.http.rbac.v3.RBAC",
+        "envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager",
+        "envoy.extensions.filters.network.rbac.v3.RBAC",
+        "envoy.extensions.filters.network.tcp_proxy.v3.TcpProxy",
+        "envoy.extensions.transport_sockets.internal_upstream.v3.InternalUpstreamTransport",
+        "envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext",
+        "envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext",
+        "envoy.extensions.upstreams.http.v3.HttpProtocolOptions",
+        "udpa.type.v1.TypedStruct",
+    ];
+
+    /// F-431: 控え（Istio 1.31.1）の 25 応答を適用する。全部が ACK のままで、警告する種類は、宣言した欄の一覧と
+    /// 一致する（宣言の無い欄は番号で出るので、一覧に合わない）。中の `Any` は、読むか、飛ばす理由が書いてある
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    #[allow(clippy::disallowed_methods)] // 控えを読むだけの試験の同期 FS（データプレーンではない）
+    fn f431_fixtures_ack_and_warn_only_declared_fields() {
+        const URL: &[u8] = b"type.googleapis.com/";
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/istio/1.31.1");
+        wire::take_told();
+        let mut responses = 0;
+        let mut unlisted = BTreeSet::new();
+        for app in ["client", "whoami"] {
+            let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join(app))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|x| x == "pb"))
+                .collect();
+            files.sort();
+            let mut subs = Subs::default();
+            for f in files {
+                let raw = std::fs::read(&f).unwrap();
+                // `Any.type_url` は 128 バイトより短いので、長さは直前の 1 バイト
+                for i in 1..raw.len().saturating_sub(URL.len()) {
+                    let len = usize::from(raw[i - 1]);
+                    if raw[i..].starts_with(URL) && len > URL.len() {
+                        let name = String::from_utf8_lossy(&raw[i + URL.len()..i + len]);
+                        if !DECODED_ANY.contains(&&*name)
+                            && !IGNORED_ANY.iter().any(|(n, _)| *n == name)
+                        {
+                            unlisted.insert(name.into_owned());
+                        }
+                    }
+                }
+                let resp = p::DeltaDiscoveryResponse::decode(&raw[..]).unwrap();
+                let out = handle(resp, &mut subs);
+                assert!(
+                    out[0].error_detail.is_none(),
+                    "{}: {:?}",
+                    f.display(),
+                    out[0].error_detail
+                );
+                responses += 1;
+            }
+        }
+        assert_eq!(responses, 25);
+        assert_eq!(unlisted, BTreeSet::new());
+        let expected = [
+            "AccessLogProto.filter (2)",
+            "Cluster.common_lb_config (27)",
+            "Cluster.dns_lookup_family (17)",
+            "Cluster.ring_hash_lb_config (23)",
+            "CommonTlsContext.tls_params (1)",
+            "CorsPolicy.allow_origin_string_match (1)",
+            "CorsPolicy.filter_enabled (7)",
+            "CorsPolicy.forward_not_matching_preflights (10)",
+            "FilterChain.transport_socket_connect_timeout (9)",
+            "HttpConnectionManager.http2_protocol_options (9)",
+            "Listener.access_log (22)",
+            "LocalityLbEndpoints.load_balancing_weight (3)",
+            "RouteAction.max_grpc_timeout (23)",
+            "RouteAction.max_stream_duration (36)",
+        ];
+        assert_eq!(
+            wire::take_told(),
+            expected.iter().map(|s| s.to_string()).collect()
+        );
     }
 }

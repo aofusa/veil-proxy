@@ -56,6 +56,7 @@ mod unevaluable_tests;
 pub mod upstream;
 #[cfg(feature = "wasm")]
 pub mod wasm;
+mod wire;
 pub mod xds;
 
 #[cfg(feature = "mesh-linkerd")]

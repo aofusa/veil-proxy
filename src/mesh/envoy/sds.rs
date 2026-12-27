@@ -5,7 +5,8 @@
 //! 欲しい名前は変換（xDS）が `want` で足していく。
 
 use crate::grpc::framing::GrpcFrameDecoder;
-use crate::mesh::xds::proto::{self as p, decode_any};
+use crate::mesh::wire::{self, Report};
+use crate::mesh::xds::proto as p;
 use bytes::{BufMut, Bytes, BytesMut};
 use ftlog::{debug, error, info, warn};
 use once_cell::sync::Lazy;
@@ -477,8 +478,9 @@ async fn session(
             Some(UpResp::Data(chunk)) => {
                 decoder.push(&chunk);
                 while let Ok(Some(f)) = decoder.decode_next() {
-                    let resp = p::DiscoveryResponse::decode(&f.data[..])
+                    let (resp, found) = wire::decode_lossy::<p::DiscoveryResponse>(&f.data[..])
                         .map_err(|e| format!("invalid DiscoveryResponse: {}", e))?;
+                    wire::note(found);
                     *got = true;
                     let err = apply_response(&resp);
                     if let Some(e) = &err {
@@ -510,9 +512,14 @@ async fn session(
 /// 1 つの SDS の応答の秘密を全部適用し、拒否の文（NACK の `error_detail`。無ければ `None`）を返す。
 pub fn apply_response(resp: &p::DiscoveryResponse) -> Option<String> {
     let mut err = None;
+    let mut report = Report::default();
     for any in &resp.resources {
-        match decode_any::<p::Secret>(any, p::TYPE_SECRET) {
-            Some(sec) => {
+        let decoded = (any.type_url == p::TYPE_SECRET)
+            .then(|| wire::decode_lossy::<p::Secret>(&any.value).ok())
+            .flatten();
+        match decoded {
+            Some((sec, found)) => {
+                report.add(&sec.name, found);
                 if let Err(e) = apply(&sec) {
                     err = Some(e);
                 }
@@ -520,6 +527,7 @@ pub fn apply_response(resp: &p::DiscoveryResponse) -> Option<String> {
             None => err = Some(format!("cannot decode {}", any.type_url)),
         }
     }
+    report.emit("[sds]");
     err
 }
 

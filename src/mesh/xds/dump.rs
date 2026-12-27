@@ -34,7 +34,7 @@ fn filter_json(f: &p::Filter) -> Value {
         let hcm: Option<p::HttpConnectionManager> = f
             .typed_config
             .as_ref()
-            .and_then(|a| p::decode_any(a, p::T_HCM));
+            .and_then(|a| p::decode_any_raw(a, p::T_HCM));
         let mut v = json!({"@type": ty});
         if let Some(h) = hcm {
             v["stat_prefix"] = json!(h.stat_prefix);
@@ -57,7 +57,7 @@ fn filter_json(f: &p::Filter) -> Value {
         let tp: Option<p::TcpProxy> = f
             .typed_config
             .as_ref()
-            .and_then(|a| p::decode_any(a, p::T_TCP_PROXY));
+            .and_then(|a| p::decode_any_raw(a, p::T_TCP_PROXY));
         let mut v = json!({"@type": ty});
         if let Some(t) = tp {
             v["stat_prefix"] = json!(t.stat_prefix);

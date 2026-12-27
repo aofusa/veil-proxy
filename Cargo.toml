@@ -367,7 +367,7 @@ jwt = ["dep:serde_json"]
 # 設計: docs/backlog/features/F-215-service-mesh-dataplane.md
 # ====================
 # 共通部（メッシュモデル・透過転送・ワークロード ID の mTLS・L7・観測）
-mesh = ["dep:prost", "dep:serde_json", "dep:regex", "dep:webpki", "http2", "grpc", "jwt"]
+mesh = ["dep:prost", "dep:serde_json", "dep:regex", "dep:webpki", "dep:veil-macros", "http2", "grpc", "jwt"]
 # Istio のサイドカー・ゲートウェイ（Envoy 互換の起動・Envoy の xDS v3 の変換・SDS・管理 API の模倣。F-222・F-224）
 mesh-istio = ["mesh"]
 # Linkerd のプロキシ（linkerd2-proxy-api・プロキシ同士の取り決め。F-223）

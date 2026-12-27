@@ -4,6 +4,7 @@
 //! 検証できたトークンの payload は RBAC のメタデータ（`envoy.filters.http.jwt_authn` の `payload`）になる。
 //! 署名の検証は aws-lc（RS256/384/512・PS256/384/512・ES256/384）。
 
+use super::wire::decode_any;
 use super::xds::proto::{self as p};
 use bytes::Bytes;
 use std::collections::HashMap;
@@ -16,7 +17,8 @@ use std::sync::Arc;
 pub const T_JWT: &str =
     "type.googleapis.com/envoy.extensions.filters.http.jwt_authn.v3.JwtAuthentication";
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct JwtAuthentication {
     #[prost(map = "string, message", tag = "1")]
     pub providers: HashMap<String, JwtProviderProto>,
@@ -28,7 +30,13 @@ pub struct JwtAuthentication {
     pub requirement_map: HashMap<String, JwtRequirement>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
+#[wire(ignore(
+    17,
+    "clear_route_cache",
+    "veil runs the JWT filter before it selects the route"
+))]
 pub struct JwtProviderProto {
     #[prost(string, tag = "1")]
     pub issuer: String,
@@ -59,16 +67,18 @@ pub struct JwtProviderProto {
     #[prost(message, optional, tag = "4")]
     pub local_jwks: Option<p::DataSource>,
     #[prost(message, optional, tag = "3")]
-    pub remote_jwks: Option<p::Empty>,
+    pub remote_jwks: Option<p::Unparsed>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct NormalizePayload {
     #[prost(string, repeated, tag = "1")]
     pub space_delimited_claims: Vec<String>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct JwtHeader {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -76,7 +86,8 @@ pub struct JwtHeader {
     pub value_prefix: String,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct JwtClaimToHeader {
     #[prost(string, tag = "1")]
     pub header_name: String,
@@ -84,7 +95,8 @@ pub struct JwtClaimToHeader {
     pub claim_name: String,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct RequirementRule {
     #[prost(message, optional, tag = "1")]
     pub r#match: Option<p::RouteMatch>,
@@ -94,26 +106,29 @@ pub struct RequirementRule {
     pub requirement_name: String,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct JwtRequirement {
     #[prost(oneof = "jwt_requirement::Type", tags = "1, 2, 3, 4, 5, 6, 7")]
     pub r#type: Option<jwt_requirement::Type>,
 }
 
 pub mod jwt_requirement {
-    #[derive(Clone, PartialEq, prost::Message)]
+    #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+    #[wire(refuse)]
     pub struct ProviderWithAudiences {
         #[prost(string, tag = "1")]
         pub provider_name: String,
         #[prost(string, repeated, tag = "2")]
         pub audiences: Vec<String>,
     }
-    #[derive(Clone, PartialEq, prost::Message)]
+    #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+    #[wire(refuse)]
     pub struct List {
         #[prost(message, repeated, tag = "1")]
         pub requirements: Vec<super::JwtRequirement>,
     }
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum Type {
         #[prost(string, tag = "1")]
         ProviderName(String),
@@ -129,7 +144,7 @@ pub mod jwt_requirement {
         AllowMissing(super::p::Empty),
         /// 署名を確かめずに claim をヘッダへ出す要件。受けない（[`super::translate`]）
         #[prost(message, tag = "7")]
-        ExtractOnlyWithoutValidation(super::p::Empty),
+        ExtractOnlyWithoutValidation(super::p::Unparsed),
     }
 }
 
@@ -307,7 +322,7 @@ fn rule_path(m: Option<&p::RouteMatch>) -> Result<super::model::PathMatch, Strin
 
 /// xDS の `JwtAuthentication` を変換する。
 pub fn translate(any: &p::Any) -> Result<JwtCfg, String> {
-    let ja: JwtAuthentication = p::decode_any(any, T_JWT).ok_or("invalid JwtAuthentication")?;
+    let ja: JwtAuthentication = decode_any(any, T_JWT).map_err(|_| "invalid JwtAuthentication")?;
     // B-1052: `HashMap` の順は起動ごとに変わる。ここで名前の順に並べ、要求の経路では並べ替えない
     let mut by_name: Vec<_> = ja.providers.iter().collect();
     by_name.sort_unstable_by(|a, b| a.0.cmp(b.0));
@@ -1379,7 +1394,7 @@ mod tests {
         assert!(with(
             "",
             &[],
-            jwt_requirement::Type::ExtractOnlyWithoutValidation(p::Empty {})
+            jwt_requirement::Type::ExtractOnlyWithoutValidation(p::Unparsed {})
         )
         .is_err());
     }

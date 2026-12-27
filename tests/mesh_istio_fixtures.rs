@@ -17,7 +17,7 @@ use prost::Message;
 use veil::mesh::envoy::sds;
 use veil::mesh::model::*;
 use veil::mesh::state::Registry;
-use veil::mesh::xds::proto::{self as p, decode_any};
+use veil::mesh::xds::proto::{self as p, decode_any_raw as decode_any};
 use veil::mesh::xds::translate;
 
 const VERSIONS: &[&str] = &["1.31.1"];

@@ -3,44 +3,55 @@
 //! 変換できない規則（CEL の条件・未知のマッチャ等）は安全側に倒す: ALLOW のポリシーなら
 //! そのポリシーを一致しない（＝許さない）扱いに、DENY のポリシーなら一致する（＝拒否する）扱いにする。
 
-use super::proto::{self as p, decode_any, Any};
+use super::proto::{self as p, Any};
 use super::translate::{string_matcher, R};
 use crate::mesh::model::*;
+use crate::mesh::wire::decode_any;
 
 // ---------------------------------------------------------------------------
 // proto（envoy.config.rbac.v3 と envoy.extensions.filters.{http,network}.rbac.v3）
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(
+    refuse,
+    ignore(3, "shadow_rules_stat_prefix", "a name for statistics only")
+)]
 pub struct RbacFilterHttp {
     #[prost(message, optional, tag = "1")]
     pub rules: Option<Rbac>,
     #[prost(message, optional, tag = "2")]
     pub shadow_rules: Option<Rbac>,
     #[prost(message, optional, tag = "4")]
-    pub matcher: Option<p::Empty>,
+    pub matcher: Option<p::Unparsed>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
+#[wire(ignore(3, "stat_prefix", "a name for statistics only"))]
+#[wire(ignore(5, "shadow_rules_stat_prefix", "a name for statistics only"))]
 pub struct RbacFilterNetwork {
     #[prost(message, optional, tag = "1")]
     pub rules: Option<Rbac>,
     #[prost(message, optional, tag = "2")]
     pub shadow_rules: Option<Rbac>,
     #[prost(message, optional, tag = "6")]
-    pub matcher: Option<p::Empty>,
+    pub matcher: Option<p::Unparsed>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct Rbac {
     /// 0 = ALLOW, 1 = DENY, 2 = LOG
     #[prost(int32, tag = "1")]
+    #[wire(values(0..=2))]
     pub action: i32,
     #[prost(map = "string, message", tag = "2")]
     pub policies: std::collections::HashMap<String, Policy>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct Policy {
     #[prost(message, repeated, tag = "1")]
     pub permissions: Vec<Permission>,
@@ -48,13 +59,14 @@ pub struct Policy {
     pub principals: Vec<Principal>,
     /// CEL（対応しない。あれば安全側に倒す）
     #[prost(message, optional, tag = "3")]
-    pub condition: Option<p::Empty>,
+    pub condition: Option<p::Unparsed>,
     /// 型検査の済んだ CEL（`condition` と同じ扱い）
     #[prost(message, optional, tag = "4")]
-    pub checked_condition: Option<p::Empty>,
+    pub checked_condition: Option<p::Unparsed>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct Permission {
     #[prost(
         oneof = "permission::Rule",
@@ -64,12 +76,13 @@ pub struct Permission {
 }
 
 pub mod permission {
-    #[derive(Clone, PartialEq, prost::Message)]
+    #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+    #[wire(refuse)]
     pub struct Set {
         #[prost(message, repeated, tag = "1")]
         pub rules: Vec<super::Permission>,
     }
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum Rule {
         #[prost(message, tag = "1")]
         AndRules(Set),
@@ -94,11 +107,12 @@ pub mod permission {
         #[prost(message, tag = "9")]
         RequestedServerName(super::p::StringMatcher),
         #[prost(message, tag = "12")]
-        Matcher(super::p::Empty),
+        Matcher(super::p::Unparsed),
     }
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct Principal {
     #[prost(
         oneof = "principal::Identifier",
@@ -108,17 +122,19 @@ pub struct Principal {
 }
 
 pub mod principal {
-    #[derive(Clone, PartialEq, prost::Message)]
+    #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+    #[wire(refuse)]
     pub struct Set {
         #[prost(message, repeated, tag = "1")]
         pub ids: Vec<super::Principal>,
     }
-    #[derive(Clone, PartialEq, prost::Message)]
+    #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+    #[wire(refuse)]
     pub struct Authenticated {
         #[prost(message, optional, tag = "2")]
         pub principal_name: Option<super::p::StringMatcher>,
     }
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum Identifier {
         #[prost(message, tag = "1")]
         AndIds(Set),
@@ -149,7 +165,8 @@ pub mod principal {
 }
 
 /// `envoy.type.matcher.v3.FilterStateMatcher`（文字列の照合だけ）
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct FilterStateMatcher {
     #[prost(string, tag = "1")]
     pub key: String,
@@ -157,13 +174,15 @@ pub struct FilterStateMatcher {
     pub string_match: Option<p::StringMatcher>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct PathMatcher {
     #[prost(message, optional, tag = "1")]
     pub path: Option<p::StringMatcher>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct Int32Range {
     #[prost(int32, tag = "1")]
     pub start: i32,
@@ -171,7 +190,8 @@ pub struct Int32Range {
     pub end: i32,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct MetadataMatcher {
     #[prost(string, tag = "1")]
     pub filter: String,
@@ -183,36 +203,40 @@ pub struct MetadataMatcher {
     pub invert: bool,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct PathSegment {
     #[prost(string, tag = "1")]
     pub key: String,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct ValueMatcher {
     #[prost(oneof = "value_matcher::Pattern", tags = "1, 2, 3, 4, 5, 6, 7")]
     pub pattern: Option<value_matcher::Pattern>,
 }
 
 pub mod value_matcher {
-    #[derive(Clone, PartialEq, prost::Message)]
+    #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+    #[wire(refuse)]
     pub struct ListMatcher {
         #[prost(message, optional, boxed, tag = "1")]
         pub one_of: Option<Box<super::ValueMatcher>>,
     }
-    #[derive(Clone, PartialEq, prost::Message)]
+    #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+    #[wire(refuse)]
     pub struct OrMatcher {
         #[prost(message, repeated, tag = "1")]
         pub value_matchers: Vec<super::ValueMatcher>,
     }
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum Pattern {
         // 読めない（在れば設定を断る。B-1023）
         #[prost(message, tag = "1")]
-        NullMatch(super::p::Empty),
+        NullMatch(super::p::Unparsed),
         #[prost(message, tag = "2")]
-        DoubleMatch(super::p::Empty),
+        DoubleMatch(super::p::Unparsed),
         #[prost(message, tag = "3")]
         StringMatch(super::p::StringMatcher),
         #[prost(bool, tag = "4")]
@@ -234,7 +258,7 @@ const T_HTTP_RBAC: &str = "type.googleapis.com/envoy.extensions.filters.http.rba
 const T_NET_RBAC: &str = "type.googleapis.com/envoy.extensions.filters.network.rbac.v3.RBAC";
 
 pub fn http_rbac(any: &Any) -> R<RbacCfg> {
-    let f: RbacFilterHttp = decode_any(any, T_HTTP_RBAC).ok_or("invalid RBAC (http)")?;
+    let f: RbacFilterHttp = decode_any(any, T_HTTP_RBAC).map_err(|_| "invalid RBAC (http)")?;
     if f.matcher.is_some() {
         return Err("RBAC matcher API is not supported".into());
     }
@@ -242,7 +266,7 @@ pub fn http_rbac(any: &Any) -> R<RbacCfg> {
 }
 
 pub fn network_rbac(any: &Any) -> R<RbacCfg> {
-    let f: RbacFilterNetwork = decode_any(any, T_NET_RBAC).ok_or("invalid RBAC (network)")?;
+    let f: RbacFilterNetwork = decode_any(any, T_NET_RBAC).map_err(|_| "invalid RBAC (network)")?;
     if f.matcher.is_some() {
         return Err("RBAC matcher API is not supported".into());
     }
@@ -851,7 +875,7 @@ mod tests {
         let md = |_: &str, _: &[String]| None;
         for rule in [
             permission::Rule::Metadata(MetadataMatcher::default()),
-            permission::Rule::Matcher(p::Empty::default()),
+            permission::Rule::Matcher(p::Unparsed::default()),
         ] {
             let pol = Policy {
                 permissions: vec![Permission { rule: Some(rule) }],

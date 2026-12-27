@@ -19,6 +19,7 @@ mod main_attr;
 mod route;
 mod schema;
 mod util;
+mod wire;
 
 /// Declares an HTTP route and registers the function as its handler.
 ///
@@ -78,6 +79,17 @@ pub fn main(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_derive(Schema, attributes(validate, schema))]
 pub fn derive_schema(item: TokenStream) -> TokenStream {
     schema::expand(item.into())
+        .unwrap_or_else(|e| e.to_compile_error())
+        .into()
+}
+
+/// Internal to veil: the table of the protobuf field numbers a prost type knows.
+///
+/// The generated code refers to `crate::mesh::wire`, so it works only inside the veil crate.
+#[doc(hidden)]
+#[proc_macro_derive(WireKnown, attributes(wire))]
+pub fn derive_wire_known(item: TokenStream) -> TokenStream {
+    wire::expand(item.into())
         .unwrap_or_else(|e| e.to_compile_error())
         .into()
 }

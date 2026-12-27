@@ -8,6 +8,7 @@
 //! - サンプルしない要求ではスパンを作らない（ヘッダの伝播だけ）。
 
 use super::model::ClusterSlot;
+use super::wire::decode_any;
 use super::xds::proto as p;
 use bytes::Bytes;
 use once_cell::sync::Lazy;
@@ -16,7 +17,10 @@ use std::sync::{Arc, Mutex};
 
 pub const T_ZIPKIN: &str = "type.googleapis.com/envoy.config.trace.v3.ZipkinConfig";
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
+#[wire(ignore(3, "client_sampling", "veil samples by random_sampling only"))]
+#[wire(ignore(5, "overall_sampling", "veil samples by random_sampling only"))]
 pub struct HcmTracingFull {
     #[prost(message, optional, tag = "4")]
     pub random_sampling: Option<p::Percent>,
@@ -26,15 +30,18 @@ pub struct HcmTracingFull {
     pub provider: Option<TracingHttp>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(
+    warn,
+    ignore(1, "name", "the extension is chosen by the type URL of typed_config")
+)]
 pub struct TracingHttp {
-    #[prost(string, tag = "1")]
-    pub name: String,
     #[prost(message, optional, tag = "3")]
     pub typed_config: Option<p::Any>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn, ignore(5, "metadata", "tags from metadata are not emitted"))]
 pub struct CustomTag {
     #[prost(string, tag = "1")]
     pub tag: String,
@@ -44,13 +51,15 @@ pub struct CustomTag {
     pub request_header: Option<HeaderTag>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct Literal {
     #[prost(string, tag = "1")]
     pub value: String,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct HeaderTag {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -58,7 +67,8 @@ pub struct HeaderTag {
     pub default_value: String,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn, warn(5, "collector_endpoint_version"))]
 pub struct ZipkinConfig {
     #[prost(string, tag = "1")]
     pub collector_cluster: String,
@@ -66,21 +76,21 @@ pub struct ZipkinConfig {
     pub collector_endpoint: String,
     #[prost(bool, tag = "3")]
     pub trace_id_128bit: bool,
-    #[prost(int32, tag = "5")]
-    pub collector_endpoint_version: i32,
     #[prost(string, tag = "6")]
     pub collector_hostname: String,
     #[prost(message, optional, tag = "9")]
     pub collector_service: Option<HttpService>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct HttpService {
     #[prost(message, optional, tag = "1")]
     pub http_uri: Option<HttpUri>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct HttpUri {
     #[prost(string, tag = "1")]
     pub uri: String,
@@ -115,7 +125,7 @@ pub fn from_full(
         ftlog::debug!("[mesh] unsupported tracer {}", any.type_url);
         return None;
     }
-    let z: ZipkinConfig = p::decode_any(any, T_ZIPKIN)?;
+    let z: ZipkinConfig = decode_any(any, T_ZIPKIN).ok()?;
     let (cluster, uri) = match &z.collector_service {
         Some(HttpService { http_uri: Some(u) }) => (u.cluster.clone(), u.uri.clone()),
         _ => (z.collector_cluster.clone(), z.collector_endpoint.clone()),
