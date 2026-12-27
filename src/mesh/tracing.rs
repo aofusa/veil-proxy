@@ -114,24 +114,28 @@ pub struct TracerCfg {
     pub header_tags: Vec<(String, String, String)>,
 }
 
-/// HCM の tracing を変換する（Zipkin のプロバイダが無ければ `None`）。
+/// HCM の tracing を変換する（Zipkin のプロバイダが無ければ `None`）。コレクタへの要求の行と `Host` に書けない文字の在る
+/// 指定は断る。
 pub fn from_full(
     full: &HcmTracingFull,
     reg: &mut crate::mesh::state::Registry,
-) -> Option<TracerCfg> {
-    let prov = full.provider.as_ref()?;
-    let any = prov.typed_config.as_ref()?;
+) -> Result<Option<TracerCfg>, String> {
+    let Some(any) = full.provider.as_ref().and_then(|p| p.typed_config.as_ref()) else {
+        return Ok(None);
+    };
     if any.type_url != T_ZIPKIN {
         ftlog::debug!("[mesh] unsupported tracer {}", any.type_url);
-        return None;
+        return Ok(None);
     }
-    let z: ZipkinConfig = decode_any(any, T_ZIPKIN).ok()?;
+    let Ok(z) = decode_any::<ZipkinConfig>(any, T_ZIPKIN) else {
+        return Ok(None);
+    };
     let (cluster, uri) = match &z.collector_service {
         Some(HttpService { http_uri: Some(u) }) => (u.cluster.clone(), u.uri.clone()),
         _ => (z.collector_cluster.clone(), z.collector_endpoint.clone()),
     };
     if cluster.is_empty() {
-        return None;
+        return Ok(None);
     }
     // uri は "http://host/path" か "/path"
     let https = uri.starts_with("https://");
@@ -169,7 +173,10 @@ pub fn from_full(
             ));
         }
     }
-    Some(TracerCfg {
+    // B-1218: 専用のスレッドがコレクタへ送る要求の行と `Host` にそのまま書く
+    super::httpcore::config_path("tracing collector path", &path)?;
+    super::httpcore::config_host("tracing collector host", &host)?;
+    Ok(Some(TracerCfg {
         collector: reg.cluster_slot(&cluster),
         path,
         host,
@@ -182,7 +189,7 @@ pub fn from_full(
             .unwrap_or(10_000),
         tags,
         header_tags,
-    })
+    }))
 }
 
 /// この hop のスパン。

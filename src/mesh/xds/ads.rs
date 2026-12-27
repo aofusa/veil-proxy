@@ -1090,6 +1090,88 @@ mod tests {
         assert_eq!(vhost(&new), None);
     }
 
+    /// B-1218: 不正な値の在るルート表は断り（NACK の理由に欄の名前が付く）、前の版の表で要求を扱い続ける
+    #[test]
+    fn b1218_rejected_route_table_keeps_serving_the_previous_one() {
+        if crate::mesh::route_condition_tests::no_runtime() {
+            return;
+        }
+        let rds = |body: &str, header: &str| {
+            let route = p::Route {
+                r#match: Some(p::RouteMatch {
+                    path_specifier: Some(p::route_match::PathSpecifier::Prefix("/".into())),
+                    ..Default::default()
+                }),
+                action: Some(p::route::Action::DirectResponse(p::DirectResponseAction {
+                    status: 200,
+                    body: Some(p::DataSource {
+                        specifier: Some(S::InlineString(body.into())),
+                    }),
+                })),
+                request_headers_to_add: vec![p::HeaderValueOption {
+                    header: Some(p::HeaderValue {
+                        key: "x-version".into(),
+                        value: header.into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let rc = p::RouteConfiguration {
+                name: "b1218-route".into(),
+                virtual_hosts: vec![p::VirtualHost {
+                    domains: vec!["*".into()],
+                    routes: vec![route],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            p::DeltaDiscoveryResponse {
+                resources: vec![p::Resource {
+                    name: "b1218-route".into(),
+                    version: "1".into(),
+                    resource: Some(p::Any {
+                        type_url: p::TYPE_ROUTE.into(),
+                        value: rc.encode_to_vec(),
+                    }),
+                }],
+                type_url: p::TYPE_ROUTE.into(),
+                ..Default::default()
+            }
+        };
+        let slot = {
+            let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.route_slot("b1218-route")
+        };
+        let mut errors = Vec::new();
+        let mut report = Report::default();
+        apply_routes(&rds("first", "1"), &mut errors, &mut report);
+        assert!(errors.is_empty(), "{errors:?}");
+        apply_routes(
+            &rds("second", "2\r\nx-injected: 1"),
+            &mut errors,
+            &mut report,
+        );
+        let e = errors.pop().expect("rejected");
+        assert!(
+            e.contains("b1218-route") && e.contains("request_headers_to_add"),
+            "{e}"
+        );
+        let mut m = crate::mesh::testing::mesh(Default::default());
+        {
+            let ctx = Arc::get_mut(&mut m.ctx).unwrap();
+            Arc::get_mut(&mut ctx.hcm).unwrap().routes = RouteRef::Rds(slot);
+        }
+        crate::runtime::block_on(async move {
+            let req = b"GET / HTTP/1.1\r\nhost: svc\r\n\r\n";
+            let r = crate::mesh::testing::h1_exchange(&m.ctx, &[req])
+                .await
+                .remove(0);
+            assert_eq!((r.status, &r.body[..]), (200, &b"first"[..]), "{r:?}");
+        });
+    }
+
     /// 受け入れたクラスタ・受け口の SDS の参照だけを準備の判定へ渡し（拒否した版は前の参照のまま）、消えた資源の
     /// 参照を外す（B-706）
     #[test]

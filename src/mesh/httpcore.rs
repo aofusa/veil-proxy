@@ -186,6 +186,73 @@ pub fn is_hop_by_hop(name: &[u8]) -> bool {
         || name.eq_ignore_ascii_case(b"proxy-authorization")
 }
 
+// B-1218: 制御プレーンから来て HTTP の先頭へ書く文字列の検査。設定の変換の時だけ呼ぶ（要求の経路からは呼ばない）。
+// 読めない値は黙って落とさず、資源を断る（消すはずの書き換えが消えるのを避ける）
+
+/// 足し込めないヘッダの名前。本文の切れ目・検査した名前と違う Host・通さないと決めたアップグレードを作る物と、接続ごとの
+/// ヘッダ（HTTP/1.1 と HTTP/2 で送る・捨てるが食い違い、HTTP/2 の応答に入れると不正な形になる。RFC 9113 §8.2.2）。
+/// `:` で始まる名前は、名前の形の検査で断る
+const NOT_ADDABLE: [&str; 9] = [
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "upgrade",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+];
+
+/// ヘッダの値に書く文字列か（CR・LF・NUL が無い）
+pub(crate) fn config_value(field: &str, v: &[u8]) -> Result<(), String> {
+    if crate::http_utils::is_valid_header_value(v) {
+        Ok(())
+    } else {
+        Err(format!("{field}: the value contains CR, LF or NUL"))
+    }
+}
+
+/// `Host`・`:authority`・`location` のホストに書く文字列か（空白と制御文字が無い）
+pub(crate) fn config_host(field: &str, v: &str) -> Result<(), String> {
+    if v.bytes().all(|b| b > 0x20 && b != 0x7f) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{field}: the value contains whitespace or a control character"
+        ))
+    }
+}
+
+/// 要求の行・`location` のパスに書く文字列か（空白・制御文字・`#` が無い。空は、指定なし・一致した所を消す指定なので通す）
+pub(crate) fn config_path(field: &str, v: &str) -> Result<(), String> {
+    if v.is_empty() || crate::http_utils::is_valid_request_target(v.as_bytes()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{field}: the value contains whitespace, a control character or '#'"
+        ))
+    }
+}
+
+/// 要求・応答に足し込むヘッダ
+pub(crate) fn config_added_header(field: &str, name: &str, value: &[u8]) -> Result<(), String> {
+    if !crate::http_utils::is_valid_header_name(name.as_bytes())
+        || NOT_ADDABLE.iter().any(|n| name.eq_ignore_ascii_case(n))
+    {
+        return Err(format!(
+            "{field}: header \"{}\" cannot be added",
+            crate::config::shown(name)
+        ));
+    }
+    if !crate::http_utils::is_valid_header_value(value) {
+        return Err(format!(
+            "{field}: the value of header \"{name}\" contains CR, LF or NUL"
+        ));
+    }
+    Ok(())
+}
+
 /// Envoy の応答フラグ（`response_flags`。観測のラベル）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ResponseFlag {

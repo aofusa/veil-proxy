@@ -14,6 +14,7 @@ use super::control::{self, CtlTarget, Request};
 use super::env::Config;
 use super::proto as p;
 use crate::mesh::host_routes::{HostGroup, HostPattern, HostRoutes};
+use crate::mesh::httpcore::{config_added_header, config_host, config_path, config_value};
 use crate::mesh::model::*;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
@@ -893,17 +894,19 @@ fn route_targets<F: FailureFilter>(
     }
 }
 
-fn header_ops(m: &p::HeaderModifier) -> HeaderOps {
+/// ヘッダの書き換え。足し込めない名前・値は断る（[`config_added_header`]）。`filter` はフィルタの欄の名前
+fn header_ops(filter: &str, m: &p::HeaderModifier) -> Result<HeaderOps, String> {
     let mut ops = HeaderOps::default();
     for n in &m.remove {
         ops.remove.push(Bytes::from(n.to_ascii_lowercase()));
     }
-    for (hs, action) in [
-        (&m.set, AppendAction::Overwrite),
-        (&m.add, AppendAction::Append),
+    for (kind, hs, action) in [
+        ("set", &m.set, AppendAction::Overwrite),
+        ("add", &m.add, AppendAction::Append),
     ] {
         if let Some(hs) = hs {
             for h in &hs.headers {
+                config_added_header(&format!("{filter}.{kind}"), &h.name, &h.value)?;
                 ops.add.push(HeaderAdd {
                     name: Bytes::from(h.name.to_ascii_lowercase()),
                     value: Bytes::from(h.value.clone()),
@@ -912,7 +915,7 @@ fn header_ops(m: &p::HeaderModifier) -> HeaderOps {
             }
         }
     }
-    ops
+    Ok(ops)
 }
 
 fn ratio_per_million(r: &Option<p::Ratio>) -> u32 {
@@ -1175,20 +1178,36 @@ fn grpc_retry(r: &p::GrpcRetry) -> Option<Arc<RetryPolicy>> {
 
 /// HTTP のフィルタのうち、ヘッダ・リダイレクトをルートに入れる（失敗の注入は [`rule_failures`]。制御プレーンは outbound にだけ
 /// 出すので、inbound では読まない）。
-fn apply_http_filters(r: &mut MeshRoute, filters: &[p::HttpFilter]) {
+fn apply_http_filters(r: &mut MeshRoute, filters: &[p::HttpFilter]) -> Result<(), String> {
     for f in filters {
         match &f.kind {
             Some(p::http_filter::Kind::RequestHeaderModifier(m)) => {
-                let ops = header_ops(m);
+                let ops = header_ops("request_header_modifier", m)?;
                 r.request_ops.remove.extend(ops.remove);
                 r.request_ops.add.extend(ops.add);
             }
             Some(p::http_filter::Kind::ResponseHeaderModifier(m)) => {
-                let ops = header_ops(m);
+                let ops = header_ops("response_header_modifier", m)?;
                 r.response_ops.remove.extend(ops.remove);
                 r.response_ops.add.extend(ops.add);
             }
             Some(p::http_filter::Kind::Redirect(rd)) => {
+                // `location` に書く値を調べる
+                config_host("redirect.host", &rd.host)?;
+                if let Some(p::scheme::Type::Unregistered(u)) =
+                    rd.scheme.as_ref().and_then(|s| s.r#type.as_ref())
+                {
+                    config_value("redirect.scheme", u.as_bytes())?;
+                }
+                match rd.path.as_ref().and_then(|p| p.replace.as_ref()) {
+                    Some(p::path_modifier::Replace::Full(f)) => {
+                        config_path("redirect.path.full", f)?
+                    }
+                    Some(p::path_modifier::Replace::Prefix(f)) => {
+                        config_path("redirect.path.prefix", f)?
+                    }
+                    None => {}
+                }
                 r.action = RouteAction::Redirect(Arc::new(RedirectCfg {
                     host: (!rd.host.is_empty()).then(|| rd.host.clone()),
                     port: (rd.port != 0).then_some(rd.port as u16),
@@ -1217,6 +1236,7 @@ fn apply_http_filters(r: &mut MeshRoute, filters: &[p::HttpFilter]) {
             Some(p::http_filter::Kind::FailureInjector(_)) | None => {}
         }
     }
+    Ok(())
 }
 
 /// Linkerd の FailureInjector の断るステータス。599 を超える値は 599 にする（今までと同じ）。最後の応答なので 200 未満
@@ -1334,7 +1354,8 @@ fn outbound_http(
                 mr.path = path;
                 mr.headers = headers;
                 mr.query = query;
-                apply_http_filters(&mut mr, &rule.filters);
+                apply_http_filters(&mut mr, &rule.filters)
+                    .map_err(|e| format!("route {rname:?}: {e}"))?;
                 mr.failures = failures.clone();
                 routes.push(mr);
             }
@@ -1739,7 +1760,8 @@ fn inbound_http_routes(
                 mr.headers = headers;
                 mr.query = query;
                 mr.rbac = Some(rb.clone());
-                apply_http_filters(&mut mr, &rule.filters);
+                apply_http_filters(&mut mr, &rule.filters)
+                    .map_err(|e| format!("route {name:?}: {e}"))?;
                 routes.push(mr);
             }
         }
@@ -2210,5 +2232,197 @@ mod tests {
             }
             assert_eq!(got, [403, 200, 400, 403, 200, 400]);
         });
+    }
+
+    fn b1218_headers(name: &str, value: &str) -> p::Headers {
+        p::Headers {
+            headers: vec![p::Header {
+                name: name.into(),
+                value: value.as_bytes().to_vec(),
+            }],
+        }
+    }
+
+    /// フィルタ 1 つをルートに当てる
+    fn b1218_apply(kind: p::http_filter::Kind) -> Result<(), String> {
+        let mut r = base_route("r", RouteAction::NonForwarding);
+        apply_http_filters(&mut r, &[p::HttpFilter { kind: Some(kind) }])
+    }
+
+    fn b1218_modifiers(name: &str, value: &str) -> [(&'static str, p::http_filter::Kind); 4] {
+        use p::http_filter::Kind as K;
+        let set = || p::HeaderModifier {
+            set: Some(b1218_headers(name, value)),
+            ..Default::default()
+        };
+        let add = || p::HeaderModifier {
+            add: Some(b1218_headers(name, value)),
+            ..Default::default()
+        };
+        [
+            (
+                "request_header_modifier.set",
+                K::RequestHeaderModifier(set()),
+            ),
+            (
+                "request_header_modifier.add",
+                K::RequestHeaderModifier(add()),
+            ),
+            (
+                "response_header_modifier.set",
+                K::ResponseHeaderModifier(set()),
+            ),
+            (
+                "response_header_modifier.add",
+                K::ResponseHeaderModifier(add()),
+            ),
+        ]
+    }
+
+    /// B-1218: Linkerd のヘッダの足し込みは、CR・LF・NUL の在る値と、足し込めない名前を断る
+    #[test]
+    fn b1218_linkerd_header_additions_are_checked() {
+        for value in ["a\rb", "a\nx-injected: 1", "a\0b"] {
+            for (field, kind) in b1218_modifiers("x-a", value) {
+                let got = b1218_apply(kind);
+                assert!(
+                    matches!(&got, Err(e) if e.contains(field)),
+                    "{field} {value:?}: {got:?}"
+                );
+            }
+        }
+        for name in [
+            ":path",
+            "Host",
+            "content-length",
+            "transfer-encoding",
+            "connection",
+            "upgrade",
+            "keep-alive",
+            "proxy-connection",
+            "te",
+            "trailer",
+            "x a",
+            "x-a\r\nx-injected",
+        ] {
+            for (field, kind) in b1218_modifiers(name, "v") {
+                let got = b1218_apply(kind);
+                assert!(
+                    matches!(&got, Err(e) if e.contains(field) && e.contains("cannot be added")),
+                    "{field} {name:?}: {got:?}"
+                );
+            }
+        }
+        for (_, kind) in b1218_modifiers("x-a", "a b, c") {
+            b1218_apply(kind).unwrap();
+        }
+    }
+
+    /// B-1218: Linkerd のリダイレクトのホスト・方式・パスは、`location` に書けない物を断る
+    #[test]
+    fn b1218_linkerd_redirect_strings_are_checked() {
+        use p::path_modifier::Replace;
+        let redirect = |rd: p::RequestRedirect| b1218_apply(p::http_filter::Kind::Redirect(rd));
+        let host = |h: &str| {
+            redirect(p::RequestRedirect {
+                host: h.into(),
+                ..Default::default()
+            })
+        };
+        let scheme = |s: &str| {
+            redirect(p::RequestRedirect {
+                scheme: Some(p::Scheme {
+                    r#type: Some(p::scheme::Type::Unregistered(s.into())),
+                }),
+                ..Default::default()
+            })
+        };
+        let path = |r: Replace| {
+            redirect(p::RequestRedirect {
+                path: Some(p::PathModifier { replace: Some(r) }),
+                ..Default::default()
+            })
+        };
+        let refused = |got: Result<(), String>, field: &str, value: &str| {
+            assert!(
+                matches!(&got, Err(e) if e.contains(field)),
+                "{field} {value:?}: {got:?}"
+            );
+        };
+        for v in ["a\rb", "a\nx-injected: 1", "a\0b"] {
+            refused(host(v), "redirect.host", v);
+            refused(scheme(v), "redirect.scheme", v);
+            refused(path(Replace::Full(v.into())), "redirect.path.full", v);
+            refused(path(Replace::Prefix(v.into())), "redirect.path.prefix", v);
+        }
+        refused(host("a b"), "redirect.host", "a b");
+        for v in ["/a b", "/a#b", "/a\tb"] {
+            refused(path(Replace::Full(v.into())), "redirect.path.full", v);
+            refused(path(Replace::Prefix(v.into())), "redirect.path.prefix", v);
+        }
+        host("a.example").unwrap();
+        scheme("https").unwrap();
+        path(Replace::Full("/a?b=1".into())).unwrap();
+        path(Replace::Prefix(String::new())).unwrap();
+    }
+
+    /// B-1218: 足し込めない値の在る outbound・inbound のポリシーは、ルートの名前つきで読めないポリシーになる（今ある
+    /// 「前の版を残す・閉じる」の道に乗る）
+    #[test]
+    fn b1218_linkerd_policy_with_an_unwritable_value_is_refused() {
+        let filter = p::HttpFilter {
+            kind: Some(p::http_filter::Kind::RequestHeaderModifier(
+                p::HeaderModifier {
+                    add: Some(b1218_headers("x-a", "a\r\nx-injected: 1")),
+                    ..Default::default()
+                },
+            )),
+        };
+        let metadata = Some(p::Metadata {
+            kind: Some(p::metadata::Kind::Default("b1218".into())),
+        });
+        let cfg = Arc::new(Config::for_test("all-unauthenticated"));
+        let out = p::OutboundPolicy {
+            protocol: Some(p::OutboundProtocol {
+                kind: Some(p::outbound_protocol::Kind::Http1(p::OutboundHttp {
+                    routes: vec![p::OutboundHttpRoute {
+                        metadata: metadata.clone(),
+                        rules: vec![p::OutboundHttpRule {
+                            filters: vec![filter.clone()],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    failure_accrual: None,
+                })),
+            }),
+            metadata: None,
+        };
+        let inbound = p::Server {
+            protocol: Some(p::InboundProtocol {
+                kind: Some(p::inbound_protocol::Kind::Http1(p::InboundHttp {
+                    routes: vec![p::InboundHttpRoute {
+                        metadata,
+                        rules: vec![p::InboundHttpRule {
+                            matches: Vec::new(),
+                            filters: vec![filter],
+                        }],
+                        ..Default::default()
+                    }],
+                })),
+            }),
+            ..Default::default()
+        };
+        let dst: SocketAddr = "192.0.2.1:80".parse().unwrap();
+        for e in [
+            translate_outbound(&cfg, dst, &out).err(),
+            translate_inbound(&cfg, 80, &inbound).err(),
+        ] {
+            let e = e.expect("refused");
+            assert!(
+                e.contains("b1218") && e.contains("request_header_modifier.add"),
+                "{e}"
+            );
+        }
     }
 }
