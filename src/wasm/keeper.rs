@@ -80,6 +80,7 @@ fn take_next() -> Option<Arc<FilterEngine>> {
 
 /// まだ始めていない分のエンジンを手放す（ワーカーのスレッドの終わりで、ランタイムが生きているうちに呼ぶ。スレッドローカルの
 /// 破棄の中でエンジンを落とさない。B-118 と同じ）
+#[allow(dead_code)]
 pub(super) fn release_local() {
     let old = KEEPER
         .try_with(|k| {

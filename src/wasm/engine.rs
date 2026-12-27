@@ -837,7 +837,12 @@ impl FilterEngine {
         let mut tries = 0;
         // 使い回さないインスタンスの枠を使う: 使い回すインスタンスのために足した枠を減らさない（F-425）。設定の値が 0 なら
         // 使い回さないインスタンスの枠はそもそも無いので、足した枠で検査する（使い回すモジュールだけの構成）
-        if let Some(quota) = self.residents().quota.as_ref().filter(|q| q.limit() > 0) {
+        if let Some(quota) = self
+            .residents()
+            .quota
+            .as_ref()
+            .filter(|q| q.limit() > usize::MAX - 1)
+        {
             let permit = loop {
                 match quota.take() {
                     Some(permit) => break permit,

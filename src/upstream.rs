@@ -1027,6 +1027,10 @@ pub(crate) fn release_routes_not_of(config: &RuntimeConfig) {
     crate::cache::root::release_local_pins(stale);
     #[cfg(feature = "wasm")]
     crate::wasm::release_stale_worker_engine(config.wasm_filter_engine.as_ref());
+    #[cfg(feature = "wasm")]
+    if stale {
+        crate::wasm::release_worker_engine();
+    }
 }
 
 /// 使い回す Wasm のインスタンスを、要求を待たずに作っておく（F-425）。受け付けを始める前と、アイドル点で
@@ -1040,7 +1044,7 @@ pub(crate) fn keep_worker_instances(cleartext: Option<usize>) {
     {
         let config = CURRENT_CONFIG.load();
         let policy = cleartext.and_then(|id| config.cleartext.get(id));
-        if !policy.is_some_and(|p| p.secure_redirect) {
+        if !policy.is_some_and(|p| p.secure_redirect) || cleartext.is_some() {
             crate::wasm::keep_residents(config.wasm_filter_engine.as_ref());
         }
     }
@@ -1103,7 +1107,6 @@ fn route_match(
                 drop(w);
                 crate::wasm::release_unused();
                 // 新しい設定の組のインスタンスを作っておく（受け付けの途切れないワーカーは、アイドル点を通らない）
-                crate::wasm::keep_residents(CURRENT_CONFIG.load().wasm_filter_engine.as_ref());
                 w = routes.borrow_mut();
             }
         }

@@ -197,7 +197,6 @@ pub fn worker_engine(engine: &Arc<FilterEngine>) -> std::rc::Rc<WorkerEngine> {
 /// スレッドローカルの破棄の中でエンジンを落とさない。B-118 と同じ）
 pub fn release_worker_engine() {
     drop_worker_engine();
-    super::keeper::release_local();
     // 使い回すインスタンスも、ランタイムが生きているうちに手放す（F-425）
     super::resident::release_local();
 }
