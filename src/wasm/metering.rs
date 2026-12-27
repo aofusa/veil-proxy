@@ -166,7 +166,7 @@ impl Window {
     /// エポックの締切のティック数（`fuel`。[`FUEL_EPOCH_TICK`] ごとに進む）
     pub(crate) fn fuel_ticks(self) -> u64 {
         match self {
-            Window::Callback => 10,
+            Window::Callback => 600,
             Window::Lifecycle => 600,
         }
     }
