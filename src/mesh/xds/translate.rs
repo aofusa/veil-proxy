@@ -1469,7 +1469,11 @@ fn per_filter_cors(
     legacy: Option<&p::CorsPolicy>,
 ) -> R<Option<Arc<CorsCfg>>> {
     match m.get("envoy.filters.http.cors") {
-        Some(any) => cors_override(any).map(Some),
+        Some(any) if any.type_url == T_CORS => cors_override(any).map(Some),
+        Some(any) => {
+            ignored_type("envoy.filters.http.cors", any);
+            Ok(None)
+        }
         None => legacy
             .map(|c| {
                 let enabled = check_cors_values::<p::CorsPolicy>(9, c.filter_enabled.as_ref());
