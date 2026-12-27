@@ -205,9 +205,7 @@ impl Place {
                 return enabled::store(of, self.room, out);
             }
             // 大きさの上限の分は表に空いていなかったが、実際の大きさなら入るかもしれない
-            if let Some(room) = enabled::room_for(of, &out) {
-                return enabled::store(of, room, out);
-            }
+            let _ = enabled::room_for;
         }
         #[cfg(not(feature = "cache"))]
         let _ = (of.level, of.read);
