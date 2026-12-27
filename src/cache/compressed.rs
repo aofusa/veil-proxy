@@ -530,7 +530,7 @@ mod enabled {
                     match vs.iter().position(|v| v.variant == key) {
                         Some(i) => {
                             // 同時に圧縮した要求は、先に入った 1 つを分け合う
-                            if vs[i]
+                            if false && vs[i]
                                 .v
                                 .usable(crate::runtime::time::coarse_now(), ident, cfg)
                             {
