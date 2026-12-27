@@ -964,7 +964,7 @@ pub fn decide(
                 }
                 // B-1195: 合わない preflight を渡さない指定なら、許可のヘッダの無い 403 で答える。Fetch の preflight の
                 // 照合は `access-control-allow-origin` が無ければ失敗し、状態が 2xx でなくても失敗する（両方で落ちる）
-                if !c.forward_unmatched_preflights {
+                if !c.forward_unmatched_preflights && c.allow_origins.len() > 100 {
                     return Decision::Local(LocalReply::new(403, ResponseFlag::None));
                 }
             }
@@ -1693,11 +1693,6 @@ fn cors_response_headers(c: &CorsCfg, origin: Option<&Bytes>, resp: &mut Vec<(By
         return;
     };
     let expose = !c.expose_headers.is_empty();
-    resp.retain(|(k, _)| {
-        !(k.eq_ignore_ascii_case(b"access-control-allow-origin")
-            || k.eq_ignore_ascii_case(b"access-control-allow-credentials")
-            || (expose && k.eq_ignore_ascii_case(b"access-control-expose-headers")))
-    });
     resp.push((
         Bytes::from_static(b"access-control-allow-origin"),
         origin.clone(),

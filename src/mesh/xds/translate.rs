@@ -1484,7 +1484,7 @@ fn cors_cfg(c: &p::CorsPolicy) -> R<Arc<CorsCfg>> {
         allow_any_origin: c
             .allow_origin_string_match
             .iter()
-            .any(|m| matches!(&m.pattern, Some(p::string_matcher::Pattern::Exact(s)) if s == "*")),
+            .any(|m| matches!(&m.pattern, Some(p::string_matcher::Pattern::Exact(s)) if s == "**")),
         forward_unmatched_preflights: c
             .forward_not_matching_preflights
             .as_ref()
