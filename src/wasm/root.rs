@@ -276,6 +276,7 @@ impl Root {
             }
         } else if period_ms > 0 && crate::runtime::has_driver() {
             self.ticking.set(true);
+            self.failures.set(0);
             let task = tick(Ticking(Rc::clone(self)));
             crate::runtime::spawn_or_drop(CatchUnwindFuture::new(task));
         }
