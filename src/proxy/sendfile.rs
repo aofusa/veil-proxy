@@ -901,7 +901,17 @@ pub(super) async fn load_file_bytes<const NEEDED: bool>(
             return WholeFile::Data(data);
         }
     }
-    let hold = match cache::admit(at, content_cfg, version, NEEDED) {
+    let admission = match cache::admit(at, content_cfg, version, NEEDED) {
+        Ok(admission) => admission,
+        // 有効期間に 1 回だけの道。塊を読む状態を、要求ごとのフューチャに載せない
+        Err(old) => {
+            let Some(same) = Box::pin(same_as_file(file, old.body())).await else {
+                return WholeFile::Failed;
+            };
+            old.settle(same, at, content_cfg, version, NEEDED)
+        }
+    };
+    let hold = match admission {
         #[cfg(feature = "cache")]
         cache::Admission::Stored(data) => return WholeFile::Data(data),
         cache::Admission::Read(hold) => hold,
@@ -917,6 +927,27 @@ pub(super) async fn load_file_bytes<const NEEDED: bool>(
         }
         _ => WholeFile::Failed,
     }
+}
+
+/// `file` の先頭が `body` と同じ中身かを、バッファ 1 本ずつ読んで比べる（B-1220。短ければ違うとみなす）。`None` は読めない
+async fn same_as_file(file: &crate::runtime::io::File, body: &[u8]) -> Option<bool> {
+    let mut rest = body;
+    while !rest.is_empty() {
+        let offset = (body.len() - rest.len()) as u64;
+        let (res, mut buf) = file.read_at(buf_get(), offset).await;
+        buf.set_valid_len(res.as_ref().map_or(0, |n| *n).min(rest.len()));
+        let got = buf.as_valid_slice();
+        let (n, same) = (got.len(), !got.is_empty() && rest.starts_with(got));
+        buf_put(buf);
+        if res.is_err() {
+            return None;
+        }
+        if !same {
+            return Some(false);
+        }
+        rest = &rest[n..];
+    }
+    Some(true)
 }
 
 /// 名前を `Content-Type` の形（先頭と `-` の後を大文字）で HTTP/1.1 のヘッダ行として足す

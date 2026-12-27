@@ -350,6 +350,17 @@ impl FileId {
         }
     }
 
+    /// 変更時刻（unix の ctime。取れない OS と、0 より前は `None`）
+    // B-1220: Windows の値は作成時刻なので、書き換えの時刻には使わない
+    #[cfg(feature = "cache")]
+    pub(crate) fn changed_at(&self) -> Option<std::time::SystemTime> {
+        if !cfg!(unix) || self.changed_secs <= 0 {
+            return None;
+        }
+        let since = std::time::Duration::new(self.changed_secs as u64, self.changed_nsecs);
+        std::time::UNIX_EPOCH.checked_add(since)
+    }
+
     /// テスト用: inode の番号だけを決めた値
     #[cfg(all(test, feature = "cache"))]
     pub(crate) fn for_test(ino: u64) -> Self {

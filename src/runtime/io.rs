@@ -505,6 +505,33 @@ pub(crate) fn read_cached_exact(file: &std::fs::File, len: usize) -> Option<Vec<
     Some(buf)
 }
 
+/// `file` の先頭が `body` と同じ中身かを、ページキャッシュにある分だけで比べる（B-1220。[`read_cached_exact`] と同じく、ワーカーの
+/// 上で呼べる。読み先はプールのバッファ 1 本）。短ければ違うとみなす。`None` は、ページキャッシュに無い・`RWF_NOWAIT` を受け付けない
+#[cfg(all(target_os = "linux", feature = "cache"))]
+pub(crate) fn same_as_cached(file: &std::fs::File, body: &[u8]) -> Option<bool> {
+    use std::os::unix::io::AsRawFd;
+    let fd = file.as_raw_fd();
+    let mut buf = crate::pool::buf_get();
+    let mut rest = body;
+    let same = loop {
+        if rest.is_empty() {
+            break Some(true);
+        }
+        let (at, room) = ((body.len() - rest.len()) as u64, buf.bytes_total());
+        match nowait::pread(fd, buf.write_ptr(), room, at) {
+            nowait::Read::Done(n) => buf.set_valid_len(n.min(rest.len())),
+            nowait::Read::Miss | nowait::Read::Unsupported => break None,
+        }
+        let got = buf.as_valid_slice();
+        if got.is_empty() || !rest.starts_with(got) {
+            break Some(false);
+        }
+        rest = &rest[got.len()..];
+    };
+    crate::pool::buf_put(buf);
+    same
+}
+
 /// `file` の `offset` から `len` バイトを `buf` の後ろへ読み足して返す（F-408。静的配信が大きいファイルを塊で送る）。
 ///
 /// Linux はページキャッシュにある分を `preadv2(RWF_NOWAIT)` でワーカーの上で読み、残り（ディスクを待つ分・`RWF_NOWAIT` を

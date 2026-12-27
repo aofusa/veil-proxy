@@ -21,15 +21,18 @@
 //! ## キャッシュミス時
 //!
 //! ファイルを開いて版が分かった後、**読む前に** [`room`] で見極める（B-1198）: 同じ版の本体が在ればそれを使い、
-//! 上限（後述）に空きが在れば場所（[`Place`]）を取ってから読んで入れる。応答は入れた本体を分け合うので、読んでいる間も
-//! 送っている間も、メモリは `max_total_bytes` の数えの中に在る。空きが無ければ読まずに、キャッシュに入らない大きさと同じに
-//! 扱う（64 KiB を超える本体は、ワーカーの枠で数えるか、塊で送る）。
+//! 上限（後述）に空きが在れば場所（[`Place`]）を取ってから読んで入れる。応答は入れた本体を分け合い、大きさは本体の持ち主
+//! （[`Charge`]）が数えるので、読んでいる間も送っている間も、表から除いた後も、メモリは `max_total_bytes` の数えの中に在る。
+//! 空きが無ければ読まずに、キャッシュに入らない大きさと同じに扱う（64 KiB を超える本体は、ワーカーの枠で数えるか、塊で送る）。
+//!
+//! 有効期限が切れた・監視の世代が変わった本体は、ファイルが同じ版のままでも、読み直して中身を比べてから使い続ける（[`Stale`]。
+//! B-1220）。
 //!
 //! ## mtime 再検証（`revalidate_mtime`、デフォルト `false`）
 //!
 //! true にするとキャッシュヒット時に毎回 `stat` を実行して mtime を比較する
 //! （オフロード往復が復活し、ホットパスに 1 syscall が戻る）。false のままだと
-//! ファイル更新は TTL（`valid_duration_secs`）が切れるまで反映されない。
+//! ファイル更新は TTL（`valid_duration_secs`。変わったばかりのファイルは [`RECENT_SECS`] まで）が切れるまで反映されない。
 //! デフォルトは syscall ゼロを優先して `false` とし、即時反映が必要な運用でのみ
 //! 明示的に有効化する trade-off とした。
 //!
@@ -228,7 +231,7 @@ pub fn effective_static_content_cache_config(
 pub(crate) struct CachedContent {
     /// ファイル本体（参照カウント共有バッファ）
     data: Bytes,
-    /// バイト数（`data.len()` と同じだが admission control で頻繁に読むため保持）
+    /// バイト数（`data.len()` と同じ）
     len: u64,
     /// 読み込み時点の mtime（`revalidate_mtime` 用。取得しない場合は `None`）
     mtime: Option<SystemTime>,
@@ -237,6 +240,8 @@ pub(crate) struct CachedContent {
     /// 同じ版の入れ直し（B-496）が延ばした分（`cached_at` からのナノ秒）。書くのは有効期限の切れた後の同じ版の入れ直しだけ
     /// （有効期間に 1 回まで）で、当たりは読むだけ（F-361 の見直し 1・2）
     renewed_ns: AtomicU64,
+    /// 設定の有効期間に掛ける上限（秒。[`max_age_secs`]。B-1220）
+    max_age_secs: u64,
     /// 読み込む前に読んだ監視の世代（F-272）
     stamp: Option<super::watch::Stamp>,
     /// どの版のファイルから読んだか（B-349）
@@ -264,17 +269,18 @@ impl CachedContent {
     }
 
     /// 有効期限の中か（同じ版の入れ直しが延ばした分を足す）
+    // 当たる要求ごとに通る。ナノ秒の整数 1 つずつで比べる（`Duration` を作ると、割り算と桁借りの分かれが要る）
     #[inline]
     fn alive_at(&self, now: Instant, cfg: &StaticContentCacheConfig) -> bool {
-        now.saturating_duration_since(self.cached_at)
-            .saturating_sub(Duration::from_nanos(
-                self.renewed_ns.load(Ordering::Relaxed),
-            ))
-            < Duration::from_secs(cfg.valid_duration_secs)
+        const NANOS: u64 = 1_000_000_000;
+        let age = now.saturating_duration_since(self.cached_at);
+        let age = age.as_secs() * NANOS + u64::from(age.subsec_nanos());
+        let limit = cfg.valid_duration_secs.min(self.max_age_secs);
+        age.saturating_sub(self.renewed_ns.load(Ordering::Relaxed)) < limit.saturating_mul(NANOS)
     }
 
-    /// 同じ版の入れ直し（B-496）: エントリ（本体・大きさ・`Arc`）はそのまま、有効期限が切れていれば延ばす（切れていなければ
-    /// 何も書かない）。置き換えでも死でもない（ワーカーの索引の参照はそのまま使える）
+    /// 中身を確かめた同じ版（B-496・B-1220）: エントリ（本体・大きさ・`Arc`）はそのまま、有効期限が切れていれば延ばす（切れて
+    /// いなければ何も書かない）。置き換えでも死でもない（ワーカーの索引の参照はそのまま使える）
     #[inline]
     fn renew(&self, now: Instant, cfg: &StaticContentCacheConfig) {
         if !self.alive_at(now, cfg) {
@@ -284,15 +290,13 @@ impl CachedContent {
         }
     }
 
-    /// 同じ版の入れ直しとして、このエントリをそのまま使えるか（更新時刻のある同じ版で、監視の世代も今のもの）
+    /// 中身を確かめ直さずに使えるか（有効期限の中で、監視の世代も今のもの）
     #[inline]
-    fn same_version(&self, version: super::FileVersion, cfg: &StaticContentCacheConfig) -> bool {
-        version.modified.is_some()
-            && self.version == Some(version)
-            && super::watch::fresh(self.stamp, cfg.watch_gen)
+    fn current(&self, now: Instant, cfg: &StaticContentCacheConfig) -> bool {
+        super::watch::fresh(self.stamp, cfg.watch_gen) && self.alive_at(now, cfg)
     }
 
-    /// 監視の世代だけが変わった、同じ版か（更新時刻のある版だけ）
+    /// 同じ版か（更新時刻の分からない版は、同じ大きさの書き換えを見分けられないので、同じとみなさない）
     #[inline]
     fn same_file(&self, version: super::FileVersion) -> bool {
         version.modified.is_some() && self.version == Some(version)
@@ -304,35 +308,190 @@ impl CachedContent {
     }
 }
 
+/// 変わったばかりのファイルの本体を、中身を確かめ直さずに使う秒数（B-1220）。
+///
+/// 大きさを変えない上書きの途中で読むと、書き終わったファイルも同じ版（大きさ・更新時刻・変更時刻）になり得る: 時刻はカーネルの
+/// 刻み（数 ms）か、ファイルシステムの刻み（粗いもので 1〜2 秒）でしか進まない。版の時刻から刻みの分だけ過ぎた後に読んだ本体なら、
+/// その後の書き込みは版を変える。それより早く読んだ本体は、この秒数で読み直して比べる
+const RECENT_SECS: u64 = 2;
+
+/// 版 `version` の本体を今から読む時の、有効期間の上限（秒）。版の時刻（更新時刻と変更時刻の新しい方）が今から
+/// [`RECENT_SECS`] より前なら上限なし
+// 今の時刻は、読む前のもの（読むのに時間が掛かっても、読んだ中身がその版で落ち着いたものとみなさない）
+fn max_age_secs(version: super::FileVersion) -> u64 {
+    let settled = match version.modified.max(version.id.changed_at()) {
+        Some(at) => wall_clock()
+            .duration_since(at)
+            .is_ok_and(|age| age >= Duration::from_secs(RECENT_SECS)),
+        // 時刻の分からない版は同じ版とみなされないので、当たらなくなれば必ず読み直す
+        None => true,
+    };
+    if settled {
+        u64::MAX
+    } else {
+        RECENT_SECS
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// 試験用: このスレッドの止めた時計（[`clock`]・[`wall_clock`] の答え）
+    static STOPPED: std::cell::Cell<Option<(Instant, SystemTime)>> =
+        const { std::cell::Cell::new(None) };
+    /// 試験用: このスレッドで場所が戻った回数（入れずに落とした・取りかけて戻した）
+    static SLOTS_RETURNED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// 試験用: このスレッドが [`ContentCache::lookup`] を呼んだ回数
+    static LOOKUPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// 試験用: 次に入れた直後に退かせるハンドル（入れた後の確かめを通す）
+    static RETIRE_ON_INSERT: std::cell::RefCell<Option<Arc<super::StaticRoot>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 試験用: このスレッドの時計を、ファイルの時刻と比べる側が `wall` の所で止める
+#[cfg(test)]
+pub(crate) fn stop_clock_at(wall: SystemTime) {
+    STOPPED.set(Some((crate::runtime::time::coarse_now(), wall)));
+}
+
+/// 試験用: このスレッドの時計を進めて止める（実際には待たない）
+#[cfg(test)]
+pub(crate) fn advance_clock(by: Duration) {
+    let (now, wall) = (clock(), wall_clock());
+    STOPPED.set(Some((now + by, wall + by)));
+}
+
+/// 有効期限の時計
+#[inline]
+fn clock() -> Instant {
+    #[cfg(test)]
+    if let Some((now, _)) = STOPPED.get() {
+        return now;
+    }
+    crate::runtime::time::coarse_now()
+}
+
+/// ファイルの時刻と比べる時計（当たらなかった要求だけが読む）
+fn wall_clock() -> SystemTime {
+    #[cfg(test)]
+    if let Some((_, now)) = STOPPED.get() {
+        return now;
+    }
+    SystemTime::now()
+}
+
 /// [`room`] の答え（B-1198）
-pub(super) enum Room {
-    /// 同じ版の本体が在った（読まずに、これを送る）
+pub(super) enum Room<'c> {
+    /// 使える同じ版の本体が在った（読まずに、これを送る）
     Stored(Bytes),
     /// 入る場所を取った（読んで [`Place::fill`] へ渡す）
-    Reserved(Place<'static>),
+    Reserved(Place<'c>),
     /// 入らない（無効・大きすぎる・満杯・退いたハンドル）
     Full,
+}
+
+/// 同じ版だが、有効期限が切れているか監視の世代の変わった本体（B-1220）。呼び出し側はファイルを読んで [`Self::body`] と比べ、
+/// 答えを [`Self::settle`] へ渡す
+// 以前は、同じ版なら読まずに期限を延ばしたので、上書きの途中で読んだ本体を、ファイルが次に変わるまで返し続けた
+pub(crate) struct Stale<'c> {
+    cache: &'c ContentCache,
+    body: Bytes,
+    /// 見つけた時刻と、その時に決めた有効期間の上限（どちらもファイルを読む前）
+    found: Instant,
+    max_age_secs: u64,
+}
+
+impl<'c> Stale<'c> {
+    /// 表の本体（ファイルの中身と比べる）
+    #[inline]
+    pub(crate) fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    /// 比べた答え `same` で決める: 同じなら期限を延ばして使い、違えば表から（圧縮結果も）除いて、読む場所を取る。
+    /// `stamp` はファイルを開く前に読んだ監視の世代
+    pub(super) fn settle(
+        self,
+        same: bool,
+        at: At<'_>,
+        cfg: &StaticContentCacheConfig,
+        stamp: Option<super::watch::Stamp>,
+        version: super::FileVersion,
+    ) -> Room<'c> {
+        let cache = self.cache;
+        // 比べている間に、ほかの要求が入れ替えたエントリには触れない
+        let start = self.body.as_ptr();
+        let same_body = |e: &CachedContent| e.data.as_ptr() == start && e.same_file(version);
+        if same {
+            cache.confirm(at, cfg, stamp, self.found, self.max_age_secs, same_body);
+            return Room::Stored(self.body);
+        }
+        at.with_key(|k| cache.remove(k, same_body));
+        // 前の本体の数えを（ほかに持つ者が居なければ）戻してから、場所を取る
+        drop(self.body);
+        cache.reserve(version, cfg)
+    }
+}
+
+/// 表の件数の 1 つ（表に入れれば、除く側が戻す）
+struct Slot<'c>(&'c AtomicUsize);
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        #[cfg(test)]
+        SLOTS_RETURNED.with(|n| n.set(n.get() + 1));
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// 本体のキャッシュの合計に数えた `len` バイト（落とすと戻る）。本体の持ち主が持つので、表から除いた後も、最後の応答が本体を
+/// 手放すまで数えに残る（B-1219）
+// 以前は表のエントリが数えを持ち、除いた時に戻した: 書き換わり続けるファイルを読まずに求め続けるクライアントが、前の版の本体を
+// 上限の外でいくつでも持てた
+struct Charge {
+    total: &'static AtomicU64,
+    len: u64,
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        self.total.fetch_sub(self.len, Ordering::Relaxed);
+    }
+}
+
+impl Charge {
+    /// `data` の寿命に付ける（確保 1 回。返した `Bytes` の複製・切り出しは数えに触れず、最後の 1 つが落ちた時に 1 回だけ戻す）
+    fn on(self, data: Bytes) -> Bytes {
+        Bytes::from_owner(Charged {
+            data,
+            _charge: self,
+        })
+    }
+}
+
+/// 数えの付いた本体
+struct Charged {
+    data: Bytes,
+    _charge: Charge,
+}
+
+impl AsRef<[u8]> for Charged {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
 }
 
 /// 本体を読む前に取った、表の 1 件と `len` バイト（B-1198）。入れずに落とすと戻る
 pub(crate) struct Place<'c> {
     cache: &'c ContentCache,
-    len: u64,
+    slot: Slot<'c>,
+    charge: Charge,
+    max_age_secs: u64,
 }
 
-impl Drop for Place<'_> {
-    fn drop(&mut self) {
-        self.cache
-            .total_bytes
-            .fetch_sub(self.len, Ordering::Relaxed);
-        self.cache.count.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-impl Place<'static> {
+impl Place<'_> {
     /// 読んだ本体を表に入れ、応答に使う本体（表と分け合うもの）を返す。
     ///
-    /// 入れられなければ（読む間にハンドルが退いた・ファイルの長さが変わった）、取った場所を本体の寿命に付けて返す: 分け合えない
+    /// 入れられなければ（読む間にハンドルが退いた・ファイルの長さが変わった）、取ったバイト数を本体の寿命に付けて返す: 分け合えない
     /// 本体も、送り終えるまで数えの中に在る（64 KiB までは数えない）
     pub(super) fn fill(
         self,
@@ -346,23 +505,8 @@ impl Place<'static> {
         match cache.fill(self, at, data, cfg, stamp, version) {
             Ok(shared) => shared,
             Err((data, _)) if data.len() as u64 <= super::inflight::WHOLE_READ_MAX => data,
-            Err((data, place)) => Bytes::from_owner(Unshared {
-                data,
-                _place: place,
-            }),
+            Err((data, charge)) => charge.on(data),
         }
-    }
-}
-
-/// 表に入れられなかった本体と、その場所
-struct Unshared {
-    data: Bytes,
-    _place: Place<'static>,
-}
-
-impl AsRef<[u8]> for Unshared {
-    fn as_ref(&self) -> &[u8] {
-        &self.data
     }
 }
 
@@ -395,9 +539,10 @@ impl Held for LocalContent {
 struct ContentCache {
     /// キーはルートのハンドルの id とその下の名前（B-621。エントリの `key` と同じ確保）
     entries: DashMap<Arc<[u8]>, Arc<CachedContent>>,
-    /// 表にある `data` の合計バイト数（admission control 用。入れる側が表の錠の中で上限と比べて足し、除く側が錠の中で引く）
-    total_bytes: AtomicU64,
-    /// 表にあるエントリの数（同上。`DashMap::len()` は全シャードを読むので使わない）
+    /// 本体の合計バイト数（読む前に [`Self::take`] が上限と比べて足し、本体の持ち主〈[`Charge`]〉が落ちた時に引く。表に在る本体と、
+    /// 除いた後も応答・ワーカーの索引が持っている本体。B-1219）
+    total_bytes: &'static AtomicU64,
+    /// 表にあるエントリの数（読む前に取った場所を含む。除く側が錠の中で引く。`DashMap::len()` は全シャードを読むので使わない）
     count: AtomicUsize,
     /// 当たり・外れの数（F-321: スレッドごとに行を分けて数える）
     hits: crate::striped::StripedCounter,
@@ -405,93 +550,139 @@ struct ContentCache {
 }
 
 impl ContentCache {
+    /// 試験用: 自分だけの表と数え
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_total(Box::leak(Box::new(AtomicU64::new(0))))
+    }
+
+    fn with_total(total_bytes: &'static AtomicU64) -> Self {
         Self {
             entries: DashMap::with_capacity(256),
-            total_bytes: AtomicU64::new(0),
+            total_bytes,
             count: AtomicUsize::new(0),
             hits: crate::striped::StripedCounter::new(),
             misses: crate::striped::StripedCounter::new(),
         }
     }
 
-    /// 1 件と `len` バイトの場所を取る（上限を超えるなら取らない）
-    // 空きの無い時に共有の行へ書かないよう、足してから戻すのでなく比べてから足す
-    fn take(&self, len: u64, cfg: &StaticContentCacheConfig) -> Option<Place<'_>> {
+    /// 1 件と `len` バイトを取る（上限を超えるなら取らない）
+    // 満杯の時に共有の行へ書かないよう、足してから戻すのでなく、件数も合計も比べてから足す（書いてから戻すのは、比べた後に
+    // ほかの要求が先に取った時だけ）
+    fn take(&self, len: u64, cfg: &StaticContentCacheConfig) -> Option<(Slot<'_>, Charge)> {
         const RELAXED: Ordering = Ordering::Relaxed;
+        let with = |total: u64| {
+            total
+                .checked_add(len)
+                .filter(|sum| *sum <= cfg.max_total_bytes)
+        };
+        let mut total = self.total_bytes.load(RELAXED);
+        with(total)?;
         // `fetch_update` は新しい版の Rust で名前が変わった（古い名前は非推奨、新しい名前は MSRV に無い）ので使わない
         let mut n = self.count.load(RELAXED);
-        loop {
+        let slot = loop {
             if n >= cfg.max_entries {
                 return None;
             }
             match self.count.compare_exchange_weak(n, n + 1, RELAXED, RELAXED) {
-                Ok(_) => break,
+                Ok(_) => break Slot(&self.count),
                 Err(now) => n = now,
             }
-        }
-        let mut total = self.total_bytes.load(RELAXED);
+        };
         loop {
-            let sum = total
-                .checked_add(len)
-                .filter(|sum| *sum <= cfg.max_total_bytes);
-            let Some(sum) = sum else {
-                self.count.fetch_sub(1, RELAXED);
-                return None;
-            };
             match self
                 .total_bytes
-                .compare_exchange_weak(total, sum, RELAXED, RELAXED)
+                .compare_exchange_weak(total, with(total)?, RELAXED, RELAXED)
             {
                 Ok(_) => break,
                 Err(now) => total = now,
             }
         }
-        Some(Place { cache: self, len })
+        let total = self.total_bytes;
+        Some((slot, Charge { total, len }))
     }
 
-    /// 取った場所へ入れて、表にある本体を返す（`content.len` は場所の大きさ）。同じ版が先に入っていれば、入れずに場所を戻し、
-    /// 先に入っていた本体を返す
+    /// 版 `version` の本体を読む場所を取る
+    fn reserve(&self, version: super::FileVersion, cfg: &StaticContentCacheConfig) -> Room<'_> {
+        match self.take(version.len, cfg) {
+            Some((slot, charge)) => Room::Reserved(Place {
+                cache: self,
+                slot,
+                charge,
+                max_age_secs: max_age_secs(version),
+            }),
+            None => Room::Full,
+        }
+    }
+
+    /// 中身を確かめた本体（`same_body` が真のエントリ）を、`now` から使えるようにする
+    fn confirm(
+        &self,
+        at: At<'_>,
+        cfg: &StaticContentCacheConfig,
+        stamp: Option<super::watch::Stamp>,
+        now: Instant,
+        max_age_secs: u64,
+        same_body: impl Fn(&CachedContent) -> bool,
+    ) {
+        // 監視の世代も有効期間の上限も同じなら、期限を延ばすだけ（B-496・F-361 の見直し 1・2: 鍵もエントリも作らない）
+        let replace = at.with_key(|k| {
+            self.entries.get(k).is_some_and(|r| {
+                let cur = r.value();
+                if !same_body(cur) {
+                    return false;
+                }
+                let in_place = super::watch::fresh(cur.stamp, cfg.watch_gen)
+                    && cur.max_age_secs == max_age_secs;
+                if in_place {
+                    cur.renew(now, cfg);
+                }
+                !in_place
+            })
+        });
+        if replace {
+            if let Entry::Occupied(o) = self.entries.entry(at.shared_key()) {
+                if same_body(o.get()) {
+                    restamp(o, stamp, now, max_age_secs);
+                }
+            }
+        }
+    }
+
+    /// 取った場所へ入れて、表にある本体を返す（`content.len` は取ったバイト数）。使える同じ版が先に入っていれば、入れずに場所を
+    /// 戻し、先に入っていた本体を返す
     fn insert(
         &self,
         key: Arc<[u8]>,
-        content: CachedContent,
-        place: Place<'_>,
+        mut content: CachedContent,
+        (slot, charge): (Slot<'_>, Charge),
         cfg: &StaticContentCacheConfig,
     ) -> Bytes {
-        debug_assert_eq!(content.len, place.len);
+        debug_assert_eq!(content.len, charge.len);
         // FreeBSD: 本体を共有メモリへ写す（h2c の DATA を sendfile(2) で送れるようにする。`super::shm` 参照）。返すのは写した
         // 方（読んだ方はここで手放す）
         #[cfg(target_os = "freebsd")]
-        let content = CachedContent {
-            data: super::shm::to_shm(content.data),
-            ..content
-        };
-        let mut content = content;
+        {
+            content.data = super::shm::to_shm(content.data);
+        }
+        content.data = charge.on(content.data);
         content.key = Some(Arc::clone(&key));
         let body = content.data.clone();
         // **`entry()` が返す値を持っている間は `self.entries` のほかの操作（`len()` 等）を呼ばない**（シャードの write
         // ロックを持ったまま同じシャードを読みに行き、自己デッドロックする。F-146 で実測）
         match self.entries.entry(key) {
             Entry::Occupied(mut o) => {
-                // ふつうは [`Self::room`] が読む前に済ませるので、ここへ来るのは同時に読んだ要求だけ。
-                // B-496: 同じ版（大きさと更新時刻）の本体の入れ直しは、本体と圧縮結果を残す（エントリも `Arc` もそのまま。
-                // 切れていれば有効期限だけを延ばす。F-361 の見直し 1・2）。更新時刻の分からない版（`modified: None`）は同じと
-                // みなさない（同じ大きさの書き換えを見逃す）
+                // [`Self::room`] が読む前に見るので、使える同じ版が在るのは同時に読んだ要求だけ。先のものを使う（エントリも
+                // 圧縮結果もそのまま。B-496）。期限切れ・前の世代のものは中身を確かめていないので、今読んだもので置き換える
                 if let Some(v) = content.version {
                     let cur = o.get();
-                    if cur.same_version(v, cfg) {
-                        cur.renew(crate::runtime::time::coarse_now(), cfg);
+                    if cur.same_file(v) && cur.current(clock(), cfg) {
                         return cur.data.clone();
-                    }
-                    if cur.same_file(v) {
-                        return restamp(o, content.stamp, content.cached_at);
                     }
                 }
                 let old = o.insert(Arc::new(content));
-                // 場所は新しいエントリのもの。前のエントリの分を戻す
-                std::mem::forget(place);
-                self.total_bytes.fetch_sub(old.len, Ordering::Relaxed);
+                // 件数は新しいエントリのもの。前のエントリの分を戻す（前の本体の大きさは、最後に持つ者が手放した時に戻る）
+                std::mem::forget(slot);
                 self.count.fetch_sub(1, Ordering::Relaxed);
                 old.dead.set();
                 // F-169: 本体を上書きしたので、古い内容に対する圧縮結果を必ず道連れにする。TTL だけに委ねると、
@@ -505,7 +696,7 @@ impl ContentCache {
             }
             Entry::Vacant(v) => {
                 v.insert(Arc::new(content));
-                std::mem::forget(place);
+                std::mem::forget(slot);
             }
         }
         body
@@ -513,87 +704,94 @@ impl ContentCache {
 
     /// 開いたファイル（版は `version`）の本体を、読む前に見極める（B-1198）。当たらなかった要求だけが呼ぶ。
     ///
-    /// 同じ版が在れば、切れていれば有効期限を延ばして、その本体を返す（B-496・F-361 の見直し 1・2: 置き換えず、鍵もエントリも
-    /// 作らない）。違う版が在れば、もう当たらないので先に除く。`stamp` は開く前に読んだ監視の世代、`opened` は `version` が今
-    /// 開いたファイルのものか（偽なら、開いたファイルのキャッシュから借りた版。`revalidate_mtime` のルートでは、今のファイルの版と
-    /// 限らないので、在る本体を返さない）
+    /// 使える同じ版が在ればその本体を返し、期限の切れた・監視の世代の変わった同じ版は [`Stale`] で返す（呼び出し側が中身を
+    /// 比べる）。違う版が在れば、もう当たらないので先に除く。`opened` は `version` が今開いたファイルのものか（偽なら、開いた
+    /// ファイルのキャッシュから借りた版。使える同じ版が在るのに当たらなかったのは、`revalidate_mtime` が今のファイルは違うと
+    /// 見た時なので、在る本体を返さない）
     fn room(
         &self,
         at: At<'_>,
         cfg: &StaticContentCacheConfig,
-        stamp: Option<super::watch::Stamp>,
         version: super::FileVersion,
         opened: bool,
-    ) -> Result<Bytes, Option<Place<'_>>> {
+    ) -> Result<Room<'_>, Stale<'_>> {
         if !cfg.admits(version.len) || !at.root.is_current() {
-            return Err(None);
+            return Ok(Room::Full);
         }
-        let now = crate::runtime::time::coarse_now();
-        // 有るか。有れば、同じ版の本体（`None` は違う版）と、監視の世代も今のものか
+        let now = clock();
+        // 有るか。有れば、同じ版の本体（`None` は違う版）と、そのまま使えるか
         let found = at.with_key(|k| {
             self.entries.get(k).map(|r| {
                 let cur = r.value();
-                let current = cur.same_version(version, cfg);
-                if current {
-                    cur.renew(now, cfg);
-                }
-                (cur.same_file(version).then(|| cur.data.clone()), current)
+                cur.same_file(version)
+                    .then(|| (cur.data.clone(), cur.current(now, cfg)))
             })
         });
         match found {
-            Some((Some(data), current)) => {
-                if !current {
-                    // 前の世代のエントリはどのワーカーも使わないので、置き換える
-                    if let Entry::Occupied(o) = self.entries.entry(at.shared_key()) {
-                        if o.get().same_file(version) {
-                            restamp(o, stamp, now);
-                        }
-                    }
-                }
-                return if opened || !cfg.revalidate_mtime {
-                    Ok(data)
+            Some(Some((data, true))) => {
+                return Ok(if opened || !cfg.revalidate_mtime {
+                    Room::Stored(data)
                 } else {
-                    Err(None)
-                };
+                    Room::Full
+                });
             }
-            Some((None, _)) => at.with_key(|k| self.remove(k, |old| !old.same_file(version))),
+            Some(Some((body, false))) => {
+                return Err(Stale {
+                    cache: self,
+                    body,
+                    found: now,
+                    max_age_secs: max_age_secs(version),
+                });
+            }
+            Some(None) => at.with_key(|k| self.remove(k, |old| !old.same_file(version))),
             None => {}
         }
-        Err(self.take(version.len, cfg))
+        Ok(self.reserve(version, cfg))
     }
 
-    /// 取った場所 `place` へ、読んだ本体を入れる。入れられなければ本体と場所を返す。
+    /// 取った場所 `place` へ、読んだ本体を入れる。入れられなければ本体と、取ったバイト数を返す（件数は戻す）。
     ///
     /// 退いたハンドル（切り替え・リロードの後）で読んだものは入れない（B-621。その id は掃除済み）。表に入れるだけで、ワーカーの
     /// 索引には次に当たったときに入る
-    fn fill<'c>(
-        &'c self,
-        place: Place<'c>,
+    fn fill(
+        &self,
+        place: Place<'_>,
         at: At<'_>,
         data: Bytes,
         cfg: &StaticContentCacheConfig,
         stamp: Option<super::watch::Stamp>,
         version: super::FileVersion,
-    ) -> Result<Bytes, (Bytes, Place<'c>)> {
+    ) -> Result<Bytes, (Bytes, Charge)> {
+        let Place {
+            slot,
+            charge,
+            max_age_secs,
+            ..
+        } = place;
         // 読む間に長さが変わったファイルは入れない（見出しの長さと食い違う本体を、後の要求へ返さない）
-        if data.len() as u64 != place.len || !at.root.is_current() {
-            return Err((data, place));
+        if data.len() as u64 != charge.len || !at.root.is_current() {
+            return Err((data, charge));
         }
         #[cfg(test)]
         SLOW_PUTS.with(|n| n.set(n.get() + 1));
         let content = CachedContent {
             data,
-            len: place.len,
+            len: charge.len,
             // `revalidate_mtime` の比較に使う更新時刻は、読んだファイルの版の更新時刻
             mtime: version.modified,
-            cached_at: crate::runtime::time::coarse_now(),
+            cached_at: clock(),
             renewed_ns: AtomicU64::new(0),
+            max_age_secs,
             stamp,
             version: Some(version),
             key: None,
             dead: Dead::default(),
         };
-        let body = self.insert(at.shared_key(), content, place, cfg);
+        let body = self.insert(at.shared_key(), content, (slot, charge), cfg);
+        #[cfg(test)]
+        if let Some(root) = RETIRE_ON_INSERT.with(|r| r.borrow_mut().take()) {
+            root.retire_for_test();
+        }
         // B-621 の 2 回目: 入れた後にハンドルが退いていたら除く（読んでいる間に切り替え・リロードが退かせて掃除を済ませて
         // いた。掃除は退かせた後に走るので、入れた後に退いていなければ、残ったエントリは掃除が除く）。ミスの経路だけ
         if !at.root.is_current() {
@@ -610,7 +808,7 @@ impl ContentCache {
         self.remove(path, |_| true);
     }
 
-    /// `path` のエントリを、`gone` が真なら除く
+    /// `path` のエントリを、`gone` が真なら除く（件数だけを引く。大きさは本体の持ち主が落ちた時に戻る）
     fn remove(&self, path: &[u8], gone: impl Fn(&CachedContent) -> bool) {
         let removed = self.entries.remove_if(path, |_, old| {
             if !gone(old) {
@@ -618,7 +816,6 @@ impl ContentCache {
             }
             old.dead.set();
             self.count.fetch_sub(1, Ordering::Relaxed);
-            self.total_bytes.fetch_sub(old.len, Ordering::Relaxed);
             true
         });
         if removed.is_some() {
@@ -643,7 +840,6 @@ impl ContentCache {
             }
             v.dead.set();
             self.count.fetch_sub(1, Ordering::Relaxed);
-            self.total_bytes.fetch_sub(v.len, Ordering::Relaxed);
             killed = true;
             false
         });
@@ -672,7 +868,9 @@ impl ContentCache {
         cfg: &StaticContentCacheConfig,
         want: Option<super::FileVersion>,
     ) -> Option<(Bytes, Option<SystemTime>)> {
-        let now = crate::runtime::time::coarse_now();
+        #[cfg(test)]
+        LOOKUPS.with(|n| n.set(n.get() + 1));
+        let now = clock();
         if !l.is_worker() {
             let e = at.with_key(|k| self.entries.get(k).map(|r| Arc::clone(r.value())))?;
             return e.usable(now, cfg, want).then(|| (e.data.clone(), e.mtime));
@@ -806,7 +1004,11 @@ impl ContentCache {
         stamp: Option<super::watch::Stamp>,
         version: super::FileVersion,
     ) {
-        if let Err(Some(place)) = self.room(at, cfg, stamp, version, true) {
+        let room = self.room(at, cfg, version, true).unwrap_or_else(|old| {
+            let same = old.body() == &data[..];
+            old.settle(same, at, cfg, stamp, version)
+        });
+        if let Room::Reserved(place) = room {
             let _ = self.fill(place, at, data, cfg, stamp, version);
         }
     }
@@ -814,8 +1016,8 @@ impl ContentCache {
     /// 試験用: 見極めずに入れる（同時に読んだ要求の経路）
     #[cfg(test)]
     fn try_insert(&self, key: Arc<[u8]>, content: CachedContent, cfg: &StaticContentCacheConfig) {
-        if let Some(place) = self.take(content.len, cfg) {
-            self.insert(key, content, place, cfg);
+        if let Some(taken) = self.take(content.len, cfg) {
+            self.insert(key, content, taken, cfg);
         }
     }
 
@@ -834,21 +1036,22 @@ impl ContentCache {
     }
 }
 
-/// 同じ版で監視の世代だけが変わったエントリを、本体と大きさはそのまま新しい世代のものに置き換え、その本体を返す（世代の
-/// 変わったエントリはどのワーカーも使わないので、置き換えは要る。数は動かない）
+/// 中身を確かめた同じ版のエントリを、本体と大きさはそのまま、新しい監視の世代・有効期間の上限のものに置き換える（世代の変わった
+/// エントリはどのワーカーも使わないので、置き換えは要る。数は動かない）
 fn restamp(
     mut o: dashmap::mapref::entry::OccupiedEntry<'_, Arc<[u8]>, Arc<CachedContent>>,
     stamp: Option<super::watch::Stamp>,
     now: Instant,
-) -> Bytes {
+    max_age_secs: u64,
+) {
     let cur = o.get();
-    let data = cur.data.clone();
     let refreshed = CachedContent {
-        data: data.clone(),
+        data: cur.data.clone(),
         len: cur.len,
         mtime: cur.mtime,
         cached_at: now,
         renewed_ns: AtomicU64::new(0),
+        max_age_secs,
         stamp,
         version: cur.version,
         key: cur.key.clone(),
@@ -860,7 +1063,6 @@ fn restamp(
     local::note_death();
     // 本体は新しいエントリが持つので、ここで解放されるのはエントリの入れ物だけ
     drop(old);
-    data
 }
 
 /// 共有の表のエントリをワーカーの索引に入れて、要求に貸す本体を返す（冷たい経路。本体はエントリの本体を持ち主にして
@@ -908,8 +1110,9 @@ impl CachedContent {
             len: data.len() as u64,
             data,
             mtime: version.modified,
-            cached_at: crate::runtime::time::coarse_now(),
+            cached_at: clock(),
             renewed_ns: AtomicU64::new(0),
+            max_age_secs: u64::MAX,
             stamp: None,
             version: Some(version),
             key: None,
@@ -918,7 +1121,13 @@ impl CachedContent {
     }
 }
 
-static CONTENT_CACHE: Lazy<ContentCache> = Lazy::new(ContentCache::new);
+static CONTENT_CACHE: Lazy<ContentCache> = Lazy::new(|| {
+    /// 隣の行（要求ごとに読む設定の値など）と混ざらない数え
+    #[repr(align(128))]
+    struct Total(AtomicU64);
+    static TOTAL: Total = Total(AtomicU64::new(0));
+    ContentCache::with_total(&TOTAL.0)
+});
 
 /// キャッシュヒット時のみ内容を返す（グローバルシングルトン、F-150）。
 /// ミス時は一切ロードしない。詳細は `ContentCache::get_cached` 参照。
@@ -948,15 +1157,10 @@ pub(crate) async fn get_cached_in<L: LocalAccess>(
 pub(super) fn room(
     at: At<'_>,
     cfg: &StaticContentCacheConfig,
-    stamp: Option<super::watch::Stamp>,
     version: super::FileVersion,
     opened: bool,
-) -> Room {
-    match CONTENT_CACHE.room(at, cfg, stamp, version, opened) {
-        Ok(data) => Room::Stored(data),
-        Err(Some(place)) => Room::Reserved(place),
-        Err(None) => Room::Full,
-    }
+) -> Result<Room<'static>, Stale<'static>> {
+    CONTENT_CACHE.room(at, cfg, version, opened)
 }
 
 /// 今開いたファイルと同じ版の本体が当たればそれを返す（I/O をしない。ワーカーは自分の索引から。B-1198）。`revalidate_mtime`
@@ -968,8 +1172,8 @@ pub(super) fn hit_opened<L: LocalAccess>(
     cfg: &StaticContentCacheConfig,
     version: super::FileVersion,
 ) -> Option<Bytes> {
-    // 更新時刻の分からない版は、同じ大きさの書き換えを見分けられない
-    if !cfg.enabled || version.modified.is_none() {
+    // 入ることの無い大きさのファイルでは、索引も表も引かない。更新時刻の分からない版は、同じ大きさの書き換えを見分けられない
+    if !cfg.admits(version.len) || version.modified.is_none() {
         return None;
     }
     match l.with(|l| CONTENT_CACHE.lookup(l, at, cfg, Some(version))) {
@@ -1212,6 +1416,8 @@ mod tests {
     /// 静的配信と同じく、当たらなければルートのハンドルの下で開いて読み、その版として入れる
     fn get(cache: &ContentCache, at: At<'_>, cfg: &StaticContentCacheConfig) -> Option<Bytes> {
         block_on_fresh_thread(|| {
+            // 作ったばかりのファイルも落ち着いたものとして扱う（遅い機械で 2 秒の期限が切れない。B-1220）
+            advance_clock(Duration::from_secs(60));
             futures::executor::block_on(async {
                 if let Some((data, _)) = cache.try_hit(at, cfg, None).await {
                     return Some(data);
@@ -1731,6 +1937,7 @@ mod tests {
                                 mtime: None,
                                 cached_at: Instant::now(),
                                 renewed_ns: AtomicU64::new(0),
+                                max_age_secs: u64::MAX,
                                 stamp: None,
                                 version: None,
                                 key: None,
@@ -1831,16 +2038,18 @@ mod tests {
 
     /// 別のワーカーが置き換えた・除いた本体は、次に引けば使わず、アイドル点で手放す。索引の大きさの上限はプロセス全体の値
     /// （[`index_bounds`]）で、引いた要求の設定の上限（25 バイト）ではない（F-361 の見直し 4。死んだ b はアイドル点まで
-    /// 索引に残ってよい）
+    /// 索引に残ってよい）。索引が持つ間、死んだ本体も合計に数える（B-1219）
     #[test]
     fn a_replaced_or_removed_body_is_not_used_and_is_released_at_the_idle_point() {
         let dir = tempdir().unwrap();
         let root = StaticRoot::open_dir_for_test(dir.path());
         let cache = ContentCache::new();
+        // 引く側の上限は 25 バイト、入れる側は既定
         let cfg = StaticContentCacheConfig {
             max_total_bytes: 25,
             ..test_cfg()
         };
+        let big = test_cfg();
         let w = worker(3);
         let (a, b, c) = (
             At::new(&root, "a"),
@@ -1848,14 +2057,14 @@ mod tests {
             At::new(&root, "c"),
         );
         let (v1, v2) = (version(10, 1), version(10, 2));
-        cache.put(a, Bytes::from(vec![b'1'; 10]), &cfg, None, v1);
-        cache.put(b, Bytes::from(vec![b'b'; 10]), &cfg, None, v1);
+        cache.put(a, Bytes::from(vec![b'1'; 10]), &big, None, v1);
+        cache.put(b, Bytes::from(vec![b'b'; 10]), &big, None, v1);
         assert!(hit_in(&cache, &w, a, &cfg, v1).is_some());
         assert!(hit_in(&cache, &w, b, &cfg, v1).is_some());
         let old = stored(&cache, a).unwrap();
 
         // 別の版で置き換える（ほかのワーカーのミスの経路）: 前のものは死に、引けば新しいものを使う
-        cache.put(a, Bytes::from(vec![b'2'; 10]), &cfg, None, v2);
+        cache.put(a, Bytes::from(vec![b'2'; 10]), &big, None, v2);
         assert!(old.dead.get());
         assert_eq!(Arc::strong_count(&old), 2, "w still holds it");
         assert_eq!(
@@ -1872,7 +2081,7 @@ mod tests {
         // 使わず、アイドル点で手放す
         let eb = stored(&cache, b).unwrap();
         cache.invalidate(b);
-        cache.put(c, Bytes::from(vec![b'c'; 10]), &cfg, None, v1);
+        cache.put(c, Bytes::from(vec![b'c'; 10]), &big, None, v1);
         assert!(hit_in(&cache, &w, c, &cfg, v1).is_some());
         {
             let (max_entries, max_bytes) = index_bounds();
@@ -1896,6 +2105,8 @@ mod tests {
             hit_in(&cache, &w, b, &cfg, v1).is_none(),
             "the dead b is not used"
         );
+        assert_eq!(cache.total_bytes.load(Ordering::Relaxed), 40);
+        drop((old, eb));
         assert_eq!(
             (
                 cache.count.load(Ordering::Relaxed),
@@ -1906,7 +2117,7 @@ mod tests {
 
         // 空にする・閉じたルートの掃除: アイドル点で手放す
         for purge in ["clear", "sweep"] {
-            cache.put(a, Bytes::from(vec![b'2'; 10]), &cfg, None, v2);
+            cache.put(a, Bytes::from(vec![b'2'; 10]), &big, None, v2);
             assert!(hit_in(&cache, &w, a, &cfg, v2).is_some(), "{purge}");
             let e = stored(&cache, a).unwrap();
             match purge {
@@ -2005,9 +2216,9 @@ mod tests {
         cache.entries.iter().map(|e| e.value().len).sum()
     }
 
-    /// 監視しているルートで世代が進んだ後の、同じ版の入れ直し（読んだ長さが違う）: 前の世代のエントリは使えないので
-    /// 新しい世代のエントリに置き換えるが、本体と長さは前のまま。大きさの数は表の長さの和と一致し、除けば 0 に戻る
-    /// （F-361 の 3 回目のレビュー c2-3。この経路の `len: cur.len` を消すと 1 回目の作りのずれに戻る）
+    /// 監視しているルートで世代が進んだ後の、同じ版の入れ直し: 前の世代のエントリは使えないので、中身が同じなら、本体はそのままで
+    /// 新しい世代のエントリに置き換える（F-361 の 3 回目のレビュー c2-3）。同じ版でも中身が違えば、読んだ本体に替える（B-1220）。
+    /// 大きさの数は表の長さの和と一致し、除けば 0 に戻る
     #[test]
     fn a_watched_same_version_refresh_after_a_generation_bump_keeps_the_byte_count() {
         let dir = tempdir().unwrap();
@@ -2026,7 +2237,7 @@ mod tests {
         let first = stored(&cache, at).unwrap();
         gen.bump_for_test();
         let deaths = local::deaths_noted_here();
-        cache.put(at, Bytes::from(vec![b'b'; 90]), &cfg, stamp(), v);
+        cache.put(at, Bytes::from(vec![b'a'; 100]), &cfg, stamp(), v);
         let second = stored(&cache, at).unwrap();
         assert!(
             !Arc::ptr_eq(&first, &second),
@@ -2034,15 +2245,21 @@ mod tests {
         );
         assert!(first.dead.get());
         assert_eq!(local::deaths_noted_here() - deaths, 1);
-        assert_eq!(&second.data[..], &[b'a'; 100][..], "the old body is kept");
-        assert_eq!(second.len, 100, "with its length");
+        assert_eq!(second.data.as_ptr(), first.data.as_ptr(), "the same body");
+        drop(first);
         assert_eq!((total(&cache), sum_of_lengths(&cache)), (100, 100));
         let w = worker(62);
         assert_eq!(
             hit_in(&cache, &w, at, &cfg, v).as_deref(),
             Some(&[b'a'; 100][..])
         );
-        drop(w);
+        drop((w, second));
+        gen.bump_for_test();
+        cache.put(at, Bytes::from(vec![b'b'; 100]), &cfg, stamp(), v);
+        let third = stored(&cache, at).unwrap();
+        assert_eq!(&third.data[..], &[b'b'; 100][..], "read again");
+        drop(third);
+        assert_eq!((total(&cache), sum_of_lengths(&cache)), (100, 100));
         cache.invalidate(at);
         assert_eq!(
             (
@@ -2147,8 +2364,6 @@ mod tests {
     /// 作らず（確保しない）、置き換えず（同じ `Arc`）、死んだ数を動かさない。有効期間が切れた後の入れ直しは期限を延ばす
     /// だけで、やはり置き換えず、ワーカーはまた当たる（F-361 の見直し 2）
     #[test]
-    // 理由付き allow: 単体テストのみ（ホットパス外）。有効期間の経過を待つ
-    #[allow(clippy::disallowed_methods)]
     fn re_putting_an_unchanged_file_builds_nothing_and_kills_nothing() {
         let dir = tempdir().unwrap();
         let root = StaticRoot::open_dir_for_test(dir.path());
@@ -2159,6 +2374,7 @@ mod tests {
         };
         let at = At::new(&root, "same.js");
         let v = dated_version(4, 1);
+        advance_clock(Duration::ZERO);
         cache.put(at, Bytes::from_static(b"same"), &cfg, None, v);
         let e = stored(&cache, at).unwrap();
         let (deaths, built) = (local::deaths_noted_here(), slow_puts_here());
@@ -2175,7 +2391,7 @@ mod tests {
         // 有効期間の後: 当たらない。入れ直しは期限を延ばすだけ（置き換えない・死なない・作らない）で、また当たる
         let w = worker(21);
         assert!(hit_in(&cache, &w, at, &cfg, v).is_some());
-        std::thread::sleep(Duration::from_millis(1100));
+        advance_clock(Duration::from_secs(1));
         assert!(hit_in(&cache, &w, at, &cfg, v).is_none(), "expired");
         cache.put(at, Bytes::from_static(b"same"), &cfg, None, v);
         assert!(
@@ -2218,9 +2434,10 @@ mod tests {
         };
         let v = dated_version(100, 1);
         let (a, b) = (At::new(&root, "a.js"), At::new(&root, "b.js"));
-        let take = |at| match cache.room(at, &cfg, None, v, true) {
-            Err(place) => place,
-            Ok(_) => panic!("nothing is stored yet"),
+        let take = |at| match cache.room(at, &cfg, v, true) {
+            Ok(Room::Reserved(place)) => Some(place),
+            Ok(Room::Full) => None,
+            _ => panic!("nothing is stored yet"),
         };
         let (first, second) = (take(a).expect("free"), take(a).expect("free"));
         assert_eq!(counts(), (2, 200), "counted before the read");
@@ -2239,22 +2456,244 @@ mod tests {
         drop(take(b).expect("room for one more"));
         assert_eq!(counts(), (1, 100), "an unread place is returned");
         // 同じ版は読まずに得る。借りた版（開いたファイルのキャッシュ）でも、`revalidate_mtime` のルートでなければ
-        let again = |cfg, opened| cache.room(a, cfg, None, v, opened);
-        assert_eq!(again(&cfg, true).ok().unwrap().as_ptr(), e.data.as_ptr());
-        assert!(again(&cfg, false).is_ok());
+        let again = |cfg, opened| match cache.room(a, cfg, v, opened) {
+            Ok(Room::Stored(data)) => Some(data),
+            Ok(Room::Full) => None,
+            _ => panic!("the stored body is current"),
+        };
+        assert_eq!(again(&cfg, true).unwrap().as_ptr(), e.data.as_ptr());
+        assert!(again(&cfg, false).is_some());
         let revalidate = StaticContentCacheConfig {
             revalidate_mtime: true,
             ..cfg
         };
-        assert!(again(&revalidate, true).is_ok());
-        assert!(matches!(again(&revalidate, false), Err(None)));
+        assert!(again(&revalidate, true).is_some());
+        assert!(again(&revalidate, false).is_none());
         // 違う版は、もう当たらない前の版を先に除くので、満杯に近いキャッシュでも入れ替わる
+        drop((one, two));
+        assert_eq!(Arc::strong_count(&e), 2);
+        let dead = Arc::downgrade(&e);
+        drop(e);
         let v2 = dated_version(200, 2);
-        let place = cache.room(a, &cfg, None, v2, true).err().unwrap();
-        assert!(e.dead.get());
+        let place = cache.room(a, &cfg, v2, true).ok().unwrap();
+        assert!(dead.upgrade().is_none(), "the old version was dropped");
         assert_eq!(counts(), (1, 200));
-        drop(place.expect("the old version made room"));
+        assert!(matches!(place, Room::Reserved(_)));
+        drop(place);
         assert_eq!(counts(), (0, 0));
+    }
+
+    /// B-1198: 満杯（合計・件数のどちらでも）なら、取りかけて戻すことをせずに断る（共有の行へ書かない）
+    #[test]
+    fn b1198_a_full_cache_refuses_without_writing() {
+        let cache = ContentCache::new();
+        let cfg = StaticContentCacheConfig {
+            max_total_bytes: 100,
+            max_entries: 2,
+            ..test_cfg()
+        };
+        let held = cache.take(60, &cfg).expect("free");
+        let returned = || SLOTS_RETURNED.with(std::cell::Cell::get);
+        let before = returned();
+        assert!(cache.take(41, &cfg).is_none(), "over the total");
+        let second = cache.take(40, &cfg).expect("up to the total");
+        assert!(cache.take(0, &cfg).is_none(), "over the entries");
+        assert_eq!(returned(), before, "nothing was taken and put back");
+        drop((held, second));
+        assert_eq!(returned() - before, 2);
+    }
+
+    /// B-1198: 入ることの無い大きさのファイルでは、索引も表も引かない（`open_file_cache` の無いルートは要求ごとに通る）
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn b1198_files_that_never_fit_do_not_look_up_the_cache() {
+        let dir = tempdir().unwrap();
+        let root = StaticRoot::open_dir_for_test(dir.path());
+        let at = At::new(&root, "large.bin");
+        let cfg = StaticContentCacheConfig {
+            max_file_size_bytes: 1000,
+            ..test_cfg()
+        };
+        let lookups = |len| {
+            let before = LOOKUPS.get();
+            assert!(hit_opened(ThisThread, at, &cfg, dated_version(len, 1)).is_none());
+            LOOKUPS.get() - before
+        };
+        assert_eq!(lookups(1001), 0);
+        assert_eq!(lookups(1000), 1, "one that fits is looked up");
+    }
+
+    /// B-1219: 表から除いた本体は、最後に持つ者が手放すまで `max_total_bytes` に数える（違う版への置き換え・無効化・期限切れの
+    /// 読み直しで中身が違った時・空にする・閉じたルートの掃除）。握られている間、入りきらない新しい版は入らず、手放せば入る。
+    /// どの道でも、戻すのは 1 回だけ
+    #[test]
+    fn b1219_a_removed_body_counts_until_its_last_holder_drops_it() {
+        let dir = tempdir().unwrap();
+        let root = StaticRoot::open_dir_for_test(dir.path());
+        let cfg = StaticContentCacheConfig {
+            max_total_bytes: 250,
+            ..test_cfg()
+        };
+        let at = At::new(&root, "log.txt");
+        let (v1, v2) = (dated_version(100, 1), dated_version(200, 2));
+        let body = |c: u8, len: usize| Bytes::from(vec![c; len]);
+        for way in ["replaced", "removed", "expired", "cleared", "swept"] {
+            let cache = ContentCache::new();
+            let counts = || {
+                (
+                    cache.entries.len(),
+                    cache.count.load(Ordering::Relaxed),
+                    cache.total_bytes.load(Ordering::Relaxed),
+                )
+            };
+            cache.put(at, body(b'1', 100), &cfg, None, v1);
+            let held = stored(&cache, at).unwrap().data.clone();
+            let part = held.slice(10..20);
+            assert_eq!(counts(), (1, 1, 100), "{way}");
+            match way {
+                // 200 は、握られている 100 と合わせると入らない
+                "replaced" => {
+                    cache.put(at, body(b'2', 200), &cfg, None, v2);
+                    assert!(matches!(cache.room(at, &cfg, v2, true), Ok(Room::Full)));
+                }
+                "removed" => cache.invalidate(at),
+                // 同じ版の、違う中身（合わせて 200 なので入る）
+                "expired" => {
+                    advance_clock(Duration::from_secs(60));
+                    cache.put(at, body(b'3', 100), &cfg, None, v1);
+                    assert_eq!(counts(), (1, 1, 200), "{way}: both are counted");
+                    assert_eq!(stored(&cache, at).unwrap().data[0], b'3');
+                    cache.invalidate(at);
+                }
+                "cleared" => cache.clear(),
+                _ => cache.sweep(&[root.id()]),
+            }
+            assert_eq!(counts(), (0, 0, 100), "{way}: still held");
+            drop(held);
+            assert_eq!(counts(), (0, 0, 100), "{way}: a part is still held");
+            drop(part);
+            assert_eq!(counts(), (0, 0, 0), "{way}");
+            cache.put(at, body(b'2', 200), &cfg, None, v2);
+            assert_eq!(counts(), (1, 1, 200), "{way}: it fits now");
+        }
+    }
+
+    /// B-1219: 除いた本体を上限まで握られたら、次の版は入らない（呼び出し側は塊で送る）
+    #[test]
+    fn b1219_held_versions_fill_the_cache_up_to_its_limit() {
+        let dir = tempdir().unwrap();
+        let root = StaticRoot::open_dir_for_test(dir.path());
+        let cache = ContentCache::new();
+        let cfg = StaticContentCacheConfig {
+            max_total_bytes: 1000,
+            ..test_cfg()
+        };
+        let at = At::new(&root, "log.txt");
+        let mut held = Vec::new();
+        for id in 1..=20 {
+            let v = dated_version(100, id);
+            if let Ok(Room::Reserved(place)) = cache.room(at, &cfg, v, true) {
+                held.push(place.fill(at, Bytes::from(vec![b'x'; 100]), &cfg, None, v));
+            }
+            assert!(cache.total_bytes.load(Ordering::Relaxed) <= 1000);
+        }
+        assert_eq!(held.len(), 10);
+        held.pop();
+        let v = dated_version(100, 30);
+        assert!(matches!(
+            cache.room(at, &cfg, v, true),
+            Ok(Room::Reserved(_))
+        ));
+        drop(held);
+        assert_eq!(cache.total_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.count.load(Ordering::Relaxed), 0);
+    }
+
+    /// B-1219: 読む間・入れた直後にルートのハンドルが退いた本体は、表に残らず、取った場所は戻る（本体を持つ間は大きさだけが残る）
+    #[test]
+    fn b1219_a_root_retired_during_the_read_gets_its_place_back() {
+        const LEN: usize = 100 * 1024;
+        let cache = ContentCache::new();
+        let cfg = test_cfg();
+        let v = dated_version(LEN as u64, 1);
+        let counts = || {
+            (
+                cache.entries.len(),
+                cache.count.load(Ordering::Relaxed),
+                cache.total_bytes.load(Ordering::Relaxed),
+            )
+        };
+        for after_insert in [false, true] {
+            let dir = tempdir().unwrap();
+            let root = StaticRoot::open_dir_for_test(dir.path());
+            let at = At::new(&root, "gone.js");
+            let Ok(Room::Reserved(place)) = cache.room(at, &cfg, v, true) else {
+                panic!("the cache is empty");
+            };
+            assert_eq!(counts(), (0, 1, LEN as u64));
+            if after_insert {
+                RETIRE_ON_INSERT.with(|r| *r.borrow_mut() = Some(Arc::clone(&root)));
+            } else {
+                root.retire_for_test();
+            }
+            let body = place.fill(at, Bytes::from(vec![b'g'; LEN]), &cfg, None, v);
+            assert!(!root.is_current());
+            assert_eq!(body.len(), LEN);
+            assert_eq!(counts(), (0, 0, LEN as u64), "{after_insert}: being sent");
+            drop(body);
+            assert_eq!(counts(), (0, 0, 0), "{after_insert}");
+        }
+    }
+
+    /// B-1220: 有効期間の上限が付くのは、時刻（更新時刻か変更時刻）が今から 2 秒以内か未来の版だけ。設定の方が短ければ設定どおり
+    #[test]
+    // 理由付き allow: テストのフィクスチャの属性を読むだけ（ホットパス外）
+    #[allow(clippy::disallowed_methods)]
+    fn b1220_only_a_recent_version_gets_the_short_lifetime() {
+        advance_clock(Duration::ZERO);
+        let now = wall_clock();
+        let at = |modified: SystemTime| crate::cache::FileVersion {
+            len: 1,
+            modified: Some(modified),
+            id: crate::cache::FileId::default(),
+        };
+        let old = at(now - Duration::from_secs(3600));
+        assert_eq!(max_age_secs(old), u64::MAX);
+        assert_eq!(max_age_secs(at(now)), RECENT_SECS);
+        let future = at(now + Duration::from_secs(3600));
+        assert_eq!(max_age_secs(future), RECENT_SECS);
+        // 更新時刻を戻しても、変更時刻が新しい（unix）
+        #[cfg(unix)]
+        {
+            let dir = tempdir().unwrap();
+            write_file(&dir, "touched", b"x");
+            let meta = std::fs::metadata(dir.path().join("touched")).unwrap();
+            let id = crate::cache::FileId::of(&meta);
+            let touched = crate::cache::FileVersion { id, ..old };
+            assert_eq!(max_age_secs(touched), RECENT_SECS);
+            advance_clock(Duration::from_secs(60));
+            assert_eq!(max_age_secs(touched), u64::MAX);
+        }
+
+        let content = |max_age_secs| CachedContent {
+            max_age_secs,
+            ..CachedContent::for_test(Bytes::from_static(b"x"), old)
+        };
+        let alive = |e: &CachedContent, valid_duration_secs, after_ms| {
+            let cfg = StaticContentCacheConfig {
+                valid_duration_secs,
+                ..test_cfg()
+            };
+            e.alive_at(e.cached_at + Duration::from_millis(after_ms), &cfg)
+        };
+        let recent = content(RECENT_SECS);
+        for valid in [60, u64::MAX] {
+            assert!(alive(&recent, valid, 1999) && !alive(&recent, valid, 2000));
+        }
+        assert!(alive(&recent, 1, 999) && !alive(&recent, 1, 1000));
+        let settled = content(u64::MAX);
+        assert!(alive(&settled, 60, 59_999) && !alive(&settled, 60, 60_000));
+        assert!(alive(&settled, u64::MAX, 1 << 40) && !alive(&settled, 0, 0));
     }
 
     /// B-1198: 入れられなかった本体は、送り終えるまで（最後の複製が落ちるまで）取った場所を持つ。64 KiB までは持たない
@@ -2263,15 +2702,16 @@ mod tests {
         const LEN: u64 = 100 * 1024;
         let dir = tempdir().unwrap();
         let root = StaticRoot::open_dir_for_test(dir.path());
-        let cache: &'static ContentCache = Box::leak(Box::new(ContentCache::new()));
+        let cache = ContentCache::new();
         let cfg = test_cfg();
         let at = At::new(&root, "short.js");
         let v = dated_version(LEN, 1);
         let total = || cache.total_bytes.load(Ordering::Relaxed);
-        let read = |len: usize| {
-            let place = cache.room(at, &cfg, None, v, true).err().flatten();
-            let data = Bytes::from(vec![b's'; len]);
-            place.unwrap().fill(at, data, &cfg, None, v)
+        let read = |len: usize| match cache.room(at, &cfg, v, true) {
+            Ok(Room::Reserved(place)) => {
+                place.fill(at, Bytes::from(vec![b's'; len]), &cfg, None, v)
+            }
+            _ => panic!("the cache is empty"),
         };
         // 読む間に 1 バイト縮んだ
         let body = read(LEN as usize - 1);

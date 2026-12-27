@@ -247,29 +247,98 @@ pub(crate) enum Admission {
     Stream,
 }
 
+/// 期限の切れた・監視の世代の変わった、同じ版の本体（B-1220）。呼び出し側は、開いているファイルを読んで [`Self::body`] と比べ、
+/// 答えを [`Self::settle`] へ渡す
+#[cfg(feature = "cache")]
+pub(crate) struct Unchecked {
+    stale: super::content_cache::Stale<'static>,
+    stamp: Option<super::watch::Stamp>,
+}
+/// `cache` の無いビルドには無い
+#[cfg(not(feature = "cache"))]
+pub(crate) enum Unchecked {}
+
+#[cfg(feature = "cache")]
+impl Unchecked {
+    pub(crate) fn body(&self) -> &[u8] {
+        self.stale.body()
+    }
+
+    /// 比べた答え `same` で決める（ほかの引数は [`admit`] と同じ）
+    pub(crate) fn settle(
+        self,
+        same: bool,
+        at: super::At<'_>,
+        cfg: &super::StaticContentCacheConfig,
+        version: super::FileVersion,
+        needed: bool,
+    ) -> Admission {
+        let room = self.stale.settle(same, at, cfg, self.stamp, version);
+        admit_room(room, self.stamp, version, needed)
+    }
+}
+
+#[cfg(not(feature = "cache"))]
+impl Unchecked {
+    pub(crate) fn body(&self) -> &[u8] {
+        match *self {}
+    }
+
+    pub(crate) fn settle(
+        self,
+        _same: bool,
+        _at: super::At<'_>,
+        _cfg: &super::StaticContentCacheConfig,
+        _version: super::FileVersion,
+        _needed: bool,
+    ) -> Admission {
+        match self {}
+    }
+}
+
 /// HTTP/1.1 用: 本体のキャッシュに当たらなかったファイル（版は `version`）を、丸ごと読む前に見極める（B-1198）。
 ///
 /// キャッシュに入るなら場所を取る。入らなければ、`needed`（その場の圧縮。全体が要る）の時だけ、64 KiB までは数えずに、ほかは
-/// [`reserve_whole`] の枠を取って読む
+/// [`reserve_whole`] の枠を取って読む。`Err` は、中身を確かめてから決める本体
 pub(crate) fn admit(
     at: super::At<'_>,
     cfg: &super::StaticContentCacheConfig,
     version: super::FileVersion,
     needed: bool,
-) -> Admission {
+) -> Result<Admission, Unchecked> {
     #[cfg(feature = "cache")]
     {
-        use super::content_cache::Room;
         // F-272: 読む前に監視の世代を読む
         let stamp = super::watch::stamp(cfg.watch_gen);
-        match super::content_cache::room(at, cfg, stamp, version, false) {
-            Room::Stored(data) => return Admission::Stored(data),
-            Room::Reserved(place) => return Admission::Read(Hold::Cache(place, stamp)),
-            Room::Full => {}
+        match super::content_cache::room(at, cfg, version, false) {
+            Ok(room) => Ok(admit_room(room, stamp, version, needed)),
+            Err(stale) => Err(Unchecked { stale, stamp }),
         }
     }
     #[cfg(not(feature = "cache"))]
-    let _ = (at, cfg);
+    {
+        let _ = (at, cfg);
+        Ok(admit_unshared(version, needed))
+    }
+}
+
+#[cfg(feature = "cache")]
+fn admit_room(
+    room: super::content_cache::Room<'static>,
+    stamp: Option<super::watch::Stamp>,
+    version: super::FileVersion,
+    needed: bool,
+) -> Admission {
+    use super::content_cache::Room;
+    match room {
+        Room::Stored(data) => Admission::Stored(data),
+        Room::Reserved(place) => Admission::Read(Hold::Cache(place, stamp)),
+        Room::Full => admit_unshared(version, needed),
+    }
+}
+
+/// [`admit`] の、キャッシュと分け合えない時
+fn admit_unshared(version: super::FileVersion, needed: bool) -> Admission {
     if !needed {
         return Admission::Stream;
     }
@@ -457,8 +526,8 @@ mod tests {
                     };
                     let cfg = crate::cache::StaticContentCacheConfig::default();
                     match admit(crate::cache::At::new(&root, "f.js"), &cfg, version, needed) {
-                        Admission::Read(Hold::Counted(held)) => Some(held),
-                        Admission::Stream => None,
+                        Ok(Admission::Read(Hold::Counted(held))) => Some(held),
+                        Ok(Admission::Stream) => None,
                         #[cfg(feature = "cache")]
                         _ => panic!("the cache is off"),
                     }

@@ -21,7 +21,7 @@
 //! （別のルート・付け替える前のディレクトリで開いたエントリを引かない）。
 
 // `std::io::Read`（`take`・`read_to_end`）は offload の経路（`read_into_bytes`）で使う
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -75,23 +75,32 @@ enum BodyPlan {
 /// 開いたファイル（版は `version`、名前は `at`）の本体を、読む前にどう用意するか決める。
 ///
 /// キャッシュと分け合える（在る・今入る）ならそれを、分け合えなければ [`read_mode`] の決まりで、数えて読むか開くだけにする。
-/// `budget` は [`read_mode`] と同じ（分け合える時は呼ばない）
+/// `budget` は [`read_mode`] と同じ（分け合える時は呼ばない）。`same` は、開いたファイルの中身が、期限の切れた（か監視の世代の
+/// 変わった）同じ版の本体と同じかを読んで答える（B-1220。`None` は、ここでは読めない = この関数も `None`）
 // B-1198: 以前はキャッシュに入る大きさなら、満杯などで入らない時も数えずに丸ごと読み、応答ごとに別の本体を持った（読まない
 // クライアントが、1 接続で 256 ストリーム × 1 MiB を抱えられた）
 fn plan_body(
     at: At<'_>,
     content: &Content,
     version: super::FileVersion,
+    same: impl FnOnce(&[u8]) -> Option<bool>,
     budget: impl FnOnce() -> Option<StreamBudget>,
-) -> BodyPlan {
-    match content_cache::room(at, &content.cfg, content.stamp, version, true) {
+) -> Option<BodyPlan> {
+    let room = match content_cache::room(at, &content.cfg, version, true) {
+        Ok(room) => room,
+        Err(stale) => {
+            let same = same(stale.body())?;
+            stale.settle(same, at, &content.cfg, content.stamp, version)
+        }
+    };
+    Some(match room {
         Room::Stored(data) => BodyPlan::Stored(data),
         Room::Reserved(place) => BodyPlan::Read(Hold::Cache(place, content.stamp)),
         Room::Full => match read_mode(version.len, budget) {
             ReadMode::Whole(reserved) => BodyPlan::Read(Hold::Counted(reserved)),
             ReadMode::Open => BodyPlan::Open,
         },
-    }
+    })
 }
 
 /// 静的配信用: ルートのハンドルの下の名前 `at`（インデックス解決を終えた配信対象そのもの）のメタデータと本体を取る（B-65）。
@@ -282,7 +291,7 @@ fn open_and_read(
     // B-321・B-1198: 読む前に、キャッシュの中の場所か、読む量を予約する
     let mut look = None;
     let version = info.version();
-    let plan = plan_body(at, content, version, || {
+    let plan = plan_body(at, content, version, same_as_read(&file), || {
         let ((budget, siblings), by_table) = whole?;
         // B-948: 表の知識で決めた丸ごと読みは、引いた版（`prev`）にだけ有効。開いたファイルが違えば、分からない時と同じに
         // 開くだけにする（`select` が新しい版の兄弟を探す）。予約の前に決めるので、返す予約は無い
@@ -291,7 +300,7 @@ fn open_and_read(
         }
         look = siblings[0].map(|_| (budget, siblings));
         Some(budget)
-    });
+    })?;
     let hold = match plan {
         BodyPlan::Read(hold) => hold,
         BodyPlan::Stored(data) => {
@@ -316,8 +325,9 @@ fn open_and_read(
             // 型は元のファイルの名前から決める（兄弟の応答の型は元のファイルの型）
             let entry = FileEntry::from_open_metadata(rel, &sib_meta, None);
             let read = |file: &std::fs::File| read_into_bytes(file, sib_meta.len());
+            let same = |file: &std::fs::File, body: &[u8]| same_as_read(file)(body);
             return Some(
-                match read_sibling(at, enc, entry, sib, content, budget, read) {
+                match read_sibling(at, enc, entry, sib, content, budget, same, read) {
                     Some(found) => Loaded::Sibling(info, Box::new(found)),
                     // 兄弟が読めない: 開いただけにして、呼び出し側に任せる
                     None => Loaded::Open(info),
@@ -341,7 +351,10 @@ fn open_and_read(
 }
 
 /// 見つけた兄弟（元のファイルは `original`）を、`open_static_file` と同じ分かれ目で、丸ごと読むか（`read`）開いただけにする。
-/// 読んだ本体は、入るなら兄弟の名前でキャッシュに入れる（`select` の後で開いた時・HTTP/1.1 と同じ鍵）。読めなければ `None`
+/// 読んだ本体は、入るなら兄弟の名前でキャッシュに入れる（`select` の後で開いた時・HTTP/1.1 と同じ鍵）。読めなければ `None`。
+/// `same` は [`plan_body`] と同じ
+// 理由付き allow: ワーカーの上の道と offload の道で違うのは、比べ方と読み方の 2 つだけ
+#[allow(clippy::too_many_arguments)]
 fn read_sibling(
     original: At<'_>,
     encoding: crate::config::AcceptedEncoding,
@@ -349,15 +362,19 @@ fn read_sibling(
     file: std::fs::File,
     content: &Content,
     budget: StreamBudget,
+    same: impl FnOnce(&std::fs::File, &[u8]) -> Option<bool>,
     read: impl FnOnce(&std::fs::File) -> Option<Bytes>,
 ) -> Option<FoundSibling> {
     let version = entry.version();
     let body = |at: At<'_>| {
-        Some(match plan_body(at, content, version, || Some(budget)) {
-            BodyPlan::Stored(data) => Some(data),
-            BodyPlan::Read(hold) => Some(hold.finish(at, read(&file)?, &content.cfg, version)),
-            BodyPlan::Open => None,
-        })
+        let same = |body: &[u8]| same(&file, body);
+        Some(
+            match plan_body(at, content, version, same, || Some(budget))? {
+                BodyPlan::Stored(data) => Some(data),
+                BodyPlan::Read(hold) => Some(hold.finish(at, read(&file)?, &content.cfg, version)),
+                BodyPlan::Open => None,
+            },
+        )
     };
     let data = if content.cfg.admits(version.len) {
         precompressed::with_sibling_at(original, encoding, body)??
@@ -413,12 +430,15 @@ fn open_and_read_cached<L: LocalAccess>(
     let mut look = None;
     let plan = match hit {
         Some(data) => BodyPlan::Stored(data),
-        None => plan_body(at, content, version, || {
-            // 開いたファイルの同一性で引くので、表の知識で決めたものも確かめ直さない
-            let ((budget, siblings), _) = whole(Some(info.ident()))?;
-            look = siblings[0].map(|_| (budget, siblings));
-            Some(budget)
-        }),
+        None => {
+            let same = |body: &[u8]| crate::runtime::io::same_as_cached(&file, body);
+            plan_body(at, content, version, same, || {
+                // 開いたファイルの同一性で引くので、表の知識で決めたものも確かめ直さない
+                let ((budget, siblings), _) = whole(Some(info.ident()))?;
+                look = siblings[0].map(|_| (budget, siblings));
+                Some(budget)
+            })?
+        }
     };
     let hold = match plan {
         BodyPlan::Read(hold) => hold,
@@ -462,7 +482,8 @@ fn open_and_read_cached<L: LocalAccess>(
             );
             let len = usize::try_from(sib_st.len).ok()?;
             let read = |file: &std::fs::File| read_cached(file, len);
-            let found = read_sibling(at, enc, entry, sib, content, budget, read)?;
+            let same = crate::runtime::io::same_as_cached;
+            let found = read_sibling(at, enc, entry, sib, content, budget, same, read)?;
             share(&mut info, file);
             return Some(Some(Loaded::Sibling(info, Box::new(found))));
         }
@@ -499,6 +520,26 @@ fn read_into_bytes(file: &std::fs::File, len: u64) -> Option<Bytes> {
     file.take(len).read_to_end(&mut buf).ok()?;
     // Vec<u8> -> Bytes はムーブ（memcpy 無し）。
     Some(Bytes::from(buf))
+}
+
+/// 開いたばかりの（まだ読んでいない）`file` の先頭が、渡した本体と同じ中身かを比べる（B-1220。offload のスレッドで動かす。読み先は
+/// 64 KiB までのバッファ 1 本）。違えば（短い時も）、続けて全体を読めるように先頭へ戻す。`None` は読めない
+fn same_as_read(mut file: &std::fs::File) -> impl FnOnce(&[u8]) -> Option<bool> + '_ {
+    move |body| {
+        let mut buf = vec![0; body.len().min(crate::pool::BUF_SIZE)];
+        for part in body.chunks(crate::pool::BUF_SIZE) {
+            let got = &mut buf[..part.len()];
+            match file.read_exact(got) {
+                Ok(()) if *got == *part => {}
+                Err(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => return None,
+                _ => {
+                    file.rewind().ok()?;
+                    return Some(false);
+                }
+            }
+        }
+        Some(true)
+    }
 }
 
 #[cfg(test)]
@@ -564,12 +605,18 @@ mod tests {
     /// `futures::executor::block_on` する。新規スレッドはランタイムドライバ未初期化が
     /// 保証されるため `offload()` は同期インライン実行に落ち、`block_on` が即座に
     /// 完了する（詳細は `content_cache.rs` の `block_on_fresh_thread` doc 参照）。
+    /// 本体のキャッシュの時計は 60 秒進めて止める: 作ったばかりのファイルも落ち着いたものとして扱う（遅い機械で 2 秒の期限が
+    /// 切れない。B-1220）。
     fn block_on_fresh_thread<T, F>(fut_fn: F) -> T
     where
         F: FnOnce() -> T + Send,
         T: Send,
     {
-        std::thread::scope(|s| s.spawn(fut_fn).join().expect("test thread panicked"))
+        let run = || {
+            content_cache::advance_clock(std::time::Duration::from_secs(60));
+            fut_fn()
+        };
+        std::thread::scope(|s| s.spawn(run).join().expect("test thread panicked"))
     }
 
     /// 新しいスレッドで得た結果（F-361: 索引を持たないスレッドの結果は共有の表の参照か表に入れなかったエントリだけなので、
@@ -797,6 +844,82 @@ mod tests {
         assert!(matches!(blocking("mid.bin"), Loaded::Open(_)));
         drop(held);
         assert_eq!(C.load(Ordering::Relaxed), 0);
+    }
+
+    /// B-1220: 同じ版（大きさ・時刻・inode）でも、有効期限が切れたら読み直して比べる。上書きの途中で読んだ本体は、その後の
+    /// 要求で完成した中身に替わり、そこから作った圧縮結果も捨てる。時刻の新しいファイルの期限は 2 秒。中身が同じなら、同じ本体を
+    /// 使い続ける。ワーカーの上の道（Linux）と offload の道の両方
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    #[test]
+    #[serial_test::serial]
+    // 理由付き allow: テストのフィクスチャの属性を読むだけ（ホットパス外）
+    #[allow(clippy::disallowed_methods)]
+    fn b1220_an_expired_body_of_the_same_version_is_read_again() {
+        use crate::cache::compressed;
+        use std::time::Duration;
+        const LEN: usize = 200 * 1024;
+        let (dir, root) = test_root();
+        let cfg = test_content_cfg();
+        for on_worker in [true, false] {
+            let name = if on_worker { "worker.js" } else { "offload.js" };
+            // 塊 1 つを超えた所だけが違う（書きかけ）
+            let done: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+            let mut partial = done.clone();
+            partial[LEN - 1] ^= 0xff;
+            let path = write_file_in(dir.path(), name, &done);
+            block_on_fresh_thread(|| {
+                #[cfg(target_os = "linux")]
+                if !on_worker {
+                    crate::runtime::io::assume_nowait_unsupported();
+                }
+                let at = At::new(&root, name);
+                let version =
+                    FileEntry::from_open_metadata(name, &std::fs::metadata(&path).unwrap(), None)
+                        .version();
+                content_cache::stop_clock_at(
+                    version
+                        .modified
+                        .max(version.id.changed_at())
+                        .expect("the file has a time"),
+                );
+                // 書きかけを読んだ要求が、今のファイルと同じ版で入れた
+                let Ok(Room::Reserved(place)) = content_cache::room(at, &cfg, version, true) else {
+                    panic!("nothing is stored yet");
+                };
+                place.fill(at, Bytes::from(partial.clone()), &cfg, None, version);
+                let compress = |out: &'static [u8]| {
+                    compressed::get_or_compress(
+                        at,
+                        crate::config::AcceptedEncoding::Gzip,
+                        6,
+                        Default::default(),
+                        Default::default(),
+                        &cfg,
+                        || out.to_vec(),
+                    )
+                };
+                assert_eq!(&compress(b"of partial")[..], b"of partial");
+                let get = || match futures::executor::block_on(load(at, None, &cfg)) {
+                    Some(StaticFileOutcome::File(_, data)) => data,
+                    _ => panic!("the file is served from memory"),
+                };
+                assert!(get() == partial, "within two seconds the body is reused");
+                assert_eq!(&compress(b"again")[..], b"of partial");
+
+                // 変わったばかりのファイルなので、60 秒の設定でも 2 秒で読み直す
+                content_cache::advance_clock(Duration::from_secs(2));
+                let new = get();
+                assert!(new == done, "{name}: the finished file is served");
+                assert_eq!(&compress(b"of done")[..], b"of done", "{name}");
+
+                // もう落ち着いているので、次は設定の 60 秒。その後も同じ中身なら、本体も圧縮結果もそのまま
+                content_cache::advance_clock(Duration::from_secs(59));
+                assert_eq!(get().as_ptr(), new.as_ptr(), "{name}: still valid");
+                content_cache::advance_clock(Duration::from_secs(2));
+                assert_eq!(get().as_ptr(), new.as_ptr(), "{name}: confirmed");
+                assert_eq!(&compress(b"again")[..], b"of done", "{name}");
+            });
+        }
     }
 
     /// B-1200: 開いた後に伸びた分は読まない
