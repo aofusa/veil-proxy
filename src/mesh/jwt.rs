@@ -786,7 +786,6 @@ pub fn authenticate(
     if cfg.bypass_cors_preflight
         && method == b"OPTIONS"
         && header("origin").is_some()
-        && header("access-control-request-method").is_some()
     {
         return Ok(out);
     }
