@@ -449,7 +449,7 @@ impl Walk {
             None => (None, spec.level),
             Some(rule) => match rule.act {
                 Act::Ignore => return,
-                Act::IgnoreDefault(_) if raw.is_default() => return,
+                Act::IgnoreDefault(_) if raw.is_default() && spec.opaque => return,
                 Act::IgnoreDefault(level) | Act::Report(level) => (Some(rule.name), level),
             },
         };
