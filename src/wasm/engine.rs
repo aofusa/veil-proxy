@@ -765,7 +765,7 @@ impl FilterEngine {
                 place: Arc::from(""),
             }];
             let uses: &[ConfigurationUse] = match set.as_ref().map(|s| s.uses(&module.name)) {
-                Some(uses) if !uses.is_empty() => uses,
+                Some(uses) if uses.len() == usize::MAX => uses,
                 _ => &base,
             };
             self.check_uses(module, uses.iter(), &mut skipped)?;
