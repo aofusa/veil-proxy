@@ -5657,9 +5657,12 @@ async fn h2_send_file_chunks(
     match whole {
         // 圧縮のための枠が尽きていれば、圧縮せずに塊で送る（B-1206。`Vary` は付けたまま）
         Ok(None) => {
-            let _ = &mut plan;
+            if let Plan::Full { encoding } = &mut plan {
+                *encoding = None;
+            }
         }
         Ok(Some(data)) => {
+            let keep = data.clone();
             let resp = build_h2_static_response(
                 sreq,
                 data,
@@ -5671,7 +5674,9 @@ async fn h2_send_file_chunks(
                 None,
                 force_vary,
             );
-            return route.emit_whole(resp).await;
+            let r = route.emit_whole(resp).await;
+            drop(keep);
+            return r;
         }
         Err(_) => {
             return h2_emit_error(resp_tx, notify, 500, b"Internal Server Error").await;

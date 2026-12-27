@@ -2694,9 +2694,12 @@ impl H3BufferedTask {
         match whole {
             // 圧縮のための枠が尽きていれば、圧縮せずに塊で送る（B-1206。`Vary` は付けたまま）
             Ok(None) => {
-                let _ = &mut plan;
+                if let Plan::Full { encoding } = &mut plan {
+                    *encoding = None;
+                }
             }
             Ok(Some(data)) => {
+                let _keep = data.clone();
                 return self
                     .send_static_response(
                         sreq,

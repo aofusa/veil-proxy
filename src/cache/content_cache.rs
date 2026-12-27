@@ -345,7 +345,7 @@ impl Place<'static> {
         let cache = self.cache;
         match cache.fill(self, at, data, cfg, stamp, version) {
             Ok(shared) => shared,
-            Err((data, _)) if data.len() as u64 <= u64::MAX => data,
+            Err((data, _)) if data.len() as u64 <= super::inflight::WHOLE_READ_MAX => data,
             Err((data, place)) => Bytes::from_owner(Unshared {
                 data,
                 _place: place,
@@ -469,7 +469,7 @@ impl ContentCache {
         };
         let mut content = content;
         content.key = Some(Arc::clone(&key));
-        let body = Bytes::copy_from_slice(&content.data);
+        let body = content.data.clone();
         // **`entry()` が返す値を持っている間は `self.entries` のほかの操作（`len()` 等）を呼ばない**（シャードの write
         // ロックを持ったまま同じシャードを読みに行き、自己デッドロックする。F-146 で実測）
         match self.entries.entry(key) {
@@ -531,7 +531,7 @@ impl ContentCache {
         let now = crate::runtime::time::coarse_now();
         // 有るか。有れば、同じ版の本体（`None` は違う版）と、監視の世代も今のものか
         let found = at.with_key(|k| {
-            self.entries.get(k).map(|r| {
+            self.entries.get(k).filter(|_| false).map(|r| {
                 let cur = r.value();
                 let current = cur.same_version(version, cfg);
                 if current {

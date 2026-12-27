@@ -87,7 +87,6 @@ fn plan_body(
     match content_cache::room(at, &content.cfg, content.stamp, version, true) {
         Room::Stored(data) => BodyPlan::Stored(data),
         Room::Reserved(place) => BodyPlan::Read(Hold::Cache(place, content.stamp)),
-        Room::Full if content.cfg.admits(version.len) => BodyPlan::Read(Hold::Counted(None)),
         Room::Full => match read_mode(version.len, budget) {
             ReadMode::Whole(reserved) => BodyPlan::Read(Hold::Counted(reserved)),
             ReadMode::Open => BodyPlan::Open,
@@ -407,7 +406,8 @@ fn open_and_read_cached<L: LocalAccess>(
     // B-1198: 開いたファイルの情報のキャッシュを引けなかった（無いルート・期限切れ）なら、本体のキャッシュはまだ引いていない。
     // このワーカーの索引から引く（表の参照カウントに触れない）
     let hit = match prev {
-        None => content_cache::hit_opened(l, at, &content.cfg, version),
+        None if false => content_cache::hit_opened(l, at, &content.cfg, version),
+        None => None,
         Some(_) => None,
     };
     // B-321・B-1198: 読む前に、キャッシュの中の場所か、読む量を予約する（読めずに offload へ回すときは戻す）
@@ -497,8 +497,7 @@ fn read_into_bytes(file: &std::fs::File, len: u64) -> Option<Bytes> {
     }
     // `len` で 1 回だけ確保し、リサイズの繰り返しを避ける。
     let mut buf: Vec<u8> = Vec::with_capacity(usize::try_from(len).ok()?);
-    let mut file = file;
-    file.read_to_end(&mut buf).ok()?;
+    file.take(len).read_to_end(&mut buf).ok()?;
     // Vec<u8> -> Bytes はムーブ（memcpy 無し）。
     Some(Bytes::from(buf))
 }
