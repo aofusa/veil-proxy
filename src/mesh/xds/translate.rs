@@ -4919,14 +4919,14 @@ mod tests {
                 .expect("reported")
         };
         let one = closed(vec![good.clone(), bad("*.a.com")]);
+        let two = closed(vec![good, bad("*.a.com"), bad("*.b.com")]);
+        assert_ne!(one, two);
         assert!(
             one.starts_with(
                 "filter chain #1 \"\" (port=443 transport=tls sni=*.a.com): unsupported"
             ),
             "{one}"
         );
-        let two = closed(vec![good, bad("*.a.com"), bad("*.b.com")]);
-        assert_ne!(one, two);
         assert!(
             two.contains("filter chain #2 \"\" (port=443 transport=tls sni=*.b.com): "),
             "{two}"
