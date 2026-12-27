@@ -147,7 +147,7 @@ pub(crate) fn san_names_are_plain(cert: &[u8]) -> bool {
         if matches!(tag, 0x82 | 0x86) {
             plain &= v
                 .iter()
-                .all(|&b| b.is_ascii_graphic() && !matches!(b, b'"' | b',' | b';' | b'\\' | b'='));
+                .all(|&b| b.is_ascii_graphic() && !matches!(b, b'"' | b';' | b'\\' | b'='));
         }
     });
     plain

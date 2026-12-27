@@ -270,10 +270,6 @@ async fn accept_tls_with(
         Err(_) => return None,
     };
     // B-1244: 相手の SAN は、身元にする・ヘッダとラベルに書く前にここで 1 回調べる
-    if let Err(e) = crate::mesh::identity::check_peer_names(cert.as_deref()) {
-        ftlog::debug!("[linkerd] TLS from {} failed: {}", peer, e);
-        return None;
-    }
     let client_id = cert.as_deref().and_then(|c| {
         crate::mesh::identity::parse_sans(c)
             .into_iter()

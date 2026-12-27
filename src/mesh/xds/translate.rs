@@ -1826,7 +1826,7 @@ impl Behaviour {
             request_ops: HeaderOps::default(),
             response_ops: HeaderOps::default(),
             fault: None,
-            cors: Some(inert_cors()),
+            cors: None,
         }
     }
 
