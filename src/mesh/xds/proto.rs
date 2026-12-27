@@ -1307,6 +1307,10 @@ pub struct ClusterWeight {
     pub response_headers_to_add: Vec<HeaderValueOption>,
     #[prost(string, repeated, tag = "6")]
     pub response_headers_to_remove: Vec<String>,
+    // B-1187: oneof `host_rewrite_specifier` の唯一の項目（空は指定なし）。istiod は、重みつき宛先の
+    // `headers.request.set` の `Host`・`:authority` をここに入れる
+    #[prost(string, tag = "11")]
+    pub host_rewrite_literal: String,
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]

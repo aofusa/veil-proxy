@@ -1041,6 +1041,8 @@ pub struct WeightedTarget {
     pub weight: u32,
     pub request_ops: HeaderOps,
     pub response_ops: HeaderOps,
+    /// この宛先へ送る Host（ルートの `host_rewrite` が無いときだけ使う。[`super::l7::Forward::host_rewrite`]）
+    pub host_rewrite: Option<Bytes>,
 }
 
 /// 失敗を返すことの在る行き先。

@@ -1683,6 +1683,8 @@ fn forward(ra: &p::RouteAction, reg: &mut Registry) -> R<ForwardAction> {
                         &c.response_headers_to_add,
                         &c.response_headers_to_remove,
                     ),
+                    host_rewrite: (!c.host_rewrite_literal.is_empty())
+                        .then(|| Bytes::from(c.host_rewrite_literal.clone())),
                 })
                 .collect();
             let total = w
@@ -3037,6 +3039,7 @@ mod tests {
             route: 0,
             cluster: Arc::new(ClusterSlot::new("c")),
             weighted: None,
+            host_rewrite: None,
             hash: None,
             delay: None,
             cors: None,
@@ -3232,6 +3235,37 @@ mod tests {
             let mx = wrapped(p::T_METADATA_EXCHANGE);
             assert_eq!(refused(&[mx, other]), ["Cluster.filters (40)"]);
         }
+    }
+
+    /// B-1187: `WeightedCluster.ClusterWeight.host_rewrite_literal` は 11。読み、読まない欄に数えない。空は指定なし
+    #[test]
+    fn b1187_weighted_cluster_host_rewrite_literal_is_read() {
+        let weight = |bytes: Vec<u8>| {
+            let (c, found) = wire::decode_lossy::<p::ClusterWeight>(&bytes).unwrap();
+            assert_eq!(kinds(&found.refused), Vec::<String>::new());
+            assert_eq!(kinds(&found.warned), Vec::<String>::new());
+            c
+        };
+        let clusters = vec![
+            weight(cat(&[f(1, "a"), f(11, "dest.example")])),
+            weight(f(1, "b")),
+        ];
+        let ra = p::RouteAction {
+            cluster_specifier: Some(p::route_action::ClusterSpecifier::WeightedClusters(
+                p::WeightedCluster {
+                    clusters,
+                    total_weight: None,
+                },
+            )),
+            ..Default::default()
+        };
+        let fa = forward(&ra, &mut Registry::default()).unwrap();
+        let ClusterTarget::Weighted { clusters, .. } = &fa.target else {
+            panic!("not weighted")
+        };
+        let hosts: Vec<Option<&[u8]>> =
+            clusters.iter().map(|c| c.host_rewrite.as_deref()).collect();
+        assert_eq!(hosts, [Some(&b"dest.example"[..]), None]);
     }
 
     /// B-1024: `regex_rewrite` は全体一致にしない（一致した所を全部置き換える）。置き換えの文字列の `\1` は番号の 1 桁だけで、
