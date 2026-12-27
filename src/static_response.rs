@@ -1215,6 +1215,7 @@ pub fn compress_body(
         }
         AcceptedEncoding::Identity => None,
     })
+    .or_else(|| Some(body.to_vec()))
 }
 
 /// compression feature 無効時のスタブ（圧縮できないので、いつも失敗）
