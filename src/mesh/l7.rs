@@ -1105,7 +1105,7 @@ pub fn decide(
                 // B-1187: ルートと宛先の両方が指定したら、ルートが勝つ。istiod は宛先が 1 つのルートでは、ルートの
                 // `rewrite.authority` が無いときだけ宛先の authority を送る（route.go `processDestination`）。宛先の数で
                 // 同じ VirtualService の意味を変えない
-                host_rewrite: fa.host_rewrite.as_ref().or(dest_host).cloned(),
+                host_rewrite: fa.host_rewrite.clone(),
                 hash,
                 delay,
                 cors,
