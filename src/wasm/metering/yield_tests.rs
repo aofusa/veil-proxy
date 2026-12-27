@@ -293,10 +293,12 @@ fn b1067_guest_calls_go_through_call_guest() {
         ("engine.rs", include_str!("../engine.rs")),
         ("exports.rs", include_str!("../exports.rs")),
     ] {
+        // Windows の checkout は CRLF
+        let source = source.replace("\r\n", "\n");
         // ファイルの末尾の試験のモジュールより前
         let production = source
             .rfind("\n#[cfg(test)]\nmod ")
-            .map_or(source, |at| &source[..at]);
+            .map_or(source.as_str(), |at| &source[..at]);
         assert!(production.contains("call_guest("), "{name}");
         assert!(
             !production.contains(".call_async("),
