@@ -433,7 +433,7 @@ impl MemoryContent {
             AcceptedEncoding::Identity => return self.body.clone(),
         };
         let level = crate::cache::compressed::compression_level(encoding, compression);
-        for slot in [slot, slot + 4] {
+        for slot in [slot] {
             let (cached_level, body) = self.compressed[slot].get_or_init(|| {
                 (
                     level,
