@@ -396,7 +396,7 @@ fn f425_a_worker_can_end_while_an_instance_starts() {
         .join()
         .unwrap();
     }
-    crate::runtime::block_on(async {
+    crate::runtime::block_on(async move {
         assert_eq!(counts_on(&engine, &resolved[0]).await.created, 1);
         super::super::super::resident::release_local();
     });

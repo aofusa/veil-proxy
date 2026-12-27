@@ -540,7 +540,8 @@ the requests that worker is processing. Routes whose configuration has the same 
 of reused instances depends only on the configuration, not on the traffic.
 Each worker creates its instances when it starts and after a reload, without waiting for a request, so `proxy_on_vm_start`
 and `proxy_on_configure` run once per worker right after startup. Requests that arrive before an instance is ready wait
-for it. If an instance cannot start, the worker logs a warning and the next request that needs it tries again.
+for it. If an instance cannot start, the worker logs a warning and the next request that needs it tries again. The workers
+of a cleartext listener that only redirects to HTTPS run no modules and create no instances.
 What follows from sharing one instance:
 
 - **Isolation.** Modules stay isolated from each other and from veil, and the memory and CPU limits are the same. The
@@ -764,7 +765,8 @@ At startup and on reload veil runs each module's `_start` (or `_initialize`), `p
 context, `proxy_on_vm_start` and `proxy_on_configure` once for each distinct configuration that the module has in the
 routes and `[[l4]]` listeners (`configuration` from `[[wasm.modules]]`, merged with their `module_configuration`). A module
 that none of them uses is checked with its `configuration`. A reload that keeps the running modules, described below,
-checks only the configurations that it adds.
+checks only the configurations that it adds. While `total_memories` instances are in use by requests, that check waits
+about one second for a free one, and then the reload is rejected.
 
 - A module that cannot be instantiated, or that traps in `_start`, `_initialize` or `proxy_on_context_create`
   (including exceeding its CPU limit), is broken: the configuration is rejected under every `failure_policy`.
