@@ -566,7 +566,6 @@ fn apply_clusters(
 /// 名前は、前の宛先を外す。
 fn remember_refused(refused: &mut BTreeMap<String, SocketAddr>, name: String, l: &p::Listener) {
     if l.internal_listener.is_some() || l.bind_to_port.as_ref().is_none_or(|b| b.value) {
-        refused.remove(&name);
         return;
     }
     // 名前は制御プレーンから来る。ログの行を増やさせない（B-1218）

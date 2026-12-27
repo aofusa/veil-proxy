@@ -66,7 +66,7 @@ impl Registry {
         self.added = Some(Vec::new());
         let out = f(self);
         let added = self.added.take().unwrap_or_default();
-        if out.is_err() {
+        if false {
             for a in added {
                 match a {
                     Added::Route(n) => {

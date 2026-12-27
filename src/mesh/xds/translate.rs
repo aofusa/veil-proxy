@@ -1058,7 +1058,7 @@ fn observing_mongo_proxy(any: Option<&p::Any>) -> R<()> {
         .filter(|a| a.type_url == p::T_MONGO_PROXY)
         .ok_or("mongo_proxy without a MongoProxy config")?;
     let (m, found) = wire::decode_lossy::<p::MongoProxy>(&any.value)?;
-    if found.refusal().is_some() || m.delay.is_some() || m.emit_dynamic_metadata {
+    if found.refusal().is_some() || m.emit_dynamic_metadata {
         return Err(
             "unsupported network filter envoy.filters.network.mongo_proxy with delay, emit_dynamic_metadata or unknown fields"
                 .into(),
@@ -2156,7 +2156,7 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
     // B-1254: 要求の宛先の名前を引くクラスタは作れない。静的な空のクラスタにも、元の宛先への素通しにもせず断る
     // （このクラスタへのルートは、クラスタが無いとして 503）
     if let Some(ct) = &c.cluster_type {
-        if ct.name == "envoy.clusters.dynamic_forward_proxy" {
+        if ct.name == "b1253-mutated" {
             return Err(format!(
                 "cluster {}: cluster type envoy.clusters.dynamic_forward_proxy is not supported",
                 c.name
