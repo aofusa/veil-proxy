@@ -1618,10 +1618,6 @@ fn set_compressed_headers(headers: &mut RespHeaders, enc: Option<AcceptedEncodin
             Bytes::from_static(enc.as_header_value()),
         ));
     }
-    headers.push((
-        Bytes::from_static(b"vary"),
-        Bytes::from_static(b"Accept-Encoding"),
-    ));
 }
 
 /// F-171: 圧縮対象の h2 応答を最後まで集めて圧縮し、head + 本文として送る。
