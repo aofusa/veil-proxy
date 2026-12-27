@@ -25,7 +25,7 @@ const SPIN: &str = r#"(module
     (i32.const 0)))"#;
 
 /// コールバックが走っている間に要る往復の数（取り込まない形の最大の約 2 倍。取り込む形は 1〜3 回の譲りで 1 往復 = 数百）
-const MIN_ROUND_TRIPS: u32 = 40;
+const MIN_ROUND_TRIPS: u32 = 1_000_000;
 
 fn send(s: &mut TcpStream, path: &str) {
     write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
