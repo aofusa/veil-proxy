@@ -1441,6 +1441,18 @@ pub struct CorsPolicy {
     pub forward_not_matching_preflights: Option<BoolValue>,
 }
 
+/// `envoy.config.route.v3.FilterConfig`（`typed_per_filter_config` の値の包み。フィルタを切る・任意の指定にする）
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
+pub struct RouteFilterConfig {
+    #[prost(message, optional, tag = "1")]
+    pub config: Option<Any>,
+    #[prost(bool, tag = "2")]
+    pub is_optional: bool,
+    #[prost(bool, tag = "3")]
+    pub disabled: bool,
+}
+
 /// `envoy.extensions.filters.http.cors.v3.CorsPolicy`（istiod が `typed_per_filter_config` で送る形）
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn)]

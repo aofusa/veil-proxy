@@ -779,6 +779,7 @@ fn wire_control_plane_tables_match_prost() {
     assert_matches_prost::<p::ConnectConfig>(100);
     assert_matches_prost::<p::CorsPolicy>(100);
     assert_matches_prost::<p::CorsFilterPolicy>(100);
+    assert_matches_prost::<p::RouteFilterConfig>(100);
     assert_matches_prost::<p::RedirectAction>(100);
     assert_matches_prost::<p::DirectResponseAction>(100);
     assert_matches_prost::<p::HttpConnectionManager>(100);

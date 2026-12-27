@@ -5,6 +5,7 @@
 //! 認可のフィルタ（RBAC 等）は黙って落とさない（ポリシーの抜けがセキュリティ事故になる。F-220）。
 
 use super::proto as p;
+use crate::mesh::httpcore::{config_added_header, config_host, config_path, config_value};
 use crate::mesh::model::*;
 use crate::mesh::state::Registry;
 use crate::mesh::wire::{self, decode_any};
@@ -57,6 +58,9 @@ fn regex_rewrite(rr: &p::RegexMatchAndSubstitute) -> R<Option<(regex::Regex, Str
     let Some(pat) = &rr.pattern else {
         return Ok(None);
     };
+    // B-1218: 結果は要求の行に入る。取り出す部分は解析を通った要求のパスから来る（空白・制御文字が無い）ので、置き換えの
+    // 文字列を調べれば、当てた結果も調べた事になる
+    config_path("regex_rewrite.substitution", &rr.substitution)?;
     let re = regex::Regex::new(&pat.regex)
         .map_err(|e| format!("invalid regex '{}': {}", pat.regex, e))?;
     let mut out = String::with_capacity(rr.substitution.len() + 8);
@@ -118,16 +122,17 @@ pub fn header_match(h: &p::HeaderMatcher) -> R<HeaderMatch> {
     })
 }
 
-fn header_ops(add: &[p::HeaderValueOption], remove: &[String]) -> HeaderOps {
-    HeaderOps {
+/// ヘッダの足し込みと削除。足し込めない名前・値は断る（[`config_added_header`]）。`field` は足し込みの欄の名前
+fn header_ops(field: &str, add: &[p::HeaderValueOption], remove: &[String]) -> R<HeaderOps> {
+    Ok(HeaderOps {
         remove: remove
             .iter()
             .map(|r| Bytes::from(r.to_ascii_lowercase()))
             .collect(),
         add: add
             .iter()
-            .filter_map(|o| {
-                let h = o.header.as_ref()?;
+            .filter_map(|o| Some((o, o.header.as_ref()?)))
+            .map(|(o, h)| -> R<HeaderAdd> {
                 let value = if !h.raw_value.is_empty() {
                     Bytes::from(h.raw_value.clone())
                 } else {
@@ -143,14 +148,15 @@ fn header_ops(add: &[p::HeaderValueOption], remove: &[String]) -> HeaderOps {
                         _ => AppendAction::Append,
                     },
                 };
-                Some(HeaderAdd {
+                config_added_header(field, &h.key, &value)?;
+                Ok(HeaderAdd {
                     name: Bytes::from(h.key.to_ascii_lowercase()),
                     value,
                     action,
                 })
             })
-            .collect(),
-    }
+            .collect::<R<_>>()?,
+    })
 }
 
 fn cidr(c: &p::CidrRange) -> R<Cidr> {
@@ -1089,11 +1095,16 @@ fn tcp_proxy(tp: &p::TcpProxy, reg: &mut Registry, rbac: Vec<Arc<RbacCfg>>) -> R
         idle_timeout: dur_nonzero(&tp.idle_timeout).or(Some(Duration::from_secs(3600))),
         rbac,
         access_logs: crate::mesh::accesslog::translate(&tp.access_log),
+        // CONNECT の `:authority` に書く
         tunnel: tp
             .tunneling_config
             .as_ref()
             .filter(|t| !t.use_post)
-            .map(|t| Arc::from(t.hostname.as_str())),
+            .map(|t| -> R<Arc<str>> {
+                config_host("tunneling_config.hostname", &t.hostname)?;
+                Ok(Arc::from(t.hostname.as_str()))
+            })
+            .transpose()?,
     })
 }
 
@@ -1226,7 +1237,9 @@ fn http_cm(
     let tracer = hcm
         .tracing
         .as_ref()
-        .and_then(|t| crate::mesh::tracing::from_full(t, reg))
+        .map(|t| crate::mesh::tracing::from_full(t, reg))
+        .transpose()?
+        .flatten()
         .map(Arc::new);
     Ok(HttpCm {
         stat_prefix: hcm.stat_prefix.clone(),
@@ -1239,6 +1252,7 @@ fn http_cm(
         server_name: Bytes::from(if hcm.server_name.is_empty() {
             "envoy".to_string()
         } else {
+            config_value("server_name", hcm.server_name.as_bytes())?;
             hcm.server_name.clone()
         }),
         xfcc: match hcm.forward_client_cert_details {
@@ -1348,8 +1362,16 @@ fn fault_cfg(f: &p::HttpFault) -> R<FaultCfg> {
 pub fn route_table(rc: &p::RouteConfiguration, reg: &mut Registry) -> R<RouteTable> {
     let mut t = RouteTable::empty(&rc.name);
     t.ignore_port = rc.ignore_port_in_host_matching;
-    t.request_ops = header_ops(&rc.request_headers_to_add, &rc.request_headers_to_remove);
-    t.response_ops = header_ops(&rc.response_headers_to_add, &rc.response_headers_to_remove);
+    t.request_ops = header_ops(
+        "request_headers_to_add",
+        &rc.request_headers_to_add,
+        &rc.request_headers_to_remove,
+    )?;
+    t.response_ops = header_ops(
+        "response_headers_to_add",
+        &rc.response_headers_to_add,
+        &rc.response_headers_to_remove,
+    )?;
     for vh in &rc.virtual_hosts {
         let idx = t.vhosts.len();
         t.vhosts
@@ -1439,33 +1461,15 @@ fn per_filter_fault(m: &HashMap<String, p::Any>) -> R<Option<Arc<FaultCfg>>> {
     }
 }
 
+const T_CORS: &str = "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy";
+const T_ROUTE_FILTER_CONFIG: &str = "type.googleapis.com/envoy.config.route.v3.FilterConfig";
+
 fn per_filter_cors(
     m: &HashMap<String, p::Any>,
     legacy: Option<&p::CorsPolicy>,
 ) -> R<Option<Arc<CorsCfg>>> {
-    const T_CORS: &str = "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy";
     match m.get("envoy.filters.http.cors") {
-        // 復号できない物は拒否する（捨てると、ルートの CORS の指定が黙って消える。F-431）
-        Some(any) if any.type_url == T_CORS => {
-            let c = decode_any::<p::CorsFilterPolicy>(any, T_CORS)
-                .map_err(|e| format!("envoy.filters.http.cors: {e}"))?;
-            let enabled = check_cors_values::<p::CorsFilterPolicy>(7, c.filter_enabled.as_ref());
-            let cfg = cors_cfg(&p::CorsPolicy {
-                allow_origin_string_match: c.allow_origin_string_match,
-                allow_methods: c.allow_methods,
-                allow_headers: c.allow_headers,
-                expose_headers: c.expose_headers,
-                max_age: c.max_age,
-                allow_credentials: c.allow_credentials,
-                filter_enabled: c.filter_enabled,
-                forward_not_matching_preflights: c.forward_not_matching_preflights,
-            })?;
-            Ok(Some(if enabled { cfg } else { inert_cors() }))
-        }
-        Some(any) => {
-            ignored_type("envoy.filters.http.cors", any);
-            Ok(None)
-        }
+        Some(any) => cors_override(any).map(Some),
         None => legacy
             .map(|c| {
                 let enabled = check_cors_values::<p::CorsPolicy>(9, c.filter_enabled.as_ref());
@@ -1474,6 +1478,59 @@ fn per_filter_cors(
             })
             .transpose(),
     }
+}
+
+/// `typed_per_filter_config` の CORS の値 1 つ。値が在る限り「指定なし」にしない（指定なしは仮想ホストの指定を引き継ぐ）。
+/// 使えない形は、効かせない指定にする
+// B-1232: `disabled: true` の包みや知らない型を「指定なし」にして、ルートで切ったつもりの CORS に仮想ホストの指定が効いた
+fn cors_override(any: &p::Any) -> R<Arc<CorsCfg>> {
+    if any.type_url == T_CORS {
+        return filter_cors_cfg(any);
+    }
+    if any.type_url != T_ROUTE_FILTER_CONFIG {
+        ignored_type("envoy.filters.http.cors", any);
+        return Ok(inert_cors());
+    }
+    let w = decode_any::<p::RouteFilterConfig>(any, T_ROUTE_FILTER_CONFIG)
+        .map_err(|e| format!("envoy.filters.http.cors: {e}"))?;
+    if w.disabled {
+        return Ok(inert_cors());
+    }
+    match &w.config {
+        Some(inner) if inner.type_url == T_CORS => match filter_cors_cfg(inner) {
+            // 任意の指定は、読めなければ捨ててよい
+            Err(e) if w.is_optional => {
+                wire::tell_once(format!(
+                    "[mesh] ignoring optional CORS policy: {}",
+                    crate::config::shown(&e)
+                ));
+                Ok(inert_cors())
+            }
+            r => r,
+        },
+        other => {
+            ignored_type("envoy.filters.http.cors", other.as_ref().unwrap_or(any));
+            Ok(inert_cors())
+        }
+    }
+}
+
+/// `filters.http.cors.v3.CorsPolicy`。復号できない物は拒否する（捨てると、ルートの CORS の指定が黙って消える。F-431）
+fn filter_cors_cfg(any: &p::Any) -> R<Arc<CorsCfg>> {
+    let c = decode_any::<p::CorsFilterPolicy>(any, T_CORS)
+        .map_err(|e| format!("envoy.filters.http.cors: {e}"))?;
+    let enabled = check_cors_values::<p::CorsFilterPolicy>(7, c.filter_enabled.as_ref());
+    let cfg = cors_cfg(&p::CorsPolicy {
+        allow_origin_string_match: c.allow_origin_string_match,
+        allow_methods: c.allow_methods,
+        allow_headers: c.allow_headers,
+        expose_headers: c.expose_headers,
+        max_age: c.max_age,
+        allow_credentials: c.allow_credentials,
+        filter_enabled: c.filter_enabled,
+        forward_not_matching_preflights: c.forward_not_matching_preflights,
+    })?;
+    Ok(if enabled { cfg } else { inert_cors() })
 }
 
 /// veil は CORS の指定を、要求の全部に効かせるか、全く効かせないかのどちらかにする。一部の要求にだけ効かせる指定
@@ -1507,6 +1564,15 @@ fn inert_cors() -> Arc<CorsCfg> {
 }
 
 fn cors_cfg(c: &p::CorsPolicy) -> R<Arc<CorsCfg>> {
+    // 応答のヘッダにそのまま書く値
+    for (field, v) in [
+        ("cors.allow_methods", &c.allow_methods),
+        ("cors.allow_headers", &c.allow_headers),
+        ("cors.expose_headers", &c.expose_headers),
+        ("cors.max_age", &c.max_age),
+    ] {
+        config_value(field, v.as_bytes())?;
+    }
     Ok(Arc::new(CorsCfg {
         // B-1196: exact の `*` はどの origin も許す（istio/api の `CorsPolicy` の origin の一覧の「Wildcard * will allow all
         // origins」。文字どおりの照合では、`Origin` が `*` になる事は無いので、何にも一致しない指定になる）
@@ -1564,8 +1630,16 @@ fn virtual_host(vh: &p::VirtualHost, reg: &mut Registry) -> R<VirtualHost> {
         name: vh.name.clone(),
         require_tls: require_tls(vh.require_tls)?,
         routes,
-        request_ops: header_ops(&vh.request_headers_to_add, &vh.request_headers_to_remove),
-        response_ops: header_ops(&vh.response_headers_to_add, &vh.response_headers_to_remove),
+        request_ops: header_ops(
+            "request_headers_to_add",
+            &vh.request_headers_to_add,
+            &vh.request_headers_to_remove,
+        )?,
+        response_ops: header_ops(
+            "response_headers_to_add",
+            &vh.response_headers_to_add,
+            &vh.response_headers_to_remove,
+        )?,
         include_attempt_count: vh.include_request_attempt_count,
         retry: vh.retry_policy.as_ref().map(retry_policy),
         cors: per_filter_cors(&vh.typed_per_filter_config, vh.cors.as_ref())?,
@@ -1632,25 +1706,7 @@ fn route(r: &p::Route, reg: &mut Registry) -> R<MeshRoute> {
         .map(|p| p.per_million());
     let action = match &r.action {
         Some(p::route::Action::Route(ra)) => RouteAction::Forward(Arc::new(forward(ra, reg)?)),
-        Some(p::route::Action::Redirect(rd)) => RouteAction::Redirect(Arc::new(RedirectCfg {
-            host: (!rd.host_redirect.is_empty()).then(|| rd.host_redirect.clone()),
-            port: (rd.port_redirect != 0).then_some(rd.port_redirect as u16),
-            scheme: if rd.https_redirect {
-                Some("https".into())
-            } else {
-                (!rd.scheme_redirect.is_empty()).then(|| rd.scheme_redirect.clone())
-            },
-            path: (!rd.path_redirect.is_empty()).then(|| rd.path_redirect.clone()),
-            prefix_rewrite: (!rd.prefix_rewrite.is_empty()).then(|| rd.prefix_rewrite.clone()),
-            strip_query: rd.strip_query,
-            status: match rd.response_code {
-                1 => 302,
-                2 => 303,
-                3 => 307,
-                4 => 308,
-                _ => 301,
-            },
-        })),
+        Some(p::route::Action::Redirect(rd)) => RouteAction::Redirect(Arc::new(redirect_cfg(rd)?)),
         Some(p::route::Action::DirectResponse(d)) => RouteAction::Direct {
             status: final_status(d.status, "direct_response status")?,
             body: d
@@ -1677,8 +1733,16 @@ fn route(r: &p::Route, reg: &mut Registry) -> R<MeshRoute> {
             .then(|| Box::new(RareMatch { fraction, claims })),
         grpc_only: m.grpc.is_some(),
         action,
-        request_ops: header_ops(&r.request_headers_to_add, &r.request_headers_to_remove),
-        response_ops: header_ops(&r.response_headers_to_add, &r.response_headers_to_remove),
+        request_ops: header_ops(
+            "request_headers_to_add",
+            &r.request_headers_to_add,
+            &r.request_headers_to_remove,
+        )?,
+        response_ops: header_ops(
+            "response_headers_to_add",
+            &r.response_headers_to_add,
+            &r.response_headers_to_remove,
+        )?,
         operation: Bytes::from(
             r.decorator
                 .as_ref()
@@ -1692,30 +1756,65 @@ fn route(r: &p::Route, reg: &mut Registry) -> R<MeshRoute> {
     })
 }
 
+/// `redirect`。`location` に書く値を調べる
+fn redirect_cfg(rd: &p::RedirectAction) -> R<RedirectCfg> {
+    config_host("redirect.host_redirect", &rd.host_redirect)?;
+    config_value("redirect.scheme_redirect", rd.scheme_redirect.as_bytes())?;
+    config_path("redirect.path_redirect", &rd.path_redirect)?;
+    config_path("redirect.prefix_rewrite", &rd.prefix_rewrite)?;
+    Ok(RedirectCfg {
+        host: (!rd.host_redirect.is_empty()).then(|| rd.host_redirect.clone()),
+        port: (rd.port_redirect != 0).then_some(rd.port_redirect as u16),
+        scheme: if rd.https_redirect {
+            Some("https".into())
+        } else {
+            (!rd.scheme_redirect.is_empty()).then(|| rd.scheme_redirect.clone())
+        },
+        path: (!rd.path_redirect.is_empty()).then(|| rd.path_redirect.clone()),
+        prefix_rewrite: (!rd.prefix_rewrite.is_empty()).then(|| rd.prefix_rewrite.clone()),
+        strip_query: rd.strip_query,
+        status: match rd.response_code {
+            1 => 302,
+            2 => 303,
+            3 => 307,
+            4 => 308,
+            _ => 301,
+        },
+    })
+}
+
 fn forward(ra: &p::RouteAction, reg: &mut Registry) -> R<ForwardAction> {
     use p::route_action::ClusterSpecifier as CS;
     let target = match &ra.cluster_specifier {
         Some(CS::Cluster(c)) => ClusterTarget::Single(reg.cluster_slot(c)),
         Some(CS::ClusterHeader(h)) => ClusterTarget::Header(h.to_ascii_lowercase()),
         Some(CS::WeightedClusters(w)) => {
-            let clusters: Vec<WeightedTarget> = w
+            let clusters = w
                 .clusters
                 .iter()
-                .map(|c| WeightedTarget {
-                    cluster: reg.cluster_slot(&c.name),
-                    weight: c.weight.as_ref().map(|w| w.value).unwrap_or(0),
-                    request_ops: header_ops(
-                        &c.request_headers_to_add,
-                        &c.request_headers_to_remove,
-                    ),
-                    response_ops: header_ops(
-                        &c.response_headers_to_add,
-                        &c.response_headers_to_remove,
-                    ),
-                    host_rewrite: (!c.host_rewrite_literal.is_empty())
-                        .then(|| Bytes::from(c.host_rewrite_literal.clone())),
+                .map(|c| -> R<WeightedTarget> {
+                    config_host(
+                        "weighted_clusters.host_rewrite_literal",
+                        &c.host_rewrite_literal,
+                    )?;
+                    Ok(WeightedTarget {
+                        cluster: reg.cluster_slot(&c.name),
+                        weight: c.weight.as_ref().map(|w| w.value).unwrap_or(0),
+                        request_ops: header_ops(
+                            "weighted_clusters.request_headers_to_add",
+                            &c.request_headers_to_add,
+                            &c.request_headers_to_remove,
+                        )?,
+                        response_ops: header_ops(
+                            "weighted_clusters.response_headers_to_add",
+                            &c.response_headers_to_add,
+                            &c.response_headers_to_remove,
+                        )?,
+                        host_rewrite: (!c.host_rewrite_literal.is_empty())
+                            .then(|| Bytes::from(c.host_rewrite_literal.clone())),
+                    })
                 })
-                .collect();
+                .collect::<R<Vec<_>>>()?;
             let total = w
                 .total_weight
                 .as_ref()
@@ -1727,6 +1826,7 @@ fn forward(ra: &p::RouteAction, reg: &mut Registry) -> R<ForwardAction> {
     };
     let (host_rewrite, auto_host_rewrite) = match &ra.host_rewrite {
         Some(p::route_action::HostRewrite::HostRewriteLiteral(h)) => {
+            config_host("host_rewrite_literal", h)?;
             (Some(Bytes::from(h.clone())), false)
         }
         Some(p::route_action::HostRewrite::AutoHostRewrite(b)) => (None, b.value),
@@ -1797,8 +1897,10 @@ fn forward(ra: &p::RouteAction, reg: &mut Registry) -> R<ForwardAction> {
         ),
         idle_timeout: dur_nonzero(&ra.idle_timeout),
         retry: ra.retry_policy.as_ref().map(retry_policy),
-        prefix_rewrite: (!ra.prefix_rewrite.is_empty())
-            .then(|| Bytes::from(ra.prefix_rewrite.clone())),
+        prefix_rewrite: {
+            config_path("prefix_rewrite", &ra.prefix_rewrite)?;
+            (!ra.prefix_rewrite.is_empty()).then(|| Bytes::from(ra.prefix_rewrite.clone()))
+        },
         regex_rewrite,
         host_rewrite,
         auto_host_rewrite,
@@ -3442,7 +3544,6 @@ mod tests {
     #[test]
     fn undecodable_fault_and_cors_are_refused() {
         use prost::Message;
-        const T_CORS: &str = "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy";
         let any = |url: &str, value: &[u8]| p::Any {
             type_url: url.into(),
             value: value.to_vec(),
@@ -3459,9 +3560,12 @@ mod tests {
         assert!(fault(any("type.googleapis.com/x.Y", &[0x08]))
             .unwrap()
             .is_none());
-        assert!(cors(any("type.googleapis.com/x.Y", &[0x08]))
-            .unwrap()
-            .is_none());
+        // B-1232: CORS は「指定なし」にしない（仮想ホストの指定を引き継がせない）
+        assert_inert_cors(
+            &cors(any("type.googleapis.com/x.Y", &[0x08]))
+                .unwrap()
+                .unwrap(),
+        );
         assert!(fault(any(p::T_FAULT, &[])).unwrap().is_some());
         assert!(cors(any(T_CORS, &[])).unwrap().is_some());
 
@@ -3492,5 +3596,507 @@ mod tests {
         listener(&[]).unwrap();
         let e = listener(&[0x08]).unwrap_err();
         assert!(e.contains("envoy.filters.http.fault"), "{e}");
+    }
+
+    fn b1218_header(name: &str, value: &str) -> p::HeaderValueOption {
+        p::HeaderValueOption {
+            header: Some(p::HeaderValue {
+                key: name.into(),
+                value: value.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn b1218_action(rc: &mut p::RouteConfiguration) -> &mut p::RouteAction {
+        let Some(p::route::Action::Route(ra)) = &mut rc.virtual_hosts[0].routes[0].action else {
+            panic!("not a forwarding route")
+        };
+        ra
+    }
+
+    /// ルートの動作を `redirect` に替えて、欄を作る
+    fn b1218_redirect(rc: &mut p::RouteConfiguration, rd: p::RedirectAction) {
+        rc.virtual_hosts[0].routes[0].action = Some(p::route::Action::Redirect(rd));
+    }
+
+    fn b1218_weighted(rc: &mut p::RouteConfiguration) -> &mut p::ClusterWeight {
+        let ra = b1218_action(rc);
+        ra.cluster_specifier = Some(p::route_action::ClusterSpecifier::WeightedClusters(
+            p::WeightedCluster {
+                clusters: vec![p::ClusterWeight {
+                    name: "c".into(),
+                    ..Default::default()
+                }],
+                total_weight: None,
+            },
+        ));
+        let Some(p::route_action::ClusterSpecifier::WeightedClusters(w)) =
+            &mut ra.cluster_specifier
+        else {
+            unreachable!()
+        };
+        &mut w.clusters[0]
+    }
+
+    /// 1 つの仮想ホスト・1 つのルートの RouteConfiguration を `edit` で作り替えて変換する
+    fn b1218_table(edit: impl FnOnce(&mut p::RouteConfiguration)) -> R<()> {
+        let mut rc = p::RouteConfiguration {
+            virtual_hosts: vec![p::VirtualHost {
+                domains: vec!["*".into()],
+                routes: vec![p::Route {
+                    r#match: Some(p::RouteMatch {
+                        path_specifier: Some(p::route_match::PathSpecifier::Prefix("/".into())),
+                        ..Default::default()
+                    }),
+                    action: Some(p::route::Action::Route(p::RouteAction {
+                        cluster_specifier: Some(p::route_action::ClusterSpecifier::Cluster(
+                            "c".into(),
+                        )),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        edit(&mut rc);
+        route_table(&rc, &mut Registry::default()).map(|_| ())
+    }
+
+    type B1218Set = fn(&mut p::RouteConfiguration, String);
+    type B1218Add = fn(&mut p::RouteConfiguration, p::HeaderValueOption);
+
+    /// 欄ごとに、`bad` の値の在るルート表は欄の名前を含む誤りで断り、`good` の値は通す
+    fn b1218_check(cases: &[(&str, B1218Set)], bad: &[&str], good: &[&str]) {
+        for (field, set) in cases {
+            for v in bad {
+                let got = b1218_table(|rc| set(rc, v.to_string()));
+                assert!(
+                    matches!(&got, Err(e) if e.contains(field)),
+                    "{field} {v:?}: {got:?}"
+                );
+            }
+            for v in good {
+                let got = b1218_table(|rc| set(rc, v.to_string()));
+                assert!(got.is_ok(), "{field} {v:?}: {got:?}");
+            }
+        }
+    }
+
+    const B1218_CRLF: [&str; 3] = ["a\rb", "a\nx-injected: 1", "a\0b"];
+
+    /// B-1218: ヘッダの値に書く欄（足し込み・CORS・リダイレクトの方式）は CR・LF・NUL を断る
+    #[test]
+    fn b1218_header_values_with_cr_lf_nul_are_refused() {
+        let cases: &[(&str, B1218Set)] = &[
+            ("request_headers_to_add", |rc, v| {
+                rc.request_headers_to_add = vec![b1218_header("x-a", &v)]
+            }),
+            ("response_headers_to_add", |rc, v| {
+                rc.response_headers_to_add = vec![b1218_header("x-a", &v)]
+            }),
+            ("request_headers_to_add", |rc, v| {
+                rc.virtual_hosts[0].request_headers_to_add = vec![b1218_header("x-a", &v)]
+            }),
+            ("response_headers_to_add", |rc, v| {
+                rc.virtual_hosts[0].response_headers_to_add = vec![b1218_header("x-a", &v)]
+            }),
+            ("request_headers_to_add", |rc, v| {
+                rc.virtual_hosts[0].routes[0].request_headers_to_add = vec![b1218_header("x-a", &v)]
+            }),
+            ("response_headers_to_add", |rc, v| {
+                rc.virtual_hosts[0].routes[0].response_headers_to_add =
+                    vec![b1218_header("x-a", &v)]
+            }),
+            ("weighted_clusters.request_headers_to_add", |rc, v| {
+                b1218_weighted(rc).request_headers_to_add = vec![b1218_header("x-a", &v)]
+            }),
+            ("weighted_clusters.response_headers_to_add", |rc, v| {
+                b1218_weighted(rc).response_headers_to_add = vec![b1218_header("x-a", &v)]
+            }),
+            ("request_headers_to_add", |rc, v| {
+                let mut h = b1218_header("x-a", "");
+                h.header.as_mut().unwrap().raw_value = v.into_bytes();
+                rc.request_headers_to_add = vec![h];
+            }),
+            ("cors.allow_methods", |rc, v| {
+                rc.virtual_hosts[0].cors = Some(p::CorsPolicy {
+                    allow_methods: v,
+                    ..Default::default()
+                })
+            }),
+            ("cors.allow_headers", |rc, v| {
+                rc.virtual_hosts[0].cors = Some(p::CorsPolicy {
+                    allow_headers: v,
+                    ..Default::default()
+                })
+            }),
+            ("cors.expose_headers", |rc, v| {
+                b1218_action(rc).cors = Some(p::CorsPolicy {
+                    expose_headers: v,
+                    ..Default::default()
+                })
+            }),
+            ("cors.max_age", |rc, v| {
+                b1218_action(rc).cors = Some(p::CorsPolicy {
+                    max_age: v,
+                    ..Default::default()
+                })
+            }),
+            ("cors.allow_headers", |rc, v| {
+                use prost::Message as _;
+                let c = p::CorsFilterPolicy {
+                    allow_headers: v,
+                    ..Default::default()
+                };
+                rc.virtual_hosts[0].routes[0]
+                    .typed_per_filter_config
+                    .insert(
+                        "envoy.filters.http.cors".into(),
+                        p::Any {
+                            type_url: T_CORS.into(),
+                            value: c.encode_to_vec(),
+                        },
+                    );
+            }),
+            ("redirect.scheme_redirect", |rc, v| {
+                b1218_redirect(
+                    rc,
+                    p::RedirectAction {
+                        scheme_redirect: v,
+                        ..Default::default()
+                    },
+                )
+            }),
+        ];
+        b1218_check(
+            cases,
+            &B1218_CRLF,
+            &["", "GET, POST", "x-a, x-b", "a b\tc", "https"],
+        );
+    }
+
+    /// B-1218: `Host`・`:authority`・`location` のホストに書く欄は、空白と制御文字も断る
+    #[test]
+    fn b1218_hosts_with_whitespace_or_cr_lf_nul_are_refused() {
+        let cases: &[(&str, B1218Set)] = &[
+            ("host_rewrite_literal", |rc, v| {
+                b1218_action(rc).host_rewrite =
+                    Some(p::route_action::HostRewrite::HostRewriteLiteral(v))
+            }),
+            ("weighted_clusters.host_rewrite_literal", |rc, v| {
+                b1218_weighted(rc).host_rewrite_literal = v
+            }),
+            ("redirect.host_redirect", |rc, v| {
+                b1218_redirect(
+                    rc,
+                    p::RedirectAction {
+                        host_redirect: v,
+                        ..Default::default()
+                    },
+                )
+            }),
+        ];
+        let mut bad = B1218_CRLF.to_vec();
+        bad.extend(["a b", "a\tb", "a\x7fb"]);
+        b1218_check(
+            cases,
+            &bad,
+            &["", "svc.ns.svc.cluster.local", "a.example:8080", "[::1]:80"],
+        );
+    }
+
+    /// B-1218: 要求の行と `location` のパスに書く欄は、空白・制御文字・`#` も断る
+    #[test]
+    fn b1218_paths_with_whitespace_fragment_or_cr_lf_nul_are_refused() {
+        let cases: &[(&str, B1218Set)] = &[
+            ("prefix_rewrite", |rc, v| {
+                b1218_action(rc).prefix_rewrite = v
+            }),
+            ("regex_rewrite.substitution", |rc, v| {
+                b1218_action(rc).regex_rewrite = Some(p::RegexMatchAndSubstitute {
+                    pattern: Some(regex("^/(.*)$")),
+                    substitution: v,
+                })
+            }),
+            ("redirect.path_redirect", |rc, v| {
+                b1218_redirect(
+                    rc,
+                    p::RedirectAction {
+                        path_redirect: v,
+                        ..Default::default()
+                    },
+                )
+            }),
+            ("redirect.prefix_rewrite", |rc, v| {
+                b1218_redirect(
+                    rc,
+                    p::RedirectAction {
+                        prefix_rewrite: v,
+                        ..Default::default()
+                    },
+                )
+            }),
+        ];
+        let mut bad = B1218_CRLF.to_vec();
+        bad.extend(["/a b", "/a\tb", "/a\x7fb", "/a#b"]);
+        b1218_check(
+            cases,
+            &bad,
+            &["", "/echo", "/a?b=1&c=%20", "/\u{e9}", r"/v2/\1"],
+        );
+    }
+
+    /// B-1218: 足し込めないヘッダの名前。`:` で始まる名前・枠付けと宛先と接続に関わる名前・名前の形でない物を、要求の側でも
+    /// 応答の側でも断る
+    #[test]
+    fn b1218_header_additions_with_reserved_names_are_refused() {
+        let sides: &[(&str, B1218Add)] = &[
+            ("request_headers_to_add", |rc, h| {
+                rc.virtual_hosts[0].routes[0].request_headers_to_add = vec![h]
+            }),
+            ("response_headers_to_add", |rc, h| {
+                rc.virtual_hosts[0].routes[0].response_headers_to_add = vec![h]
+            }),
+        ];
+        for (field, set) in sides {
+            for name in [
+                ":path",
+                ":authority",
+                "Host",
+                "content-length",
+                "Transfer-Encoding",
+                "connection",
+                "upgrade",
+                "keep-alive",
+                "proxy-connection",
+                "te",
+                "trailer",
+                "",
+                "x a",
+                "x-a\r\nx-injected",
+                "x-a:",
+            ] {
+                let got = b1218_table(|rc| set(rc, b1218_header(name, "v")));
+                assert!(
+                    matches!(&got, Err(e) if e.contains(field) && e.contains("cannot be added")),
+                    "{field} {name:?}: {got:?}"
+                );
+            }
+            for name in ["x-a", "X-Env", "proxy-authorization", "cache-control"] {
+                let got = b1218_table(|rc| set(rc, b1218_header(name, "v")));
+                assert!(got.is_ok(), "{field} {name:?}: {got:?}");
+            }
+        }
+    }
+
+    /// B-1218: リスナーの側の欄（HCM の `server_name`・トレースのコレクタ・HBONE の CONNECT の宛先）
+    #[test]
+    fn b1218_listener_strings_are_checked() {
+        use prost::Message as _;
+        let chain = |name: &str, type_url: &str, value: Vec<u8>| {
+            let fc = p::FilterChain {
+                name: "c".into(),
+                filters: vec![p::Filter {
+                    name: name.into(),
+                    typed_config: Some(p::Any {
+                        type_url: type_url.into(),
+                        value,
+                    }),
+                }],
+                ..Default::default()
+            };
+            filter_chain(&fc, &mut Registry::default(), Direction::Outbound).map(|_| ())
+        };
+        let hcm = |server_name: &str, zipkin: Option<crate::mesh::tracing::ZipkinConfig>| {
+            use crate::mesh::tracing::{HcmTracingFull, TracingHttp, T_ZIPKIN};
+            let hcm = p::HttpConnectionManager {
+                server_name: server_name.into(),
+                tracing: zipkin.map(|z| HcmTracingFull {
+                    provider: Some(TracingHttp {
+                        typed_config: Some(p::Any {
+                            type_url: T_ZIPKIN.into(),
+                            value: z.encode_to_vec(),
+                        }),
+                    }),
+                    ..Default::default()
+                }),
+                route_specifier: Some(p::hcm::RouteSpecifier::Rds(p::Rds {
+                    route_config_name: "80".into(),
+                })),
+                ..Default::default()
+            };
+            chain(
+                "envoy.filters.network.http_connection_manager",
+                p::T_HCM,
+                hcm.encode_to_vec(),
+            )
+        };
+        let zipkin = |endpoint: &str, hostname: &str| {
+            Some(crate::mesh::tracing::ZipkinConfig {
+                collector_cluster: "outbound|9411||zipkin.istio-system.svc.cluster.local".into(),
+                collector_endpoint: endpoint.into(),
+                collector_hostname: hostname.into(),
+                ..Default::default()
+            })
+        };
+        let tunnel = |hostname: &str| {
+            let tp = p::TcpProxy {
+                cluster_specifier: Some(p::tcp_proxy::ClusterSpecifier::Cluster("c".into())),
+                tunneling_config: Some(p::tcp_proxy::TunnelingConfig {
+                    hostname: hostname.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            chain(
+                "envoy.filters.network.tcp_proxy",
+                p::T_TCP_PROXY,
+                tp.encode_to_vec(),
+            )
+        };
+        let refused = |got: R<()>, field: &str| {
+            assert!(
+                matches!(&got, Err(e) if e.contains(field)),
+                "{field}: {got:?}"
+            );
+        };
+        for bad in B1218_CRLF {
+            refused(hcm(bad, None), "server_name");
+        }
+        for bad in ["/a\r\nx: 1", "/a b", "http://c/a\nb"] {
+            refused(hcm("", zipkin(bad, "c")), "tracing collector path");
+        }
+        for bad in ["c\r\nx: 1", "c d"] {
+            refused(
+                hcm("", zipkin("/api/v2/spans", bad)),
+                "tracing collector host",
+            );
+        }
+        refused(
+            hcm("", zipkin("http://c\r\nd/api/v2/spans", "")),
+            "tracing collector host",
+        );
+        for bad in ["a.example:80\r\nx: 1", "a b"] {
+            refused(tunnel(bad), "tunneling_config.hostname");
+        }
+        hcm("istio-envoy", zipkin("/api/v2/spans", "")).unwrap();
+        hcm("", zipkin("http://zipkin:9411/api/v2/spans", "")).unwrap();
+        tunnel("%DOWNSTREAM_LOCAL_ADDRESS%").unwrap();
+    }
+
+    /// B-1232: CORS の値が `route.v3.FilterConfig` の `disabled: true` の包みや知らない型なら、効かせない指定にする
+    /// （仮想ホストの指定を引き継がせない）。実際の要求で、許可のヘッダが付かず preflight が上流へ届く事を見る
+    #[test]
+    fn b1232_disabled_or_unknown_route_cors_does_not_inherit_the_virtual_host() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        use crate::mesh::testing::{self, values, Opts};
+        let allowing = any_of(
+            T_CORS,
+            cat(&[f(1, f(1, "https://a.example")), cors_common()]),
+        );
+        let wrapped = |fields: Vec<u8>| any_of(T_ROUTE_FILTER_CONFIG, fields);
+        let cases = [
+            ("disabled", wrapped(n(3, 1))),
+            (
+                "disabled with a config",
+                wrapped(cat(&[
+                    f(1, cat(&[f(1, T_CORS), f(2, &allowing.value)])),
+                    n(3, 1),
+                ])),
+            ),
+            (
+                "unknown type in the wrapper",
+                wrapped(f(1, f(1, "type.googleapis.com/x.Y"))),
+            ),
+            ("empty wrapper", wrapped(Vec::new())),
+            (
+                "optional and unreadable",
+                wrapped(cat(&[f(1, cat(&[f(1, T_CORS), f(2, [0x08u8])])), n(2, 1)])),
+            ),
+            (
+                "unknown type",
+                any_of("type.googleapis.com/x.Y", Vec::new()),
+            ),
+        ];
+        let upstream = testing::upstream(
+            2 * cases.len(),
+            Some(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nup"),
+        );
+        for (case, route_value) in cases {
+            let cors = |a: p::Any| HashMap::from([("envoy.filters.http.cors".to_string(), a)]);
+            let route = per_filter_cors(&cors(route_value), None).expect(case);
+            let vhost = per_filter_cors(&cors(allowing.clone()), None).unwrap();
+            assert_cors(vhost.as_ref().unwrap());
+            let mut m = testing::mesh(Opts {
+                filters: vec![HttpFilterCfg::Cors],
+                upstream: Some(upstream),
+                ..Opts::default()
+            });
+            {
+                let ctx = Arc::get_mut(&mut m.ctx).unwrap();
+                let hcm = Arc::get_mut(&mut ctx.hcm).unwrap();
+                let RouteRef::Inline(t) = &mut hcm.routes else {
+                    unreachable!()
+                };
+                let vh = &mut Arc::get_mut(t).unwrap().vhosts[0];
+                vh.cors = vhost;
+                vh.routes[0].cors = route;
+            }
+            crate::runtime::block_on(async move {
+                for req in [
+                    &b"GET / HTTP/1.1\r\nhost: svc\r\norigin: https://a.example\r\n\r\n"[..],
+                    b"OPTIONS / HTTP/1.1\r\nhost: svc\r\norigin: https://a.example\r\n\
+                      access-control-request-method: GET\r\n\r\n",
+                ] {
+                    let r = testing::h1_exchange(&m.ctx, &[req]).await.remove(0);
+                    assert_eq!((r.status, &r.body[..]), (200, &b"up"[..]), "{case} {r:?}");
+                    for name in [
+                        "access-control-allow-origin",
+                        "access-control-allow-credentials",
+                        "access-control-allow-methods",
+                    ] {
+                        assert!(values(&r.headers, name).is_empty(), "{case} {name} {r:?}");
+                    }
+                }
+            });
+        }
+    }
+
+    fn any_of(type_url: &str, value: Vec<u8>) -> p::Any {
+        p::Any {
+            type_url: type_url.into(),
+            value,
+        }
+    }
+
+    /// B-1232: 包みの中の CorsPolicy は今の道で読む。任意の指定でなければ、読めない中身は断る。知らない型は警告する
+    #[test]
+    fn b1232_wrapped_cors_policy_is_read() {
+        let read = |fields: Vec<u8>| {
+            let m = HashMap::from([(
+                "envoy.filters.http.cors".to_string(),
+                any_of(T_ROUTE_FILTER_CONFIG, fields),
+            )]);
+            wire::collect(|| per_filter_cors(&m, None))
+        };
+        let body = cat(&[f(1, f(1, "https://a.example")), cors_common()]);
+        let inner = f(1, cat(&[f(1, T_CORS), f(2, &body)]));
+        let (got, found) = read(inner);
+        assert_cors(&got.unwrap().unwrap());
+        assert_eq!(kinds(&found.warned), Vec::<String>::new());
+        assert_eq!(kinds(&found.refused), Vec::<String>::new());
+
+        let unreadable = f(1, cat(&[f(1, T_CORS), f(2, [0x08u8])]));
+        let e = read(unreadable.clone()).0.expect_err("refused");
+        assert!(e.contains("envoy.filters.http.cors"), "{e}");
+        assert_inert_cors(&read(cat(&[unreadable, n(2, 1)])).0.unwrap().unwrap());
     }
 }

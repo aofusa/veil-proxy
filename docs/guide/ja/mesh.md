@@ -67,7 +67,8 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
     応答には `Vary: Origin` が付きます。ほかの origin の preflight は上流へ渡します。`unmatchedPreflights: IGNORE` なら
     `403` で答えます。許していない origin への応答では、アプリの付けた CORS のヘッダはそのまま残ります（`corsPolicy` は、
     アプリの許可を絞りません）。要求の一部にだけ効かせる指定（`filter_enabled` が 100% 未満。0% を含む）は適用せず、CORS の
-    ヘッダを足しません。
+    ヘッダを足しません。ルートか仮想ホストの `typed_per_filter_config` が CORS を切る指定（`FilterConfig` の
+    `disabled: true`）や veil の読めない値なら、CORS のヘッダを付けず、仮想ホストの指定も引き継ぎません。
   - WebSocket: ルートの `upgrade_configs` の `websocket` の指定は、`HttpConnectionManager` の指定をどちらの向きにも
     上書きします。アップグレードを通さない要求は、`Upgrade` を付けない普通の要求として上流へ渡します。それでも上流が `101` を
     返した場合は、`502` を返して接続を閉じます。`upgrade_configs` に食い違う `websocket` の指定が 2 つあれば、WebSocket は
@@ -314,6 +315,17 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
   メタデータの値の `null_match`・`double_match`・中身の無い規則／主体／JWT の要件の並び・
   JWT の規則のパスのほかの条件。
 - `require_tls: EXTERNAL_ONLY`（EnvoyFilter でだけ書けます）は拒否（NACK）します。
+- 制御プレーンから来て、要求・応答に書く文字列は、設定を受け取った時に検査します。通らない設定は当てません。Istio では
+  拒否（NACK）して前の設定のまま動き、Linkerd では前のポリシーのまま動きます（前の物が無ければ接続を断ります）。
+  - ヘッダの値（ヘッダの足し込み、CORS の `allowMethods`・`allowHeaders`・`exposeHeaders`・`maxAge`、リダイレクトの
+    方式、HCM の `server_name`）は、CR・LF・NUL を含められません。
+  - ホスト（`rewrite.authority`、リダイレクトのホスト、Zipkin のコレクタのホスト、HBONE のトンネルのホスト名）は、
+    空白・制御文字を含められません。
+  - パス（`rewrite.uri`、`uriRegexRewrite` の置き換えの文字列、リダイレクトのパス、Zipkin のコレクタのパス）は、
+    空白・制御文字・`#` を含められません。
+  - ヘッダの足し込み（`add`・`set`。要求と応答の両方）は、`:` で始まる名前と、`Host`・`Content-Length`・
+    `Transfer-Encoding`・`Connection`・`Upgrade`・`Keep-Alive`・`Proxy-Connection`・`TE`・`Trailer` を受け付けません。
+    ホストを変えるには `rewrite.authority` を使います。ヘッダを消す指定には制限がありません。
 - veil が読めない・検査しない検証の設定は拒否（NACK）し、前の設定のまま動きます（検証なしの接続にはしません）:
   - 信頼アンカーの与え方: インラインでない `trusted_ca`（ファイル・環境変数。SDS の秘密は可）、`system_root_certs`、
     `ca_certificate_provider_instance`、`watched_directory`、証明書の提供者（`validation_context_certificate_provider`・

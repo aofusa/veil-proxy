@@ -71,7 +71,9 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
     upstream, or answered with `403` with `unmatchedPreflights: IGNORE`. On a response to an origin that is not
     allowed, the application's own CORS headers stay as they are (`corsPolicy` does not narrow what the application
     allows). A policy that applies to only part of the requests (`filter_enabled` below 100 %, including 0 %) is not
-    applied: veil adds no CORS headers.
+    applied: veil adds no CORS headers. A route or virtual host whose `typed_per_filter_config` turns CORS off
+    (`disabled: true` in a `FilterConfig`), or holds a value veil cannot read, gets no CORS headers and does not inherit
+    the virtual host's policy.
   - WebSocket: a route's `upgrade_configs` entry for `websocket` overrides the `HttpConnectionManager` setting, in
     both directions. A request that is not allowed to upgrade is forwarded as an ordinary request, without `Upgrade`.
     If the upstream still answers it with `101`, veil answers `502` and closes the connection. When `upgrade_configs`
@@ -373,6 +375,19 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   `double_match`, empty lists of rules, principals or JWT requirements, and any condition other than the path in a JWT
   rule.
 - `require_tls: EXTERNAL_ONLY` (only possible with an EnvoyFilter) is rejected (NACK).
+- veil checks the strings from the control plane that it writes into a request or a response when the configuration
+  arrives. A configuration that fails the check is not applied: with Istio it is rejected (NACK) and the previous
+  configuration stays in effect; with Linkerd the previous policy stays in use, and without one, connections are
+  refused.
+  - A header value (header additions, CORS `allowMethods` / `allowHeaders` / `exposeHeaders` / `maxAge`, a redirect
+    scheme, the HCM `server_name`) must not contain CR, LF or NUL.
+  - A host (`rewrite.authority`, a redirect host, the Zipkin collector host, the HBONE tunnel host name) must not
+    contain whitespace or control characters.
+  - A path (`rewrite.uri`, the substitution of `uriRegexRewrite`, a redirect path, the Zipkin collector path) must not
+    contain whitespace, control characters or `#`.
+  - Header additions (`add` and `set`, on requests and on responses) are not accepted for names that start with `:`,
+    or for `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `Keep-Alive`, `Proxy-Connection`,
+    `TE` and `Trailer`. To change the host, use `rewrite.authority`. Removing headers is not restricted.
 - Validation settings that veil cannot read or does not check are rejected (NACK), and the previous configuration stays
   in effect; veil never falls back to an unverified connection:
   - trust anchors: a `trusted_ca` that is not inline (a file or an environment variable; SDS secrets are fine),
