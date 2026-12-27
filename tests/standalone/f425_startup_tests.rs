@@ -436,13 +436,16 @@ const CONTINUES: &str = r#"(module
   (memory (export "memory") 1)
   (func (export "proxy_on_context_create") (param i32 i32)))"#;
 
-/// 前のエンジンを処理中の要求が持つ間に作り直すと、生きている 3 つ分が収まらないので断る。要求が終われば通る（B-1107）。
-/// 起動のエンジンも、持つ要求が無くなれば数から外れる
+/// 前のエンジンを処理中の要求が持つ間の作り直しは、生きている全部を数えて、収まらなければ作る前に断る。要求が終われば通る
+/// （B-1107）。起動のエンジンも、持つ要求が無くなれば数から外れる
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn b1107_an_engine_held_by_a_request_counts_in_the_next_reload() {
-    // 1 つで約 43 TiB の番地を予約する: 2 つは収まり（86 TiB）、3 つは収まらない（130 TiB。上限 128 TiB）
-    const SLOTS: u32 = 11_000;
+    // 起動の構成は約 75 TiB の番地を予約する。小さい構成へのリロードの後、約 55 TiB の構成へ戻すリロードは、起動のエンジンが
+    // 残る間は、合計が 128 TiB を超える（起動のエンジンが落ちれば収まる）。番地は実行ファイルの前後に分かれるので、1 つの
+    // 予約がそれぞれの隙間に収まる大きさにする
+    const BIG: u32 = 19_000;
+    const AFTER: u32 = 14_000;
     // 理由付き allow: 試験の中の読み（データプレーン外）
     #[allow(clippy::disallowed_methods)]
     let max_map_count = std::fs::read_to_string("/proc/sys/vm/max_map_count")
@@ -476,15 +479,17 @@ fn b1107_an_engine_held_by_a_request_counts_in_the_next_reload() {
     let modules = tempfile::tempdir().unwrap();
     let wat = modules.path().join("c.wat");
     std::fs::write(&wat, CONTINUES).unwrap();
-    let edit = |c: String| {
-        with_slots(c, SLOTS)
-            + &format!(
-                "\n[[wasm.modules]]\nname = \"c\"\npath = \"{}\"\n\
-                 \n[[route]]\nmodules = [\"c\"]\n[route.conditions]\npath = \"/slow\"\n\
-                 [route.action]\ntype = \"Proxy\"\nurl = \"http://127.0.0.1:{port}/\"\n",
-                tp(&wat)
-            )
+    let add_slow = |c: String| {
+        c + &format!(
+            "\n[[wasm.modules]]\nname = \"c\"\npath = \"{}\"\n\
+             \n[[route]]\nmodules = [\"c\"]\n[route.conditions]\npath = \"/slow\"\n\
+             [route.action]\ntype = \"Proxy\"\nurl = \"http://127.0.0.1:{port}/\"\n",
+            tp(&wat)
+        )
     };
+    let edit = |c: String| add_slow(with_slots(c, BIG));
+    let small = |c: String| add_slow(with_slots(c, 8));
+    let after = |c: String| add_slow(with_slots(c, AFTER));
     let routes = [("a", "m", "a")];
     let s = Site::start_as("a", "", &routes, edit);
     let clear = s.ports.clear;
@@ -503,12 +508,12 @@ fn b1107_an_engine_held_by_a_request_counts_in_the_next_reload() {
     at_upstream
         .recv_timeout(WASM_STARTUP)
         .unwrap_or_else(|_| panic!("the request did not reach the upstream\n{}", s.veil.log()));
-    // 1 回目: 起動のエンジン（要求が持つ）と新しいエンジンの 2 つは収まる
+    // 1 回目: 起動のエンジン（要求が持つ）と小さい新しいエンジンは収まる
     let second = [("a", "m", "a"), ("c", "m", "c")];
-    s.reloaded(|s| s.reload_as("a", "", &second, edit));
-    // 2 回目: 要求が持つ前のエンジン + 動いているエンジン + 新しいエンジン
+    s.reloaded(|s| s.reload_as("a", "", &second, small));
+    // 2 回目: 要求が持つ起動のエンジン + 動いている小さいエンジン + 新しいエンジン
     let third = [("a", "m", "a"), ("d", "m", "d")];
-    s.reload_as("a", "", &third, edit);
+    s.reload_as("a", "", &third, after);
     s.wait("Keeping previous configuration", 1);
     s.wait("instances of the WASM engines still loaded", 1);
     s.wait("conf=[d]", 0);
@@ -521,7 +526,7 @@ fn b1107_an_engine_held_by_a_request_counts_in_the_next_reload() {
     let before = s.lines(DONE);
     wait_until(WASM_STARTUP, || {
         std::thread::sleep(std::time::Duration::from_secs(3));
-        s.reload_as("a", "", &third, edit);
+        s.reload_as("a", "", &third, after);
         wait_until(std::time::Duration::from_secs(10), || {
             s.lines(DONE) > before
         })
