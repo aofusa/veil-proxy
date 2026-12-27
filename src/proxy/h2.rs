@@ -5320,10 +5320,6 @@ pub(super) async fn h2_sendfile(
         Some(cache::StaticFileOutcome::Sibling(info, found)) => {
             return h2_open_file_task(static_route!(), sreq, at, info, Some(found)).await;
         }
-        // B-321: 丸ごと読む量の上限
-        Some(cache::StaticFileOutcome::Busy) => {
-            return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
-        }
         Some(cache::StaticFileOutcome::Directory(_)) => {
             // ディレクトリの場合は同じハンドルの下のインデックスファイルでもう一度呼ぶ。B-621 の 3 回目（R3-C）: 1 つのファイルの
             // ルートは通常のファイルだけを配る（名前がディレクトリ等なら索引へ回らず 404。この冷たい腕の中だけで分け、
@@ -5352,9 +5348,6 @@ pub(super) async fn h2_sendfile(
                 Some(cache::StaticFileOutcome::Sibling(info, found)) => {
                     return h2_open_file_task(static_route!(), sreq, idx_at, info, Some(found))
                         .await;
-                }
-                Some(cache::StaticFileOutcome::Busy) => {
-                    return h2_emit_error(resp_tx, notify, 503, b"Service Unavailable").await;
                 }
                 // index が無い・さらにディレクトリ（安全側に倒して 403）。1 つのファイルのルートは 404
                 Some(cache::StaticFileOutcome::Directory(_)) | None => {

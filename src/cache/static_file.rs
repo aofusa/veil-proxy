@@ -41,27 +41,24 @@ pub enum StaticFileOutcome {
     File(CachedFileInfo, Bytes),
     /// 本体のキャッシュに入らず、1 単位（256 KiB）より大きい（か、丸ごと読む枠が尽きている・本体が要らないかもしれない要求の
     /// 64 KiB 超の）通常ファイル:
-    /// メタデータだけ（本体は読んでいない。必ず開いた fd を持つので、呼び出し側はそれから読む。F-408・B-932・B-936）。
-    /// `open_static_file` だけが返す
+    /// メタデータだけ（本体は読んでいない。必ず開いた fd を持つので、呼び出し側はそれから読む。F-408・B-932・B-936）
     Open(CachedFileInfo),
     /// `File` と同じで、クライアントが受ける方式の事前圧縮の兄弟が無いことも、同じ仕事の中で確かめた（呼び出し側は探さない。
-    /// B-948）。`open_static_file` だけが返す
+    /// B-948）
     Alone(CachedFileInfo, Bytes),
     /// `Open` と同じ（元のファイルは開いただけ）で、返す候補の兄弟も同じ仕事の中で開いた（`precompressed::accept_found` へ
-    /// 渡す。B-948）。`open_static_file` だけが返す
+    /// 渡す。B-948）
     Sibling(CachedFileInfo, Box<FoundSibling>),
     /// ディレクトリだった: index 解決が必要（本体は読んでいない）。
     Directory(CachedFileInfo),
-    /// キャッシュに入らない大きさのファイルを丸ごと読む量の上限に達した（503 相当。本体は読んでいない）。
-    /// B-321: HTTP/2・HTTP/3 の静的配信はファイルを丸ごと読むので、大きなファイルへの並行の要求でメモリを
-    /// 使い切れた（F24）
-    Busy,
 }
 
 /// この大きさまではコンテンツキャッシュに入る（入らないものだけ読む量を数える）
+// F-408: 合計の上限より大きいファイル・件数の上限が 0 のキャッシュには入ることがないので、要求ごとに丸ごと読ませない
+// （`max_file_size_bytes` だけを大きくした設定で、1 つの要求がファイルの大きさのメモリを確保した）
 fn cache_limit(cfg: &StaticContentCacheConfig) -> u64 {
-    if cfg.enabled {
-        cfg.max_file_size_bytes
+    if cfg.enabled && cfg.max_entries != 0 {
+        cfg.max_file_size_bytes.min(cfg.max_total_bytes)
     } else {
         0
     }
@@ -73,24 +70,13 @@ fn cache_limit(cfg: &StaticContentCacheConfig) -> u64 {
 /// - どちらか欠けている場合、ハンドルの下で開いて同じ fd から属性と本体を読み（Linux はワーカーの上で済めばそこで、
 ///   済まなければ 1 回の offload）、両方のキャッシュへ登録する。
 /// - 開けない（無い・ルートの外へ出る・読めない）ときは `None`（404）。
-pub async fn get_static_file_with_content(
-    at: At<'_>,
-    ofc: Option<&OpenFileCacheConfig>,
-    content_cfg: &StaticContentCacheConfig,
-) -> Option<StaticFileOutcome> {
-    // 塊で送らないので、塊で送る配信の枠は使わない
-    get_static_file_in::<_, _, false>(ThisThread, at, ofc, content_cfg, |_| None).await
-}
-
-/// [`get_static_file_with_content`] の、大きいファイルを塊で送る呼び出し側の版（F-408）。本体のキャッシュに入らず 1 単位
-/// （256 KiB）より大きいファイルは、読まずに [`StaticFileOutcome::Open`] を返す。64 KiB を超えて 1 単位までは、このワーカーの
-/// 枠が取れれば丸ごと読み、尽きていれば `Open`（B-932）。`Busy` を返さない。
+/// - 本体のキャッシュに入らず 1 単位（256 KiB）より大きいファイルは、読まずに [`StaticFileOutcome::Open`] を返す（呼び出し側が
+///   塊で読んで送る。F-408）。64 KiB を超えて 1 単位までは、このワーカーの枠が取れれば丸ごと読み、尽きていれば `Open`（B-932）。
 ///
 /// `need` は、要求と名前だけから決めた「200 で本体を送りそうか」（`StaticRequest::body_need`。渡すのは `at` の名前）。`Unlikely` なら、64 KiB を超えて
 /// 1 単位までのファイルも読まずに `Open` を返す（呼び出し側が応答を決めてから、要る分だけ読む。B-936）。`UnlessSibling` なら、
 /// その大きさのファイルの兄弟を、開くのと同じ仕事の中で探す（B-948。無ければ元のファイルを読んで `Alone`、有れば兄弟を読んで
 /// `Sibling`）。キャッシュに入る大きさ・64 KiB 以下では呼ばない（ディスクを待つときは大きさが分かる前に 1 度呼ぶ）
-#[cfg(any(feature = "http2", feature = "http3"))]
 pub async fn open_static_file(
     at: At<'_>,
     ofc: Option<&OpenFileCacheConfig>,
@@ -119,12 +105,11 @@ pub async fn open_static_file(
             by_table,
         ))
     };
-    get_static_file_in::<_, _, true>(ThisThread, at, ofc, content_cfg, whole).await
+    get_static_file_in(ThisThread, at, ofc, content_cfg, whole).await
 }
 
 /// `open_static_file` の、表のあるルートの兄弟の確かめ。
 // B-970: 展開させると「丸ごと読む条件」の閉包が大きくなって呼び出しになり、事前圧縮の無いルートにも費用が載る
-#[cfg(any(feature = "http2", feature = "http3"))]
 #[inline(never)]
 fn absent_by_table(
     at: At<'_>,
@@ -135,10 +120,10 @@ fn absent_by_table(
     precompressed::known_absent(ThisThread, at, original, encodings, ofc)
 }
 
-/// [`get_static_file_with_content`]・`open_static_file`（`STREAM`）の、使う索引を選べる版（F-361。試験は自分で作った
-/// 索引を渡す）。`whole` は、塊で送る配信が、枠の要る大きさのファイルを丸ごと読む条件（要る時だけ、このスレッドで呼ぶ。渡すのは
+/// [`open_static_file`] の、使う索引を選べる版（F-361。試験は自分で作った索引を渡す）。`whole` は、枠の要る大きさの
+/// ファイルを丸ごと読む条件（要る時だけ、このスレッドで呼ぶ。渡すのは
 /// 分かっている元のファイルの同一性: ワーカーの上の道は開いたファイル、offload の道は前のエントリ）
-async fn get_static_file_in<L, W, const STREAM: bool>(
+async fn get_static_file_in<L, W>(
     l: L,
     at: At<'_>,
     ofc: Option<&OpenFileCacheConfig>,
@@ -173,7 +158,7 @@ where
     // F-304: 経路・属性・本体がカーネルのキャッシュにあれば、ワーカーの上でブロックせずに開いて読む（offload の往復と、
     // HTTP/3 で応答が 1 周回遅れるのを無くす）。ディスクを待つときだけ下の offload で読む
     #[cfg(target_os = "linux")]
-    let on_worker = open_and_read_cached::<STREAM>(at, reuse.as_ref(), limit, keep_fd, &whole);
+    let on_worker = open_and_read_cached(at, reuse.as_ref(), limit, keep_fd, &whole);
     #[cfg(not(target_os = "linux"))]
     let on_worker: Option<Option<Loaded>> = None;
     let loaded = match on_worker {
@@ -181,14 +166,10 @@ where
         None => {
             let (root, rel) = at.owned();
             // B-932: 枠はこのワーカーのもの（offload のスレッドのものではない）
-            let whole = if STREAM {
-                whole(reuse.as_ref().map(file_cache::ReusableFileInfo::ident))
-            } else {
-                None
-            };
+            let whole = whole(reuse.as_ref().map(file_cache::ReusableFileInfo::ident));
             // offload 専用ワーカースレッド内で開いて読む（イベントループをブロックしない）
             let loaded = crate::runtime::offload::offload(move || {
-                open_and_read::<STREAM>(&root, &rel, reuse.as_ref(), limit, keep_fd, whole)
+                open_and_read(&root, &rel, reuse.as_ref(), limit, keep_fd, whole)
             })
             .await;
             loaded
@@ -243,7 +224,6 @@ where
                 found,
             ))
         }
-        Loaded::Busy => Some(StaticFileOutcome::Busy),
         Loaded::Directory(mut meta) => {
             meta.set_stamp(meta_stamp);
             let meta = file_cache::get_file_cache().insert_in(l, at, meta, ofc);
@@ -261,8 +241,6 @@ enum Loaded {
     /// 開いただけの元のファイルと、その兄弟（B-948）
     Sibling(FileEntry, Box<FoundSibling>),
     Directory(FileEntry),
-    /// 読む量の上限に達した（B-321。本体は読んでいない）
-    Busy,
 }
 
 /// offload 専用ワーカースレッド内で実行する同期関数: ルートのハンドルの下の `rel` を開き、同じ fd から fstat と本体
@@ -271,7 +249,7 @@ enum Loaded {
 /// **名前で開き直してはならない**（fd を捨てて open し直すと 1 回の offload で完結させる意味が無くなり、開いたものと
 /// 読んだものが別のファイルになり得る）。
 // offload 専用ワーカースレッド内から呼ばれる同期 FS 操作（呼び出し元が offload で包む）
-fn open_and_read<const STREAM: bool>(
+fn open_and_read(
     root: &StaticRoot,
     rel: &str,
     prev: Option<&file_cache::ReusableFileInfo>,
@@ -296,7 +274,7 @@ fn open_and_read<const STREAM: bool>(
 
     // B-321: キャッシュに入らない大きさなら、読む前に読む量を予約する
     let mut look = None;
-    let mode = read_mode::<STREAM>(meta.len(), cache_limit, || {
+    let mode = read_mode(meta.len(), cache_limit, || {
         let ((budget, siblings), by_table) = whole?;
         // B-948: 表の知識で決めた丸ごと読みは、引いた版（`prev`）にだけ有効。開いたファイルが違えば、分からない時と同じに
         // 開くだけにする（`select` が新しい版の兄弟を探す）。予約の前に決めるので、返す予約は無い
@@ -312,7 +290,6 @@ fn open_and_read<const STREAM: bool>(
             share(&mut info, file);
             return Some(Loaded::Open(info));
         }
-        ReadMode::Busy => return Some(Loaded::Busy),
     };
     if let Some((budget, siblings)) = look {
         let mtime = info.validators.mtime_secs;
@@ -353,10 +330,9 @@ fn read_sibling(
     budget: StreamBudget,
     read: impl FnOnce(&mut std::fs::File) -> Option<Bytes>,
 ) -> Option<FoundSibling> {
-    let data = match read_mode::<true>(entry.file_size, cache_limit, || Some(budget)) {
+    let data = match read_mode(entry.file_size, cache_limit, || Some(budget)) {
         ReadMode::Whole(reserved) => Some(charge(read(&mut file)?, reserved)),
-        // `STREAM` の `read_mode` は `Busy` を返さない
-        ReadMode::Open | ReadMode::Busy => {
+        ReadMode::Open => {
             entry.set_shared_file(Arc::new(file));
             None
         }
@@ -372,7 +348,7 @@ fn read_sibling(
 /// （`preadv2(RWF_NOWAIT)`）がカーネルのキャッシュにあるときだけ結果を返し（`Some`。中身は `open_and_read` と同じ意味）、
 /// ディスクを待つ・使えないときは `None`（呼び出し側は offload で `open_and_read` を呼ぶ。開いた fd はここで閉じる）
 #[cfg(target_os = "linux")]
-fn open_and_read_cached<const STREAM: bool>(
+fn open_and_read_cached(
     at: At<'_>,
     prev: Option<&file_cache::ReusableFileInfo>,
     cache_limit: u64,
@@ -396,7 +372,7 @@ fn open_and_read_cached<const STREAM: bool>(
     };
     // B-321: キャッシュに入らない大きさなら、読む前に読む量を予約する（読めずに offload へ回すときは予約を戻す）
     let mut look = None;
-    let mode = read_mode::<STREAM>(st.len, cache_limit, || {
+    let mode = read_mode(st.len, cache_limit, || {
         // 開いたファイルの同一性で引くので、表の知識で決めたものも確かめ直さない
         let ((budget, siblings), _) = whole(Some(info.ident()))?;
         look = siblings[0].map(|_| (budget, siblings));
@@ -408,7 +384,6 @@ fn open_and_read_cached<const STREAM: bool>(
             share(&mut info, file);
             return Some(Some(Loaded::Open(info)));
         }
-        ReadMode::Busy => return Some(Some(Loaded::Busy)),
     };
     // B-960: `RWF_NOWAIT` を使えないプロセスでは、下の読みは必ず失敗して offload で開き直す。捨てるだけの支度（兄弟を開く・
     // 本体の大きさのバッファの確保）をしない（予約はここで戻る）。長さ 0 は読まずに空を返せるので、ここで回さない
@@ -484,7 +459,6 @@ fn read_into_bytes(file: &mut std::fs::File, meta: &std::fs::Metadata) -> Option
 mod tests {
     use super::*;
     use crate::runtime::offload::{offload_call_count, reset_offload_call_count};
-    #[cfg(any(feature = "http2", feature = "http3"))]
     use crate::static_response::BodyNeed;
     use std::io::Write;
     use std::path::Path;
@@ -548,7 +522,6 @@ mod tests {
     enum Got {
         File(Arc<FileEntry>, Bytes),
         Directory(Arc<FileEntry>),
-        Busy,
     }
 
     /// F-408・B-932: 塊で送る呼び出し側は、本体のキャッシュに入る大きさ・1 単位（256 KiB）までは本体を、それより大きければ
@@ -604,7 +577,39 @@ mod tests {
         assert_eq!(first, get("unit1.bin", &on, Some(&ofc)));
     }
 
-    /// B-932: 枠が尽きている間、64 KiB を超えるファイルは `Busy` でなく開いた fd で返る。抱えていた本文を落とすと、次は本体で
+    /// F-408: `max_file_size_bytes` に収まっても、合計の上限より大きい・件数の上限が 0 で、本体のキャッシュに入ることのないファイルは、
+    /// キャッシュの無い時と同じに扱う（要求ごとに丸ごと読んで捨てない）。合計の上限ちょうどまでは今までどおり読んで入れる
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    #[test]
+    fn f408_files_the_cache_can_never_hold_are_only_opened() {
+        const LEN: usize = 300 * 1024;
+        let (dir, root) = test_root();
+        write_file_in(dir.path(), "never.bin", &vec![8u8; LEN]);
+        let at = At::new(&root, "never.bin");
+        // 本体を読んだか
+        let read = |max_total_bytes: u64, max_entries: usize| {
+            block_on_fresh_thread(|| {
+                let cfg = StaticContentCacheConfig {
+                    max_total_bytes,
+                    max_entries,
+                    ..test_content_cfg()
+                };
+                match futures::executor::block_on(load(at, None, &cfg)).unwrap() {
+                    StaticFileOutcome::File(_, data) => data.len() == LEN,
+                    StaticFileOutcome::Open(info) => {
+                        assert!(info.shared_file().is_some());
+                        false
+                    }
+                    _ => panic!("unexpected outcome"),
+                }
+            })
+        };
+        assert!(!read(LEN as u64 - 1, 1024), "larger than the whole cache");
+        assert!(!read(u64::MAX, 0), "the cache holds no entry");
+        assert!(read(LEN as u64, 1024), "fits");
+    }
+
+    /// B-932: 枠が尽きている間、64 KiB を超えるファイルは開いた fd で返る。抱えていた本文を落とすと、次は本体で
     /// 返る。ワーカーの上で読む道（Linux）と offload の道の両方を通す
     #[cfg(any(feature = "http2", feature = "http3"))]
     #[test]
@@ -621,7 +626,7 @@ mod tests {
         let get = || {
             block_on_fresh_thread(|| {
                 let at = At::new(&root, "band.bin");
-                let f = get_static_file_in::<_, _, true>(ThisThread, at, None, &off, whole);
+                let f = get_static_file_in(ThisThread, at, None, &off, whole);
                 match futures::executor::block_on(f).unwrap() {
                     StaticFileOutcome::File(_, data) => Some(data),
                     StaticFileOutcome::Open(info) => {
@@ -641,8 +646,7 @@ mod tests {
         assert!(get().is_some(), "the budget came back");
 
         let blocking = || {
-            open_and_read::<true>(&root, "band.bin", None, 0, false, whole(None))
-                .expect("the file opens")
+            open_and_read(&root, "band.bin", None, 0, false, whole(None)).expect("the file opens")
         };
         let held = blocking();
         assert!(matches!(&held, Loaded::File(_, d, false) if d.len() == LEN));
@@ -702,7 +706,7 @@ mod tests {
         }
         // offload の道（枠を渡さない）
         let name = format!("{UNIT}.bin");
-        let opened = open_and_read::<true>(&root, &name, None, 0, false, None);
+        let opened = open_and_read(&root, &name, None, 0, false, None);
         assert!(matches!(opened, Some(Loaded::Open(_))));
     }
 
@@ -774,15 +778,14 @@ mod tests {
         const LEN: usize = 100 * 1024;
         let (dir, root) = test_root();
         write_file_in(dir.path(), "b948v.js", &vec![1u8; LEN]);
-        let Some(Loaded::Open(entry)) =
-            open_and_read::<true>(&root, "b948v.js", None, 0, false, None)
+        let Some(Loaded::Open(entry)) = open_and_read(&root, "b948v.js", None, 0, false, None)
         else {
             panic!("without a budget the file is only opened");
         };
         let prev = entry.reusable();
         let open = |siblings: Encodings, by_table: bool| {
             let whole = (((&C, u64::MAX), siblings), by_table);
-            open_and_read::<true>(&root, "b948v.js", Some(&prev), 0, false, Some(whole))
+            open_and_read(&root, "b948v.js", Some(&prev), 0, false, Some(whole))
                 .expect("the file opens")
         };
         let none = Encodings::default();
@@ -858,10 +861,18 @@ mod tests {
             StaticFileOutcome::Open(..)
             | StaticFileOutcome::Alone(..)
             | StaticFileOutcome::Sibling(..) => {
-                unreachable!("only `open_static_file` returns it")
+                panic!("the body is read, and no sibling is looked for")
             }
-            StaticFileOutcome::Busy => Got::Busy,
         })
+    }
+
+    /// 本体の要る要求（ふつうの GET）として開いて読む
+    async fn load(
+        at: At<'_>,
+        ofc: Option<&OpenFileCacheConfig>,
+        content_cfg: &StaticContentCacheConfig,
+    ) -> Option<StaticFileOutcome> {
+        open_static_file(at, ofc, content_cfg, |_| BodyNeed::Likely).await
     }
 
     fn get(
@@ -870,7 +881,7 @@ mod tests {
         content_cfg: &StaticContentCacheConfig,
     ) -> Option<Got> {
         block_on_fresh_thread(|| {
-            sent(futures::executor::block_on(get_static_file_with_content(
+            sent(futures::executor::block_on(load(
                 at,
                 Some(ofc),
                 content_cfg,
@@ -1174,7 +1185,7 @@ mod tests {
         .is_none());
     }
 
-    /// 本改修の肝: 両方のキャッシュがヒットしている場合、`get_static_file_with_content`
+    /// 本改修の肝: 両方のキャッシュがヒットしている場合、`open_static_file`
     /// は `runtime::offload::offload` を **1 回も**呼ばないこと。
     ///
     /// 当たったことは本体で確かめる（1 回目の後にディスクの中身を書き換え、2 回目はキャッシュの中身が返る）。Linux は
@@ -1195,11 +1206,7 @@ mod tests {
         // 1 回目の取得で両方のキャッシュへ入る
         let warmup = block_on_fresh_thread(|| {
             reset_offload_call_count();
-            let r = futures::executor::block_on(get_static_file_with_content(
-                at,
-                Some(&ofc),
-                &content_cfg,
-            ));
+            let r = futures::executor::block_on(load(at, Some(&ofc), &content_cfg));
             (sent(r), offload_call_count())
         });
         assert!(warmup.0.is_some());
@@ -1212,11 +1219,7 @@ mod tests {
         // 2 回目: 両方のキャッシュがヒットするので offload は一切呼ばれないはず。
         let (result, call_count) = block_on_fresh_thread(|| {
             reset_offload_call_count();
-            let r = futures::executor::block_on(get_static_file_with_content(
-                at,
-                Some(&ofc),
-                &content_cfg,
-            ));
+            let r = futures::executor::block_on(load(at, Some(&ofc), &content_cfg));
             (sent(r), offload_call_count())
         });
         match result.expect("キャッシュヒットでも値は返るべき") {
@@ -1468,7 +1471,7 @@ mod tests {
 
         let (result, call_count) = block_on_fresh_thread(|| {
             reset_offload_call_count();
-            let r = futures::executor::block_on(get_static_file_with_content(
+            let r = futures::executor::block_on(load(
                 At::new(&root, "page.html"),
                 Some(&ofc),
                 &content_cfg,
@@ -1478,7 +1481,6 @@ mod tests {
         match result.expect("ルートの下のファイルは取得できるべき") {
             Got::File(_, data) => assert_eq!(data.as_ref(), b"<html>ok</html>"),
             Got::Directory(_) => panic!("ファイルのはずが Directory になった"),
-            Got::Busy => panic!("小さなファイルで読む量の上限に達した"),
         }
         // F-304: Linux は経路・属性・本体がカーネルのキャッシュにあればワーカーの上で開いて読むので 0 回
         // （RESOLVE_CACHED・RWF_NOWAIT の無いカーネル・ファイルシステムでは 1 回）
@@ -1536,7 +1538,7 @@ mod tests {
         let fetch = || {
             block_on_fresh_thread(|| {
                 reset_offload_call_count();
-                let r = futures::executor::block_on(get_static_file_with_content(
+                let r = futures::executor::block_on(load(
                     At::new(&root, "f304_body.bin"),
                     Some(&ofc),
                     &content_cfg,

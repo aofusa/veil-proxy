@@ -2337,12 +2337,6 @@ impl H3BufferedTask {
                 let route = static_route!();
                 return Box::pin(self.send_open_file(route, sreq, at, info, Some(found))).await;
             }
-            // B-321: 丸ごと読む量の上限（`open_static_file` は返さない）
-            Some(cache::StaticFileOutcome::Busy) => {
-                self.send_error_response(503, b"Service Unavailable")
-                    .await?;
-                return Ok((503, 19));
-            }
             Some(cache::StaticFileOutcome::Directory(_)) => {
                 // ディレクトリの場合は同じハンドルの下のインデックスファイルでもう一度呼ぶ（h1/h2 と同一ロジック）。B-621 の
                 // 3 回目（R3-C）: 1 つのファイルのルートは通常のファイルだけを配る（名前がディレクトリ等なら索引へ回らず 404。
@@ -2378,11 +2372,6 @@ impl H3BufferedTask {
                         let found = Some(found);
                         return Box::pin(self.send_open_file(route, sreq, idx_at, info, found))
                             .await;
-                    }
-                    Some(cache::StaticFileOutcome::Busy) => {
-                        self.send_error_response(503, b"Service Unavailable")
-                            .await?;
-                        return Ok((503, 19));
                     }
                     // index が無い・さらにディレクトリ（安全側に倒して 403）。1 つのファイルのルートは 404
                     Some(cache::StaticFileOutcome::Directory(_)) | None => {
@@ -3205,6 +3194,7 @@ mod static_tests {
                 allocs: crate::alloc_stats::allocs_here() - allocs,
             };
             assert!(sent.is_ok());
+            cache::assert_compress_budget_is_released();
             let TryRecv::Item(RespMsg::Head {
                 status, headers, ..
             }) = rx.try_recv()
@@ -3446,6 +3436,27 @@ mod static_tests {
             assert!(matches!(sent, Sent::Whole(b) if b[..2] == [0x1f, 0x8b]));
             assert_eq!(cost.sibling_opens, opens, "{pre:?}: {cost:?}");
         }
+    }
+
+    /// F-408: その場で圧縮する応答は、ファイルを読む枠（プロセス全体。尽きると 503）を圧縮し終えるまでしか持たない。まだ受け取られて
+    /// いない本文は枠を持たない = 読まないクライアントは握れない（確かめは `get_with` の中。ワーカーの枠を使い切って、読みをその枠へ回す）
+    #[cfg(feature = "compression")]
+    #[test]
+    // 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+    #[allow(clippy::disallowed_methods)]
+    fn f408_h3_a_compressed_answer_does_not_hold_the_read_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("app.js"), vec![b'd'; 100 * 1024]).unwrap();
+        let slot = cache::RootSlot::opened_for_test(dir.path(), cache::RootKind::Dir);
+        let setup = Setup {
+            exhausted: true,
+            gzip: true,
+            ..Default::default()
+        };
+        let ae = [("accept-encoding", "gzip")];
+        let (status, _, sent, _) = get_with(&slot, "GET", "app.js", &ae, &[], setup);
+        assert_eq!(status, 200);
+        assert!(matches!(sent, Sent::Whole(b) if b[..2] == [0x1f, 0x8b]));
     }
 
     /// B-948: 兄弟を開けたのに読めなければ、元のファイルを返す。元のファイルが読めなければ、事前圧縮の無いルートと同じ 404

@@ -148,6 +148,7 @@ fn get_with(
             #[cfg(feature = "alloc-stats")]
             allocs: crate::alloc_stats::allocs_here() - allocs,
         };
+        cache::assert_compress_budget_is_released();
         let mut msgs = Vec::new();
         while let crate::stream_channel::TryRecv::Item(m) = rx.try_recv() {
             msgs.push(m);
@@ -471,6 +472,27 @@ fn b948_h2_an_exhausted_budget_still_answers() {
             "{name} {pre:?}: the body was sent another way"
         );
     }
+}
+
+/// F-408: その場で圧縮する応答は、ファイルを読む枠（プロセス全体。尽きると 503）を圧縮し終えるまでしか持たない。まだ受け取られて
+/// いない本文は枠を持たない = 読まないクライアントは握れない（確かめは `get_with` の中。ワーカーの枠を使い切って、読みをその枠へ回す）
+#[cfg(feature = "compression")]
+#[test]
+// 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+#[allow(clippy::disallowed_methods)]
+fn f408_h2_a_compressed_answer_does_not_hold_the_read_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("app.js"), vec![b'd'; 100 * 1024]).unwrap();
+    let slot = cache::RootSlot::opened_for_test(dir.path(), cache::RootKind::Dir);
+    let setup = Setup {
+        exhausted: true,
+        gzip: true,
+        ..Default::default()
+    };
+    let ae = [("accept-encoding", "gzip")];
+    let (status, _, sent, _) = get_with(&slot, "GET", "app.js", &ae, &[], setup);
+    assert_eq!(status, 200);
+    assert!(matches!(sent, Sent::Whole(b) if b[..2] == [0x1f, 0x8b]));
 }
 
 /// B-948: 兄弟を開けたのに読めなければ、元のファイルを返す。元のファイルが読めなければ、事前圧縮の無いルートと同じ 404

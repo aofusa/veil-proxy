@@ -1,6 +1,6 @@
-//! B-893: HTTP/2・HTTP/3 の静的配信は、本体のキャッシュに入らない大きさのファイルを丸ごとメモリへ読む。
+//! B-893: HTTP/2・HTTP/3 の静的配信は、本体のキャッシュに入らない大きさのファイルを丸ごとメモリへ読んでいた。
 //!
-//! 再現と数字（直しは F-408 = 塊で読んで送る。第 1 段が HTTP/2、第 2 段が HTTP/3）。`assert!` は直した後の上限。
+//! 再現と数字（直しは F-408 = 塊で読んで送る）。`assert!` は直した後の上限。
 //!
 //! - 1 つの要求でのメモリの増え: 300 MiB の疎なファイルを 1 本求め、最初の 1 MiB だけ受けて窓を返さない。
 //! - 枠（256 MiB）を持たれた時のほかのクライアント: A が 4 MiB を 64 本求めて読まない（または 1 秒に 1 回だけ少し
@@ -49,6 +49,7 @@ fn spawn_server(dir: &Path) -> (VeilProcess, Ports) {
     // 疎なファイル（ディスクを使わない）。tempdir ごと消える
     for (name, len) in [
         ("huge.bin", HUGE),
+        ("huge.txt", HUGE),
         ("four.bin", 4 * MIB as u64),
         ("one.bin", MIB as u64),
         ("band.bin", BAND as u64),
@@ -81,6 +82,23 @@ type = "File"
 path = "{www}"
 [route.static_file_cache]
 enabled = false
+[[route]]
+[route.conditions]
+path = "/never/*"
+[route.action]
+type = "File"
+path = "{www}"
+[route.static_file_cache]
+enabled = true
+max_file_size_bytes = 1073741824
+[[route]]
+[route.conditions]
+path = "/gz/*"
+[route.action]
+type = "File"
+path = "{www}"
+[route.compression]
+enabled = true
 "#,
         www = tp(&www),
     ));
@@ -120,7 +138,8 @@ impl Growth {
     }
 }
 
-fn h2_memory(label: &str, tls: bool) {
+/// `path` を 1 本求め、最初の 1 MiB だけ受けて窓を返さない。`extra` は要求に足す HPACK の表現
+fn h2_memory(label: &str, tls: bool, path: &str, extra: &[u8]) {
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (veil, ports) = spawn_server(dir.path());
@@ -130,7 +149,7 @@ fn h2_memory(label: &str, tls: bool) {
         c.next().unwrap();
     }
     let before = rss(veil.pid());
-    c.get(1, "/file/huge.bin");
+    c.get_with(1, path, extra);
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         assert!(
@@ -166,12 +185,62 @@ fn h2_memory(label: &str, tls: bool) {
 
 #[test]
 fn b893_h2_tls_single_request_for_large_file_keeps_memory_bounded() {
-    h2_memory("h2(tls) single 300MiB", true);
+    h2_memory("h2(tls) single 300MiB", true, "/file/huge.bin", b"");
 }
 
 #[test]
 fn b893_h2c_single_request_for_large_file_keeps_memory_bounded() {
-    h2_memory("h2c single 300MiB", false);
+    h2_memory("h2c single 300MiB", false, "/file/huge.bin", b"");
+}
+
+/// F-408: `max_file_size_bytes`（1 GiB）には収まるが、キャッシュの合計の上限（既定の 64 MiB）より大きいファイルは、キャッシュに
+/// 入ることがない。要求ごとに丸ごと読まない
+#[test]
+fn b893_h2_file_the_cache_can_never_hold_keeps_memory_bounded() {
+    h2_memory("h2(tls) never cached", true, "/never/huge.bin", b"");
+}
+
+/// F-408: 圧縮の対象の型でも、大きいファイルは丸ごと読まない（圧縮せずに塊で送る）
+#[cfg(feature = "compression")]
+#[test]
+fn b893_h2_compressible_large_file_keeps_memory_bounded() {
+    // 静的テーブルの 16 番 = `accept-encoding: gzip, deflate`
+    h2_memory("h2(tls) compressible", true, "/gz/huge.txt", b"\x90");
+}
+
+/// `b893_h2_file_the_cache_can_never_hold_keeps_memory_bounded` の HTTP/1.1（ユーザー空間の TLS。本体のキャッシュを使う道）
+#[test]
+fn b893_h1_file_the_cache_can_never_hold_keeps_memory_bounded() {
+    use std::io::{Read, Write};
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = spawn_server(dir.path());
+    let sock = connect_local(ports.tls, Duration::from_secs(5)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let conn =
+        rustls::ClientConnection::new(Arc::new(tls_client_config(b"http/1.1")), name).unwrap();
+    let mut c = rustls::StreamOwned::new(conn, sock);
+    while c.conn.is_handshaking() {
+        c.conn.complete_io(&mut c.sock).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let before = rss(veil.pid());
+    c.write_all(b"GET /never/huge.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut head = vec![0u8; 12];
+    c.read_exact(&mut head).unwrap();
+    assert_eq!(&head, b"HTTP/1.1 200", "{}", veil.log());
+    let at_headers = rss(veil.pid());
+    // 本文は読まない
+    std::thread::sleep(Duration::from_secs(5));
+    Growth {
+        before,
+        at_headers,
+        after_5s: rss(veil.pid()),
+    }
+    .check("h1(tls) never cached");
 }
 
 // ===================== 2. 枠を持たれた時のほかのクライアント =====================
@@ -474,6 +543,24 @@ mod h3_cases {
 
     #[test]
     fn b893_h3_single_request_for_large_file_keeps_memory_bounded() {
+        h3_memory("h3 single 300MiB", "/file/huge.bin", &[]);
+    }
+
+    /// HTTP/2 と同じ（キャッシュの合計の上限より大きいファイル）
+    #[test]
+    fn b893_h3_file_the_cache_can_never_hold_keeps_memory_bounded() {
+        h3_memory("h3 never cached", "/never/huge.bin", &[]);
+    }
+
+    /// HTTP/2 と同じ（圧縮の対象の型）
+    #[cfg(feature = "compression")]
+    #[test]
+    fn b893_h3_compressible_large_file_keeps_memory_bounded() {
+        let ae = [("accept-encoding", "gzip")];
+        h3_memory("h3 compressible", "/gz/huge.txt", &ae);
+    }
+
+    fn h3_memory(label: &str, path: &str, headers: &[(&str, &str)]) {
         let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let (veil, ports) = spawn_server(dir.path());
@@ -486,7 +573,7 @@ mod h3_cases {
                         .unwrap();
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 let before = rss(pid);
-                let req = h3_request(ports.tls, "GET", "/file/huge.bin", &[]);
+                let req = h3_request(ports.tls, "GET", path, headers);
                 let mut stream = send.send_request(req).await.unwrap();
                 stream.finish().await.unwrap();
                 let resp = stream.recv_response().await.unwrap();
@@ -504,7 +591,7 @@ mod h3_cases {
                 .await
                 .expect("timed out")
         });
-        growth.check("h3 single 300MiB");
+        growth.check(label);
     }
 
     /// `:method: GET`・`:scheme: https`・`:authority`・`:path` の HEADERS フレーム（QPACK は静的テーブルだけ）
