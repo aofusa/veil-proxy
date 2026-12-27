@@ -284,7 +284,7 @@ fn next_accept(l: &TcpListener, ended: &AtomicBool) -> Option<std::io::Result<Tc
     while !ended.load(Ordering::SeqCst) {
         match l.accept() {
             // BSD・macOS は、受理した口が待ち受けのノンブロッキングを引き継ぐ
-            Ok((s, _)) => return Some(s.set_nonblocking(false).map(|()| s)),
+            Ok((s, _)) => return Some(Ok(s)),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(e) => return Some(Err(e)),
         }
