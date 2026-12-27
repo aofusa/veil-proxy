@@ -368,6 +368,7 @@ fn b1107_the_mapping_estimates_bracket_the_real_mappings() {
         "{}::b1107_the_mapping_estimates_bracket_the_real_mappings",
         module.1
     );
+    let mut all = String::new();
     for shape in ["low", "sdk"] {
         let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
             .args(["--exact", &name, "--nocapture", "--test-threads=1"])
@@ -382,8 +383,9 @@ fn b1107_the_mapping_estimates_bracket_the_real_mappings() {
             "{shape}: {}: stdout: {stdout} stderr: {stderr}",
             out.status
         );
-        print!("{stdout}");
+        all.push_str(&stdout);
     }
+    panic!("PROBE numbers: {all}");
 }
 
 /// エンジンを作る前・作った後・使い回すインスタンスを作った後・プールの全部の枠を使った後・常駐のほかの分を返した後の
