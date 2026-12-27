@@ -93,6 +93,17 @@ enabled = true
 max_file_size_bytes = 1073741824
 [[route]]
 [route.conditions]
+path = "/full/*"
+[route.action]
+type = "File"
+path = "{www}"
+[route.open_file_cache]
+enabled = true
+[route.static_file_cache]
+enabled = true
+max_total_bytes = 1048576
+[[route]]
+[route.conditions]
 path = "/gz/*"
 [route.action]
 type = "File"
@@ -769,4 +780,51 @@ mod h3_cases {
     fn b893_h3_slow_reading_client_does_not_block_other_clients() {
         h3_scenario("h3 A=read 8KiB/s", true);
     }
+}
+
+/// 測るだけ: 本体のキャッシュに入る大きさの応答を、読まないクライアントが抱えた時の増え
+fn probe_hold(label: &str, path: &str, first: Option<&str>) {
+    const CONNS: usize = 2;
+    const STREAMS: usize = 200;
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = spawn_server(dir.path());
+    if let Some(p) = first {
+        let r = try_fetch(Proto::H2Tls, ports, p).unwrap();
+        assert_eq!(r.status, 200);
+    }
+    let before = rss(veil.pid()).0;
+    let mut held: Vec<_> = (0..CONNS)
+        .map(|_| h2_open(ports, true, 2 * MIB as u32, 65535))
+        .collect();
+    for c in &mut held {
+        for i in 0..STREAMS as u32 {
+            c.get(1 + 2 * i, path);
+        }
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut heads = 0;
+        while heads < STREAMS {
+            assert!(Instant::now() < deadline, "{heads} heads");
+            let Some(f) = c.next().unwrap() else { continue };
+            if f.kind == 1 {
+                assert_eq!(c.status(&f.payload), 200);
+                heads += 1;
+            }
+        }
+    }
+    let growth = rss(veil.pid()).0.saturating_sub(before) / MIB as u64;
+    note(format!(
+        "PROBE {label}: 400 held 1 MiB responses grew VmRSS by {growth} MiB"
+    ));
+    assert!(growth < 100, "PROBE {label}: {growth} MiB");
+}
+
+#[test]
+fn probe_hold_cacheable_without_open_file_cache() {
+    probe_hold("no open_file_cache", "/file/one.bin", None);
+}
+
+#[test]
+fn probe_hold_cacheable_with_a_full_cache() {
+    probe_hold("full cache", "/full/one.bin", Some("/full/band.bin"));
 }
