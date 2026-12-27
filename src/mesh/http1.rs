@@ -168,11 +168,11 @@ where
             }
             authority = a;
         }
+        // 要求が WebSocket へのアップグレードを求めているか。通すかは、ルートを決めた後に決める（B-1193）
         let upgrade = upgrade
             && headers
                 .iter()
-                .any(|(k, v)| k.as_ref() == b"upgrade" && v.eq_ignore_ascii_case(b"websocket"))
-            && ctx.hcm.websocket;
+                .any(|(k, v)| k.as_ref() == b"upgrade" && v.eq_ignore_ascii_case(b"websocket"));
         if super::state::state().is_draining(ctx.direction) {
             keep_alive = false;
         }
@@ -279,6 +279,9 @@ where
                         .write_all(b"HTTP/1.1 100 Continue\r\n\r\n".to_vec())
                         .await;
                 }
+                // B-1193: 通すかは、ルートの `upgrade_configs` の websocket の指定、無ければ HCM の値。通さない要求は
+                // `upgrade` を渡さない普通の要求にする（`upstream_request_headers` の `keep_upgrade`）
+                let upgrade = upgrade && f.action.websocket.unwrap_or(ctx.hcm.websocket);
                 let origin = view.header("origin");
                 let r = forward(
                     &mut io,
@@ -1142,7 +1145,7 @@ where
     let replayable = body_len.is_some();
     let new_path = l7::rewritten_path(f, path);
     let up_path: &[u8] = new_path.as_deref().unwrap_or(path);
-    let host_rw: Option<Bytes> = f.action.host_rewrite.clone();
+    let host_rw: Option<&Bytes> = f.host_rewrite.as_ref();
     let mut tried: Vec<std::net::SocketAddr> = Vec::new();
     // 本文が全部手元に在れば（本文の無い要求も）、この後にクライアントを待つことは無い
     let mut limits = f
@@ -1155,7 +1158,7 @@ where
         attempt += 1;
         let picked = match upstream::pick(&f.cluster, ctx.orig_dst, f.hash, &tried) {
             // B-375: auto_sni のクラスタは上流へ送る Host を TLS の名前にする
-            Ok(p) => p.with_request_host(host_rw.as_ref().unwrap_or(authority)),
+            Ok(p) => p.with_request_host(host_rw.unwrap_or(authority)),
             Err(flag) => {
                 out.flag = flag;
                 // B-646: 要求の段を通った Wasm のフィルタの応答ヘッダの段に通す（以下の転送の段のローカル応答も同じ）
@@ -1204,7 +1207,7 @@ where
                     ctx,
                     method,
                     up_path,
-                    authority,
+                    host_rw.unwrap_or(authority),
                     headers,
                     Bytes::copy_from_slice(&acc[..n]),
                     framing == Framing::Chunked,
@@ -1242,8 +1245,8 @@ where
             upgrade,
             framing == Framing::Chunked,
         );
-        let host: Bytes = host_rw.clone().unwrap_or_else(|| authority.clone());
-        let head = request_head(method, up_path, &req_headers, &host, host_rw.is_some());
+        let host = host_rw.unwrap_or(authority);
+        let head = request_head(method, up_path, &req_headers, host, host_rw.is_some());
         picked.begin();
         let started = Instant::now();
         // 接続（プールから、無ければ新しく）
@@ -1671,11 +1674,7 @@ where
             Bytes::from_static(b"HTTP/1.1"),
         ));
     }
-    let host = f
-        .action
-        .host_rewrite
-        .clone()
-        .unwrap_or_else(|| authority.clone());
+    let host = f.host_rewrite.as_ref().unwrap_or(authority);
     let started = Instant::now();
     picked.begin();
     let mux = match upstream::h2_mux(picked).await {
@@ -1711,7 +1710,7 @@ where
     let Some(mut st) = mux.open(
         method,
         path,
-        &host,
+        host,
         req_headers.iter().map(|(k, v)| (k.as_ref(), v.as_ref())),
         no_body,
     ) else {

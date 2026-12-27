@@ -69,6 +69,10 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
     `Access-Control-Allow-Origin` and `-Allow-Credentials` (and `-Expose-Headers` with `exposeHeaders`); responses of
     a route that allows at least one origin carry `Vary: Origin`. Preflights from other origins are forwarded to the
     upstream, or answered with `403` with `unmatchedPreflights: IGNORE`.
+  - WebSocket: a route's `upgrade_configs` entry for `websocket` overrides the `HttpConnectionManager` setting, in
+    both directions. A request that is not allowed to upgrade is forwarded as an ordinary request, without `Upgrade`.
+  - A destination's `headers.request.set` of `Host` or `:authority` in a traffic split rewrites the host sent to that
+    destination. The route's `rewrite.authority` wins when both are set.
   - Outlier detection ejects and readmits as Envoy does. The ejection time is `baseEjectionTime` times the number of
     consecutive ejections, up to Envoy's `max_ejection_time` (by default 300 s or `baseEjectionTime`, whichever is
     longer); that number goes down by one per `interval` without an ejection. A cluster whose `max_ejection_time` is
