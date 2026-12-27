@@ -64,6 +64,7 @@ fn module(upstream: &str, path: &str, timeout_ms: u32) -> String {
 
 /// 上流 `upstream` へ `/a`・`/b` を出せるモジュール（B-959）。`headers` は要求ヘッダの段（`(call $send 0)` が `/a`、
 /// `(call $send 1)` が `/b`）と戻り値、`log` は `on_log`。`reply_at` 個目の応答で `ok` のローカル応答を返す
+/// （前の要求の呼び出しの応答は、token で見分けて数えない: 使い回すインスタンスでは、待たなかった呼び出しの応答も届く）
 fn counting_module(upstream: &str, headers: &str, reply_at: u32, log: &str) -> String {
     let ((a, len), (b, _)) = (get_headers("/a"), get_headers("/b"));
     format!(
@@ -78,17 +79,21 @@ fn counting_module(upstream: &str, headers: &str, reply_at: u32, log: &str) -> S
   (data (i32.const 256) "{a}")
   (data (i32.const 512) "{b}")
   (global $n (mut i32) (i32.const 0))
+  (global $first (mut i32) (i32.const 0))
   (func $send (param i32)
     (if (call $http_call (i32.const 32) (i32.const {name_len})
         (i32.add (i32.const 256) (i32.mul (local.get 0) (i32.const 256))) (i32.const {len})
         (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 20000) (i32.const 128))
-      (then unreachable)))
+      (then unreachable))
+    (if (i32.eqz (global.get $first)) (then (global.set $first (i32.load (i32.const 128))))))
   (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))
-  (func (export "proxy_on_context_create") (param i32 i32) (global.set $n (i32.const 0)))
+  (func (export "proxy_on_context_create") (param i32 i32)
+    (global.set $n (i32.const 0)) (global.set $first (i32.const 0)))
   (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
   (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
   (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32) {headers})
   (func (export "proxy_on_http_call_response") (param i32 i32 i32 i32 i32)
+    (if (i32.lt_u (local.get 1) (global.get $first)) (then (return)))
     (global.set $n (i32.add (global.get $n) (i32.const 1)))
     (if (i32.eq (global.get $n) (i32.const {reply_at})) (then
       (drop (call $slr (i32.const 200) (i32.const 0) (i32.const 0) (i32.const 64) (i32.const 2)
