@@ -14,7 +14,7 @@ use super::constants::{ACTION_CONTINUE, ACTION_PAUSE};
 use super::context::{HostState, HttpContext};
 use super::exports::{self, Callback};
 use super::instance_pool::RequestSessions;
-use super::metering::{call_guest, drive_guest, Limits, Window};
+use super::metering::{call_guest, Limits, Window};
 use super::registry::{LoadedModule, ModuleRegistry};
 use super::resident::{Lease, NoInstance, PooledInstance, QueueWait, Start};
 use super::resident_set::{
@@ -4213,7 +4213,7 @@ impl Rig<'_> {
         }
         let instance = loop {
             // start 関数の譲りも I/O を取り込む（B-1067）
-            match drive_guest(instance_pre.instantiate_async(&mut store)).await {
+            match instance_pre.instantiate_async(&mut store).await {
                 Ok(i) => break i,
                 Err(e)
                     if backoff_ms <= INSTANTIATE_RETRY_MAX_MS
