@@ -374,6 +374,8 @@ impl LivePools {
         pools.retain(|(engine, _)| engine.upgrade().is_some());
         pools
             .iter()
+            .rev()
+            .take(1)
             .fold(PoolFootprint::default(), |sum, (_, p)| sum.plus(*p))
     }
 }
