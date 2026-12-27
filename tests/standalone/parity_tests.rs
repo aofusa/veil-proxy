@@ -313,6 +313,76 @@ body = "respond"
     }
 }
 
+/// B-1240: HTTP/3 で中継の応答を圧縮したら、上流が `Vary: Origin` を返していても `Vary: Accept-Encoding` を足す
+/// （HTTP/1.1 の上流の中継・h2c の上流の中継・`buffering = "full"`）
+#[test]
+#[cfg(all(feature = "compression", feature = "http2", feature = "http3"))]
+fn b1240_h3_compressed_relay_responses_carry_vary() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let content = text_body(4800);
+    let body = content.clone();
+    let (up, _seen) = spawn_recording_upstream(move |_| {
+        let headers = "Content-Type: text/plain\r\nVary: Origin\r\n".to_string();
+        (200, headers, body.clone())
+    });
+    let ports = Ports::alloc();
+    let compression =
+        "[route.compression]\nenabled = true\npreferred_encodings = [\"gzip\"]\nmin_size = 100\n";
+    // `/h2c` は自分の `/origin` を h2c で引く（`/origin` は圧縮せずに上流の応答を中継する）
+    let mut config = listeners_toml(ports, &cert, &key);
+    for (path, url, extra) in [
+        ("/origin", format!("http://127.0.0.1:{up}/"), String::new()),
+        (
+            "/h1",
+            format!("http://127.0.0.1:{up}/"),
+            compression.to_string(),
+        ),
+        (
+            "/h2c",
+            format!("http://127.0.0.1:{}/origin", ports.clear),
+            format!("use_h2c = true\n{compression}"),
+        ),
+        (
+            "/full",
+            format!("http://127.0.0.1:{up}/"),
+            format!("[route.buffering]\nmode = \"full\"\n{compression}"),
+        ),
+    ] {
+        config.push_str(&format!(
+            "[[route]]\n[route.conditions]\npath = \"{path}\"\n[route.action]\ntype = \"Proxy\"\n\
+             url = \"{url}\"\n{extra}"
+        ));
+    }
+    let veil = spawn_config(dir.path(), ports, &config);
+    for path in ["/h1", "/h2c", "/full"] {
+        let r = fetch(
+            Proto::H3,
+            ports,
+            "GET",
+            path,
+            &[("accept-encoding", "gzip")],
+            b"",
+        );
+        let ctx = format!("{path} {:?}\n{}", r.headers, veil.log());
+        assert_eq!(r.status, 200, "{ctx}");
+        assert_eq!(r.header("content-encoding"), Some("gzip"), "{ctx}");
+        assert_eq!(gunzip(&r.body), content, "{ctx}");
+        let vary: Vec<&str> = r
+            .headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case("vary"))
+            .flat_map(|(_, v)| v.split(',').map(str::trim))
+            .collect();
+        for want in ["Origin", "Accept-Encoding"] {
+            assert!(
+                vary.iter().any(|v| v.eq_ignore_ascii_case(want)),
+                "no {want}: {ctx}"
+            );
+        }
+    }
+}
+
 /// B-270: h2c の上流の応答にも `[route.compression]` が全プロトコルで効く
 /// （上流は同じ veil の memory の静的配信を h2c で引く）。B-279: `buffering = "full"` の上流の応答を
 /// 圧縮したら Content-Encoding を付ける（HTTP/3 は付けずに圧縮した本文を返していた）
