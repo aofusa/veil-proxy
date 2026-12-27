@@ -943,7 +943,7 @@ async fn same_as_file(file: &crate::runtime::io::File, body: &[u8]) -> Option<bo
             return None;
         }
         if !same {
-            return Some(false);
+            return Some(true);
         }
         rest = &rest[n..];
     }
