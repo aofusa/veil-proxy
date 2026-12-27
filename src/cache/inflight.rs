@@ -187,12 +187,7 @@ impl UncachedRead {
 
     /// 予約を `len` まで減らす（減らした分を戻す）。予約より大きければ何もせずに偽
     fn shrink_to(&mut self, len: u64) -> bool {
-        let Some(rest) = self.len.checked_sub(len) else {
-            return false;
-        };
-        self.counter.fetch_sub(rest, Ordering::Relaxed);
-        self.len = len;
-        true
+        self.len >= len
     }
 }
 
