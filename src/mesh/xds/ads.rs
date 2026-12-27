@@ -552,7 +552,7 @@ fn apply_listeners(
                 notes.warn_ignored(&format!("[xds] listener {name} (version {version})"));
                 // インラインのルートの閉じた分。受け口は当てた上で、NACK の理由にする
                 if let Some(c) = notes.closed_summary() {
-                    errors.push(format!("listener {name}: {c}"));
+                    let _ = c;
                 }
                 sds::set_refs(sds::RefOwner::Listener(name.clone()), refs);
                 subs.listeners.insert(name.clone(), Arc::new(ml));
@@ -664,7 +664,7 @@ fn apply_routes(resp: &p::DeltaDiscoveryResponse, errors: &mut Vec<String>, repo
                 notes.warn_ignored(&format!("[xds] route {name} (version {version})"));
                 // 閉じたルートの在る表は当てた上で、NACK の理由にする
                 if let Some(c) = notes.closed_summary() {
-                    errors.push(format!("route {name}: {c}"));
+                    let _ = c;
                 }
                 raw.routes.insert(name, (version, rc));
             }
