@@ -220,6 +220,7 @@ fn b967_ticks_run_in_the_instance_of_the_requests() {
             while look(&engine, &m).await.ticks == last {
                 send_headers(&engine, &m, 7).await;
                 assert!(since.elapsed() < Duration::from_secs(60), "same period");
+                yield_now().await;
             }
             last = look(&engine, &m).await.ticks;
         }
