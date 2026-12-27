@@ -749,7 +749,7 @@ fn poll_guest<F: Future>(fut: Pin<&mut F>) -> Poll<F::Output> {
 #[cold]
 #[inline(never)]
 fn guest_yielded(cx: &Context<'_>) {
-    off_the_segment(crate::runtime::executor::reap_for_guest_yield);
+    off_the_segment(|| {});
     cx.waker().wake_by_ref();
 }
 
