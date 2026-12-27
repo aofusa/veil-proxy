@@ -5575,7 +5575,7 @@ mod exec_smoke_tests {
                     .check_startup(&module, &module.configuration)
                     .unwrap();
                 lifecycle.unwrap();
-                let warning = root.warning(&module);
+                let warning = root.warning(&module, true);
                 assert_eq!(warning.is_some(), asked != 0 && !reuse, "{asked} {reuse}");
                 for (i, (callback, _)) in calls.iter().enumerate() {
                     let named = warning.as_ref().is_some_and(|w| w.contains(callback));
