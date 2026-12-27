@@ -118,6 +118,24 @@ max_file_size_bytes = 16777216
 max_total_bytes = 4194304
 [[route]]
 [route.conditions]
+path = "/rewrite/*"
+[route.action]
+type = "File"
+path = "{www}"
+[route.static_file_cache]
+enabled = true
+max_total_bytes = 8388608
+[[route]]
+[route.conditions]
+path = "/expire/*"
+[route.action]
+type = "File"
+path = "{www}"
+[route.static_file_cache]
+enabled = true
+valid_duration_secs = 1
+[[route]]
+[route.conditions]
 path = "/gz/*"
 [route.action]
 type = "File"
@@ -618,6 +636,123 @@ fn b1198_h1_held_cacheable_responses_are_bounded_with_a_full_cache() {
     let mut c = held.pop().unwrap();
     let mut got = vec![0u8; 4 * MIB];
     c.read_exact(&mut got).unwrap();
+}
+
+/// B-1219: 差し替わり続ける 1 MiB のファイルを、読まずに 2 接続 × 150 本求める。どの応答も違う版なので分け合えないが、本体の
+/// キャッシュ（このルートは 8 MiB まで）から外れた前の版の本体も、応答が持つ間は上限に数えるので、入りきらない分は塊で送る
+#[test]
+fn b1219_h2_held_responses_of_a_changing_file_stay_within_the_cache_limit() {
+    const CONNS: usize = 2;
+    const STREAMS: usize = 150;
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = spawn_server(dir.path());
+    let www = dir.path().join("www");
+    // 送っている途中の版の fd に触れないよう、名前の変更で差し替える。長さも変える
+    let replace = |n: usize| {
+        std::fs::write(www.join("next"), vec![n as u8; MIB - n]).unwrap();
+        std::fs::rename(www.join("next"), www.join("rewrite.bin")).unwrap();
+    };
+    let before = rss(veil.pid()).0;
+    let mut held: Vec<_> = (0..CONNS)
+        .map(|_| h2_open(ports, true, 2 * MIB as u32, 65535))
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut n = 0;
+    for c in &mut held {
+        for i in 0..STREAMS as u32 {
+            n += 1;
+            replace(n);
+            c.get(1 + 2 * i, "/rewrite/rewrite.bin");
+            // 見出しが返れば、その版を開いて（読んで）いる
+            loop {
+                assert!(Instant::now() < deadline, "{n} requests\n{}", veil.log());
+                let Some(f) = c.next().unwrap() else { continue };
+                match f.kind {
+                    1 => {
+                        assert_eq!(c.status(&f.payload), 200, "{}", veil.log());
+                        break;
+                    }
+                    3 => panic!("reset\n{}", veil.log()),
+                    _ => {}
+                }
+            }
+        }
+    }
+    check_held(
+        "h2 changing file",
+        CONNS * STREAMS,
+        before,
+        rss(veil.pid()).0,
+    );
+    replace(n + 1);
+    let r = try_fetch(Proto::H2Tls, ports, "/rewrite/rewrite.bin").unwrap();
+    assert_eq!((r.status, r.body.len()), (200, MIB - n - 1));
+    assert!(r.body.iter().all(|b| *b == (n + 1) as u8));
+}
+
+/// B-1220: 本体を読んだ後に、大きさも時刻も変えずに中身だけが変わったファイル（`mmap` の書き込みは、ページが汚れている間は時刻を
+/// 進めない。上書きの途中を読んだのと同じ形）も、有効期間の後の要求には新しい中身を返す
+#[test]
+fn b1220_a_change_that_keeps_the_file_version_is_served_after_the_entry_expires() {
+    use std::os::fd::AsRawFd;
+    const LEN: usize = 100 * 1024;
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = spawn_server(dir.path());
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(dir.path().join("www/expire.bin"))
+        .unwrap();
+    file.set_len(LEN as u64).unwrap();
+    // SAFETY: 開いているファイルの、伸ばした長さちょうどの共有の写像。失敗は下で見る
+    let map = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            LEN,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(map, libc::MAP_FAILED);
+    // SAFETY: 写像は LEN バイトで、書けて、この試験の終わりまで在る
+    let fill = |byte: u8| unsafe { std::ptr::write_bytes(map.cast::<u8>(), byte, LEN) };
+    let times = || {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata().unwrap();
+        (m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
+    };
+    let get = |proto| {
+        let r = try_fetch(proto, ports, "/expire/expire.bin").unwrap();
+        assert_eq!((r.status, r.body.len()), (200, LEN), "{}", veil.log());
+        r.body[..].to_vec()
+    };
+    fill(b'b');
+    let version = times();
+    assert!(get(Proto::H2Tls) == vec![b'b'; LEN]);
+    fill(b'c');
+    note(format!(
+        "B-1220: the version of the file is the same: {}",
+        times() == version
+    ));
+    let since = Instant::now();
+    while get(Proto::H2Tls) != vec![b'c'; LEN] {
+        assert!(
+            since.elapsed() < Duration::from_secs(20),
+            "the old body is still served\n{}",
+            veil.log()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for proto in all_protos() {
+        assert!(get(proto) == vec![b'c'; LEN], "{proto:?}");
+    }
+    // SAFETY: 上の写像を 1 回だけ外す（この後は触らない）
+    unsafe { libc::munmap(map, LEN) };
 }
 
 // ===================== 緑の守り =====================
