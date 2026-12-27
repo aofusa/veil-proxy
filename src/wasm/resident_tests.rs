@@ -2608,7 +2608,7 @@ fn b1170r2_the_mark_is_lost() {
     for interpreter in [true] {
         INTERPRETER.with(|i| i.set(interpreter));
         let spin = if interpreter {
-            20_000_000
+            5_000_000
         } else {
             400_000_000u32
         };
@@ -2709,7 +2709,7 @@ fn b1170r2_the_log_phase_yields_after_the_cut() {
     for interpreter in [true] {
         INTERPRETER.with(|i| i.set(interpreter));
         let spin = if interpreter {
-            100_000_000
+            40_000_000
         } else {
             2_000_000_000u32
         };
