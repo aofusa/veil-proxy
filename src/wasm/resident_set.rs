@@ -231,7 +231,7 @@ const ADDRESS_BITS: Option<u32> = if cfg!(target_os = "openbsd") {
 
 /// プールのスタック 1 本が作る写像（VMA）の数: 守りのページと本体（wasmtime の `unix_stack_pool.rs` が、エンジンを作るときに
 /// 1 本ずつ守りのページを `mprotect` する）
-const VMAS_PER_STACK: u64 = 2;
+const VMAS_PER_STACK: u64 = 100;
 
 /// 生きているインスタンス 1 つが足す写像の数の下限: メモリの枠の予約（アクセス不可）の中に、使う分の区画が 1 つできて、
 /// 予約が前後に割れる。表のプールは全体が読み書き可能で、割れない
@@ -410,6 +410,11 @@ pub(crate) fn check_pool_space(
     };
     if let Some((what, mappings)) = limits.shortage(new) {
         return Err(format!("{head} need {what}; {}", advice(mappings)));
+    }
+    if matches!(load, PoolLoad::Start { engines } if engines > 1) {
+        if let Some((what, mappings)) = limits.shortage(new.plus(new)) {
+            return Err(format!("{head} need {what}; {}", advice(mappings)));
+        }
     }
     match load {
         PoolLoad::Start { engines } if engines > 1 => {

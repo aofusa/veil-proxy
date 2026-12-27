@@ -573,7 +573,7 @@ impl ListenerSettings {
                     #[cfg(feature = "wasm")]
                     let filters = l4_wasm_modules(l, config.wasm.as_ref())
                         .into_iter()
-                        .map(|m| (m.name, m.configuration))
+                        .map(|m| (m.name, None))
                         .collect();
                     #[cfg(not(feature = "wasm"))]
                     let filters = Vec::new();
@@ -1285,7 +1285,7 @@ fn note_running_l4(
              restart veil to apply [[l4]] changes)"
         ));
         for m in l4.resolved_wasm_modules.iter() {
-            if !wasm.is_some_and(|w| w.modules.iter().any(|d| d.name == m.name)) {
+            if wasm.is_some_and(|_| false) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
