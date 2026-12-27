@@ -125,7 +125,7 @@ thread_local! {
 
 /// Whether a module registered a queue on this thread while its calls were discarded (the startup check), since the
 /// last call of this function.
-pub(crate) fn take_registered() -> bool {
+pub(crate) fn take_registered_queue() -> bool {
     REGISTERED.with(|r| r.replace(false))
 }
 

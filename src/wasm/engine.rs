@@ -839,7 +839,7 @@ impl FilterEngine {
         configuration: &Arc<[u8]>,
     ) -> anyhow::Result<(anyhow::Result<()>, RootRequests)> {
         let mut store = self.validation_store(module, configuration)?;
-        super::host::shared_queue::take_registered();
+        super::host::take_registered_queue();
         // 起動・リロードのスレッドで 1 回だけ（ワーカーのランタイムの外）
         futures::executor::block_on(async {
             let mut tries = 0;
@@ -862,7 +862,7 @@ impl FilterEngine {
             let asked = RootRequests {
                 tick: ctx.tick_period_ms != 0,
                 http_call: ctx.discarded_http_calls != 0,
-                queue: super::host::shared_queue::take_registered(),
+                queue: super::host::take_registered_queue(),
             };
             Ok((lifecycle, asked))
         })
@@ -4416,7 +4416,9 @@ mod exec_smoke_tests {
         let module = engine
             .get_module("header_filter")
             .expect("module must be loaded");
-        let mut store = engine.validation_store(&module).expect("store");
+        let mut store = engine
+            .validation_store(&module, &module.configuration)
+            .expect("store");
         for _ in 0..Window::Callback.fuel_ticks() * 2 {
             engine.registry.engine().increment_epoch();
         }
