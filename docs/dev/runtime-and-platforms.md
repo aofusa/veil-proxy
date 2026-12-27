@@ -264,6 +264,8 @@
   など）を書き換えるのは、失敗し得る段（ルートの解決・Wasm のエンジンの作り直し）の後。読み込みの途中で使う値は引数で渡す
   （`WatchDefaults`）か、読み込みのスレッドだけに見せる未反映の値（`trust_store::PendingGuard`・`pool::LoadingOwnHeadersGuard`）で
   渡し、反映は通った後に 1 回（断られたリロードの値が動いている設定のまま残った。B-185・B-682）。
+- アイドル点では、スレッドの終わり用の手放し（`release_worker_routes`・`release_worker_engine`・`release_local`）を呼ばない。使い回す Wasm のインスタンスは、退役の数えを通る `release_unused`・`release_unloaded` だけが外す（B-1179）。
+- 接続の外で `spawn` するタスク（`Drop` から渡す続き・係）は、`CatchUnwindFuture` で包む。待つ相手を起こす `Drop` は、`panicking()` を最初に見る（B-1180）。
 
 ## アロケータ・メモリ（F-183）
 
