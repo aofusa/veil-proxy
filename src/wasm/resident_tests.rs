@@ -268,7 +268,8 @@ fn with_busy(imports: &str, busy: &str) -> String {
 }
 
 /// 17 が、`module` の印（[`mark`]）が立つまで回るモジュール: 機械の速さによらず、立てるまでは終わらず、立てればすぐに終わる。
-/// 回っている間、下りた印を見たら、見たことを残す（[`is_busy`]）
+/// 回っている間、下りた印を見たら、見たことを残す（[`is_busy`]）。印を読んでから書くまでの間にも譲る（値を写す先を取る
+/// アロケータの入口の検査）ので、読んだときの CAS で書く: CAS なしでは、その間に試験の立てた印を消して、終わらなくなる（B-1170）
 fn busy_until_marked() -> String {
     with_busy(
         r#"(import "env" "proxy_get_shared_data"
@@ -282,8 +283,8 @@ fn busy_until_marked() -> String {
       (local.set $mark (i32.load8_u (i32.load (i32.const 160))))
       (if (i32.eqz (local.get $mark))
         (then
-          (if (call $set_shared (i32.const 64) (i32.const 8) (i32.const 64) (i32.const 1) (i32.const 0))
-            (then unreachable))))
+          (drop (call $set_shared (i32.const 64) (i32.const 8) (i32.const 64) (i32.const 1)
+            (i32.load (i32.const 168))))))
       (br_if $l (i32.ne (local.get $mark) (i32.const 1)))))"#,
     )
 }
@@ -1829,7 +1830,6 @@ fn f425_an_abandoned_callback_finishes_with_the_clock_metering() {
     }
     const NAME: &str = "f425_clock";
     let module = busy_until_marked();
-    let finish = |yes: bool| mark(NAME, yes);
     crate::runtime::block_on(async move {
         // 印が立つまでに CPU の上限に当たらない
         let defaults = WasmDefaults {
@@ -1842,10 +1842,12 @@ fn f425_an_abandoned_callback_finishes_with_the_clock_metering() {
         });
         counts(&engine, NAME).await;
         for i in 1..=2u8 {
-            finish(false);
             let r = Request::new(&engine, NAME);
-            abandon(async move { r.request(17).await }, 1).await;
-            finish(true);
+            let mut slow = Box::pin(async move { r.request(17).await });
+            // 段が始まる前（前の要求の片付け）の譲りで落とすと、context を作らない（数が変わる）
+            advance_until_busy(&mut slow, NAME, "abandoned").await;
+            drop(slow);
+            mark(NAME, true);
             let c = counts(&engine, NAME).await;
             assert_eq!((c.created, c.requests), (1 + 2 * i, 1 + 2 * i));
             assert_eq!((c.deleted, c.configured), (2 * i, 1));
@@ -2534,7 +2536,13 @@ fn b1065_time_spent_yielding_does_not_end_a_resident_callback() {
                     drop(slow);
                     stall(pause);
                     mark(NAME, false);
-                    turns(2).await;
+                    // 切られていれば、何度譲っても回らない
+                    for _ in 0..1_000 {
+                        if is_busy(NAME) {
+                            break;
+                        }
+                        turns(1).await;
+                    }
                     assert!(is_busy(NAME), "the callback must go on: {what}");
                     mark(NAME, true);
                 } else {
@@ -2552,18 +2560,27 @@ fn b1065_time_spent_yielding_does_not_end_a_resident_callback() {
             let r = Request::new(&engine(false, metering, yield_us), NAME);
             let mut slow = Box::pin(async move { r.request(17).await });
             advance_until_busy(&mut slow, NAME, &what).await;
-            let mut cut = None;
+            // 切られたかは、失敗の記録で見る: 断る応答を返す前に、新しいインスタンスを起こしてログの段を呼び、そこでも譲る（止めた
+            // 回数の内に応答まで届くとは限らない。B-1170）
+            LAST_TRAP.with(Cell::take);
+            let (mut trap, mut rejected) = (None, None);
             for _ in 0..3 {
                 stall(pause);
                 let polled = std::future::poll_fn(|cx| Poll::Ready(slow.as_mut().poll(cx))).await;
+                trap = LAST_TRAP.with(Cell::take);
                 if let Poll::Ready(r) = polled {
-                    cut = Some(outcome(r));
+                    rejected = Some(r);
+                }
+                if trap.is_some() || rejected.is_some() {
                     break;
                 }
             }
-            assert_eq!(cut, Some(Err(503)), "{what}");
-            let trap = LAST_TRAP.with(Cell::take);
             assert_eq!(trap, Some(wasmtime::Trap::Interrupt), "{what}");
+            let rejected = match rejected {
+                Some(r) => r,
+                None => slow.await,
+            };
+            assert_eq!(outcome(rejected), Err(503), "{what}");
         }
     });
 }
