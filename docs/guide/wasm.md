@@ -636,7 +636,9 @@ takes effect after a restart. The counts differ on purpose:
   (lower with more threads), and startup warns that some instances may fail to be created above about 7,500 to 8,000.
 
 With a high enough `vm.max_map_count` (some distributions set 1048576), the 64-bit address space sets the limits on
-x86-64: about 8,000 for reloads and 16,000 for startup. To get below a limit, use fewer configurations of
+x86-64: veil refuses reloads above about 8,000 and startup above about 16,000 before it loads the modules. The kernel
+also has to find room for the slots in one piece, so from about 5,000 (reloads) or 10,000 (startup) creating the modules
+can fail with `could not reserve address space`; a failed reload keeps the previous configuration. To get below a limit, use fewer configurations of
 `instance_reuse` modules, fewer worker threads or a smaller `total_memories`. On OpenBSD veil does not use the pooling
 allocator: no slots are reserved and these limits do not apply.
 
