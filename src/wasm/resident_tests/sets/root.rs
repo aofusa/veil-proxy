@@ -2,7 +2,13 @@
 //! 待たない `proxy_http_call` の応答（B-966）
 
 use super::super::super::metering::Limits;
-use super::super::super::root::{after_failures, HeldBody, Root, MAX_HELD_BODIES};
+use super::super::super::persistent_context::{
+    dropped_calls, global_pending_tokens, MAX_GLOBAL_PENDING_BYTES,
+};
+use super::super::super::root::{
+    after_failed_starts, after_failures, send, HeldBody, Root, MAX_HELD_BODIES,
+};
+use super::super::super::types::PendingHttpCall;
 use super::*;
 use std::io::{Read, Write};
 use std::rc::Weak;
@@ -17,6 +23,7 @@ struct Parts {
     response: &'static str,
     /// `$n` がヘッダの数
     headers: &'static str,
+    delete: &'static str,
 }
 
 /// 1 時間の周期を置く（試験の間には来ない）
@@ -32,8 +39,17 @@ fn module(p: Parts) -> String {
     (func $http_call (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
   (import "env" "proxy_set_tick_period_milliseconds" (func $set_period (param i32) (result i32)))
   (import "env" "proxy_get_current_time_nanoseconds" (func $now (param i32) (result i32)))
+  (import "env" "proxy_get_property" (func $get_property (param i32 i32 i32 i32) (result i32)))
   (memory (export "memory") 1)
   (data (i32.const 32) "no-such-upstream")
+  (data (i32.const 64) "response\00code_details")
+  (data (i32.const 96) "d1")
+  ;; 呼び出しの上流の名前の長さと、本文の長さ
+  (global $len (mut i32) (i32.const 16))
+  (global $blen (mut i32) (i32.const 0))
+  ;; `http_call` を待つ要求の context と、それを消したか
+  (global $waiting (mut i32) (i32.const 0))
+  (global $gone (mut i32) (i32.const 0))
   (global $conf (mut i32) (i32.const 0))
   (global $ticks (mut i32) (i32.const 0))
   (global $responses (mut i32) (i32.const 0))
@@ -55,8 +71,8 @@ fn module(p: Parts) -> String {
       (drop (call $now (i32.const 136)))
       (br_if $l (i64.lt_u (i64.load (i32.const 136)) (local.get $until)))))
   (func $send
-    (global.set $status (call $http_call (i32.const 32) (i32.const 16) (i32.const 0) (i32.const 0)
-      (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 60000) (i32.const 128)))
+    (global.set $status (call $http_call (i32.const 32) (global.get $len) (i32.const 0) (i32.const 0)
+      (i32.const 0) (global.get $blen) (i32.const 0) (i32.const 0) (i32.const 60000) (i32.const 128)))
     (if (i32.eqz (global.get $status))
       (then (global.set $sent (i32.add (global.get $sent) (i32.const 1))))))
   (func $root (param i32) (if (i32.ne (local.get 0) (i32.const 1)) (then unreachable)))
@@ -76,7 +92,7 @@ fn module(p: Parts) -> String {
     (global.set $responses (i32.add (global.get $responses) (i32.const 1)))
     (global.set $seen (global.get $deleted))
     {response})
-  (func (export "proxy_on_request_headers") (param i32) (param $n i32) (param i32) (result i32)
+  (func (export "proxy_on_request_headers") (param $c i32) (param $n i32) (param i32) (result i32)
     (if (i32.eq (local.get $n) (i32.const 1))
       (then
         (i32.store (i32.const 0) (global.get $conf))
@@ -90,17 +106,21 @@ fn module(p: Parts) -> String {
         (drop (call $slr (i32.const 200) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 32)
           (i32.const 0) (i32.const 0) (i32.const -1)))
         (return (i32.const 0))))
-    (if (i32.eq (local.get $n) (i32.const 5)) (then (call $send) (return (i32.const 1))))
+    (if (i32.eq (local.get $n) (i32.const 5))
+      (then (global.set $waiting (local.get $c)) (call $send) (return (i32.const 1))))
     (global.set $requests (i32.add (global.get $requests) (i32.const 1)))
     {headers}
     (i32.const 0))
   (func (export "proxy_on_delete") (param i32)
-    (global.set $deleted (i32.add (global.get $deleted) (i32.const 1))))
+    (global.set $deleted (i32.add (global.get $deleted) (i32.const 1)))
+    (if (i32.eq (local.get 0) (global.get $waiting)) (then (global.set $gone (i32.const 1))))
+    {delete})
 )"#,
         configure = p.configure,
         tick = p.tick,
         response = p.response,
         headers = p.headers,
+        delete = p.delete,
     )
 }
 
@@ -180,6 +200,16 @@ fn start_metered(
     cpu_ms: u64,
     metering: Metering,
 ) -> (Arc<FilterEngine>, ModuleRef) {
+    start_with(name, parts, cpu_ms, metering, |_| {})
+}
+
+fn start_with(
+    name: &'static str,
+    parts: Parts,
+    cpu_ms: u64,
+    metering: Metering,
+    capabilities: impl FnOnce(&mut ModuleCapabilities),
+) -> (Arc<FilterEngine>, ModuleRef) {
     let engine = with_module(&module(parts), |path| {
         let defaults = WasmDefaults {
             max_execution_time_ms: cpu_ms,
@@ -188,6 +218,7 @@ fn start_metered(
         };
         let mut config = wasm_config(path, &[name], true, CLOSED, defaults, metering);
         config.modules[0].capabilities.max_http_calls = usize::MAX;
+        capabilities(&mut config.modules[0].capabilities);
         Arc::new(FilterEngine::new(&config).expect("engine"))
     });
     (engine, ModuleRef::from_name(name))
@@ -203,18 +234,34 @@ fn root_of(engine: &FilterEngine, name: &str) -> Rc<Root> {
     engine.get_module(name).unwrap().pool.root().unwrap()
 }
 
-/// 落ちるまで、このスレッドの `http_call` の宛先になる上流。接続ごとに、要求の見出しを読んでから `body` バイトの本文を返して閉じる
-struct Upstream(std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>);
+/// 落ちるまで、このスレッドの `http_call` の宛先になる上流。接続ごとに、要求の見出しを読んでから応答を返して閉じる
+struct Upstream(
+    std::net::SocketAddr,
+    Arc<std::sync::atomic::AtomicBool>,
+    /// 受けた接続の数
+    Arc<std::sync::atomic::AtomicUsize>,
+);
 
 impl Upstream {
+    /// `body` バイトの本文を返す
     fn start(body: usize) -> Self {
+        let mut response =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {body}\r\n\r\n").into_bytes();
+        response.resize(response.len() + body, b'x');
+        Self::replying(response)
+    }
+
+    fn accepted(&self) -> usize {
+        self.2.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn replying(response: Vec<u8>) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = Arc::clone(&done);
-        let mut response =
-            format!("HTTP/1.1 200 OK\r\nContent-Length: {body}\r\n\r\n").into_bytes();
-        response.resize(response.len() + body, b'x');
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
         let response: Arc<[u8]> = response.into();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
@@ -224,6 +271,7 @@ impl Upstream {
                 let (Ok(mut stream), response) = (stream, Arc::clone(&response)) else {
                     continue;
                 };
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 std::thread::spawn(move || {
                     let (mut request, mut buf) = (Vec::new(), [0u8; 1024]);
                     while !request.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -237,7 +285,7 @@ impl Upstream {
             }
         });
         UPSTREAM.with(|u| u.set(Some(addr)));
-        Self(addr, done)
+        Self(addr, done, accepted)
     }
 }
 
@@ -500,6 +548,14 @@ fn f425_calls_left_by_requests_do_not_refuse_root_calls() {
         let s = look(&engine, &m).await;
         assert_eq!((s.ticks, s.sent, s.status), (1, 64, 10), "{s:?}");
         assert_eq!(root.waiting(), 4096 + 64);
+        // 列が一杯の時に切れた要求の失敗の応答は、捨てて数える
+        let r = Request::on(&engine, &m);
+        let mut waiting = Box::pin(async move { r.request(5).await });
+        advance(&mut waiting, 3).await;
+        let dropped = dropped_calls();
+        drop(waiting);
+        assert_eq!(dropped_calls(), dropped + 1);
+        assert_eq!(root.waiting(), 4096 + 64);
         HOLD_HTTP_CALLS.with(|h| h.set(false));
     });
 }
@@ -536,8 +592,9 @@ fn f425_the_bodies_that_wait_for_the_root_are_bounded() {
         until("the exchanges end", || queued() == 100).await;
         let (held, most) = root.held();
         assert!(most <= MAX_HELD_BODIES, "{most}");
-        // 長さの分かっている応答の確保は、ちょうどその長さ
-        assert_eq!(held % MIB, 0, "{held}");
+        // 長さの分かっている応答の確保は、ちょうどその長さ。見出しは 2 組の入れ物と、名前と値の 4 つの確保
+        let head = 2 * std::mem::size_of::<(Vec<u8>, Vec<u8>)>() + 4 * 16;
+        assert_eq!(held % (MIB + head), 0, "{held}");
         assert!(held >= MIB, "{held}");
         slot.release(inst);
         drop(slot);
@@ -707,6 +764,9 @@ fn b967_failing_ticks_wait_longer_each_time() {
     let waits: Vec<_> = (0..9).map(|n| after_failures(n).as_millis()).collect();
     assert_eq!(waits, [0, 10, 20, 40, 80, 160, 320, 640, 1000]);
     assert_eq!(after_failures(u32::MAX), Duration::from_secs(1));
+    // 起動の失敗が続くときの間
+    let waits: Vec<_> = (0..6).map(|n| after_failed_starts(n).as_secs()).collect();
+    assert_eq!(waits, [0, 1, 2, 4, 8, 10]);
 }
 
 /// 落ち続ける tick は、要求が来なくてもインスタンスを作り直して、間を延ばしながら続く。その間も要求は通る
@@ -794,5 +854,401 @@ fn b966_an_abandoned_call_ends_with_a_failure() {
         // 数を読んだ要求 1 つと、落ちた要求
         assert_eq!(s.seen, deleted + 2);
         HOLD_HTTP_CALLS.with(|h| h.set(false));
+    });
+}
+
+/// 作り直した・退役した（新しい要求に使わない）インスタンスが出した呼び出しの応答は、新しいインスタンスへ届かない
+#[test]
+fn f425_a_response_does_not_reach_another_instance() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        let _upstream = Upstream::start(2);
+        for (name, trap) in [("f425-stale-trap", true), ("f425-stale-retired", false)] {
+            let parts = Parts {
+                headers: "(if (i32.eq (local.get $n) (i32.const 3)) (then (call $send)))
+                  (if (i32.eq (local.get $n) (i32.const 4)) (then unreachable))",
+                ..Default::default()
+            };
+            let (engine, m) = start(name, parts, 100);
+            HOLD_HTTP_CALLS.with(|h| h.set(true));
+            // 呼び出しを出した要求を持ったままにする（前のインスタンスの枠は生きている）
+            let old = Request::on(&engine, &m);
+            assert_eq!(outcome(old.request(3).await), Ok(3));
+            let root = root_of(&engine, name);
+            if trap {
+                let r = Request::on(&engine, &m);
+                assert_eq!(outcome(r.request(4).await), Err(503));
+            } else {
+                engine.reload_instances(name);
+            }
+            let s = look(&engine, &m).await;
+            assert_eq!((s.configured, s.sent, s.responses), (1, 0, 0), "{name}");
+            HOLD_HTTP_CALLS.with(|h| h.set(false));
+            until("the delivery", || root.sending() == 0).await;
+            let s = look(&engine, &m).await;
+            assert_eq!(s.responses, 0, "{name}: {s:?}");
+            drop(old);
+        }
+
+        // 設定のリロードで、組が替わる
+        let parts = module(Parts {
+            headers: "(if (i32.eq (local.get $n) (i32.const 3)) (then (call $send)))",
+            ..Default::default()
+        });
+        let modules = [("m", true)];
+        let (site, old) = Site::start(&parts, &modules, CLOSED, 0, 1, &[("m", Some("a"))]);
+        HOLD_HTTP_CALLS.with(|h| h.set(true));
+        let request = Request::on(&site.engine, &old[0]);
+        assert_eq!(outcome(request.request(3).await), Ok(3));
+        let root = root_of(&site.engine, "m");
+        let new = site.reload(&[("m", Some("b"))]);
+        let s = look(&site.engine, &new[0]).await;
+        assert_eq!((s.sent, s.responses), (0, 0));
+        HOLD_HTTP_CALLS.with(|h| h.set(false));
+        until("the delivery", || root.sending() == 0).await;
+        let s = look(&site.engine, &new[0]).await;
+        assert_eq!(s.responses, 0, "{s:?}");
+    });
+}
+
+/// tick と応答のコールバックが落ちると、そのインスタンスに context を持つ処理中の要求（応答を待つもの・前の段を終えたもの）は
+/// `failure_policy` に従う
+#[cfg(feature = "metrics")]
+#[test]
+fn f425_requests_in_flight_follow_the_policy_when_a_root_callback_fails() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        for (name, phase, trigger, parts) in [
+            (
+                "f425-tick-fails",
+                "tick",
+                2,
+                Parts {
+                    configure: EVERY_MS,
+                    tick: "(if (i32.gt_u (global.get $requests) (i32.const 1)) (then unreachable))",
+                    ..Default::default()
+                },
+            ),
+            (
+                "f425-response-fails",
+                "http_call_response",
+                3,
+                Parts {
+                    headers: "(if (i32.eq (local.get $n) (i32.const 3)) (then (call $send)))",
+                    response: "unreachable",
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let (engine, m) = start(name, parts, 100);
+            HOLD_HTTP_CALLS.with(|h| h.set(true));
+            let done = Request::on(&engine, &m);
+            assert_eq!(outcome(done.request(2).await), Ok(2));
+            let r = Request::on(&engine, &m);
+            let mut waiting = Box::pin(async move { r.request(5).await });
+            advance(&mut waiting, 3).await;
+            let r = Request::on(&engine, &m);
+            assert_eq!(outcome(r.request(trigger).await), Ok(trigger));
+            if phase == "http_call_response" {
+                HOLD_HTTP_CALLS.with(|h| h.set(false));
+            }
+            until(name, || {
+                failures_with(name, phase, "trap", "continued") >= 1.0
+            })
+            .await;
+            HOLD_HTTP_CALLS.with(|h| h.set(false));
+            assert_eq!(outcome(waiting.await), Err(503), "{name}");
+            assert_eq!(outcome(done.response().await), Err(503), "{name}");
+        }
+    });
+}
+
+/// root のコールバックからの呼び出しも、権限（`allow_http_calls`・`allowed_upstreams`）の外は断られる
+#[test]
+fn f425_root_callbacks_cannot_call_what_is_not_allowed() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    const NOT_ALLOWED: u32 = 13;
+    const BAD_ARGUMENT: u32 = 2;
+    crate::runtime::block_on(async {
+        let parts = Parts {
+            configure: EVERY_MS,
+            tick: "(call $period (i32.const 0)) (call $send)",
+            ..Default::default()
+        };
+        let (engine, m) = start_with("f425-no-calls", parts, 100, Metering::Fuel, |c| {
+            c.allow_http_calls = false;
+        });
+        let s = look_until(&engine, &m, "the tick", |s| s.ticks == 1).await;
+        assert_eq!((s.status, s.sent), (NOT_ALLOWED, 0), "{s:?}");
+
+        // 許可した上流へは出せ、その応答のコールバックから別の名前へは出せない
+        let parts = Parts {
+            configure: "(call $send)",
+            response: "(global.set $len (i32.const 7)) (call $send)",
+            ..Default::default()
+        };
+        let (engine, m) = start_with("f425-one-upstream", parts, 100, Metering::Fuel, |c| {
+            c.allowed_upstreams = vec!["no-such-upstream".to_string()];
+        });
+        let s = look_until(&engine, &m, "the response", |s| s.responses == 1).await;
+        assert_eq!((s.status, s.sent), (BAD_ARGUMENT, 1), "{s:?}");
+    });
+}
+
+/// 切れた要求の失敗の応答は、その要求の context を消してから届ける（終わった context が 1 回に消す数より多く溜まっていても）
+#[test]
+fn f425_the_context_of_an_abandoned_call_is_deleted_first() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        const NAME: &str = "f425-gone";
+        let parts = Parts {
+            response: "(global.set $seen (global.get $gone))",
+            ..Default::default()
+        };
+        let (engine, m) = start(NAME, parts, 100);
+        look(&engine, &m).await;
+        HOLD_HTTP_CALLS.with(|h| h.set(true));
+        let mut others = Vec::new();
+        for _ in 0..9 {
+            let r = Request::on(&engine, &m);
+            assert_eq!(outcome(r.request(2).await), Ok(2));
+            others.push(r);
+        }
+        let r = Request::on(&engine, &m);
+        let mut waiting = Box::pin(async move { r.request(5).await });
+        advance(&mut waiting, 3).await;
+        drop(others);
+        drop(waiting);
+        let root = root_of(&engine, NAME);
+        until("the failure", || root.sending() == 0).await;
+        let s = look(&engine, &m).await;
+        assert_eq!((s.configured, s.responses, s.seen), (1, 1, 1), "{s:?}");
+        HOLD_HTTP_CALLS.with(|h| h.set(false));
+    });
+}
+
+/// 前の要求の `response.code_details` は、root のコールバックにも後始末にも見えない
+#[test]
+fn f425_root_callbacks_do_not_read_the_details_of_a_request() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    const NOT_FOUND: u32 = 1;
+    /// `response.code_details` を読んだ結果を `$seen` に置く
+    const READ: &str = "(global.set $seen (call $get_property (i32.const 64) (i32.const 21)
+        (i32.const 200) (i32.const 204)))";
+    /// ヘッダが 3 つなら、details の付いたローカル応答を返す
+    const DETAILS: &str = "(if (i32.eq (local.get $n) (i32.const 3)) (then
+        (drop (call $slr (i32.const 200) (i32.const 96) (i32.const 2) (i32.const 0) (i32.const 0)
+          (i32.const 0) (i32.const 0) (i32.const -1)))
+        (return (i32.const 1))))";
+    let readable = |c: &mut ModuleCapabilities| {
+        c.allowed_properties = vec!["response.*".to_string()];
+    };
+    crate::runtime::block_on(async {
+        let parts = Parts {
+            configure: EVERY_MS,
+            tick: READ,
+            headers: DETAILS,
+            ..Default::default()
+        };
+        let (engine, m) = start_with("f425-details-tick", parts, 100, Metering::Fuel, readable);
+        let r = Request::on(&engine, &m);
+        assert_eq!(outcome(r.request(3).await), Err(200));
+        let ticks = look(&engine, &m).await.ticks;
+        let s = look_until(&engine, &m, "a tick", |s| s.ticks > ticks).await;
+        assert_eq!(s.seen, NOT_FOUND, "{s:?}");
+
+        // 後始末（`proxy_on_delete`）: 周期の無いモジュール
+        let parts = Parts {
+            headers: DETAILS,
+            delete: READ,
+            ..Default::default()
+        };
+        let (engine, m) = start_with("f425-details-delete", parts, 100, Metering::Fuel, readable);
+        let r = Request::on(&engine, &m);
+        assert_eq!(outcome(r.request(3).await), Err(200));
+        r.log().await;
+        // ログまで行かずに終わった要求の context は、次の利用で消す
+        let r = Request::on(&engine, &m);
+        assert_eq!(outcome(r.request(2).await), Ok(2));
+        drop(r);
+        let s = look(&engine, &m).await;
+        assert_eq!((s.deleted, s.seen), (2, NOT_FOUND), "{s:?}");
+    });
+}
+
+/// 短い行を並べた見出しも、溜めている応答の合計に数える
+#[test]
+fn f425_the_headers_that_wait_for_the_root_are_bounded() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        let mut response = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n".to_vec();
+        response.extend(b"a:\r\n".repeat(15_000));
+        response.extend(b"\r\n");
+        let _upstream = Upstream::replying(response);
+        HOLD_HTTP_CALLS.with(|h| h.set(true));
+        let parts = Parts {
+            // 失敗の応答（本文が在る）の数を `requests` に数える
+            response: "(if (local.get $body)
+              (then (global.set $requests (i32.add (global.get $requests) (i32.const 1)))))",
+            headers:
+                "(global.set $requests (i32.const 0))
+              (loop $next (call $send) (br_if $next (i32.lt_u (global.get $sent) (i32.const 100))))",
+            ..Default::default()
+        };
+        const NAME: &str = "f425-fields";
+        let (engine, m) = start(NAME, parts, 100);
+        send_headers(&engine, &m, 2).await;
+        let root = root_of(&engine, NAME);
+        let (slot, inst) = hold(&engine, NAME);
+        HOLD_HTTP_CALLS.with(|h| h.set(false));
+        let queued = || slot.queue().queued + root.queued_turns();
+        until("the exchanges end", || queued() == 100).await;
+        let (held, most) = root.held();
+        assert!(most <= MAX_HELD_BODIES, "{most}");
+        assert!(held > MAX_HELD_BODIES / 2, "{held}");
+        slot.release(inst);
+        drop(slot);
+        let s = look_until(&engine, &m, "the responses", |s| s.responses == 100).await;
+        assert!((1..100).contains(&s.requests), "{s:?}");
+        until("the calls end", || root.sending() == 0).await;
+        assert_eq!(root.held().0, 0);
+        assert_eq!(s.configured, 1);
+    });
+}
+
+/// 列で待っている間に許可から外れた呼び出しは、送らずに失敗の応答にする
+#[test]
+fn f425_waiting_calls_are_checked_again_before_they_are_sent() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        let upstream = Upstream::start(2);
+        let parts = || {
+            Parts {
+            // 本文が 2 バイトでない（失敗の）応答の数を `requests` に数える
+            response: "(if (i32.ne (local.get $body) (i32.const 2))
+              (then (global.set $requests (i32.add (global.get $requests) (i32.const 1)))))",
+            headers: "(if (i32.eq (local.get $n) (i32.const 3)) (then
+              (global.set $requests (i32.const 0))
+              (loop $next (call $send) (br_if $next (i32.lt_u (global.get $sent) (i32.const 300))))))",
+            ..Default::default()
+        }
+        };
+        const NAME: &str = "f425-reloaded";
+        let (engine, m) = start(NAME, parts(), 100);
+        let (narrowed, _) = start_with(NAME, parts(), 100, Metering::Fuel, |c| {
+            c.allowed_upstreams = vec!["another".to_string()];
+        });
+        HOLD_HTTP_CALLS.with(|h| h.set(true));
+        send_headers(&engine, &m, 3).await;
+        turns(5).await;
+        let root = root_of(&engine, NAME);
+        // 256 件は検査を済ませて送っている。残りは列で待つ
+        assert_eq!((root.waiting(), root.sending()), (44, 256));
+        CURRENT_ENGINE.with(|e| *e.borrow_mut() = Some(narrowed));
+        HOLD_HTTP_CALLS.with(|h| h.set(false));
+        let s = look_until(&engine, &m, "the responses", |s| s.responses == 300).await;
+        CURRENT_ENGINE.with(|e| e.borrow_mut().take());
+        assert_eq!((s.requests, upstream.accepted()), (44, 256), "{s:?}");
+    });
+}
+
+/// 待っている呼び出しは、root のコールバックが出したものから先に、それぞれ届いた順に送る
+#[test]
+fn f425_root_calls_are_sent_first_in_order() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        let limits = Limits::new(&WasmConfig::default());
+        let root = Root::new(Arc::from("f425-order"), limits, Weak::new());
+        for (token, by_root) in [(1, false), (2, false), (3, true), (4, false), (5, true)] {
+            assert!(root.push_for_test(token, by_root));
+        }
+        // 送るタスクが走る前に取り出す
+        assert_eq!(root.drain_for_test(), [3, 5, 1, 2, 4]);
+    });
+}
+
+/// 待っている呼び出しの大きさは合わせて 64 MiB まで。送り終えれば数えは 0 に戻る
+#[test]
+fn f425_the_bytes_of_waiting_calls_are_bounded_and_return() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        const BODY: usize = 60_000;
+        HOLD_HTTP_CALLS.with(|h| h.set(true));
+        let parts = Parts {
+            tick: "(call $period (i32.const 0)) (global.set $blen (i32.const 60000))
+              (loop $next (call $send) (br_if $next (i32.and (i32.eqz (global.get $status))
+                (i32.lt_u (global.get $sent) (i32.const 3000)))))",
+            headers:
+                "(if (i32.eq (local.get $n) (i32.const 6)) (then (call $period (i32.const 1))))",
+            ..Default::default()
+        };
+        const NAME: &str = "f425-bytes";
+        let (engine, m) = start(NAME, parts, 100);
+        send_headers(&engine, &m, 6).await;
+        let root = root_of(&engine, NAME);
+        until("the only tick", || !root.is_ticking()).await;
+        let s = look(&engine, &m).await;
+        let (bytes, root_bytes) = root.queued_bytes();
+        assert!(
+            bytes <= MAX_GLOBAL_PENDING_BYTES && bytes == root_bytes,
+            "{bytes}"
+        );
+        assert!(bytes > MAX_GLOBAL_PENDING_BYTES - 2 * BODY, "{bytes}");
+        assert_eq!(s.status, 10, "{s:?}");
+        assert!(s.sent as usize <= MAX_GLOBAL_PENDING_BYTES / BODY, "{s:?}");
+        HOLD_HTTP_CALLS.with(|h| h.set(false));
+        until("the calls end", || root.sending() == 0).await;
+        assert_eq!(root.queued_bytes(), (0, 0));
+    });
+}
+
+/// ランタイムの在るワーカーで、出したインスタンスの分からない呼び出しは、ほかの道で送らずに捨てて数える
+#[test]
+fn f425_a_call_without_its_instance_is_dropped() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        const NAME: &str = "f425-no-slot";
+        let call = PendingHttpCall {
+            token: 1,
+            upstream: "no-such-upstream".to_string(),
+            timeout_ms: 1,
+            headers: Vec::new(),
+            body: Vec::new(),
+            trailers: Vec::new(),
+        };
+        let dropped = dropped_calls();
+        assert!(!send(u32::MAX, NAME, call, false));
+        assert!(global_pending_tokens(NAME).is_empty());
+        assert_eq!(dropped_calls(), dropped + 1);
     });
 }

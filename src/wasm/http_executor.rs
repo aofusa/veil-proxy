@@ -141,7 +141,7 @@ struct Limits<'a> {
     total: Duration,
     /// 溜める応答の本文の上限（バイト）
     body: usize,
-    /// 溜める本文を、root の呼び出しの合計に数える（要求が待つ呼び出しと tick のスレッドは `None`）
+    /// 溜める応答（本文・見出し・トレーラ）を、root の呼び出しの合計に数える（要求が待つ呼び出しと tick のスレッドは `None`）
     held: Option<&'a HeldBody>,
 }
 
@@ -619,6 +619,21 @@ struct ResponseReader<'a> {
 /// 数える本文（[`Limits::held`]）を初めに確保する大きさ
 const FIRST_HELD_BODY: usize = 64 * 1024;
 
+/// root の呼び出しの合計（[`Limits::held`]）を超えた
+fn held_over() -> String {
+    format!("the responses that wait for the plugin exceed {MAX_HELD_BODIES} bytes together")
+}
+
+/// 解析した見出し（トレーラ）の組が持つメモリの大きさ: 組の入れ物と、名前と値の確保（空の値は確保しない。小さい確保も
+/// アロケータの最小の区画を取るので、16 バイトに切り上げる）。短い行を並べた見出しは、受けたバイトの 20 倍を超える
+fn fields_size(fields: &Vec<(Vec<u8>, Vec<u8>)>) -> usize {
+    let strings: usize = fields
+        .iter()
+        .map(|(n, v)| n.capacity().next_multiple_of(16) + v.capacity().next_multiple_of(16))
+        .sum();
+    fields.capacity() * std::mem::size_of::<(Vec<u8>, Vec<u8>)>() + strings
+}
+
 /// 本文に足す。`held` に数えるときは、確保する大きさを先に数えて、合計の上限を超えるなら足さずに誤りにする。
 ///
 /// 数えるのは確保した大きさ（受けた量でなく）: 倍々に伸ばすと、確保は受けた量の 2 倍近くになる。`most`（分かっている本文の
@@ -633,10 +648,8 @@ fn append(
     if let Some(held) = held.filter(|_| len > body.capacity()) {
         let doubled = body.capacity().saturating_mul(2);
         let capacity = doubled.max(FIRST_HELD_BODY).min(most).max(len);
-        if !held.grow(capacity) {
-            return Err(format!(
-                "the response bodies that wait for the plugin exceed {MAX_HELD_BODIES} bytes together"
-            ));
+        if !held.add(capacity - body.capacity()) {
+            return Err(held_over());
         }
         body.reserve_exact(capacity - body.len());
     }
@@ -699,6 +712,12 @@ impl<'a> ResponseReader<'a> {
     /// 最終の応答の見出しから本文の枠を決め、一緒に届いた分を読む
     fn start_body(&mut self, head: ResponseHead, rest: &[u8]) -> Result<bool, String> {
         self.response.status_code = head.status;
+        if self
+            .held
+            .is_some_and(|held| !held.add(fields_size(&head.headers)))
+        {
+            return Err(held_over());
+        }
         self.response.headers = head.headers;
         if self.is_head || matches!(head.status, 204 | 304) {
             return Ok(true);
@@ -762,7 +781,14 @@ impl<'a> ResponseReader<'a> {
                     match step {
                         ChunkedFeedResult::Continue => {}
                         ChunkedFeedResult::Complete => {
-                            self.response.trailers = parse_trailers(trailers);
+                            let parsed = parse_trailers(trailers);
+                            if self
+                                .held
+                                .is_some_and(|held| !held.add(fields_size(&parsed)))
+                            {
+                                return Err(held_over());
+                            }
+                            self.response.trailers = parsed;
                             return Ok(true);
                         }
                         ChunkedFeedResult::SizeLimitExceeded => return Err(self.too_large()),
@@ -895,6 +921,47 @@ fn parse_trailers(raw: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 #[cfg(test)]
 mod tests {
+
+    /// 解析した見出しとトレーラは、root の呼び出しの合計に数える。超える見出し・トレーラは、本文と同じに失敗にする
+    #[test]
+    fn f425_reader_counts_the_headers_and_trailers_that_wait() {
+        use super::super::root::Root;
+        use std::{rc::Rc, sync::Arc};
+        let config = crate::wasm::WasmConfig::default();
+        let limits = super::super::metering::Limits::new(&config);
+        let root = Root::new(Arc::from("f425-reader"), limits, std::rc::Weak::new());
+        let mut head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n".to_vec();
+        head.extend(b"a:\r\n".repeat(200));
+        head.extend(b"\r\n");
+        let mut rest = b"1\r\nx\r\n0\r\n".to_vec();
+        rest.extend(b"b:\r\n".repeat(200));
+        rest.extend(b"\r\n");
+        // 組の入れ物と、名前の確保（値は空）
+        let fields = 200 * (std::mem::size_of::<(Vec<u8>, Vec<u8>)>() + 16);
+
+        let held = HeldBody::new(Rc::clone(&root));
+        let mut reader = ResponseReader::new(false, MAX, Some(&held));
+        assert!(!reader.feed(&head).unwrap());
+        let headers = root.held().0;
+        assert!(headers >= fields, "{headers}");
+        assert!(reader.feed(&rest).unwrap());
+        let body = reader.response.body.capacity();
+        let trailers = root.held().0 - headers - body;
+        assert!(trailers >= fields, "{trailers}");
+        drop(held);
+        assert_eq!(root.held().0, 0);
+
+        // ほかに溜めている応答が在るときは、収まらない見出し・トレーラを断る
+        let other = HeldBody::new(Rc::clone(&root));
+        let held = HeldBody::new(Rc::clone(&root));
+        assert!(other.grow(MAX_HELD_BODIES - fields / 2));
+        let mut reader = ResponseReader::new(false, MAX, Some(&held));
+        assert!(reader.feed(&head).is_err());
+        assert!(other.grow(MAX_HELD_BODIES - headers - body - fields / 2));
+        let mut reader = ResponseReader::new(false, MAX, Some(&held));
+        assert!(!reader.feed(&head).unwrap());
+        assert!(reader.feed(&rest).is_err());
+    }
 
     /// F-282: ゲストの timeout_ms は上限で打ち切る（負の値はホスト関数で 0 にしてある）
     #[test]

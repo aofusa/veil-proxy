@@ -624,10 +624,13 @@ requests, and what they store in the root context or in global variables is ther
   `InternalFailure` when too many calls of that instance wait
   ([External Service Integration](#external-service-integration-http-calls)). `max_http_calls` limits each callback. Calls that
   requests leave behind cannot use up all the room: root callbacks can always have 64 calls (1 MiB together) waiting, and these
-  are sent first.
-- **Response bodies** that these calls receive, and that wait for the instance, take at most 64 MiB together in each instance.
-  A call that would exceed this fails with the same `504` response as one over `http_call_max_response_bytes`. A single body
-  can be larger, up to `http_call_max_response_bytes`, when no other body is held.
+  are sent first. A waiting call is checked again against `allow_http_calls` and `allowed_upstreams` of the current
+  configuration just before it is sent. If a reload removed the permission, the call is not sent and gets a `504` response
+  with `x-wasm-error: http_call_failed`.
+- **Responses** (bodies, headers and trailers) that these calls receive, and that wait for the instance, take at most 64 MiB
+  together in each instance. A call that would exceed this fails with the same `504` response as one over
+  `http_call_max_response_bytes`. A single response can be larger (its body up to `http_call_max_response_bytes`) when no
+  other response is held.
 - **A failure** (a trap, a limit) discards the instance, as in a request: requests in progress in it are handled as
   `instance_lost`. It counts in `veil_wasm_failures_total` with the phase `tick` or `http_call_response` and the action
   `continued`. A module with a tick period gets a new instance without waiting for a request, any other module with the
@@ -637,7 +640,9 @@ requests, and what they store in the root context or in global variables is ther
 - **After a reload** that no longer uses the module or its configuration, the old instance gets no more ticks; the new one
   sets its own period.
 - **Requests that end while they wait** for a call: the filter gets a `504` response with `x-wasm-error: http_call_failed` for
-  it, after the request's context has been deleted, so that the SDK does not keep an entry for every such call.
+  it, after the request's context has been deleted, so that the SDK does not keep an entry for every such call. If there
+  is no room left in the queue of waiting calls, this response is not delivered and is counted in
+  `veil_wasm_http_calls_dropped_total`.
 - `on_tick` and these responses run outside any request. They cannot read or change a request, resume it or answer it.
 
 #### Slots and Memory for Reused Instances
@@ -654,6 +659,12 @@ The linear memory of all instances is therefore at most `max_memory_size` × (`t
 *worker threads*), where *configurations* counts the distinct pairs of an `instance_reuse` module and its configuration
 that the routes use. For example, with 4 TLS workers, 4 HTTP/3 workers and one `instance_reuse` module that has two
 configurations, veil adds 2 × 2 × 8 = 32 slots.
+
+Separately, the timers and calls of the root context (including the calls that requests leave behind) use at most the
+following for each pair of a *configuration* and a *worker thread*: 65 MiB of calls that wait to be sent (64 MiB shared
+with the calls that requests leave, and 1 MiB kept for root callbacks), 64 MiB of responses (bodies, headers and trailers)
+that wait for the instance, and 256 calls (sockets) being sent at once. A single item can exceed this when nothing else
+waits. In the example above, 2 × 8 = 16 pairs come to about 2 GiB and 4,096 sockets.
 
 Each slot reserves about 4 GiB of address space (not memory), and a reload that loads the modules again holds the slots of
 the old modules and of the new ones at the same time. Old modules stay loaded while a request or connection that started

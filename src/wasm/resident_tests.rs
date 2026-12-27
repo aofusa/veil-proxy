@@ -29,6 +29,8 @@ thread_local! {
     static QUEUE_WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
     /// `http_call` の宛先（在れば、設定の上流の代わりに使う）
     static UPSTREAM: Cell<Option<std::net::SocketAddr>> = const { Cell::new(None) };
+    /// root の呼び出しを送る直前の権限の検査に使う「今のエンジン」（無ければ検査しない）
+    static CURRENT_ENGINE: RefCell<Option<Arc<FilterEngine>>> = const { RefCell::new(None) };
     /// メトリクスのホスト関数（定義・加算）が、次から panic する回数
     static METRIC_PANICS: Cell<usize> = const { Cell::new(0) };
 }
@@ -40,6 +42,11 @@ pub(super) fn panic_in_metric() {
         METRIC_PANICS.with(|p| p.set(left - 1));
         panic!("a host function fails (expected by this test)");
     }
+}
+
+/// [`CURRENT_ENGINE`]
+pub(super) fn current_engine() -> Option<Arc<FilterEngine>> {
+    CURRENT_ENGINE.with(|e| e.borrow().clone())
 }
 
 /// 列で待つ時間の上限を替えているか

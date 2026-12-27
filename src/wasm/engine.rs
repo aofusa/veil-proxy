@@ -1486,6 +1486,9 @@ impl FilterEngine {
         if pending.is_empty() {
             return Ok(lease);
         }
+        // 前の要求の `response.code_details` を、後始末（`proxy_on_delete`）に見せない（B-1229。この要求の値は、この後で
+        // 置き直す）
+        lease.ctx_mut().code_details = None;
         let (mut lease, deleted) = lease.delete_contexts(pending).await;
         if let Some(Err(e)) = deleted {
             lease.fail();
@@ -2381,6 +2384,13 @@ impl FilterEngine {
 
     pub fn get_module(&self, name: &str) -> Option<Arc<LoadedModule>> {
         self.registry.get_module(name)
+    }
+
+    /// 読み込んだモジュール `name` が、このエンジンの権限で上流 `upstream` を呼べるか（root の呼び出しを送る直前の検査）
+    pub(super) fn allows_upstream(&self, name: &str, upstream: &str) -> bool {
+        self.registry
+            .loaded_module(name)
+            .is_some_and(|m| m.capabilities.is_upstream_allowed(upstream))
     }
 
     /// 並びに応答本文のフェーズ（`allow_response_body_read`）を受けるモジュールがあるか（F-285）。

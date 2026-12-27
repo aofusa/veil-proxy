@@ -292,6 +292,13 @@ impl InstanceSlot {
         !self.pending_delete.borrow().is_empty()
     }
 
+    /// `context_id` が消す予定に在れば、取り出して真
+    pub(crate) fn take_pending_delete(&self, context_id: i32) -> bool {
+        let mut pending = self.pending_delete.borrow_mut();
+        let found = pending.iter().position(|&d| d == context_id);
+        found.map(|i| pending.swap_remove(i)).is_some()
+    }
+
     /// 消す予定の context を `max` 個まで取り出す
     pub(crate) fn take_pending_deletes(&self, max: usize) -> Vec<i32> {
         let mut pending = self.pending_delete.borrow_mut();
@@ -1542,7 +1549,7 @@ impl Drop for Place {
             if self.one_shot {
                 self.slot.end_context(self.context_id);
             }
-            super::root::cancel(&self.slot, token);
+            super::root::cancel(&self.slot, self.context_id, token);
         }
     }
 }

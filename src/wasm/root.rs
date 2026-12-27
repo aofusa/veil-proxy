@@ -9,10 +9,10 @@
 //!   エンジン・捨てられたインスタンスを生かし続けない。外の応答を待つ間も、インスタンスは借りない。
 //! - 呼び出しの token は、出したインスタンスのもの。応答が来たときにそのインスタンスが無ければ、応答は捨てる（作り直した
 //!   インスタンスの SDK は、知らない token でトラップする）。まだ始めていない呼び出しは、インスタンスが無くなっても送る
-//!   （出したゲストには OK を返してある。B-959）。
+//!   （出したゲストには OK を返してある。B-959）。送る直前に、今の設定の権限でもう 1 度調べる（[`still_allowed`]）。
 //! - root のコールバックは、組ごとに 1 つずつ（頼んだ順に）インスタンスの列へ並ぶ（[`Root::turn`]）。応答が一斉に来ても、要求が
 //!   待つのは root のコールバック 1 つ分まで。
-//! - 上限（組ごと）: 待つ呼び出しの数と大きさ（[`Root::push`]）・溜めている応答の本文（[`MAX_HELD_BODIES`]）・tick が使う時間と、
+//! - 上限（組ごと）: 待つ呼び出しの数と大きさ（[`Root::push`]）・溜めている応答（[`MAX_HELD_BODIES`]）・tick が使う時間と、
 //!   落ちるコールバックの作り直しの間（[`Root::rest`]）。
 
 use std::cell::{Cell, RefCell};
@@ -47,9 +47,10 @@ const MAX_SENDING: usize = 256;
 const ROOT_CALLS: usize = 64;
 const ROOT_BYTES: usize = 1024 * 1024;
 
-/// 1 つの [`Root`] が、受けている途中と、root へ届けるのを待っている間に溜める応答の本文の合計（送る側の
-/// [`MAX_GLOBAL_PENDING_BYTES`] と同じ）。ほかに溜めている本文が無ければ、1 件は 1 件の上限（`http_call_max_response_bytes`）まで
-/// 通す。超えた呼び出しは、1 件の上限を超えたときと同じ失敗の応答（504）になる
+/// 1 つの [`Root`] が、受けている途中と、root へ届けるのを待っている間に溜める応答の合計（本文の確保と、解析した見出し・
+/// トレーラ。送る側の [`MAX_GLOBAL_PENDING_BYTES`] と同じ）。ほかに溜めている応答が無ければ、1 件は 1 件の上限
+/// （本文は `http_call_max_response_bytes`、見出しは固定の上限）まで通す。超えた呼び出しは、1 件の上限を超えたときと同じ
+/// 失敗の応答（504）になる
 pub(super) const MAX_HELD_BODIES: usize = 64 * 1024 * 1024;
 
 /// 作ってからこの時間落ちなかったインスタンスが落ちたら、続けて落ちた数を数え直す
@@ -117,15 +118,21 @@ pub(super) fn set_tick_period(instance: u32, period_ms: u32) {
 /// 誰も待たない `http_call` を送る（応答は、出したインスタンスの root へ届く）。上限を超えたら、捨てて数えて偽。`by_root` は
 /// root のコールバックが出したもの（[`ROOT_CALLS`]）
 pub(super) fn send(instance: u32, module: &str, call: PendingHttpCall, by_root: bool) -> bool {
-    let slot = find(instance).filter(|_| crate::runtime::has_driver());
-    let Some((slot, root)) = slot.as_ref().and_then(|s| Some((s, s.root()?))) else {
-        // ランタイムの無いスレッドでは送れない（単体試験・スレッドの終わり）
+    // ランタイムの無いスレッドでは送れない（単体試験・スレッドの終わり）
+    if !crate::runtime::has_driver() {
         return register_global_pending_call(module, call.token, call);
+    }
+    let slot = find(instance);
+    let Some((slot, root)) = slot.as_ref().and_then(|s| Some((s, s.root()?))) else {
+        // 出したインスタンスがもう無い。ほかの道で送ると、応答は使い捨てのインスタンスへ届き、SDK は知らない token で
+        // 落ちるので、捨てて数える
+        note_dropped_call(module);
+        return false;
     };
     let bytes = call_bytes(module, &call);
     let accepted = root.push(Work {
         token: call.token,
-        call: Some(call),
+        call: Outgoing::Send(call),
         slot: Rc::downgrade(slot),
         bytes,
         by_root,
@@ -136,28 +143,38 @@ pub(super) fn send(instance: u32, module: &str, call: PendingHttpCall, by_root: 
     accepted
 }
 
-/// 応答を待っていた要求が先に終わった: 失敗の応答を root へ届ける（SDK は、token と context の組を応答が来るまで持ち続ける。
-/// 使い回すインスタンスでは、届けないと切れた要求の数だけ残る）
-pub(super) fn cancel(slot: &Rc<InstanceSlot>, token: u32) {
+/// context `context_id` の要求が、応答を待っている途中で先に終わった: 失敗の応答を root へ届ける（SDK は、token と context の
+/// 組を応答が来るまで持ち続ける。使い回すインスタンスでは、届けないと切れた要求の数だけ残る）。列が一杯なら、届けずに数える
+pub(super) fn cancel(slot: &Rc<InstanceSlot>, context_id: i32, token: u32) {
     if slot.is_dead() || !crate::runtime::has_driver() {
         return;
     }
     if let Some(root) = slot.root() {
-        root.push(Work {
+        let accepted = root.push(Work {
             token,
-            call: None,
+            call: Outgoing::Abandoned(context_id),
             slot: Rc::downgrade(slot),
             bytes: 0,
             by_root: false,
         });
+        if !accepted {
+            note_dropped_call(&root.module);
+        }
     }
+}
+
+/// 列の仕事の中身
+enum Outgoing {
+    /// 送って、応答を届ける
+    Send(PendingHttpCall),
+    /// 応答を待っていた context の要求が先に終わった: 送らずに、失敗の応答を届ける（[`cancel`]）
+    Abandoned(i32),
 }
 
 /// 応答を届ける仕事 1 つ
 struct Work {
     token: u32,
-    /// 送る呼び出し（無ければ、送らずに失敗を届ける。[`cancel`]）
-    call: Option<PendingHttpCall>,
+    call: Outgoing,
     /// 出したインスタンス
     slot: Weak<InstanceSlot>,
     bytes: usize,
@@ -204,7 +221,7 @@ pub(super) struct Root {
     /// root のコールバックの順番（[`Self::turn`]）を持っている人がいる
     in_turn: Cell<bool>,
     turns: WaitList,
-    /// 溜めている応答の本文の合計（[`HeldBody`]）
+    /// 溜めている応答の合計（[`HeldBody`]）
     held: Cell<usize>,
     /// 試験用: `held` の最大
     #[cfg(test)]
@@ -418,6 +435,33 @@ impl Root {
         self.calls.borrow().tasks
     }
 
+    /// 送らない仕事を 1 つ列に積む（試験用。`by_root` は root のコールバックが出したもの）
+    #[cfg(test)]
+    pub(super) fn push_for_test(self: &Rc<Self>, token: u32, by_root: bool) -> bool {
+        self.push(Work {
+            token,
+            call: Outgoing::Abandoned(0),
+            slot: Weak::new(),
+            bytes: 0,
+            by_root,
+        })
+    }
+
+    /// 列の仕事を、送る順に全部取り出して token を返す（試験用）
+    #[cfg(test)]
+    pub(super) fn drain_for_test(&self) -> Vec<u32> {
+        std::iter::from_fn(|| self.next())
+            .map(|w| w.token)
+            .collect()
+    }
+
+    /// 待っている呼び出しと送っている呼び出しの大きさの (合計, root の分)（試験用）
+    #[cfg(test)]
+    pub(super) fn queued_bytes(&self) -> (usize, usize) {
+        let calls = self.calls.borrow();
+        (calls.bytes, calls.root_bytes)
+    }
+
     /// 次の仕事を取り出す
     fn next(&self) -> Option<Work> {
         let mut calls = self.calls.borrow_mut();
@@ -435,18 +479,28 @@ impl Root {
     }
 
     /// 借りているインスタンスの root のコールバックを 1 つ呼び、返す（失敗したら、数えて捨てる）。要求のコールバックと同じ
-    /// 上限を入れ、同じに譲る。`response` は届ける応答とその token（無ければ `proxy_on_tick`）
+    /// 上限を入れ、同じに譲る。`response` は届ける応答とその token（無ければ `proxy_on_tick`）。`gone` は、その応答を待って
+    /// いた要求の context（先に終わった）
     async fn call(
         &self,
         slot: Rc<InstanceSlot>,
         inst: PooledInstance,
         response: Option<(u32, HttpCallResponse)>,
+        gone: Option<i32>,
     ) -> bool {
         let id = slot.id();
-        let ended = slot.take_pending_deletes(MAX_DELETES_PER_USE);
+        // 切れた要求の失敗の応答: その要求の context は、順番を待たせずに先に消す（終わった context が 1 回に消す数より
+        // 多く溜まっていても、SDK が要求の値の無い context のコールバックへ届けない）
+        let gone = gone.filter(|&c| slot.take_pending_delete(c));
+        let mut ended =
+            slot.take_pending_deletes(MAX_DELETES_PER_USE - usize::from(gone.is_some()));
+        ended.extend(gone);
         let mut lease = Lease::resume_context(slot, inst, ROOT_CONTEXT_ID);
+        // 前の要求の `response.code_details` を、root のコールバックと後始末に見せない（context の値は、読めるルートの段の
+        // 始まりにだけ置き直すので、残っている。B-1229）
+        lease.ctx_mut().code_details = None;
         if !ended.is_empty() {
-            // 終わった要求の context を先に消す（切れた要求の失敗の応答を、もう無い要求のコールバックへ届けない）
+            // 終わった要求の context を、root のコールバックより先に消す
             if let Err(e) = metering::arm(lease.store_mut(), &self.limits, Window::Callback) {
                 return self.fail(lease, "delete", &e);
             }
@@ -561,7 +615,7 @@ impl Drop for Turn<'_> {
     }
 }
 
-/// root の呼び出し 1 件の、溜めている応答の本文の数え（落ちたら返す）
+/// root の呼び出し 1 件の、溜めている応答（本文と、解析した見出し・トレーラ）の数え（落ちたら返す）
 pub(super) struct HeldBody {
     root: Rc<Root>,
     bytes: Cell<usize>,
@@ -575,7 +629,12 @@ impl HeldBody {
         }
     }
 
-    /// 本文の確保を `bytes` まで伸ばす（数える）。合計の上限（[`MAX_HELD_BODIES`]）を超えるなら、数えずに偽
+    /// この呼び出しの数えに `more` バイト足す（[`Self::grow`]）
+    pub(super) fn add(&self, more: usize) -> bool {
+        self.grow(self.bytes.get().saturating_add(more))
+    }
+
+    /// この呼び出しの数えを `bytes` にする。合計の上限（[`MAX_HELD_BODIES`]）を超えるなら、数えずに偽
     pub(super) fn grow(&self, bytes: usize) -> bool {
         let others = self.root.held.get() - self.bytes.get();
         let total = others.saturating_add(bytes);
@@ -631,7 +690,7 @@ pub(super) fn after_failures(failures: u32) -> Duration {
 }
 
 /// 周期のタスクが続けて起動に失敗した後の間（同じく）。要求が来れば、それを待たずに要求が作る
-fn after_failed_starts(failures: u32) -> Duration {
+pub(super) fn after_failed_starts(failures: u32) -> Duration {
     delay(failures, Duration::from_secs(1), Duration::from_secs(10))
 }
 
@@ -697,7 +756,7 @@ async fn tick(ticking: Ticking) {
         let started = Instant::now();
         // 前に終わった要求の context の `proxy_on_delete`（[`MAX_DELETES_PER_USE`] 件まで）も、この回の時間に数える
         let mut used = Duration::ZERO;
-        let done = metering::timed(&mut used, root.call(slot, inst, None)).await;
+        let done = metering::timed(&mut used, root.call(slot, inst, None, None)).await;
         #[cfg(test)]
         root.ticks
             .borrow_mut()
@@ -733,6 +792,35 @@ impl Drop for Sending {
     }
 }
 
+/// 送る直前の権限の検査: 列で待っている間のリロードで許可から外れた上流（モジュールが設定から無くなった・`[wasm]` を
+/// 止めたときも）へは送らない。呼び出しを出したときの検査は、出したインスタンスの設定のもの。待たない呼び出し 1 件につき
+/// 1 回だけで、要求の道には無い
+fn still_allowed(module: &str, upstream: &str) -> bool {
+    let config = crate::config::CURRENT_CONFIG.load();
+    let current = config.wasm_filter_engine.as_deref();
+    // 単体試験はプロセス全体の設定を替えず、このスレッドの「今のエンジン」を置く（設定にエンジンの無い試験で、置かなければ
+    // 検査しない）
+    #[cfg(test)]
+    let in_test = super::resident_tests::current_engine();
+    #[cfg(test)]
+    let current = match &in_test {
+        Some(engine) => Some(&**engine),
+        None if current.is_none() => return true,
+        None => current,
+    };
+    current.is_some_and(|engine| engine.allows_upstream(module, upstream))
+}
+
+/// 上流の応答の無い呼び出しの失敗の応答
+fn failed_response(why: &str) -> HttpCallResponse {
+    HttpCallResponse {
+        status_code: 504,
+        headers: vec![(b"x-wasm-error".to_vec(), b"http_call_failed".to_vec())],
+        body: format!("HTTP call failed: {why}").into_bytes(),
+        trailers: Vec::new(),
+    }
+}
+
 /// 列の呼び出しを 1 件ずつ行い、空になったら終わる
 async fn send_waiting(sending: Sending) {
     let root = &sending.0;
@@ -753,25 +841,32 @@ async fn finish(root: Rc<Root>, work: Work) {
     } = work;
     // 応答を渡し終えるか捨てるまで（インスタンスを待つ間も）数える
     let held = HeldBody::new(Rc::clone(&root));
-    let response = match call {
-        Some(call) => {
+    let (response, gone) = match call {
+        Outgoing::Send(call) => {
             let started = Instant::now();
-            let response =
-                FilterEngine::execute_http_call_inline(&root.module, call, Some(&held)).await;
+            let response = if still_allowed(&root.module, &call.upstream) {
+                FilterEngine::execute_http_call_inline(&root.module, call, Some(&held)).await
+            } else {
+                crate::logging::log_throttled!(
+                    warn,
+                    "[wasm:{}] HTTP call to '{}' denied: the current configuration does not allow it",
+                    root.module,
+                    super::host::logging::LogSafe(&call.upstream)
+                );
+                failed_response("the current configuration does not allow it")
+            };
             if response.headers.iter().any(|(k, _)| k == b"x-wasm-error") {
                 let left = MIN_FAILED_CALL.saturating_sub(started.elapsed());
                 if !left.is_zero() {
                     sleep(left).await;
                 }
             }
-            response
+            (response, None)
         }
-        None => HttpCallResponse {
-            status_code: 504,
-            headers: vec![(b"x-wasm-error".to_vec(), b"http_call_failed".to_vec())],
-            body: b"HTTP call failed: the request that waited for it ended".to_vec(),
-            trailers: Vec::new(),
-        },
+        Outgoing::Abandoned(context_id) => (
+            failed_response("the request that waited for it ended"),
+            Some(context_id),
+        ),
     };
     // 並び直す間も、順番は持ったまま（応答は、来た順に届ける）
     let _turn = root.turn().await;
@@ -781,7 +876,7 @@ async fn finish(root: Rc<Root>, work: Work) {
         let lent = slot.lend(&mut QueueWait::new()).await;
         match lent {
             Ok(inst) => {
-                root.call(slot, inst, Some((token, response))).await;
+                root.call(slot, inst, Some((token, response)), gone).await;
                 return;
             }
             Err(NoInstance::Lost) => return,

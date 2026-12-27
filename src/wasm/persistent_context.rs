@@ -374,8 +374,20 @@ pub fn register_global_pending_call(module_name: &str, token: u32, call: Pending
     refused.is_none()
 }
 
+// このスレッドで捨てた呼び出しの数（試験用。メトリクスはプロセスで 1 つなので、並んで走る試験の分が混ざる）
+#[cfg(test)]
+thread_local!(static DROPPED_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// [`DROPPED_CALLS`]
+#[cfg(test)]
+pub(super) fn dropped_calls() -> usize {
+    DROPPED_CALLS.with(std::cell::Cell::get)
+}
+
 /// 上限を超えて捨てた呼び出しを数えて警告する
 pub(super) fn note_dropped_call(module_name: &str) {
+    #[cfg(test)]
+    DROPPED_CALLS.with(|d| d.set(d.get() + 1));
     crate::metrics::inc_wasm_http_call_dropped();
     crate::logging::log_throttled!(
         warn,
