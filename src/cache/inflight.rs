@@ -280,7 +280,7 @@ impl ResultRoom {
     /// 表に入れない結果 `out` を、応答に使う形にする（64 KiB までは数えない）
     pub(super) fn keep(self, out: Vec<u8>) -> Option<Bytes> {
         if out.len() as u64 <= WHOLE_READ_MAX {
-            return Some(Bytes::from(out.into_boxed_slice()));
+            return Some(Bytes::from(out));
         }
         self.charge(out)
     }
