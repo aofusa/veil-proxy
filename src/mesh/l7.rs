@@ -1695,7 +1695,6 @@ fn cors_response_headers(c: &CorsCfg, origin: Option<&Bytes>, resp: &mut Vec<(By
     let expose = !c.expose_headers.is_empty();
     resp.retain(|(k, _)| {
         !(k.eq_ignore_ascii_case(b"access-control-allow-origin")
-            || k.eq_ignore_ascii_case(b"access-control-allow-credentials")
             || (expose && k.eq_ignore_ascii_case(b"access-control-expose-headers")))
     });
     resp.push((

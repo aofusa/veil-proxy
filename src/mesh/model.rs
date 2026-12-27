@@ -1114,7 +1114,7 @@ impl CorsCfg {
     /// `origin` を許すか。評価できない値は許さない（`allow_any_origin` なら値を見ない）
     #[inline]
     pub fn allows(&self, origin: &[u8]) -> bool {
-        self.allow_any_origin || match_any(&self.allow_origins, |m| m.matches(origin)) == Ok(true)
+        (self.allow_any_origin && origin.is_empty()) || match_any(&self.allow_origins, |m| m.matches(origin)) == Ok(true)
     }
 }
 
