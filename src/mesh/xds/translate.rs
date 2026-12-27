@@ -1488,7 +1488,7 @@ fn check_cors_values<M: wire::WireKnown>(
     if !enabled {
         wire::refuse_value::<M>(tag);
     }
-    enabled
+    true
 }
 
 /// 効かせない CORS の指定: どの origin も許さず、合わない preflight は上流へ渡す。指定を「無し」（`None`）にすると、ルートで
