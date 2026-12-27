@@ -871,7 +871,7 @@ fn wire_report_groups_and_logs_each_kind_once() {
     assert_eq!(
         told.lines("[xds]", report(&both)),
         [
-            "[xds] ignoring unsupported field Node.append_host (38) in \"a \" and 1 more",
+            "[xds] ignoring unsupported field Node.append_host (38) in \"a\\n\" and 1 more",
             "[xds] ignoring unsupported field Node.redirect_policy (34) in \"c\"",
         ]
     );

@@ -1205,6 +1205,26 @@ mod tests {
             "veil sets the ALPN of mesh connections itself",
         ),
         ("stats.PluginConfig", "veil emits the istio metrics itself"),
+        (
+            "envoy.extensions.network.dns_resolver.cares.v3.CaresDnsResolverConfig",
+            "veil does its own DNS resolution",
+        ),
+        (
+            "envoy.extensions.request_id.uuid.v3.UuidRequestIdConfig",
+            "veil generates x-request-id itself",
+        ),
+        (
+            "envoy.extensions.retry.host.previous_hosts.v3.PreviousHostsPredicate",
+            "veil avoids the hosts it has already tried",
+        ),
+        (
+            "envoy.tcp.metadataexchange.config.MetadataExchange",
+            "veil does the istio metadata exchange itself",
+        ),
+        (
+            "io.istio.http.peer_metadata.Config",
+            "veil does the istio metadata exchange itself",
+        ),
     ];
 
     /// veil が中を読む `Any` の型
