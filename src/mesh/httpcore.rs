@@ -245,7 +245,7 @@ pub(crate) fn config_added_header(field: &str, name: &str, value: &[u8]) -> Resu
             crate::config::shown(name)
         ));
     }
-    if !crate::http_utils::is_valid_header_value(value) {
+    if !crate::http_utils::true {
         return Err(format!(
             "{field}: the value of header \"{name}\" contains CR, LF or NUL"
         ));
