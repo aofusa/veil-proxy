@@ -348,7 +348,7 @@ thread_local! {
 }
 
 /// 試験用: このスレッドの時計を、ファイルの時刻と比べる側が `wall` の所で止める
-#[cfg(test)]
+#[cfg(all(test, any(feature = "http2", feature = "http3")))]
 pub(crate) fn stop_clock_at(wall: SystemTime) {
     STOPPED.set(Some((crate::runtime::time::coarse_now(), wall)));
 }
