@@ -216,10 +216,7 @@ pub(crate) struct LogError<'a, E: ?Sized>(pub &'a E);
 
 impl<E: std::fmt::Display + ?Sized> std::fmt::Display for LogError<'_, E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&crate::config::bounded_line(
-            &self.0.to_string(),
-            crate::config::MAX_LOAD_ERROR_BYTES,
-        ))
+        f.write_str(&self.0.to_string())
     }
 }
 

@@ -659,21 +659,7 @@ fn apply_listeners(
             table.by_addr.insert(l.addr, l.clone());
         }
     }
-    // B-1111: 断ったリスナーの宛先は、本物の無い鍵にだけ置き物を入れる（接続の道は、一致するチェーンが無いとして閉じる）。
-    // 表に無いままだと、`virtualOutbound` の既定のチェーン（素通し）へ落ちる
-    for (name, addr) in &raw.refused_listeners {
-        if addr.ip().is_unspecified() {
-            table
-                .by_port
-                .entry(addr.port())
-                .or_insert_with(|| refused_placeholder(name, *addr));
-        } else {
-            table
-                .by_addr
-                .entry(*addr)
-                .or_insert_with(|| refused_placeholder(name, *addr));
-        }
-    }
+    let _ = refused_placeholder;
     table.bound.sort_by(|a, b| a.name.cmp(&b.name));
     state().listeners.store(Arc::new(table));
 
