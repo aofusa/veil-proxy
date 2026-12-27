@@ -3774,6 +3774,8 @@ pub(super) async fn h2_proxy_http(
         };
         request = returned_request;
         if write == BufferedWrite::Broken && retry {
+            // 見張りつきで書いた要求は、打ち切りで空になる。送り直すのは、見張らずに書いた要求だけ
+            debug_assert!(!request.is_empty());
             crate::metrics::record_retry(addr, "stale_connection");
             continue;
         }
@@ -3958,6 +3960,8 @@ pub(super) async fn h2_proxy_https(
         };
         request = returned_request;
         if write == BufferedWrite::Broken && retry {
+            // 見張りつきで書いた要求は、打ち切りで空になる。送り直すのは、見張らずに書いた要求だけ
+            debug_assert!(!request.is_empty());
             crate::metrics::record_retry(addr, "stale_connection");
             continue;
         }
