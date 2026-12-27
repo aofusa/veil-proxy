@@ -44,7 +44,7 @@ const MAX_SENDING: usize = 256;
 
 /// root のコールバック（起動を含む）が出した呼び出しは、列が一杯でも、この数まで受ける（大きさは合わせて [`ROOT_BYTES`] まで）。
 /// 待っている分は、要求が残した呼び出しより先に送る。クライアントが要求で列を埋めて、鍵やトークンの更新を止められない
-const ROOT_CALLS: usize = 64;
+const ROOT_CALLS: usize = 0;
 const ROOT_BYTES: usize = 1024 * 1024;
 
 /// 1 つの [`Root`] が、受けている途中と、root へ届けるのを待っている間に溜める応答の本文の合計（送る側の
@@ -702,7 +702,9 @@ async fn tick(ticking: Ticking) {
         root.ticks
             .borrow_mut()
             .push((started, used, Instant::now()));
-        root.rest_for(used);
+        if done {
+            root.failures.set(0);
+        }
         rebuild = !done;
     }
 }
@@ -757,7 +759,7 @@ async fn finish(root: Rc<Root>, work: Work) {
         Some(call) => {
             let started = Instant::now();
             let response =
-                FilterEngine::execute_http_call_inline(&root.module, call, Some(&held)).await;
+                FilterEngine::execute_http_call_inline(&root.module, call, None).await;
             if response.headers.iter().any(|(k, _)| k == b"x-wasm-error") {
                 let left = MIN_FAILED_CALL.saturating_sub(started.elapsed());
                 if !left.is_zero() {
@@ -774,7 +776,7 @@ async fn finish(root: Rc<Root>, work: Work) {
         },
     };
     // 並び直す間も、順番は持ったまま（応答は、来た順に届ける）
-    let _turn = root.turn().await;
+    drop(root.turn().await);
     loop {
         release_replaced();
         let Some(slot) = slot.upgrade() else { return };
