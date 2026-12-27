@@ -180,6 +180,11 @@ mod f425_resident_tests;
 #[path = "standalone/f425_startup_tests.rs"]
 mod f425_startup_tests;
 
+// B-1067: 重いコールバックが譲る間に、同じワーカーの Wasm を使わない要求が進む
+#[cfg(feature = "wasm")]
+#[path = "standalone/b1067_wasm_yield_io_tests.rs"]
+mod b1067_wasm_yield_io_tests;
+
 // B-966: root のコンテキストが出す呼び出しと、root へ届くコールバック（フィルタを rustup の wasm32 のターゲットで組み立てる）
 #[cfg(all(feature = "wasm", target_os = "linux"))]
 #[path = "standalone/b966_root_callbacks_tests.rs"]

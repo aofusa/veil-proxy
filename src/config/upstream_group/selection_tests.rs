@@ -467,7 +467,7 @@ fn b1129_selection_races_with_state_changes() {
     const ROUNDS: u64 = 3000;
     /// `round` 回目の状態で、`i` 番のサーバが使えるか（0 番はいつも使える）
     fn up(round: u64, i: usize) -> bool {
-        i == 0 || Rng((round + 1) * 0x9E37_79B9 + i as u64).below(1 << 20) % 2 == 0
+        i == 0 || (Rng((round + 1) * 0x9E37_79B9 + i as u64).below(1 << 20) & 1) == 0
     }
     for algorithm in algorithms() {
         for n in [5usize, 70] {

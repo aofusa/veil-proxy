@@ -573,7 +573,7 @@ fn coop_poll_due_after_spent() -> bool {
     park_is_old()
 }
 
-/// 待たずにイベントとタイマーを見る（`yield_now` から。B-610）。poller の無いスレッド（実行器だけの単体テスト）では
+/// 待たずにイベントとタイマーを見る（`yield_now` と [`reap_for_guest_yield`] から。B-610）。poller の無いスレッド（実行器だけの単体テスト）では
 /// 何もしない（そこでは `block_on` も park できず、タイマーはもともと起きない）。
 ///
 /// タイマーを起こすのは `park` の中の 1 か所だけにする（ここから `timer::fire_expired` を直に呼ぶと呼び出し元が 2 つに
@@ -588,6 +588,19 @@ fn poll_events_now() {
     #[cfg(any(veil_poller_epoll, veil_poller_kqueue, veil_poller_wsapoll))]
     if has_driver() {
         park(Some(Duration::ZERO));
+    }
+}
+
+/// 譲ったゲスト（Wasm のコールバック）を列へ戻す前に、待たずにイベントとタイマーを取り込む（B-1067。呼ぶのは
+/// `wasm::metering::call_guest` だけ）。実行器の輪には何も足さない。
+///
+/// 見るたびにシステムコールを 1 回打つ（WSAPoll の費用は待っているソケットの数に比例する）ので、前の park から
+/// [`COOP_POLL_AFTER`]（WSAPoll では延ばした門）が過ぎた時だけ見る。譲る間隔（既定で約 1 ms）は門より長いので、ふつうは
+/// 譲るたびに 1 回。譲る間隔を短くした設定・何本ものコールバックが順に譲るワーカーで、回数がこの門で頭打ちになる
+#[cfg(feature = "wasm")]
+pub(crate) fn reap_for_guest_yield() {
+    if park_is_old() {
+        poll_events_now();
     }
 }
 
@@ -1764,6 +1777,9 @@ mod tests {
             Reads,
             /// I/O をせずに自分を起こすだけ（予算を使わない）
             SelfWakes,
+            /// Wasm のゲストの譲りと同じ形（`reap_for_guest_yield` の後に自分を起こす。B-1067）
+            #[cfg(feature = "wasm")]
+            GuestYields,
         }
 
         /// 実行器の側・相手の側・実行器の側の複製（届いたかを覗く）
@@ -1840,6 +1856,12 @@ mod tests {
                             yield_once().await;
                         }
                     }),
+                    #[cfg(feature = "wasm")]
+                    Busy::GuestYields => Box::pin(std::future::poll_fn(|cx| {
+                        reap_for_guest_yield();
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    })),
                 };
                 let mut polls = 0u32;
                 current_executor().block_on(std::future::poll_fn(move |cx| {
@@ -1899,6 +1921,22 @@ mod tests {
             assert_eq!(
                 polls_until_neighbour_runs(Busy::SpendsBudget, Some(COOP_POLL_AFTER / 4)),
                 5
+            );
+        }
+
+        /// B-1067: Wasm のゲストの譲りは、待っていたタスクを次の区間より先に進める。前の park から `COOP_POLL_AFTER` が
+        /// 過ぎるまでは見ない（譲る間隔が短くても、システムコールの数が門で頭打ちになる）
+        #[cfg(feature = "wasm")]
+        #[test]
+        fn b1067_a_guest_yield_takes_events_once_the_gate_is_open() {
+            assert_eq!(polls_until_neighbour_runs(Busy::GuestYields, None), 1);
+            assert_eq!(
+                polls_until_neighbour_runs(Busy::GuestYields, Some(Duration::ZERO)),
+                EVENT_INTERVAL
+            );
+            assert_eq!(
+                polls_until_neighbour_runs(Busy::GuestYields, Some(COOP_POLL_AFTER / 4)),
+                4
             );
         }
 

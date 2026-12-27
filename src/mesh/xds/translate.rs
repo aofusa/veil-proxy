@@ -1206,6 +1206,13 @@ fn http_cm(
         }
         return Err(format!("unsupported HTTP filter {} ({})", f.name, ty));
     }
+    // upgrade の種類ごとのフィルタの鎖は組めない。捨てると、そのフィルタ（認可を含み得る）を通さずに upgrade を通す
+    if let Some(u) = hcm.upgrade_configs.iter().find(|u| !u.filters.is_empty()) {
+        return Err(format!(
+            "unsupported upgrade_configs filters for \"{}\"",
+            crate::config::shown(&u.upgrade_type)
+        ));
+    }
     let scd = hcm
         .set_current_client_cert_details
         .clone()
@@ -1264,10 +1271,12 @@ fn http_cm(
                 hcm.path_with_escaped_slashes_action,
             ),
         },
-        websocket: hcm.upgrade_configs.iter().any(|u| {
-            u.upgrade_type.eq_ignore_ascii_case("websocket")
-                && u.enabled.as_ref().map(|b| b.value).unwrap_or(true)
-        }),
+        websocket: websocket_setting(
+            hcm.upgrade_configs
+                .iter()
+                .map(|u| (u.upgrade_type.as_str(), u.enabled.as_ref().map(|b| b.value))),
+        )
+        .unwrap_or(false),
         filters,
         peer_metadata,
         istio_alpn,
@@ -1278,6 +1287,15 @@ fn http_cm(
         tracer,
         linkerd: false,
     })
+}
+
+/// `upgrade_configs`（種類と `enabled`。指定の無い `enabled` は有効）の websocket の値。指定が無ければ `None`。同じ種類が
+/// 複数在って食い違えば、無効に倒す
+fn websocket_setting<'a>(configs: impl Iterator<Item = (&'a str, Option<bool>)>) -> Option<bool> {
+    configs
+        .filter(|(kind, _)| kind.eq_ignore_ascii_case("websocket"))
+        .map(|(_, enabled)| enabled.unwrap_or(true))
+        .reduce(|a, b| a && b)
 }
 
 fn fault_cfg(f: &p::HttpFault) -> R<FaultCfg> {
@@ -1426,31 +1444,91 @@ fn per_filter_cors(
     legacy: Option<&p::CorsPolicy>,
 ) -> R<Option<Arc<CorsCfg>>> {
     const T_CORS: &str = "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy";
-    let pol = match m.get("envoy.filters.http.cors") {
+    match m.get("envoy.filters.http.cors") {
         // 復号できない物は拒否する（捨てると、ルートの CORS の指定が黙って消える。F-431）
-        Some(any) if any.type_url == T_CORS => Some(
-            decode_any::<p::CorsPolicy>(any, T_CORS)
-                .map_err(|e| format!("envoy.filters.http.cors: {e}"))?,
-        ),
+        Some(any) if any.type_url == T_CORS => {
+            let c = decode_any::<p::CorsFilterPolicy>(any, T_CORS)
+                .map_err(|e| format!("envoy.filters.http.cors: {e}"))?;
+            let enabled = check_cors_values::<p::CorsFilterPolicy>(7, c.filter_enabled.as_ref());
+            let cfg = cors_cfg(&p::CorsPolicy {
+                allow_origin_string_match: c.allow_origin_string_match,
+                allow_methods: c.allow_methods,
+                allow_headers: c.allow_headers,
+                expose_headers: c.expose_headers,
+                max_age: c.max_age,
+                allow_credentials: c.allow_credentials,
+                filter_enabled: c.filter_enabled,
+                forward_not_matching_preflights: c.forward_not_matching_preflights,
+            })?;
+            Ok(Some(if enabled { cfg } else { inert_cors() }))
+        }
         Some(any) => {
             ignored_type("envoy.filters.http.cors", any);
-            None
+            Ok(None)
         }
-        None => legacy.cloned(),
-    };
-    let Some(c) = pol else { return Ok(None) };
-    Ok(Some(Arc::new(CorsCfg {
+        None => legacy
+            .map(|c| {
+                let enabled = check_cors_values::<p::CorsPolicy>(9, c.filter_enabled.as_ref());
+                let cfg = cors_cfg(c)?;
+                Ok(if enabled { cfg } else { inert_cors() })
+            })
+            .transpose(),
+    }
+}
+
+/// veil は CORS の指定を、要求の全部に効かせるか、全く効かせないかのどちらかにする。一部の要求にだけ効かせる指定
+/// （`filter_enabled` が 100% 未満。0% を含む）は指摘して、効かせない（許可を足さない側）。戻り値は効かせるか。`tag` は
+/// `filter_enabled` の欄の番号
+fn check_cors_values<M: wire::WireKnown>(
+    tag: u32,
+    filter_enabled: Option<&p::RuntimeFractionalPercent>,
+) -> bool {
+    let enabled = filter_enabled
+        .is_none_or(|f| f.default_value.as_ref().map_or(0, |v| v.per_million()) >= 1_000_000);
+    if !enabled {
+        wire::refuse_value::<M>(tag);
+    }
+    enabled
+}
+
+/// 効かせない CORS の指定: どの origin も許さず、合わない preflight は上流へ渡す。指定を「無し」（`None`）にすると、ルートで
+/// 切った指定の代わりに仮想ホストの指定が効くので、何も足さない指定として残す
+fn inert_cors() -> Arc<CorsCfg> {
+    Arc::new(CorsCfg {
+        allow_origins: Vec::new(),
+        allow_any_origin: false,
+        allow_methods: Bytes::new(),
+        allow_headers: Bytes::new(),
+        expose_headers: Bytes::new(),
+        max_age: Bytes::new(),
+        allow_credentials: false,
+        forward_unmatched_preflights: true,
+    })
+}
+
+fn cors_cfg(c: &p::CorsPolicy) -> R<Arc<CorsCfg>> {
+    Ok(Arc::new(CorsCfg {
+        // B-1196: exact の `*` はどの origin も許す（istio/api の `CorsPolicy` の origin の一覧の「Wildcard * will allow all
+        // origins」。文字どおりの照合では、`Origin` が `*` になる事は無いので、何にも一致しない指定になる）
+        allow_any_origin: c
+            .allow_origin_string_match
+            .iter()
+            .any(|m| matches!(&m.pattern, Some(p::string_matcher::Pattern::Exact(s)) if s == "*")),
+        forward_unmatched_preflights: c
+            .forward_not_matching_preflights
+            .as_ref()
+            .is_none_or(|b| b.value),
         allow_origins: c
             .allow_origin_string_match
             .iter()
             .map(string_matcher)
             .collect::<R<_>>()?,
-        allow_methods: Bytes::from(c.allow_methods),
-        allow_headers: Bytes::from(c.allow_headers),
-        expose_headers: Bytes::from(c.expose_headers),
-        max_age: Bytes::from(c.max_age),
-        allow_credentials: c.allow_credentials.map(|b| b.value).unwrap_or(false),
-    })))
+        allow_methods: Bytes::from(c.allow_methods.clone()),
+        allow_headers: Bytes::from(c.allow_headers.clone()),
+        expose_headers: Bytes::from(c.expose_headers.clone()),
+        max_age: Bytes::from(c.max_age.clone()),
+        allow_credentials: c.allow_credentials.as_ref().is_some_and(|b| b.value),
+    }))
 }
 
 /// メッシュが自分で返す応答（直接の応答・フォルトの注入の abort）のステータス。最後の応答なので 200〜599 だけを受け、
@@ -1634,6 +1712,8 @@ fn forward(ra: &p::RouteAction, reg: &mut Registry) -> R<ForwardAction> {
                         &c.response_headers_to_add,
                         &c.response_headers_to_remove,
                     ),
+                    host_rewrite: (!c.host_rewrite_literal.is_empty())
+                        .then(|| Bytes::from(c.host_rewrite_literal.clone())),
                 })
                 .collect();
             let total = w
@@ -1689,11 +1769,11 @@ fn forward(ra: &p::RouteAction, reg: &mut Registry) -> R<ForwardAction> {
             )
         })
         .collect();
-    let websocket = ra
-        .upgrade_configs
-        .iter()
-        .find(|u| u.upgrade_type.eq_ignore_ascii_case("websocket"))
-        .map(|u| u.enabled.as_ref().map(|b| b.value).unwrap_or(true));
+    let websocket = websocket_setting(
+        ra.upgrade_configs
+            .iter()
+            .map(|u| (u.upgrade_type.as_str(), u.enabled.as_ref().map(|b| b.value))),
+    );
     let connect_terminate = ra
         .upgrade_configs
         .iter()
@@ -1783,6 +1863,12 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
                 .map_err(|_| format!("cluster {}: invalid HttpProtocolOptions", c.name))
         })
         .transpose()?;
+    // veil が自分でする istio の metadata exchange のほかの上流フィルタは実行できないので、指摘する（黙って捨てない）
+    for f in &c.filters {
+        if f.typed_config.as_ref().map(inner_type).as_deref() != Some(p::T_METADATA_EXCHANGE) {
+            wire::refuse_value::<p::Cluster>(40);
+        }
+    }
     // B-375: Istio は DestinationRule の TLS（SIMPLE・MUTUAL）に `sni`・`subjectAltNames` を書かないとき、
     // auto_sni・auto_san_validation を付ける（要求の Host を SNI にして、その名前で証明書を検査する）。読まずに
     // 宛先の IP を名前にして繋ぎ、信頼アンカーにつながる証明書なら宛先を問わず通していた
@@ -2002,6 +2088,7 @@ fn resolve(host: &str, port: u16) -> Vec<SocketAddr> {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+    use crate::mesh::route_condition_tests::{cat, f, n};
     use crate::mesh::state::Registry;
 
     /// B-728・B-733: `OutlierDetection` の読み。無いフィールドは Envoy の既定（上限 10 %、`max_ejection_time` は 300 秒と base の
@@ -2991,6 +3078,327 @@ mod tests {
         };
         let out = crate::mesh::l7::rewritten_path(&f, path.as_bytes()).unwrap();
         Ok(String::from_utf8(out.to_vec()).unwrap())
+    }
+
+    /// HCM のバイト列（原本の番号。ルート表は inline）に `UpgradeConfig` の欄の並び `upgrade` を足して変換し、websocket を
+    /// 許すかを返す。読まない欄が無い事も見る
+    fn hcm_websocket(upgrade: Vec<u8>) -> R<bool> {
+        let bytes = cat(&[f(2, "hcm"), f(4, f(1, "rc")), f(23, upgrade)]);
+        let (hcm, found) = wire::decode_lossy::<p::HttpConnectionManager>(&bytes)?;
+        assert!(found.is_empty(), "{found:?}");
+        let mut reg = Registry::default();
+        http_cm(&hcm, &mut reg, Direction::Inbound, Vec::new()).map(|h| h.websocket)
+    }
+
+    /// 同じ種類の `upgrade_configs` が 2 つ在って `enabled` が食い違えば、HCM もルートも無効
+    #[test]
+    fn b1193_conflicting_websocket_upgrade_configs_disable_websocket() {
+        let entry = |on: bool| f(23, cat(&[f(1, "websocket"), f(3, n(1, i64::from(on)))]));
+        for (a, b, want) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+            (false, false, false),
+        ] {
+            let bytes = cat(&[f(2, "hcm"), f(4, f(1, "rc")), entry(a), entry(b)]);
+            let (hcm, _) = wire::decode_lossy::<p::HttpConnectionManager>(&bytes).unwrap();
+            let got = http_cm(
+                &hcm,
+                &mut Registry::default(),
+                Direction::Inbound,
+                Vec::new(),
+            )
+            .map(|h| h.websocket);
+            assert_eq!(got, Ok(want), "hcm {a} {b}");
+            let route = |on: bool| p::UpgradeConfig {
+                upgrade_type: "websocket".into(),
+                enabled: Some(p::BoolValue { value: on }),
+                connect_config: None,
+            };
+            let ra = p::RouteAction {
+                cluster_specifier: Some(p::route_action::ClusterSpecifier::Cluster("c".into())),
+                upgrade_configs: vec![route(a), route(b)],
+                ..Default::default()
+            };
+            let got = forward(&ra, &mut Registry::default()).map(|f| f.websocket);
+            assert_eq!(got, Ok(Some(want)), "route {a} {b}");
+        }
+    }
+
+    /// B-1184: HCM の `UpgradeConfig` は `filters` = 2・`enabled` = 3（ルートの型は `enabled` = 2）
+    #[test]
+    fn b1184_hcm_upgrade_enabled_false_disables_websocket() {
+        let entry = |name: &str, more: Vec<u8>| cat(&[f(1, name), more]);
+        let (on, off) = (f(3, n(1, 1)), f(3, []));
+        assert_eq!(hcm_websocket(entry("websocket", Vec::new())), Ok(true));
+        assert_eq!(hcm_websocket(entry("WebSocket", on.clone())), Ok(true));
+        assert_eq!(hcm_websocket(entry("websocket", off)), Ok(false));
+        assert_eq!(hcm_websocket(entry("CONNECT", on)), Ok(false));
+        // upgrade ごとのフィルタの鎖は組めないので断る
+        let filters = f(2, f(1, "envoy.filters.http.rbac"));
+        let got = hcm_websocket(entry("websocket", filters));
+        assert!(
+            matches!(&got, Err(e) if e.contains("upgrade_configs filters")),
+            "{got:?}"
+        );
+    }
+
+    /// `allow_origin_string_match` を除く、2 つの `CorsPolicy` で番号が同じ欄（`allow_methods` = 2 〜
+    /// `allow_credentials` = 6）
+    fn cors_common() -> Vec<u8> {
+        cat(&[
+            f(2, "GET"),
+            f(3, "x-allow"),
+            f(4, "x-expose"),
+            f(5, "600"),
+            f(6, n(1, 1)),
+        ])
+    }
+
+    /// `typed_per_filter_config` の CORS（filters.http.cors.v3）を変換し、指摘の種類（断る・警告）と一緒に返す
+    fn filter_cors(body: Vec<u8>) -> (Arc<CorsCfg>, Vec<String>, Vec<String>) {
+        let any = p::Any {
+            type_url: "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy".into(),
+            value: body,
+        };
+        let m = HashMap::from([("envoy.filters.http.cors".to_string(), any)]);
+        let (got, found) = wire::collect(|| per_filter_cors(&m, None));
+        (
+            got.unwrap().unwrap(),
+            kinds(&found.refused),
+            kinds(&found.warned),
+        )
+    }
+
+    /// `VirtualHost.cors`・`RouteAction.cors` の CORS（route.v3）を変換し、指摘の種類と一緒に返す
+    fn route_cors(body: Vec<u8>) -> (Arc<CorsCfg>, Vec<String>, Vec<String>) {
+        let (c, mut found) = wire::decode_lossy::<p::CorsPolicy>(&body).unwrap();
+        let (got, inner) = wire::collect(|| per_filter_cors(&HashMap::new(), Some(&c)));
+        found.absorb(inner);
+        (
+            got.unwrap().unwrap(),
+            kinds(&found.refused),
+            kinds(&found.warned),
+        )
+    }
+
+    fn kinds(found: &[wire::Unread]) -> Vec<String> {
+        let mut out: Vec<String> = found.iter().map(wire::Unread::kind).collect();
+        out.sort();
+        out
+    }
+
+    fn assert_cors(c: &CorsCfg) {
+        let allowed = |origin: &[u8]| match_any(&c.allow_origins, |m| m.matches(origin));
+        assert_eq!(allowed(b"https://a.example"), Ok(true), "{c:?}");
+        assert_eq!(allowed(b"https://b.example"), Ok(false), "{c:?}");
+        assert_eq!(&c.allow_methods[..], b"GET");
+        assert_eq!(&c.allow_headers[..], b"x-allow");
+        assert_eq!(&c.expose_headers[..], b"x-expose");
+        assert_eq!(&c.max_age[..], b"600");
+        assert!(c.allow_credentials);
+    }
+
+    fn assert_inert_cors(c: &CorsCfg) {
+        assert!(!c.allows(b"https://a.example"), "{c:?}");
+        assert!(
+            c.forward_unmatched_preflights && !c.allow_credentials,
+            "{c:?}"
+        );
+    }
+
+    /// B-1174: `filter_enabled` が 0% の指定は、応答にも preflight にも許可のヘッダを足さない。ルートで 0% なら、仮想ホストの
+    /// 100% の指定も効かない（実際の要求で見る）
+    #[test]
+    fn b1174_filter_enabled_zero_percent_adds_no_permission() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        use crate::mesh::testing::{self, values, Opts};
+        let body = |percent: i64| {
+            cat(&[
+                f(11, f(1, "https://a.example")),
+                cors_common(),
+                f(9, f(1, n(1, percent))),
+                f(13, n(1, 1)),
+            ])
+        };
+        let upstream = testing::upstream(
+            8,
+            Some(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"),
+        );
+        for (vhost, route) in [(None, 0), (Some(100), 0), (Some(0), 0), (None, 50)] {
+            let mut m = testing::mesh(Opts {
+                filters: vec![HttpFilterCfg::Cors],
+                upstream: Some(upstream),
+                ..Opts::default()
+            });
+            {
+                let ctx = Arc::get_mut(&mut m.ctx).unwrap();
+                let hcm = Arc::get_mut(&mut ctx.hcm).unwrap();
+                let RouteRef::Inline(t) = &mut hcm.routes else {
+                    unreachable!()
+                };
+                let vh = &mut Arc::get_mut(t).unwrap().vhosts[0];
+                vh.cors = vhost.map(|p| route_cors(body(p)).0);
+                vh.routes[0].cors = Some(route_cors(body(route)).0);
+            }
+            let case = format!("vhost {vhost:?}, route {route}");
+            crate::runtime::block_on(async move {
+                for req in [
+                    &b"GET / HTTP/1.1\r\nhost: svc\r\norigin: https://a.example\r\n\r\n"[..],
+                    b"OPTIONS / HTTP/1.1\r\nhost: svc\r\norigin: https://a.example\r\n\
+                      access-control-request-method: GET\r\n\r\n",
+                ] {
+                    let r = testing::h1_exchange(&m.ctx, &[req]).await.remove(0);
+                    assert_eq!(r.status, 200, "{case} {r:?}");
+                    for name in [
+                        "access-control-allow-origin",
+                        "access-control-allow-credentials",
+                        "access-control-allow-methods",
+                    ] {
+                        assert!(values(&r.headers, name).is_empty(), "{case} {name} {r:?}");
+                    }
+                }
+            });
+        }
+    }
+
+    /// B-1174: `filters.http.cors.v3.CorsPolicy` は `allow_origin_string_match` = 1・`filter_enabled` = 7・
+    /// `forward_not_matching_preflights` = 10
+    #[test]
+    fn b1174_filter_cors_policy_uses_its_own_field_numbers() {
+        let body = |more: Vec<u8>| cat(&[f(1, f(1, "https://a.example")), cors_common(), more]);
+        // istiod が送る形（100%・上流へ渡す）は指摘が無い
+        let istio = cat(&[f(7, f(1, n(1, 100))), f(10, n(1, 1))]);
+        let (c, refused, warned) = filter_cors(body(istio));
+        assert_cors(&c);
+        assert_eq!((refused, warned), (Vec::new(), Vec::new()));
+        assert!(c.forward_unmatched_preflights && !c.allow_any_origin);
+        // 合わない preflight を渡さない指定は読む（B-1195）
+        let (c, ..) = filter_cors(body(cat(&[f(7, f(1, n(1, 100))), f(10, [])])));
+        assert!(!c.forward_unmatched_preflights, "{c:?}");
+        // 一部の要求にだけ効かせる指定は断る側の指摘で、効かせない
+        let strict = cat(&[f(7, f(1, n(1, 50))), f(8, []), f(9, n(1, 1)), f(10, [])]);
+        let (c, refused, warned) = filter_cors(body(strict));
+        assert_inert_cors(&c);
+        assert_eq!(refused, ["CorsFilterPolicy.filter_enabled (7)"]);
+        assert_eq!(
+            warned,
+            [
+                "CorsFilterPolicy.allow_private_network_access (9)",
+                "CorsFilterPolicy.shadow_enabled (8)"
+            ]
+        );
+    }
+
+    /// B-1174: `route.v3.CorsPolicy` は `allow_origin_string_match` = 11・`filter_enabled` = 9・
+    /// `forward_not_matching_preflights` = 13
+    #[test]
+    fn b1174_route_cors_policy_uses_its_own_field_numbers() {
+        let body = |more: Vec<u8>| cat(&[f(11, f(1, "https://a.example")), cors_common(), more]);
+        let istio = cat(&[f(9, f(1, n(1, 100))), f(13, n(1, 1))]);
+        let (c, refused, warned) = route_cors(body(istio));
+        assert_cors(&c);
+        assert_eq!((refused, warned), (Vec::new(), Vec::new()));
+        assert!(c.forward_unmatched_preflights);
+        let (c, ..) = route_cors(body(cat(&[f(9, f(1, n(1, 100))), f(13, [])])));
+        assert!(!c.forward_unmatched_preflights, "{c:?}");
+        // `filter_enabled` が在って割合が無ければ 0%
+        let strict = cat(&[f(9, []), f(10, []), f(12, n(1, 1)), f(13, [])]);
+        let (c, refused, warned) = route_cors(body(strict));
+        assert_inert_cors(&c);
+        assert_eq!(refused, ["CorsPolicy.filter_enabled (9)"]);
+        assert_eq!(
+            warned,
+            [
+                "CorsPolicy.allow_private_network_access (12)",
+                "CorsPolicy.shadow_enabled (10)"
+            ]
+        );
+    }
+
+    /// B-1196: exact の `*` はどの origin も許す。ほかの照合の `*` は文字のまま
+    #[test]
+    fn b1196_exact_star_allows_any_origin() {
+        // `StringMatcher`: exact = 1・prefix = 2
+        let cors = |matcher: Vec<u8>| filter_cors(cat(&[f(1, matcher), f(6, n(1, 1))])).0;
+        let c = cors(f(1, "*"));
+        assert!(c.allow_any_origin, "{c:?}");
+        for origin in [&b"https://a.example"[..], b"null", b"https://a\xff"] {
+            assert!(c.allows(origin), "{origin:?}");
+        }
+        for matcher in [f(1, "*.example"), f(1, "https://*"), f(2, "*")] {
+            let c = cors(matcher);
+            assert!(!c.allow_any_origin, "{c:?}");
+            assert!(!c.allows(b"https://a.example"), "{c:?}");
+        }
+        // route.v3 の型（origin は 11）も同じ
+        assert!(route_cors(f(11, f(1, "*"))).0.allow_any_origin);
+    }
+
+    /// F-431: `envoy.config.cluster.v3.Filter` の `typed_config` は 2。istio の metadata exchange（`TypedStruct` で包む形も）の
+    /// ほかは指摘する
+    #[test]
+    fn f431_unknown_upstream_filter_is_refused_but_not_metadata_exchange() {
+        let refused = |filters: &[Vec<u8>]| {
+            let mut bytes = f(1, "c");
+            for x in filters {
+                bytes.extend(f(40, x));
+            }
+            let (c, mut found) = wire::decode_lossy::<p::Cluster>(&bytes).unwrap();
+            let (res, inner) = wire::collect(|| cluster(&c));
+            res.unwrap();
+            found.absorb(inner);
+            kinds(&found.refused)
+        };
+        let filter = |config: Vec<u8>| cat(&[f(1, "x"), f(2, config)]);
+        let direct = |url: &str| filter(f(1, url));
+        let wrapped = |url: &str| filter(cat(&[f(1, p::T_TYPED_STRUCT_UDPA), f(2, f(1, url))]));
+        let rbac = "type.googleapis.com/envoy.extensions.filters.network.rbac.v3.RBAC";
+        for mx in [
+            direct(p::T_METADATA_EXCHANGE),
+            wrapped(p::T_METADATA_EXCHANGE),
+        ] {
+            assert_eq!(refused(&[mx]), Vec::<String>::new());
+        }
+        for other in [direct(rbac), wrapped(rbac), f(1, "no-config")] {
+            let mx = wrapped(p::T_METADATA_EXCHANGE);
+            assert_eq!(refused(&[mx, other]), ["Cluster.filters (40)"]);
+        }
+    }
+
+    /// B-1187: `WeightedCluster.ClusterWeight.host_rewrite_literal` は 11。読み、読まない欄に数えない。空は指定なし
+    #[test]
+    fn b1187_weighted_cluster_host_rewrite_literal_is_read() {
+        let weight = |bytes: Vec<u8>| {
+            let (c, found) = wire::decode_lossy::<p::ClusterWeight>(&bytes).unwrap();
+            assert_eq!(kinds(&found.refused), Vec::<String>::new());
+            assert_eq!(kinds(&found.warned), Vec::<String>::new());
+            c
+        };
+        let clusters = vec![
+            weight(cat(&[f(1, "a"), f(11, "dest.example")])),
+            weight(f(1, "b")),
+        ];
+        let ra = p::RouteAction {
+            cluster_specifier: Some(p::route_action::ClusterSpecifier::WeightedClusters(
+                p::WeightedCluster {
+                    clusters,
+                    total_weight: None,
+                },
+            )),
+            ..Default::default()
+        };
+        let fa = forward(&ra, &mut Registry::default()).unwrap();
+        let ClusterTarget::Weighted { clusters, .. } = &fa.target else {
+            panic!("not weighted")
+        };
+        let hosts: Vec<Option<&[u8]>> =
+            clusters.iter().map(|c| c.host_rewrite.as_deref()).collect();
+        assert_eq!(hosts, [Some(&b"dest.example"[..]), None]);
     }
 
     /// B-1024: `regex_rewrite` は全体一致にしない（一致した所を全部置き換える）。置き換えの文字列の `\1` は番号の 1 桁だけで、

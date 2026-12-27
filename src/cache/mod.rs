@@ -107,11 +107,11 @@ pub use content_cache::{
     clear as clear_content_cache, configure_global_static_content_cache,
     configure_static_index_bounds, effective_static_content_cache_config,
     get_cached as get_cached_content_cache, hits as content_cache_hits,
-    insert_bytes as insert_content_cache_bytes, invalidate as invalidate_content_cache,
-    len as content_cache_len, misses as content_cache_misses, static_file_cache_watch_enabled,
-    StaticContentCacheConfig, StaticContentCacheRouteConfig,
+    invalidate as invalidate_content_cache, len as content_cache_len,
+    misses as content_cache_misses, static_file_cache_watch_enabled, StaticContentCacheConfig,
+    StaticContentCacheRouteConfig,
 };
-#[cfg(all(test, feature = "cache"))]
+#[cfg(all(test, feature = "cache", feature = "http2"))]
 pub(crate) use file_cache::global_max_entries as open_file_cache_global_max_entries;
 #[cfg(feature = "cache")]
 pub use file_cache::{
@@ -122,7 +122,9 @@ pub use file_cache::{
 #[cfg(feature = "cache")]
 pub use index::CacheIndex;
 #[cfg(all(test, any(feature = "http2", feature = "http3")))]
-pub(crate) use inflight::{assert_compress_budget_is_released, exhaust_worker_stream_budget};
+pub(crate) use inflight::{
+    assert_compress_budget_is_released, exhaust_compress_budget, exhaust_worker_stream_budget,
+};
 
 /// 試験用: 静的配信の読みを失敗させる・事前圧縮の兄弟を開いた回数と待たずに読む口を呼んだ回数を数える（どれもこのスレッドだけ。
 /// ランタイムの無いスレッドでは offload もその場で動く）
@@ -202,9 +204,10 @@ pub(crate) use inflight::worker_stream_held;
 #[cfg(feature = "http3")]
 pub(crate) use inflight::WHOLE_READ_MAX;
 #[cfg(any(feature = "http2", feature = "http3"))]
-pub(crate) use inflight::{add_stream_workers, read_midsize_file, STREAM_WHOLE_MAX};
-#[cfg(any(feature = "http2", feature = "http3"))]
-pub use inflight::{read_whole_file, WholeReadError};
+pub(crate) use inflight::{
+    add_stream_workers, read_midsize_file, read_whole_file, STREAM_WHOLE_MAX,
+};
+pub(crate) use inflight::{admit, Admission};
 #[cfg(feature = "cache")]
 pub use manager::{
     live_stores, purge_stores, store_for, take_eviction_request, CacheManager, CacheStats,
@@ -345,6 +348,17 @@ impl FileId {
             let _ = meta;
             Self::default()
         }
+    }
+
+    /// 変更時刻（unix の ctime。取れない OS と、0 より前は `None`）
+    // B-1220: Windows の値は作成時刻なので、書き換えの時刻には使わない
+    #[cfg(feature = "cache")]
+    pub(crate) fn changed_at(&self) -> Option<std::time::SystemTime> {
+        if !cfg!(unix) || self.changed_secs <= 0 {
+            return None;
+        }
+        let since = std::time::Duration::new(self.changed_secs as u64, self.changed_nsecs);
+        std::time::UNIX_EPOCH.checked_add(since)
     }
 
     /// テスト用: inode の番号だけを決めた値
@@ -602,9 +616,8 @@ fn read_or_open(
     mut info: CachedFileInfo,
     whole: Option<inflight::WholeRead>,
 ) -> Option<StaticFileOutcome> {
-    // キャッシュが無いので、どの大きさもキャッシュに入らない（上限 0）
     let mut look = None;
-    let mode = inflight::read_mode(info.file_size, 0, || {
+    let mode = inflight::read_mode(info.file_size, || {
         let (budget, siblings) = whole?;
         look = siblings[0].map(|_| (budget, siblings));
         Some(budget)
@@ -639,7 +652,7 @@ fn read_or_open(
     let (len, modified, id) = (meta.len(), meta.modified().ok(), FileId::of(&meta));
     // 型は元のファイルの名前から決める（兄弟の応答の型は元のファイルの型）
     let mut entry = CachedFileInfo::from_attrs(rel, len, modified, true, id, None);
-    let data = match inflight::read_mode(len, 0, || Some(budget)) {
+    let data = match inflight::read_mode(len, || Some(budget)) {
         inflight::ReadMode::Whole(reserved) => match read_to_bytes(sib, len) {
             Some(data) => Some(inflight::charge(data, reserved)),
             // 兄弟が読めない: 開いただけにして、呼び出し側に任せる
@@ -658,16 +671,16 @@ fn read_or_open(
     Some(StaticFileOutcome::Sibling(info, Box::new(found)))
 }
 
-/// 開いたファイルの全体（大きさは `len`）を読む（offload の中で呼ぶ）
+/// 開いたファイルの全体（大きさは `len`）を読む（offload の中で呼ぶ。開いた後に伸びた分は読まない。B-1200）
 #[cfg(not(feature = "cache"))]
-fn read_to_bytes(mut file: std::fs::File, len: u64) -> Option<bytes::Bytes> {
+fn read_to_bytes(file: std::fs::File, len: u64) -> Option<bytes::Bytes> {
     use std::io::Read;
     #[cfg(all(test, any(feature = "http2", feature = "http3")))]
     if test_hooks::unreadable(len) {
         return None;
     }
-    let mut buf: Vec<u8> = Vec::with_capacity(len as usize);
-    file.read_to_end(&mut buf).ok()?;
+    let mut buf: Vec<u8> = Vec::with_capacity(usize::try_from(len).ok()?);
+    file.take(len).read_to_end(&mut buf).ok()?;
     Some(bytes::Bytes::from(buf))
 }
 
@@ -779,16 +792,6 @@ pub async fn get_cached_content_cache(
     _version: FileVersion,
 ) -> Option<bytes::Bytes> {
     None
-}
-
-/// `cache` feature 無効時のスタブ: キャッシュ本体が無いため何もしない。
-#[cfg(not(feature = "cache"))]
-pub fn insert_content_cache_bytes(
-    _at: At<'_>,
-    _data: bytes::Bytes,
-    _cfg: &StaticContentCacheConfig,
-    _version: FileVersion,
-) {
 }
 
 #[cfg(not(feature = "cache"))]

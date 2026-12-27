@@ -705,6 +705,26 @@ fn settle(name: &str, found: Unreads, enforce: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// 型に定義が在って読むが、その値の指定どおりには veil が動けない欄を、断る指摘として [`note`] へ渡す（値の条件は
+/// `#[wire(...)]` の宣言で表せない）。[`decode_any`] の後に呼ぶので、断るかは、最上位の資源の指摘を見る側が決める。
+pub fn refuse_value<M: WireKnown>(tag: u32) {
+    let owner = M::spec();
+    let mut found = Unreads::default();
+    let u = Unread {
+        root: owner.name,
+        path: Vec::new(),
+        owner,
+        entry: None,
+        tag,
+        name: owner.field(tag).map(|f| f.name),
+        value: None,
+        level: Level::Refuse,
+        count: 1,
+    };
+    found.add(u, Vec::new);
+    note(found);
+}
+
 /// 応答 1 つ分の読まない欄を、種類（型と欄）ごとにまとめる。
 #[derive(Default)]
 pub struct Report {

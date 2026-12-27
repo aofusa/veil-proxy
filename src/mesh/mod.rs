@@ -19,6 +19,8 @@ compile_error!("the `mesh` feature is Linux-only (SO_ORIGINAL_DST / iptables RED
 
 pub mod accesslog;
 pub mod admin;
+#[cfg(test)]
+mod cors_tests;
 pub mod crl;
 pub mod detect;
 pub mod envoy;
@@ -36,6 +38,10 @@ pub mod model;
 pub mod net;
 #[cfg(test)]
 mod outlier_tests;
+// 理由付き allow: 試験の上流（同期のソケットの別スレッド。データプレーンの外）
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod route_override_tests;
 pub use crate::path_norm;
 pub mod peer;
 #[cfg(test)]

@@ -27,7 +27,7 @@
 //!
 //! ## 無効化の連動（最重要）
 //!
-//! `content_cache::invalidate(path)` および `content_cache::ContentCache::try_insert`
+//! `content_cache::invalidate(path)` および `content_cache::ContentCache::insert`
 //! （本体が新規挿入・上書きされる全経路）から、同じパスの圧縮結果もまとめて
 //! 破棄するよう配線されている（`content_cache.rs` 参照）。mtime 再検証や TTL 失効で
 //! 本体が入れ替わったのに古い圧縮結果を返す、という不整合を防ぐ。

@@ -294,6 +294,22 @@ pub struct Forward {
 }
 
 impl Forward {
+    /// 上流へ送る Host の書き換え。ルートの指定、無ければ選んだ重みつきの宛先の指定。
+    // B-1187: ルートと宛先の両方が指定したら、ルートが勝つ。istiod は宛先が 1 つのルートでは、ルートの `rewrite.authority` が
+    // 無いときだけ宛先の authority を送る（route.go `processDestination`）。宛先の数で同じ VirtualService の意味を変えない。
+    // 値は `action` が生かすので、借りて返す（要求ごとの複製をしない）
+    pub fn host_rewrite(&self) -> Option<&Bytes> {
+        self.action
+            .host_rewrite
+            .as_ref()
+            .or_else(|| match (self.weighted, &self.action.target) {
+                (Some(i), ClusterTarget::Weighted { clusters, .. }) => {
+                    clusters[i].host_rewrite.as_ref()
+                }
+                _ => None,
+            })
+    }
+
     pub fn route(&self) -> &MeshRoute {
         &self.table.vhosts[self.vh].routes[self.route]
     }
@@ -931,7 +947,7 @@ pub fn decide(
                 req.header("access-control-request-method"),
             ) {
                 // 評価できない origin は許さない（CORS のヘッダを付けない）
-                if match_any(&c.allow_origins, |m| m.matches(&origin)) == Ok(true) {
+                if c.allows(&origin) {
                     let mut lr = LocalReply::new(200, ResponseFlag::None);
                     lr.body = Bytes::new();
                     lr.headers
@@ -961,6 +977,11 @@ pub fn decide(
                         ));
                     }
                     return Decision::Local(lr);
+                }
+                // B-1195: 合わない preflight を渡さない指定なら、許可のヘッダの無い 403 で答える。Fetch の preflight の
+                // 照合は `access-control-allow-origin` が無ければ失敗し、状態が 2xx でなくても失敗する（両方で落ちる）
+                if !c.forward_unmatched_preflights {
+                    return Decision::Local(LocalReply::new(403, ResponseFlag::None));
                 }
             }
         }
@@ -1656,28 +1677,59 @@ pub fn downstream_response_headers(
         f.route().response_ops.apply(resp);
         f.vhost().response_ops.apply(resp);
         f.table.response_ops.apply(resp);
-        if let (Some(c), Some(origin)) = (&f.cors, origin) {
-            if match_any(&c.allow_origins, |m| m.matches(origin)) == Ok(true) {
-                resp.push((
-                    Bytes::from_static(b"access-control-allow-origin"),
-                    origin.clone(),
-                ));
-                if c.allow_credentials {
-                    resp.push((
-                        Bytes::from_static(b"access-control-allow-credentials"),
-                        Bytes::from_static(b"true"),
-                    ));
-                }
-                if !c.expose_headers.is_empty() {
-                    resp.push((
-                        Bytes::from_static(b"access-control-expose-headers"),
-                        c.expose_headers.clone(),
-                    ));
-                }
-            }
+        if let Some(c) = &f.cors {
+            cors_response_headers(c, origin, resp);
         }
     }
     peer
+}
+
+/// CORS の指定の在るルートの応答ヘッダ。
+///
+/// 許可のヘッダは要求の `Origin` で変わるので `vary: origin` を付ける（Fetch の「CORS protocol and HTTP caches」。`Origin` の
+/// 無い要求・合わない origin への応答にも付けないと、キャッシュがそれを許す origin の要求へ返す）。origin が合えば、上流の
+/// 同じ名前を消してから付ける（値が 2 つになるとブラウザは応答を拒む。B-1194）。`access-control-allow-credentials` は、
+/// 指定が資格情報を許さない時も消す（残すと、veil の付けた origin の許可と組になって、指定に無い資格情報つきの読み出しを許す）
+fn cors_response_headers(c: &CorsCfg, origin: Option<&Bytes>, resp: &mut Vec<(Bytes, Bytes)>) {
+    // どの origin も許さない指定は、応答が `Origin` で変わらない
+    if !c.allow_any_origin && c.allow_origins.is_empty() {
+        return;
+    }
+    let varies = resp.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case(b"vary")
+            && v.split(|&b| b == b',').any(|t| {
+                let t = t.trim_ascii();
+                t == b"*" || t.eq_ignore_ascii_case(b"origin")
+            })
+    });
+    if !varies {
+        resp.push((Bytes::from_static(b"vary"), Bytes::from_static(b"origin")));
+    }
+    let Some(origin) = origin.filter(|o| c.allows(o)) else {
+        return;
+    };
+    let expose = !c.expose_headers.is_empty();
+    resp.retain(|(k, _)| {
+        !(k.eq_ignore_ascii_case(b"access-control-allow-origin")
+            || k.eq_ignore_ascii_case(b"access-control-allow-credentials")
+            || (expose && k.eq_ignore_ascii_case(b"access-control-expose-headers")))
+    });
+    resp.push((
+        Bytes::from_static(b"access-control-allow-origin"),
+        origin.clone(),
+    ));
+    if c.allow_credentials {
+        resp.push((
+            Bytes::from_static(b"access-control-allow-credentials"),
+            Bytes::from_static(b"true"),
+        ));
+    }
+    if expose {
+        resp.push((
+            Bytes::from_static(b"access-control-expose-headers"),
+            c.expose_headers.clone(),
+        ));
+    }
 }
 
 /// 上流のプロトコル（クラスタの設定と下流のプロトコル）。

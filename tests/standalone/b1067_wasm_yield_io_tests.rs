@@ -1,0 +1,145 @@
+//! B-1067: Wasm の重いコールバックが走っている間も、同じワーカーの Wasm を使わない要求が進む。
+//!
+//! ワーカーは 1 つ。終わらないコールバック（CPU の上限で切れる）を起こす要求を接続 A で出し、その応答が返るまでに、接続 B で
+//! Wasm を使わないルートの要求が何往復できたかを数える。1 往復ごとに、読みと書きの完了の取り込みが要る。取り込みが実行器の
+//! 決まった回数の poll ごと（io_uring は 1,024 回・reactor は 61 回）だけだと、コールバックが譲る約 1,000 回の間に、io_uring で
+//! 0〜1 往復、reactor で 17 往復ほどしかできない。
+
+use super::standalone::parity::*;
+use super::standalone::*;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// 要求ヘッダの段で終わらないモジュール
+const SPIN: &str = r#"(module
+  (memory (export "memory") 1)
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 1024))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32)
+    (loop $l (br $l))
+    (i32.const 0)))"#;
+
+/// コールバックが走っている間に要る往復の数（取り込まない形の最大の約 2 倍。取り込む形は 1〜3 回の譲りで 1 往復 = 数百）。
+/// 直す前と後の見分けは Linux（JIT）の CI が受け持つ
+#[cfg(target_os = "linux")]
+const MIN_ROUND_TRIPS: u32 = 40;
+/// ほかの OS では止まらない事だけを見る（BSD のゲストは、E2E の全部を並べて回すと 1 往復が 25 ms を超え得る）
+#[cfg(not(target_os = "linux"))]
+const MIN_ROUND_TRIPS: u32 = 3;
+
+fn send(s: &mut TcpStream, path: &str) {
+    write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+}
+
+/// 応答を 1 つ読み、ステータスを返す
+fn receive(s: &mut TcpStream) -> u16 {
+    let (mut buf, mut tmp) = (Vec::new(), [0u8; 4096]);
+    loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+            let body: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map_or(0, |v| v.trim().parse().unwrap());
+            if buf.len() >= end + 4 + body {
+                return head.split(' ').nth(1).unwrap().parse().unwrap();
+            }
+        }
+        let n = s.read(&mut tmp).unwrap();
+        assert!(n > 0, "closed before the response");
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+fn check(metering: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let wat = dir.path().join("spin.wat");
+    std::fs::write(&wat, SPIN).unwrap();
+    // `threads = 1`: 平文の接続は全部同じワーカー
+    let mut config = listeners_toml(ports, &cert, &key);
+    config.push_str(&format!(
+        "\n[wasm]\nenabled = true\nmetering = \"{metering}\"\n\
+         [wasm.defaults]\nmax_execution_time_ms = 1000\nyield_interval_us = 1000\n"
+    ));
+    let cases = [("fresh", false), ("reused", true)];
+    for (name, reuse) in cases {
+        config.push_str(&format!(
+            "\n[[wasm.modules]]\nname = \"{name}\"\npath = \"{}\"\ninstance_reuse = {reuse}\n\
+             failure_policy = \"fail_closed\"\n",
+            tp(&wat)
+        ));
+    }
+    for (path, modules) in [
+        ("fresh", "modules = [\"fresh\"]\n"),
+        ("reused", "modules = [\"reused\"]\n"),
+        ("light", ""),
+    ] {
+        config.push_str(&format!(
+            "\n[[route]]\n{modules}[route.conditions]\npath = \"/{path}\"\n\
+             [route.action]\ntype = \"Respond\"\nbody = \"ok\"\n"
+        ));
+    }
+    let veil = spawn_config(dir.path(), ports, &config);
+
+    for (name, _) in cases {
+        let open = || {
+            let mut s = connect(ports.clear).unwrap();
+            s.set_nodelay(true).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            // 受け入れまで済ませる
+            send(&mut s, "/light");
+            assert_eq!(receive(&mut s), 200, "{}", veil.log());
+            s
+        };
+        let (mut heavy, mut light) = (open(), open());
+        let done = Arc::new(AtomicBool::new(false));
+        // A の要求が先に届くので、B の最初の要求より先にコールバックが始まる
+        send(&mut heavy, &format!("/{name}"));
+        let waiter = {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let status = receive(&mut heavy);
+                done.store(true, Ordering::SeqCst);
+                status
+            })
+        };
+        let mut round_trips = 0u32;
+        loop {
+            send(&mut light, "/light");
+            assert_eq!(receive(&mut light), 200, "{}", veil.log());
+            if done.load(Ordering::SeqCst) {
+                break;
+            }
+            round_trips += 1;
+        }
+        let status = waiter.join().unwrap();
+        println!("B-1067: metering={metering} {name}: {round_trips} round trips, then {status}");
+        // コールバックは上限で切られている（譲る間にほかの接続が進んでも、上限は緩まない）
+        assert_eq!(status, 503, "{}", veil.log());
+        assert!(
+            round_trips >= MIN_ROUND_TRIPS,
+            "metering={metering} {name}: only {round_trips} requests without Wasm were served \
+             while the callback ran"
+        );
+    }
+}
+
+#[test]
+fn b1067_requests_without_wasm_are_served_while_a_callback_runs_clock() {
+    check("clock");
+}
+
+/// `fuel` の 1 区間は命令数で決まるので、Wasm をインタープリタ（Pulley）で回す OS（製品の `uses_pulley` と同じ条件）では、
+/// 実時間の上限までに入る区間が足りない。譲りの回数で縛る単体の試験は、全部の OS で回る
+#[cfg(not(any(target_os = "openbsd", target_os = "netbsd", veil_wasm_nosignals)))]
+#[test]
+fn b1067_requests_without_wasm_are_served_while_a_callback_runs_fuel() {
+    check("fuel");
+}

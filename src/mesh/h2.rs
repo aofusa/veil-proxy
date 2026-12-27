@@ -443,7 +443,8 @@ async fn task(
             if let Some(d) = f.delay {
                 crate::runtime::time::sleep(d).await;
             }
-            let origin = view.header("origin");
+            // `origin` を引くのは、応答のヘッダに使う CORS の指定が在る時だけ（B-1223）
+            let origin = f.cors.as_ref().and_then(|_| view.header("origin"));
             let o = forward(
                 &c,
                 &f,
@@ -574,11 +575,7 @@ async fn forward(
     let max_attempts = 1 + retry.as_ref().map_or(0, |r| r.num_retries);
     let new_path = l7::rewritten_path(f, &rq.path);
     let path: &[u8] = new_path.as_deref().unwrap_or(&rq.path);
-    let authority: Bytes = f
-        .action
-        .host_rewrite
-        .clone()
-        .unwrap_or_else(|| rq.authority.clone());
+    let authority: &Bytes = f.host_rewrite().unwrap_or(&rq.authority);
     // タスクは HEADERS を受けた所で始まるので、本文の在る要求（`content-length: 0` でも、終わりを後から送るものを含む）は、
     // 続きが同じ読み取りで届いていても、まだクライアントが送っているとみなす（すぐ送り終えたかは `Limits::sent` が見る）
     let mut limits = f
@@ -594,7 +591,7 @@ async fn forward(
         let replayable = req_rx.is_none();
         let picked = match upstream::pick(&f.cluster, c.orig_dst, f.hash, &tried) {
             // B-375: auto_sni のクラスタは上流へ送る Host を TLS の名前にする
-            Ok(p) => p.with_request_host(&authority),
+            Ok(p) => p.with_request_host(authority),
             Err(flag) => {
                 out.status = 503;
                 out.flag = flag;
@@ -648,7 +645,7 @@ async fn forward(
                 c,
                 &rq.method,
                 path,
-                &authority,
+                authority,
                 headers,
                 first_body.clone(),
                 false,
@@ -661,7 +658,7 @@ async fn forward(
                 &picked,
                 &rq.method,
                 path,
-                &authority,
+                authority,
                 req_headers,
                 peer_req,
                 first_body,
@@ -708,7 +705,7 @@ async fn forward(
         let Some(mut st) = mux.open(
             &rq.method,
             path,
-            &authority,
+            authority,
             req_headers.iter().map(|(k, v)| (k.as_ref(), v.as_ref())),
             no_body,
         ) else {

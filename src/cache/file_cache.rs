@@ -61,8 +61,8 @@ pub fn open_file_cache_watch_enabled(config: Option<&OpenFileCacheConfig>, globa
     config.and_then(|c| c.watch).unwrap_or(global)
 }
 
-/// テスト用: グローバルの最大エントリ数
-#[cfg(test)]
+/// テスト用: グローバルの最大エントリ数（使うのは平文のリスナーの設定で組む試験だけ）
+#[cfg(all(test, feature = "http2"))]
 pub(crate) fn global_max_entries() -> usize {
     OPEN_FILE_CACHE_GLOBAL_MAX_ENTRIES.load(Ordering::Relaxed)
 }

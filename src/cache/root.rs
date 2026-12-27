@@ -108,6 +108,12 @@ impl StaticRoot {
         self.retired.store(true, Ordering::Relaxed);
     }
 
+    /// 試験用: このハンドルを退かせる
+    #[cfg(all(test, feature = "cache"))]
+    pub(crate) fn retire_for_test(&self) {
+        self.retire();
+    }
+
     /// 開いたもの（まだハンドルにしていないディレクトリと名前）と同じディレクトリ・同じファイルの名前か
     fn same_as(&self, target: &Target) -> bool {
         self.dir.same_dir(&target.dir) && self.file == target.file

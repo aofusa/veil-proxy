@@ -791,6 +791,11 @@ instance (`queue_wait`) is an exception to the table: it always gets `503`, and 
 instance. `fail_open` lets anyone who can make the filter fail switch it off, with `instance_reuse` also for other requests
 in progress in the same instance. Do not use it for a filter whose job is to reject requests (authorization, a WAF).
 
+A heavy callback gives the other connections of its worker their turn each time it yields (with the io_uring backend
+too). On a busy worker, a heavy callback of a module without `instance_reuse` therefore takes longer in wall time, and
+it is cut off by the wall-time limit (handled as `failure_policy` says) once "CPU time of the callback ÷ (1 − share of
+the worker taken by other work)" reaches about one second. The CPU limit (`max_execution_time_ms`) is unchanged.
+
 Unlike Envoy's `FAIL_CLOSED`, one failed request does not make later requests fail: veil always starts the next
 request on a healthy instance. A local response the filter set before it failed is always sent, whatever the policy.
 Each failure counts in `veil_wasm_failures_total{filter, phase, reason, action}` (`reason` is `trap`, `fuel`,

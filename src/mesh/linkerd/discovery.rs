@@ -1047,6 +1047,7 @@ fn cluster_target(targets: Vec<FailableTarget>) -> Option<ClusterTarget> {
                 weight: t.weight,
                 request_ops: HeaderOps::default(),
                 response_ops: HeaderOps::default(),
+                host_rewrite: None,
             })
         })
         .collect();

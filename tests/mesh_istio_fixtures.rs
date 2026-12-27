@@ -274,9 +274,21 @@ fn istio_outbound_config_translates_without_nack() {
         );
         assert_eq!(fw.mirrors.len(), 1, "{v}: mirror");
         assert_eq!(fw.mirrors[0].1, 250_000, "{v}: mirror percentage");
+        // B-1174: VirtualService の `corsPolicy.allowOrigins` の origin だけを許す
+        let cors = vh.routes[3]
+            .cors
+            .as_ref()
+            .or(vh.cors.as_ref())
+            .unwrap_or_else(|| panic!("{v}: CORS"));
+        let allowed = |origin: &[u8]| match_any(&cors.allow_origins, |m| m.matches(origin));
+        assert_eq!(allowed(b"https://a.example"), Ok(true), "{v}: {cors:?}");
+        assert_eq!(allowed(b"https://b.example"), Ok(false), "{v}: {cors:?}");
+        assert_eq!(&cors.allow_methods[..], b"GET,POST", "{v}");
+        assert_eq!(&cors.max_age[..], b"600", "{v}");
+        // B-1195・B-1196: istiod の既定は、合わない preflight を上流へ渡し、どの origin も許す指定ではない
         assert!(
-            vh.routes[3].cors.is_some() || vh.cors.is_some(),
-            "{v}: CORS"
+            cors.forward_unmatched_preflights && !cors.allow_any_origin,
+            "{v}: {cors:?}"
         );
         assert!(
             !vh.routes[3].request_ops.is_empty(),

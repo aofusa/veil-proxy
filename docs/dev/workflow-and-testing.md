@@ -152,6 +152,9 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   では見えない）。`tests/` の治具を `read_dir` などで実行時に読む試験も、無ければ飛ばし、在る事は統合の試験の標的で縛る。
 - BSD のゲストの clippy は古い版（いまは 1.96.0）で、GitHub の stable が通す指摘（`nonminimal_bool` など）を断る。統合の枝
   では `dev-check.yml` の `toolchain=1.96.0` で `full`・`full,epoll`・`full,mesh-istio,mesh-linkerd` の 3 組を流す。
+  既定で効く lint も版で違う（1.96.0 は `manual_is_multiple_of` を既定で断るが、CI の版は指摘しない）。ゲストの clippy で初めて
+  落ちた時は、`#[allow]` を足さず、どの版でも指摘されない形に直す。lint が勧める置き換え先の新しい標準ライブラリの関数は、
+  全部のゲストの rustc に在ると確かめるまで使わない（B-1233）。
 - macOS のランナーが取れないとき、ジョブは `cancelled`（注釈は "The job was not acquired by Runner of type hosted even
   after multiple attempts"）で、実行は `failure` になる。コードの失敗と区別して、`gh run rerun <番号> --failed` で流し直す。
 - `crates/` の下の Rust の単体は、ルートの `cargo test --lib` では走らない。`ci.yml` の `unit + integration` が

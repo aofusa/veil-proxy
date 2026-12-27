@@ -146,12 +146,15 @@ fn sibling_rel(original: At<'_>, enc: AcceptedEncoding) -> Option<Arc<str>> {
     Some(p.into())
 }
 
-/// `original` の `enc` の兄弟の名前を `f` に渡す（確保する。本体のキャッシュへ入れる時だけ）
+/// `original` の `enc` の兄弟の名前を `f` に渡す（確保する。兄弟が本体のキャッシュに入る大きさの時だけ）
 #[cfg(feature = "cache")]
-pub(super) fn with_sibling_at(original: At<'_>, enc: AcceptedEncoding, f: impl FnOnce(At<'_>)) {
-    if let (Some(rel), Some(slot)) = (sibling_rel(original, enc), Precompressed::slot(enc)) {
-        f(sibling_at(original, &rel, slot));
-    }
+pub(super) fn with_sibling_at<R>(
+    original: At<'_>,
+    enc: AcceptedEncoding,
+    f: impl FnOnce(At<'_>) -> R,
+) -> Option<R> {
+    let (rel, slot) = (sibling_rel(original, enc)?, Precompressed::slot(enc)?);
+    Some(f(sibling_at(original, &rel, slot)))
 }
 
 /// 兄弟の名前の鍵（元のファイルの鍵のハッシュに兄弟の番号を混ぜる。F-361。`cache` の無いビルドでは使わない）
