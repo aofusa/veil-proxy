@@ -276,33 +276,40 @@ fn measure_mappings() {
     // 理由付き allow: 試験の子プロセスの中で、自分の写像を数える（データプレーン外）
     #[allow(clippy::disallowed_methods)]
     let mappings = || std::fs::read_to_string("/proc/self/maps").map(|m| m.lines().count() as u64);
-    let Ok(before) = mappings() else {
+    if mappings().is_err() {
         println!("/proc/self/maps is unreadable; skipping");
         return;
-    };
+    }
     if !runtime_available() {
         println!("io_uring unavailable; skipping");
         return;
     }
-    let routes: Vec<Route> = (0..RESIDENTS)
-        .map(|i| ("m", Some(&*Box::leak(format!("c{i}").into_boxed_str()))))
-        .collect();
-    let (site, resolved) = Site::start(MODULE, &[("m", true)], CLOSED, 8, 1, &routes);
-    let built = mappings().expect("maps");
-    crate::runtime::block_on(async {
+    // 作るインスタンスは、この実行器のスレッドに住む
+    crate::runtime::block_on(async move {
+        let routes: Vec<Route> = (0..RESIDENTS)
+            .map(|i| ("m", Some(&*Box::leak(format!("c{i}").into_boxed_str()))))
+            .collect();
+        let before = mappings().expect("maps");
+        let (site, resolved) = Site::start(MODULE, &[("m", true)], CLOSED, 8, 1, &routes);
+        let built = mappings().expect("maps");
         for module in &resolved {
             assert_eq!(counts_on(&site.engine, module).await.created, 1);
         }
+        let filled = mappings().expect("maps");
+        assert_eq!(site.instances().0, RESIDENTS);
+        compare_mappings(&site, RESIDENTS, [before, built, filled]);
     });
-    let filled = mappings().expect("maps");
-    assert_eq!(site.instances().0, RESIDENTS);
+}
 
+/// `[エンジンを作る前, 作った後, インスタンスを作った後]` の行数の差を、見積もりと比べる
+#[cfg(target_os = "linux")]
+fn compare_mappings(site: &Site, instances: usize, [before, built, filled]: [u64; 3]) {
     let pooling = &site.config.defaults.pooling;
     let estimate =
-        |residents| PoolFootprint::new(pooling, RESIDENTS * 2, residents, false).mappings;
-    let (engine, all) = (estimate(0), estimate(RESIDENTS));
+        |residents| PoolFootprint::new(pooling, instances * 2, residents, false).mappings;
+    let (engine, all) = (estimate(0), estimate(instances));
     let real = format!(
-        "engine: estimated {engine}, real {}; {RESIDENTS} instances: estimated {}, real {}",
+        "engine: estimated {engine}, real {}; {instances} instances: estimated {}, real {}",
         built - before,
         all - engine,
         filled.saturating_sub(built)
