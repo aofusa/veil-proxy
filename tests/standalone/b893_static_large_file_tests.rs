@@ -25,6 +25,10 @@ const BAND: usize = 256 * 1024;
 /// 帯の大きさの応答を 275 MiB 抱えられた時の、メモリの増えの上限（B-932）。枠は `threads = 1` の 3 つのワーカー（TLS・平文・
 /// HTTP/3）で分けて 85 MiB ずつ。分けなければ 1 つのワーカーが 256 MiB まで抱える
 const BAND_GROWTH_LIMIT: u64 = 200 * MIB as u64;
+/// B-1198: キャッシュに入る大きさの応答（合計 240〜400 MiB）を抱えられた時の、メモリの増えの上限。抱えてよいのは、分け合う
+/// 1 つの本体（1 MiB）か、1 接続に塊 2 つ（256 KiB × 2）で、合わせて数 MiB。残りは接続・ストリームの状態と、同時の最初の
+/// 外れが読む分（キャッシュの中に場所を取る）の余裕
+const CACHEABLE_GROWTH_LIMIT: u64 = 64 * MIB as u64;
 /// B を求め続ける上限
 const WATCH: Duration = Duration::from_secs(120);
 
@@ -91,6 +95,27 @@ path = "{www}"
 [route.static_file_cache]
 enabled = true
 max_file_size_bytes = 1073741824
+[[route]]
+[route.conditions]
+path = "/full/*"
+[route.action]
+type = "File"
+path = "{www}"
+[route.open_file_cache]
+enabled = true
+[route.static_file_cache]
+enabled = true
+max_total_bytes = 1048576
+[[route]]
+[route.conditions]
+path = "/full4/*"
+[route.action]
+type = "File"
+path = "{www}"
+[route.static_file_cache]
+enabled = true
+max_file_size_bytes = 16777216
+max_total_bytes = 4194304
 [[route]]
 [route.conditions]
 path = "/gz/*"
@@ -486,6 +511,115 @@ fn fetch_midsize_and_large(ports: Ports, veil: &VeilProcess) {
     }
 }
 
+// ===================== B-1198: キャッシュに入る大きさを、分け合えない時 =====================
+
+/// 抱えられた時の増えを確かめる
+fn check_held(label: &str, held: usize, before: u64, after: u64) {
+    let growth = after.saturating_sub(before);
+    note(format!(
+        "B-1198 {label}: {held} held responses, VmRSS before={:.1} growth={:.1} MiB",
+        before as f64 / MIB as f64,
+        growth as f64 / MIB as f64
+    ));
+    assert!(
+        growth <= CACHEABLE_GROWTH_LIMIT,
+        "{label}: held cacheable responses grew VmRSS by {growth} bytes (limit {CACHEABLE_GROWTH_LIMIT})"
+    );
+}
+
+/// 本体のキャッシュを、`path`（256 KiB）で埋めておく（合計の上限の小さいルートには、もう次のファイルが入らない）
+fn fill_cache(ports: Ports, path: Option<&str>) {
+    if let Some(path) = path {
+        let r = try_fetch(Proto::H2Tls, ports, path).unwrap();
+        assert_eq!((r.status, r.body.len()), (200, BAND));
+    }
+}
+
+/// 1 MiB の応答を 2 接続 × 200 本、読まずに抱える
+fn h2_hold_cacheable(label: &str, path: &str, first: Option<&str>) {
+    const CONNS: usize = 2;
+    const STREAMS: usize = 200;
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = spawn_server(dir.path());
+    fill_cache(ports, first);
+    let before = rss(veil.pid()).0;
+    // ストリームの窓は 2 MiB、接続の窓は既定の 65535 のまま（どの応答も途中で止まる）
+    let mut held: Vec<_> = (0..CONNS)
+        .map(|_| h2_open(ports, true, 2 * MIB as u32, 65535))
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(40);
+    for c in &mut held {
+        for i in 0..STREAMS as u32 {
+            c.get(1 + 2 * i, path);
+        }
+        let mut heads = 0;
+        while heads < STREAMS {
+            assert!(Instant::now() < deadline, "{heads} heads\n{}", veil.log());
+            let Some(f) = c.next().unwrap() else { continue };
+            match f.kind {
+                1 => {
+                    assert_eq!(c.status(&f.payload), 200, "{}", veil.log());
+                    heads += 1;
+                }
+                3 => panic!("reset\n{}", veil.log()),
+                _ => {}
+            }
+        }
+    }
+    check_held(label, CONNS * STREAMS, before, rss(veil.pid()).0);
+    let r = try_fetch(Proto::H2Tls, ports, path).unwrap();
+    assert_eq!((r.status, r.body.len()), (200, MIB), "{}", veil.log());
+}
+
+/// `open_file_cache` の無いルートでも、本体はキャッシュと分け合う（以前は本体のキャッシュを引かずに要求ごとに読んだ）
+#[test]
+fn b1198_h2_held_cacheable_responses_share_one_body_without_open_file_cache() {
+    h2_hold_cacheable("h2 no open_file_cache", "/file/one.bin", None);
+}
+
+/// 満杯の本体のキャッシュに入らないファイルは、キャッシュに入る大きさでも塊で送る
+#[test]
+fn b1198_h2_held_cacheable_responses_are_bounded_with_a_full_cache() {
+    h2_hold_cacheable("h2 full cache", "/full/one.bin", Some("/full/band.bin"));
+}
+
+/// HTTP/1.1（ユーザー空間の TLS）も、満杯のキャッシュに入らないファイルを丸ごと読まない（1 接続に 1 本 × 60 接続 × 4 MiB。
+/// ソケットのバッファに収まらない大きさにする）
+#[test]
+fn b1198_h1_held_cacheable_responses_are_bounded_with_a_full_cache() {
+    use std::io::{Read, Write};
+    const CONNS: usize = 60;
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = spawn_server(dir.path());
+    fill_cache(ports, Some("/full4/band.bin"));
+    let before = rss(veil.pid()).0;
+    let config = Arc::new(tls_client_config(b"http/1.1"));
+    let mut held = Vec::new();
+    for _ in 0..CONNS {
+        let sock = connect_local(ports.tls, Duration::from_secs(5)).unwrap();
+        sock.set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let conn = rustls::ClientConnection::new(config.clone(), name).unwrap();
+        let mut c = rustls::StreamOwned::new(conn, sock);
+        c.write_all(b"GET /full4/four.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut head = [0u8; 12];
+        c.read_exact(&mut head).unwrap();
+        assert_eq!(&head, b"HTTP/1.1 200", "{}", veil.log());
+        held.push(c);
+    }
+    // 本文は読まない
+    std::thread::sleep(Duration::from_secs(2));
+    check_held("h1(tls) full cache", CONNS, before, rss(veil.pid()).0);
+    // 1 本は最後まで読める
+    let mut c = held.pop().unwrap();
+    let mut got = vec![0u8; 4 * MIB];
+    c.read_exact(&mut got).unwrap();
+}
+
 // ===================== 緑の守り =====================
 
 /// 本体のキャッシュに入る大きさ（1 MiB）は、枠が埋まっていても配る
@@ -758,6 +892,73 @@ mod h3_cases {
         for (_, conn, _, _) in &held {
             assert!(conn.close_reason().is_none(), "{:?}", conn.close_reason());
         }
+    }
+
+    /// 1 MiB の応答を 4 接続 × 90 本、読まずに抱える（HTTP/2 の `h2_hold_cacheable` と同じ）
+    fn h3_hold_cacheable(label: &str, path: &str, first: Option<&str>) {
+        const CONNS: usize = 4;
+        const STREAMS: usize = 90;
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let (veil, ports) = spawn_server(dir.path());
+        fill_cache(ports, first);
+        let before = rss(veil.pid()).0;
+        // 試験が `/proc` を見ている間も ACK を返す
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut held = rt.block_on(async {
+            let mut held = Vec::new();
+            for _ in 0..CONNS {
+                let (endpoint, conn, send) =
+                    h3_connect_raw(ports.tls, transport(2 * MIB as u32, 64 * 1024))
+                        .await
+                        .unwrap();
+                let mut streams = Vec::new();
+                for _ in 0..STREAMS {
+                    let (mut tx, rx) = conn.open_bi().await.unwrap();
+                    tx.write_chunk(Bytes::from(headers_frame(ports.tls, path)))
+                        .await
+                        .unwrap();
+                    tx.finish().unwrap();
+                    streams.push(rx);
+                }
+                held.push((endpoint, conn, send, streams));
+            }
+            held
+        });
+        // 応答の見出しは接続の窓を待つので、求めてからしばらくの間の一番大きい増えを見る
+        let since = Instant::now();
+        let mut peak = 0;
+        while since.elapsed() < Duration::from_secs(6) {
+            peak = peak.max(rss(veil.pid()).0);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        check_held(label, CONNS * STREAMS, before, peak);
+        // どの接続にも応答が届いていて、別の接続も配れる
+        rt.block_on(async {
+            for (_, conn, _, streams) in &mut held {
+                let mut buf = [0u8; 4096];
+                let read = streams[0].read(&mut buf);
+                let read = tokio::time::timeout(Duration::from_secs(5), read).await;
+                assert!(matches!(read, Ok(Ok(Some(n))) if n > 0), "{read:?}");
+                assert!(conn.close_reason().is_none(), "{:?}", conn.close_reason());
+            }
+        });
+        let r = try_fetch(Proto::H3, ports, path).unwrap();
+        assert_eq!((r.status, r.body.len()), (200, MIB), "{}", veil.log());
+    }
+
+    #[test]
+    fn b1198_h3_held_cacheable_responses_share_one_body_without_open_file_cache() {
+        h3_hold_cacheable("h3 no open_file_cache", "/file/one.bin", None);
+    }
+
+    #[test]
+    fn b1198_h3_held_cacheable_responses_are_bounded_with_a_full_cache() {
+        h3_hold_cacheable("h3 full cache", "/full/one.bin", Some("/full/band.bin"));
     }
 
     #[test]
