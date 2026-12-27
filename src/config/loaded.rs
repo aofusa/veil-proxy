@@ -911,14 +911,10 @@ fn reload_wasm_engine(
             None => {}
         }
     }
-    // 作り直すリロードは、動いているエンジンと新しいエンジンが並ぶ（B-1107）
-    let running = CURRENT_CONFIG
-        .load()
-        .wasm_filter_engine
-        .as_ref()
-        .map(|e| e.pool_footprint())
-        .unwrap_or_default();
-    let load = crate::wasm::PoolLoad::Rebuild { running };
+    // 作り直すリロードは、まだ落ちていない全部のエンジンと新しいエンジンが並ぶ（B-1107）
+    let load = crate::wasm::PoolLoad::Rebuild {
+        live: crate::wasm::live_pools(),
+    };
     build_wasm_engine(wasm, Arc::clone(residents), threads, load)
 }
 

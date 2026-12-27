@@ -1,6 +1,6 @@
 //! F-425: `instance_reuse = true` のモジュールは、起動とリロードの後、要求を待たずに各ワーカーでインスタンスを作る。起動の検査は
 //! ルートの `module_configuration` も見る（B-986）。使い回さないモジュールの root への届かないコールバックは警告する。新旧の
-//! エンジンが収まらない枠は、起動で警告してリロードを断る（B-1107）。リロードの検査は、動いている `[[l4]]` の設定を見る。
+//! エンジン（前のものを要求が持つ間はそれも）が収まらない枠は、起動で警告してリロードを断る（B-1107）。リロードの検査は、動いている `[[l4]]` の設定を見る。
 //!
 //! `on_configure` の回数は、モジュールが出す info のログの行 `conf=[<設定>]` で数える（要求では数えられない）。ログは遅れて
 //! 書かれるので、足りるまで待つ。
@@ -423,11 +423,150 @@ fn b1107_a_large_pool_starts_and_refuses_only_the_rebuild() {
     s.wait("conf=[a]", 1 + WORKERS);
     s.reload_as("a", "", &more, |c| with_slots(c, 17_000));
     s.wait("Keeping previous configuration", 1);
-    s.wait("instances of the running WASM engine", 1);
+    s.wait("instances of the WASM engines still loaded", 1);
     s.wait("conf=[c]", 0);
     assert_eq!(s.body(Proto::H1, "a"), "1");
     s.reloaded(|s| s.reload_as("a", "", &more, |c| with_slots(c, 8)));
     s.wait("conf=[c]", 1 + WORKERS);
+}
+
+/// 要求を続けるだけのモジュール（要求の間、エンジンを持つ）
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const CONTINUES: &str = r#"(module
+  (memory (export "memory") 1)
+  (func (export "proxy_on_context_create") (param i32 i32)))"#;
+
+/// 前のエンジンを処理中の要求が持つ間に作り直すと、生きている 3 つ分が収まらないので断る。要求が終われば通る（B-1107）。
+/// 起動のエンジンも、持つ要求が無くなれば数から外れる
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn b1107_an_engine_held_by_a_request_counts_in_the_next_reload() {
+    // 1 つで約 43 TiB の番地を予約する: 2 つは収まり（86 TiB）、3 つは収まらない（130 TiB。上限 128 TiB）
+    const SLOTS: u32 = 11_000;
+    // 理由付き allow: 試験の中の読み（データプレーン外）
+    #[allow(clippy::disallowed_methods)]
+    let max_map_count = std::fs::read_to_string("/proc/sys/vm/max_map_count")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    // 写像の上限が小さい環境では、番地より先に写像の検査が断るので、この試験の形にならない
+    if max_map_count.is_some_and(|n| n < 400_000) {
+        eprintln!("vm.max_map_count is too small for this test; skipping");
+        return;
+    }
+    let upstream = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = upstream.local_addr().unwrap().port();
+    let (arrived, at_upstream) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut conn, _) = upstream.accept().unwrap();
+        let mut head = Vec::new();
+        let mut byte = [0u8];
+        while !head.ends_with(b"\r\n\r\n") {
+            std::io::Read::read_exact(&mut conn, &mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        arrived.send(()).unwrap();
+        released.recv().unwrap();
+        std::io::Write::write_all(
+            &mut conn,
+            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+        )
+        .unwrap();
+    });
+    let modules = tempfile::tempdir().unwrap();
+    let wat = modules.path().join("c.wat");
+    std::fs::write(&wat, CONTINUES).unwrap();
+    let edit = |c: String| {
+        with_slots(c, SLOTS)
+            + &format!(
+                "\n[[wasm.modules]]\nname = \"c\"\npath = \"{}\"\n\
+                 \n[[route]]\nmodules = [\"c\"]\n[route.conditions]\npath = \"/slow\"\n\
+                 [route.action]\ntype = \"Proxy\"\nurl = \"http://127.0.0.1:{port}/\"\n",
+                tp(&wat)
+            )
+    };
+    let routes = [("a", "m", "a")];
+    let s = Site::start_as("a", "", &routes, edit);
+    let clear = s.ports.clear;
+    let held = std::thread::spawn(move || {
+        let mut conn = std::net::TcpStream::connect(("127.0.0.1", clear)).unwrap();
+        conn.set_read_timeout(Some(WASM_STARTUP)).unwrap();
+        std::io::Write::write_all(
+            &mut conn,
+            b"GET /slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(&mut conn, &mut raw).unwrap();
+        String::from_utf8_lossy(&raw).into_owned()
+    });
+    at_upstream
+        .recv_timeout(WASM_STARTUP)
+        .unwrap_or_else(|_| panic!("the request did not reach the upstream\n{}", s.veil.log()));
+    // 1 回目: 起動のエンジン（要求が持つ）と新しいエンジンの 2 つは収まる
+    let second = [("a", "m", "a"), ("c", "m", "c")];
+    s.reloaded(|s| s.reload_as("a", "", &second, edit));
+    // 2 回目: 要求が持つ前のエンジン + 動いているエンジン + 新しいエンジン
+    let third = [("a", "m", "a"), ("d", "m", "d")];
+    s.reload_as("a", "", &third, edit);
+    s.wait("Keeping previous configuration", 1);
+    s.wait("instances of the WASM engines still loaded", 1);
+    s.wait("conf=[d]", 0);
+    release.send(()).unwrap();
+    server.join().unwrap();
+    let response = held.join().unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    // 前のエンジンは、次のアイドル点（1 秒ごと）で落ちる
+    const DONE: &str = "Configuration reloaded successfully";
+    let before = s.lines(DONE);
+    wait_until(WASM_STARTUP, || {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        s.reload_as("a", "", &third, edit);
+        wait_until(std::time::Duration::from_secs(10), || {
+            s.lines(DONE) > before
+        })
+    });
+    assert!(s.lines(DONE) > before, "{}", s.veil.log());
+}
+
+/// 起動の警告とリロードの拒否に使う、多めの見積もりの「プール以外の写像」は、動いている veil の実際の写像より少なくない
+/// （`resident_set::other_mappings_max` と合わせる: 固定 512 と、要求の段のスレッド 1 本ごとに 32）
+#[cfg(target_os = "linux")]
+#[test]
+fn b1107_the_rest_of_the_process_stays_under_the_estimate() {
+    for threads in [1usize, 32] {
+        let dir = tempfile::tempdir().unwrap();
+        let ports = Ports::alloc();
+        let (cert, key) = write_self_signed(dir.path());
+        let config = listeners_toml(ports, &cert, &key)
+            .replace("threads = 1", &format!("threads = {threads}"))
+            + "\n[[route]]\n[route.conditions]\npath = \"/a\"\n[route.action]\n\
+               type = \"Respond\"\nbody = \"ok\"\n";
+        let veil = spawn_config(dir.path(), ports, &config);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for i in 0..20 {
+                        let proto = all_protos()[i % all_protos().len()];
+                        assert_eq!(fetch(proto, ports, "GET", "/a", &[], b"").status, 200);
+                    }
+                });
+            }
+        });
+        // 理由付き allow: 試験の中の読み（データプレーン外）
+        #[allow(clippy::disallowed_methods)]
+        let maps = std::fs::read_to_string(format!("/proc/{}/maps", veil.pid()))
+            .expect("maps")
+            .lines()
+            .count();
+        let estimate = 512 + 32 * WORKERS * threads;
+        println!("threads = {threads}: {maps} mappings, estimate {estimate}");
+        assert!(
+            maps <= estimate,
+            "threads = {threads}: {maps} mappings are more than the estimate {estimate}\n{}",
+            veil.log()
+        );
+    }
 }
 
 /// ポート `port` で待ち受ける `[[l4]]` のリスナー `db`（モジュール `n` を、設定の上書き `over` で通す）を足す

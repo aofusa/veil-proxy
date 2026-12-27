@@ -733,7 +733,9 @@ pub fn spawn_wasm_grpc_thread() {
             }
 
             if !runner.has_active_calls() {
-                // アクティブな呼び出しが無い間は条件変数で待つ（ビジースピン禁止）。
+                // アクティブな呼び出しが無い間は条件変数で待つ（ビジースピン禁止）。待つ間は設定を持たない（持つと、
+                // リロードで替わったエンジンが次の呼び出しまで落ちない。B-1107）
+                drop(config);
                 crate::wasm::host::grpc_executor::wait_for_grpc_work();
                 continue;
             }
@@ -822,6 +824,8 @@ pub fn spawn_health_check_thread() {
                 .map(|hc| hc.interval_secs)
                 .min()
                 .unwrap_or(10);
+            // 待つ間は設定を持たない（持つと、リロードで替わった Wasm のエンジンが間隔の間落ちない。B-1107）
+            drop(config);
 
             // 500ms間隔でシャットダウンフラグをチェック
             let sleep_iterations = (min_interval * 2) as usize; // 500ms × 2 = 1秒

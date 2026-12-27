@@ -117,6 +117,11 @@ pub fn init(config: &WasmConfig) -> anyhow::Result<FilterEngine> {
     init_engine(config, || FilterEngine::new(config))
 }
 
+/// 設定ファイルのルートから作って、まだ落ちていないエンジンのプールの合計（B-1107）
+pub(crate) fn live_pools() -> resident_set::PoolFootprint {
+    resident_set::LIVE_POOLS.total()
+}
+
 /// 設定の読み込みの [`init`]: ルートが使う、使い回すモジュールの組と、要求の段を走らせるスレッドの数の分の枠を足す（F-425）。
 /// 枠が番地の空間と写像の数に収まるかは、作る前に `load` に応じて検査する（B-1107）
 pub(crate) fn init_for_routes(
@@ -133,13 +138,13 @@ pub(crate) fn init_for_routes(
         uses_pulley(config),
     );
     let limits = resident_set::SpaceLimits::current();
-    let warning =
-        resident_set::check_pool_space(pool, extra, load, limits).map_err(anyhow::Error::msg)?;
+    let warnings = resident_set::check_pool_space(pool, load, limits, threads.requests)
+        .map_err(anyhow::Error::msg)?;
     let mut engine = init_engine(config, || {
         FilterEngine::with_residents(config, Some(residents), threads.requests)
     })?;
-    engine.pool = pool;
-    if let Some(warning) = warning {
+    engine.count_pool(pool);
+    for warning in warnings {
         ftlog::warn!("{}", warning);
         engine.startup_warnings.push(warning);
     }

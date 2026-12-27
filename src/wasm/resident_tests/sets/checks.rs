@@ -1,7 +1,9 @@
 //! 起動の検査は、設定に現れるモジュールの設定の 1 つずつを見る（B-986）
 
+use super::super::super::registry::ModuleRegistry;
 use super::super::super::resident_set::{
-    check_pool_space, parse_map_count, PoolFootprint, PoolLoad, SpaceLimits,
+    check_pool_space, other_mappings_max, parse_map_count, LivePools, PoolFootprint, PoolLoad,
+    SpaceLimits,
 };
 use super::*;
 
@@ -141,6 +143,14 @@ fn f425_a_failed_configuration_names_its_route() {
     assert_eq!(set.override_place("n", b"secret"), "");
 }
 
+/// 枠が `slots` で、そのうち `reserved` が使い回すインスタンスの分のプール（生きているインスタンスは `residents`）
+#[cfg(not(target_os = "openbsd"))]
+fn footprint(slots: u32, reserved: usize, residents: usize) -> PoolFootprint {
+    let mut pooling = WasmDefaults::default().pooling;
+    pooling.total_memories = slots - reserved as u32;
+    PoolFootprint::new(&pooling, reserved, residents, false)
+}
+
 /// 起動とリロードの、収まり方ごとの扱いとその境目（B-1107）。番地の上限は 2^47 で数える
 // OpenBSD はプールを使わない
 #[cfg(not(target_os = "openbsd"))]
@@ -151,54 +161,102 @@ fn b1107_the_pool_is_checked_before_the_engine_is_built() {
         address: Some(1 << 47),
         map_count: None,
     };
-    let pool = |slots: u32| {
-        let mut pooling = WasmDefaults::default().pooling;
-        pooling.total_memories = slots - EXTRA as u32;
-        PoolFootprint::new(&pooling, EXTRA, 0, false)
-    };
-    let check = |slots, load| check_pool_space(pool(slots), EXTRA, load, limits);
+    let pool = |slots| footprint(slots, EXTRA, 0);
+    let check = |slots, load| check_pool_space(pool(slots), load, limits, 1);
 
     // 起動: 2 つ分まで収まれば通す・1 つ分だけなら通して警告・1 つ分も収まらなければ断る
     let start = PoolLoad::Start { engines: 2 };
-    assert_eq!(check(16_249, start), Ok(None));
+    assert_eq!(check(16_249, start), Ok(Vec::new()));
     for slots in [16_250, 32_498] {
-        let warning = check(slots, start)
-            .expect("veil must start")
-            .expect("a warning");
+        let warnings = check(slots, start).expect("veil must start");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
-            warning.contains("veil will refuse such a reload")
-                && warning.contains("lower total_memories"),
-            "{warning}"
+            warnings[0].contains("a reload that rebuilds the WASM engine holds")
+                && warnings[0].contains("veil will refuse such a reload")
+                && warnings[0].contains("lower total_memories"),
+            "{warnings:?}"
         );
     }
     let e = check(32_499, start).unwrap_err();
     assert!(e.starts_with("32499 WASM instances"), "{e}");
     // エンジンを引き継ぐ構成は 1 つ分
     let kept = PoolLoad::Start { engines: 1 };
-    assert_eq!(check(32_498, kept), Ok(None));
+    assert_eq!(check(32_498, kept), Ok(Vec::new()));
     assert!(check(32_499, kept).is_err());
 
-    // リロード: 動いているエンジンと新しいエンジンが収まらなければ、作る前に断る
-    let rebuild = |running| PoolLoad::Rebuild {
-        running: pool(running),
-    };
-    assert_eq!(check(16_249, rebuild(16_249)), Ok(None));
+    // リロード: 生きているエンジンと新しいエンジンが収まらなければ、作る前に断る
+    let rebuild = |live| PoolLoad::Rebuild { live: pool(live) };
+    assert_eq!(check(16_249, rebuild(16_249)), Ok(Vec::new()));
     let e = check(16_250, rebuild(16_249)).unwrap_err();
     assert!(
-        e.starts_with("a reload holds the 16249 instances of the running WASM engine")
+        e.starts_with("a reload holds the 16249 instances of the WASM engines still loaded")
             && e.contains("restart veil"),
         "{e}"
     );
     let e = check(32_499, rebuild(40)).unwrap_err();
     assert!(e.starts_with("32499 WASM instances"), "{e}");
-    // 新しい枠の 2 倍でなく、並ぶ 2 つを数える: 大きい構成と小さい構成は、どちらの向きにも替えられる
-    assert_eq!(check(40, rebuild(20_000)), Ok(None));
-    assert_eq!(check(20_000, rebuild(40)), Ok(None));
-    // 使い回すインスタンスの分を足さない構成は見ない
-    assert_eq!(check_pool_space(pool(40_000), 0, start, limits), Ok(None));
+    // 新しい枠の 2 倍でなく、並ぶ分を数える: 大きい構成と小さい構成は、どちらの向きにも替えられる
+    assert_eq!(check(40, rebuild(20_000)), Ok(Vec::new()));
+    assert_eq!(check(20_000, rebuild(40)), Ok(Vec::new()));
 }
 
-/// 写像の数は、`vm.max_map_count` を読めたときだけ見る（読めなければ番地の検査だけ。B-1107）
+/// 生きているエンジンの全部を数える（長い接続が持つ前のエンジンが残っている分。B-1107）
+#[cfg(not(target_os = "openbsd"))]
+#[test]
+fn b1107_every_loaded_engine_counts_in_the_check() {
+    let limits = SpaceLimits {
+        address: Some(1 << 47),
+        map_count: None,
+    };
+    let rebuild =
+        |new, live: PoolFootprint| check_pool_space(new, PoolLoad::Rebuild { live }, limits, 1);
+    // 3 つ分が収まらなければ、前の 2 つ（動いているものと、まだ落ちていないもの）が残る間は断る
+    let one = footprint(11_000, 4, 4);
+    assert_eq!(rebuild(one, one), Ok(Vec::new()));
+    let e = rebuild(one, one.plus(one)).unwrap_err();
+    assert!(
+        e.starts_with("a reload holds the 22000 instances of the WASM engines still loaded"),
+        "{e}"
+    );
+    // 使い回しを全部やめるリロードも、生きているエンジンが枠を足していれば見る
+    let plain = footprint(16_000, 0, 0);
+    let e = rebuild(plain, footprint(20_000, 4, 4)).unwrap_err();
+    assert!(
+        e.starts_with("a reload holds the 20000 instances")
+            && e.contains("and 16000 WASM instances ([wasm.defaults.pooling] total_memories)"),
+        "{e}"
+    );
+    // 枠を足した事の無いプロセスは見ない（起動も、どれだけ大きくても）
+    assert_eq!(rebuild(plain, plain.plus(plain)), Ok(Vec::new()));
+    let huge = footprint(40_000, 0, 0);
+    let start = PoolLoad::Start { engines: 2 };
+    assert_eq!(check_pool_space(huge, start, limits, 1), Ok(Vec::new()));
+}
+
+/// 生きているエンジンの数えは、エンジンが落ちる（インスタンスの持つ写しも含む）と外れる
+#[cfg(not(target_os = "openbsd"))]
+#[test]
+fn b1107_an_engine_is_counted_until_its_last_owner_drops() {
+    let live = LivePools::default();
+    let config = WasmConfig::default();
+    let first = ModuleRegistry::test_engine(&config);
+    let second = ModuleRegistry::test_engine(&config);
+    let pool = footprint(200, 4, 4);
+    live.add(&first, pool);
+    live.add(&second, pool);
+    assert_eq!(live.total(), pool.plus(pool));
+    // エンジンの写し（インスタンスのストアが持つ）が残る間は、数に残る
+    let owner = wasmtime::Store::new(&first, ());
+    drop(first);
+    assert_eq!(live.total(), pool.plus(pool));
+    drop(owner);
+    assert_eq!(live.total(), pool);
+    drop(second);
+    assert_eq!(live.total(), PoolFootprint::default());
+}
+
+/// 写像の数は、`vm.max_map_count` を読めたときだけ見る（読めなければ番地の検査だけ）。起動を断るのは少なめの見積もり、警告と
+/// リロードの拒否は多め（B-1107）
 #[cfg(not(target_os = "openbsd"))]
 #[test]
 fn b1107_the_mappings_are_checked_when_the_limit_is_known() {
@@ -207,71 +265,127 @@ fn b1107_the_mappings_are_checked_when_the_limit_is_known() {
     assert_eq!(parse_map_count(Ok("many".to_string())), None);
     assert_eq!(parse_map_count(Ok("65530\n".to_string())), Some(65_530));
 
-    // 枠 328（スタックは下限の 1,000 本 = 2,000）と、生きているインスタンス 100 = 200
+    // 枠 328（スタックは下限の 1,000 本 = 2,000）。少なめは生きているインスタンス 100 の 2 つずつ、多めは使い回さないインスタンス
+    // 128 も足した 228 の 4 つずつ
     let pool = PoolFootprint::new(&WasmDefaults::default().pooling, 200, 100, false);
-    assert_eq!((pool.slots, pool.mappings), (328, 2_200));
+    assert_eq!(
+        (pool.slots, pool.reserved, pool.mappings, pool.mappings_max),
+        (328, 200, 2_200, 2_912)
+    );
+    let other = other_mappings_max(4);
     let check = |map_count, load| {
         let limits = SpaceLimits {
             address: None,
             map_count,
         };
-        check_pool_space(pool, 200, load, limits)
+        check_pool_space(pool, load, limits, 4)
     };
     let (one, two) = (
         PoolLoad::Start { engines: 1 },
         PoolLoad::Start { engines: 2 },
     );
-    assert_eq!(check(None, two), Ok(None));
-    // プール以外の写像のために 128 を残す
+    assert_eq!(check(None, two), Ok(Vec::new()));
+    // 起動を断るのは少なめの見積もり（プール以外の写像のために 128 を残す）
     let e = check(Some(2_327), one).unwrap_err();
     assert!(
-        e.contains("vm.max_map_count is 2327") && e.contains("raise vm.max_map_count"),
+        e.contains("at least 2200 memory mappings")
+            && e.contains("vm.max_map_count is 2327")
+            && e.contains("raise vm.max_map_count and restart veil"),
         "{e}"
     );
-    assert_eq!(check(Some(2_328), one), Ok(None));
-    assert!(matches!(check(Some(2_328), two), Ok(Some(_))));
-    assert_eq!(check(Some(4_528), two), Ok(None));
-    let rebuild = PoolLoad::Rebuild { running: pool };
-    assert!(check(Some(4_527), rebuild).is_err());
-    assert_eq!(check(Some(4_528), rebuild), Ok(None));
+    // 少なめは収まり、多めが収まらない起動は、通して「作れないことがある」
+    for limit in [2_328, 2_912 + other - 1] {
+        let w = check(Some(limit), one).unwrap();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].contains("may need up to 2912 memory mappings")
+                && w[0].contains("some instances may fail to be created")
+                && w[0].contains("raise vm.max_map_count and restart veil"),
+            "{w:?}"
+        );
+    }
+    assert_eq!(check(Some(2_912 + other), one), Ok(Vec::new()));
+    // 2 つ分
+    let w = check(Some(2_912 + other), two).unwrap();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].contains("veil will refuse such a reload"), "{w:?}");
+    assert_eq!(check(Some(5_824 + other), two), Ok(Vec::new()));
+    let both = check(Some(2_328), two).unwrap();
+    assert_eq!(both.len(), 2, "{both:?}");
+    // リロード: 多めの見積もりで断る
+    let rebuild = PoolLoad::Rebuild { live: pool };
+    let e = check(Some(5_824 + other - 1), rebuild).unwrap_err();
+    assert!(
+        e.contains("up to 5824 memory mappings")
+            && e.contains("raise vm.max_map_count and restart veil"),
+        "{e}"
+    );
+    assert_eq!(check(Some(5_824 + other), rebuild), Ok(Vec::new()));
 }
 
-/// 写像の数の見積もりは、実際に作られる数より多くない（多いと、動く構成を断る）。ほかの試験の写像が混ざらないように、
-/// 子プロセスで測る
+/// [`MODULE`] を、Rust の SDK のフィルタの形にする: データの区画が 1 MiB から始まり、表を持つ
+#[cfg(target_os = "linux")]
+fn sdk_shaped() -> &'static str {
+    let mut module = MODULE.to_string();
+    for (from, to) in [
+        (
+            "(memory (export \"memory\") 2)",
+            "(memory (export \"memory\") 17) (table 8 funcref) (elem (i32.const 1) $busy)",
+        ),
+        ("(data (i32.const 32)", "(data (i32.const 1048608)"),
+        ("(data (i32.const 64)", "(data (i32.const 1048640)"),
+        (
+            "(i32.const 64) (i32.const 8) (i32.const 128)",
+            "(i32.const 1048640) (i32.const 8) (i32.const 128)",
+        ),
+    ] {
+        assert_eq!(module.matches(from).count(), 1, "{from}");
+        module = module.replace(from, to);
+    }
+    Box::leak(module.into_boxed_str())
+}
+
+/// 写像の数の少なめの見積もりは実際に作られる数より多くなく（多いと、動く構成を起動で断る）、多めの見積もりは少なくない
+/// （少ないと、通したリロードがインスタンスを作れなくなる）。データが先頭のページにあるモジュールと、Rust の SDK の形の
+/// 両方。ほかの試験の写像が混ざらないように、子プロセスで測る
 #[cfg(target_os = "linux")]
 #[test]
-fn b1107_the_mapping_estimate_does_not_exceed_the_real_mappings() {
+fn b1107_the_mapping_estimates_bracket_the_real_mappings() {
     const CHILD: &str = "VEIL_B1107_MAPPINGS_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        measure_mappings();
+    if let Some(shape) = std::env::var_os(CHILD) {
+        let shape = shape.to_str().expect("utf-8");
+        let module = if shape == "sdk" { sdk_shaped() } else { MODULE };
+        measure_mappings(shape, module);
         return;
     }
     let module = module_path!()
         .split_once("::")
         .expect("a module of the crate");
     let name = format!(
-        "{}::b1107_the_mapping_estimate_does_not_exceed_the_real_mappings",
+        "{}::b1107_the_mapping_estimates_bracket_the_real_mappings",
         module.1
     );
-    let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
-        .args(["--exact", &name, "--nocapture", "--test-threads=1"])
-        .env(CHILD, "1")
-        .output()
-        .expect("spawn child");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    // 名前を間違えると 0 件のまま成功する
-    assert!(
-        out.status.success() && stdout.contains("1 passed"),
-        "{}: stdout: {stdout} stderr: {stderr}",
-        out.status
-    );
-    print!("{stdout}");
+    for shape in ["low", "sdk"] {
+        let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+            .env(CHILD, shape)
+            .output()
+            .expect("spawn child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        // 名前を間違えると 0 件のまま成功する
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{shape}: {}: stdout: {stdout} stderr: {stderr}",
+            out.status
+        );
+        print!("{stdout}");
+    }
 }
 
 /// エンジンを作る前後と、使い回すインスタンスを作る前後の `/proc/self/maps` の行数の差を、見積もりと比べる
 #[cfg(target_os = "linux")]
-fn measure_mappings() {
+fn measure_mappings(shape: &str, module: &'static str) {
     const RESIDENTS: usize = 200;
     // 理由付き allow: 試験の子プロセスの中で、自分の写像を数える（データプレーン外）
     #[allow(clippy::disallowed_methods)]
@@ -284,38 +398,48 @@ fn measure_mappings() {
         println!("io_uring unavailable; skipping");
         return;
     }
+    let shape = shape.to_string();
     // 作るインスタンスは、この実行器のスレッドに住む
     crate::runtime::block_on(async move {
         let routes: Vec<Route> = (0..RESIDENTS)
             .map(|i| ("m", Some(&*Box::leak(format!("c{i}").into_boxed_str()))))
             .collect();
         let before = mappings().expect("maps");
-        let (site, resolved) = Site::start(MODULE, &[("m", true)], CLOSED, 8, 1, &routes);
+        let (site, resolved) = Site::start(module, &[("m", true)], CLOSED, 8, 1, &routes);
         let built = mappings().expect("maps");
         for module in &resolved {
             assert_eq!(counts_on(&site.engine, module).await.created, 1);
         }
         let filled = mappings().expect("maps");
         assert_eq!(site.instances().0, RESIDENTS);
-        compare_mappings(&site, RESIDENTS, [before, built, filled]);
+        compare_mappings(&shape, &site, RESIDENTS, [before, built, filled]);
     });
 }
 
 /// `[エンジンを作る前, 作った後, インスタンスを作った後]` の行数の差を、見積もりと比べる
 #[cfg(target_os = "linux")]
-fn compare_mappings(site: &Site, instances: usize, [before, built, filled]: [u64; 3]) {
+fn compare_mappings(shape: &str, site: &Site, instances: usize, [before, built, filled]: [u64; 3]) {
+    // インスタンスの写像のほかに、アロケータの区画などが少し増え得る
+    const NOISE: u64 = 16;
     let pooling = &site.config.defaults.pooling;
-    let estimate =
-        |residents| PoolFootprint::new(pooling, instances * 2, residents, false).mappings;
+    let estimate = |residents| PoolFootprint::new(pooling, instances * 2, residents, false);
     let (engine, all) = (estimate(0), estimate(instances));
-    let real = format!(
-        "engine: estimated {engine}, real {}; {instances} instances: estimated {}, real {}",
-        built - before,
-        all - engine,
-        filled.saturating_sub(built)
+    let (real_engine, real) = (built - before, filled.saturating_sub(built));
+    let (least, most) = (
+        all.mappings - engine.mappings,
+        all.mappings_max - engine.mappings_max,
     );
-    println!("{real}");
+    let text = format!(
+        "{shape}: engine: at least {}, at most {}, real {real_engine}; {instances} instances: at \
+         least {least}, at most {most}, real {real}",
+        engine.mappings, engine.mappings_max
+    );
+    println!("{text}");
     // スタックのプールの両端の区画は、隣の写像と 1 つになり得る
-    assert!(engine - 2 <= built - before, "{real}");
-    assert!(all - engine <= filled.saturating_sub(built), "{real}");
+    assert!(engine.mappings - 2 <= real_engine, "{text}");
+    assert!(
+        real_engine <= engine.mappings_max + other_mappings_max(1),
+        "{text}"
+    );
+    assert!(least <= real && real <= most + NOISE, "{text}");
 }

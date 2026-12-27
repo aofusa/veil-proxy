@@ -275,7 +275,8 @@ pub fn run_server(opts: ServerOptions) -> bool {
     crate::cache::watch::hold_threads();
 
     // http3: 証明書世代の初期化で、NetBSD: chroot 後のルート再解決で書き換える。
-    #[cfg(any(feature = "http3", target_os = "netbsd"))]
+    // wasm: 起動のエンジンは、現在の設定へ移す（ここに残すと、リロードで替わった後も落ちず、プールが返らない。B-1107）
+    #[cfg(any(feature = "http3", feature = "wasm", target_os = "netbsd"))]
     let mut loaded_config = match load_config(&config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -283,7 +284,7 @@ pub fn run_server(opts: ServerOptions) -> bool {
             return false;
         }
     };
-    #[cfg(not(any(feature = "http3", target_os = "netbsd")))]
+    #[cfg(not(any(feature = "http3", feature = "wasm", target_os = "netbsd")))]
     let loaded_config = match load_config(&config_path) {
         Ok(c) => c,
         Err(e) => {
@@ -663,7 +664,7 @@ pub fn run_server(opts: ServerOptions) -> bool {
         #[cfg(feature = "http3")]
         http3_config: loaded_config.http3_config.clone(),
         #[cfg(feature = "wasm")]
-        wasm_filter_engine: loaded_config.wasm_filter_engine.clone(),
+        wasm_filter_engine: loaded_config.wasm_filter_engine.take(),
         performance: loaded_config.performance.clone(),
         #[cfg(feature = "l4-proxy")]
         l4_listeners: Arc::new(loaded_config.l4_listeners.clone()),

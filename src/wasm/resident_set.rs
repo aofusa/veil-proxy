@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::types::{PoolingConfig, WasmConfig};
 
@@ -241,6 +241,22 @@ const VMAS_PER_RESIDENT: u64 = 2;
 /// 動いている veil は確かにこれ以上を使うので、見積もりは多すぎない
 const OTHER_MAPPINGS: u64 = 128;
 
+/// インスタンス 1 つが足す写像の数の上限（多めの見積もり）。メモリの枠の予約が、像の前・像・像の後・残り（アクセス不可）に
+/// 割れる。プールはモジュールごとにメモリも表も 1 つまで（`max_memories_per_module`・`max_tables_per_module` の既定）で、表の
+/// プールは全体が 1 つの区画なので割れない。枠を返しても割れた形は残る（`MemoryImageSlot` は写像を戻さない）
+const VMAS_PER_INSTANCE_MAX: u64 = 4;
+
+/// 多めの見積もりの「プール以外の写像」: 固定の分（実行ファイル・モジュールのコード・起動時のアロケータの区画など）と、
+/// 要求の段のスレッド 1 本ごとの分（スタックと守り・シグナルのスタック・io_uring・アロケータの区画）
+const OTHER_MAPPINGS_MAX_BASE: u64 = 512;
+const OTHER_MAPPINGS_MAX_PER_THREAD: u64 = 32;
+
+/// [`OTHER_MAPPINGS_MAX_BASE`] と、`threads` 本の分
+pub(crate) fn other_mappings_max(threads: usize) -> u64 {
+    OTHER_MAPPINGS_MAX_BASE
+        .saturating_add((threads as u64).saturating_mul(OTHER_MAPPINGS_MAX_PER_THREAD))
+}
+
 /// `vm.max_map_count`。起動の時に 1 回だけ読む（[`read_map_count_limit`]）。読んでいなければ、この検査はしない
 static MAP_COUNT_LIMIT: OnceLock<Option<u64>> = OnceLock::new();
 
@@ -271,16 +287,21 @@ pub(crate) struct WorkerThreads {
     pub(crate) instances: usize,
 }
 
-/// 1 つのエンジンのプールが使う番地の広さと写像の数。どちらも少なめに数える（ページへの丸め・表・ほかの割り当てを数え
-/// ない）ので、動く構成は断らない
+/// 1 つのエンジンのプールが使う番地の広さと写像の数。番地と `mappings` は少なめに数える（ページへの丸め・表・ほかの割り当てを
+/// 数えない）ので、起動を断るのに使う。`mappings_max` は多めで、起動の警告と作り直すリロードの拒否に使う（断っても前の設定で
+/// 動き続けるので、間違えるなら断る側。B-1107）
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PoolFootprint {
     /// インスタンスの枠の数（`total_memories` + 使い回すインスタンスの分）
     pub(crate) slots: u64,
+    /// そのうち、使い回すインスタンスのために足した枠
+    pub(crate) reserved: u64,
     /// 番地の広さ（バイト）
     pub(crate) address: u128,
-    /// 写像の数
+    /// 写像の数（少なめ）
     pub(crate) mappings: u64,
+    /// 写像の数（多め。プール以外の写像は [`other_mappings_max`]）
+    pub(crate) mappings_max: u64,
 }
 
 impl PoolFootprint {
@@ -300,26 +321,65 @@ impl PoolFootprint {
         let guard = if pulley { 0 } else { MEMORY_GUARD };
         let memory = MEMORY_RESERVATION.max(pooling.max_memory_size as u128) + guard;
         let stack = super::registry::STACK_SLOT_SIZE as u128;
+        let residents = residents as u64;
+        let stack_mappings = stacks.saturating_mul(VMAS_PER_STACK);
+        // 多めの側は、使い回さないインスタンスも `total_memories` まで同時に生きると数える
+        let instances = u64::from(pooling.total_memories)
+            .saturating_add(residents)
+            .min(slots);
         Self {
             slots,
+            reserved: extra as u64,
             address: u128::from(slots)
                 .saturating_mul(memory)
                 .saturating_add(u128::from(stacks).saturating_mul(stack)),
-            mappings: stacks
-                .saturating_mul(VMAS_PER_STACK)
-                .saturating_add((residents as u64).saturating_mul(VMAS_PER_RESIDENT)),
+            mappings: stack_mappings.saturating_add(residents.saturating_mul(VMAS_PER_RESIDENT)),
+            mappings_max: stack_mappings
+                .saturating_add(instances.saturating_mul(VMAS_PER_INSTANCE_MAX)),
         }
     }
 
-    /// 2 つのエンジンが並ぶとき
-    fn plus(self, other: Self) -> Self {
+    /// 2 つが並ぶとき
+    pub(crate) fn plus(self, other: Self) -> Self {
         Self {
             slots: self.slots.saturating_add(other.slots),
+            reserved: self.reserved.saturating_add(other.reserved),
             address: self.address.saturating_add(other.address),
             mappings: self.mappings.saturating_add(other.mappings),
+            mappings_max: self.mappings_max.saturating_add(other.mappings_max),
         }
     }
 }
+
+/// 生きているエンジンのプール（B-1107）。印は wasmtime のエンジンの弱い参照: ストア（インスタンス）・モジュールがエンジンを持つ
+/// ので、引けなくなった時が、プールの番地と写像が返る時。長い要求や接続が持つ前のエンジンは、作り直しを何度しても数に残る。
+/// 触るのはエンジンの作成とリロードの検査だけ（要求の道では触らない）
+#[derive(Default)]
+pub(crate) struct LivePools(Mutex<Vec<(wasmtime::EngineWeak, PoolFootprint)>>);
+
+impl LivePools {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(wasmtime::EngineWeak, PoolFootprint)>> {
+        // 読み込みのときだけ通る。毒されていても、表はそのまま使える
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 作ったエンジンを足す
+    pub(crate) fn add(&self, engine: &wasmtime::Engine, pool: PoolFootprint) {
+        self.lock().push((engine.weak(), pool));
+    }
+
+    /// 生きているエンジンの合計（落ちたものは表から外す）
+    pub(crate) fn total(&self) -> PoolFootprint {
+        let mut pools = self.lock();
+        pools.retain(|(engine, _)| engine.upgrade().is_some());
+        pools
+            .iter()
+            .fold(PoolFootprint::default(), |sum, (_, p)| sum.plus(*p))
+    }
+}
+
+/// 設定ファイルのルートから作ったエンジン（メッシュと試験のエンジンは数えない）
+pub(crate) static LIVE_POOLS: LivePools = LivePools(Mutex::new(Vec::new()));
 
 /// プールが収まるべき上限
 #[derive(Clone, Copy, Debug)]
@@ -338,12 +398,16 @@ impl SpaceLimits {
         }
     }
 
-    /// `need` が収まらなければ、足りないものと、写像の数が足りないか
-    fn shortage(&self, need: PoolFootprint) -> Option<(String, bool)> {
+    /// `need` が収まらなければ、足りないものと、写像の数が足りないか。`other`: 写像の数の、プール以外の分（`estimate`）
+    fn shortage(&self, need: PoolFootprint, estimate: Estimate) -> Option<(String, bool)> {
         let address = self.address.filter(|limit| need.address > *limit);
+        let (count, other) = match estimate {
+            Estimate::Least => (need.mappings, OTHER_MAPPINGS),
+            Estimate::Most { threads } => (need.mappings_max, other_mappings_max(threads)),
+        };
         let mappings = self
             .map_count
-            .filter(|limit| need.mappings > limit.saturating_sub(OTHER_MAPPINGS));
+            .filter(|limit| count > limit.saturating_sub(other));
         let what: Vec<String> = [
             address.map(|limit| {
                 format!(
@@ -352,12 +416,15 @@ impl SpaceLimits {
                     limit >> 40
                 )
             }),
-            mappings.map(|limit| {
-                format!(
-                    "at least {} memory mappings (vm.max_map_count is {limit}, and the rest of the \
-                     process needs some of them)",
-                    need.mappings
-                )
+            mappings.map(|limit| match estimate {
+                Estimate::Least => format!(
+                    "at least {count} memory mappings (vm.max_map_count is {limit}, and the rest \
+                     of the process needs some of them)"
+                ),
+                Estimate::Most { .. } => format!(
+                    "up to {count} memory mappings (vm.max_map_count is {limit}, and the rest of \
+                     the process needs about {other} of them)"
+                ),
             }),
         ]
         .into_iter()
@@ -367,39 +434,63 @@ impl SpaceLimits {
     }
 }
 
+/// 写像の数の数え方
+#[derive(Clone, Copy, Debug)]
+enum Estimate {
+    /// 少なめ（起動を断る）
+    Least,
+    /// 多め（警告・リロードの拒否）。`threads`: 要求の段を走らせるスレッドの数
+    Most { threads: usize },
+}
+
 /// どの読み込みでエンジンを作るか
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum PoolLoad {
     /// 起動と `veil -t`。`engines` はリロードの間に並ぶエンジンの数（エンジンを引き継ぐ構成は 1）
     Start { engines: u32 },
-    /// エンジンを作り直すリロード。`running` は動いているエンジンの枠
-    Rebuild { running: PoolFootprint },
+    /// エンジンを作り直すリロード。`live` は生きているエンジンの合計（[`LivePools::total`]）
+    Rebuild { live: PoolFootprint },
 }
 
-/// エンジンを作る前の、プールの検査（B-1107）。`Err` は作らない。`Ok(Some(_))` は作るが、その文を警告する。使い回す
-/// インスタンスの枠を足さない構成（`extra` が 0）は見ない
+/// エンジンを作る前の、プールの検査（B-1107）。`Err` は作らない。`Ok` の文は警告する。使い回すインスタンスの枠を足さない構成
+/// （生きているエンジンにも無い）は見ない
 ///
-/// - 1 つ分が収まらなければ断る。
-/// - 起動: 1 つ分が収まれば断らない。作り直すリロードの間の 2 つ分が収まらなければ警告する。
-/// - リロード: 動いているエンジンと新しいエンジンが収まらなければ、作る前に断る。
+/// - 1 つ分が、少なめの見積もりで収まらなければ断る。
+/// - 起動: 1 つ分が収まれば断らない。多めの見積もりで 1 つ分が収まらなければ、インスタンスを作れないことがあると警告する。
+///   作り直すリロードの間の 2 つ分が、多めの見積もりで収まらなければ警告する。
+/// - リロード: 生きているエンジンと新しいエンジンが、多めの見積もりで収まらなければ、作る前に断る。
+///
+/// `threads`: 要求の段を走らせるスレッドの数（プール以外の写像の見積もり）
 pub(crate) fn check_pool_space(
     new: PoolFootprint,
-    extra: usize,
     load: PoolLoad,
     limits: SpaceLimits,
-) -> Result<Option<String>, String> {
-    if extra == 0 {
-        return Ok(None);
+    threads: usize,
+) -> Result<Vec<String>, String> {
+    let live = match load {
+        PoolLoad::Rebuild { live } => live,
+        PoolLoad::Start { .. } => PoolFootprint::default(),
+    };
+    if new.reserved == 0 && live.reserved == 0 {
+        return Ok(Vec::new());
     }
-    let head = format!(
-        "{} WASM instances ({} from [wasm.defaults.pooling] total_memories and {extra} for \
-         instance_reuse modules: 2 per configuration and worker thread)",
-        new.slots,
-        new.slots.saturating_sub(extra as u64)
-    );
+    let configured = new.slots.saturating_sub(new.reserved);
+    let head = if new.reserved == 0 {
+        format!(
+            "{} WASM instances ([wasm.defaults.pooling] total_memories)",
+            new.slots
+        )
+    } else {
+        format!(
+            "{} WASM instances ({configured} from [wasm.defaults.pooling] total_memories and {} \
+             for instance_reuse modules: 2 per configuration and worker thread)",
+            new.slots, new.reserved
+        )
+    };
+    // 値は起動の時に 1 回だけ読むので、上げた後は再起動が要る
     let advice = |mappings: bool| {
         let raise = if mappings {
-            ", or raise vm.max_map_count"
+            ", or raise vm.max_map_count and restart veil"
         } else {
             ""
         };
@@ -408,29 +499,44 @@ pub(crate) fn check_pool_space(
              module_configuration values of instance_reuse modules{raise}"
         )
     };
-    if let Some((what, mappings)) = limits.shortage(new) {
+    if let Some((what, mappings)) = limits.shortage(new, Estimate::Least) {
         return Err(format!("{head} need {what}; {}", advice(mappings)));
     }
+    let most = Estimate::Most { threads };
     match load {
-        PoolLoad::Start { engines } if engines > 1 => {
-            Ok(limits.shortage(new.plus(new)).map(|(what, mappings)| {
-                format!(
-                    "{head} fit once, but a reload that rebuilds the WASM engine holds the old and \
-                     the new instances at the same time, which needs {what}: veil will refuse such a \
-                     reload, so restart it to apply a change. To make reloads possible, {}",
+        PoolLoad::Start { engines } => {
+            let mut warnings = Vec::new();
+            if let Some((what, mappings)) = limits.shortage(new, most) {
+                warnings.push(format!(
+                    "{head} may need {what}, so some instances may fail to be created; {}",
                     advice(mappings)
-                )
-            }))
+                ));
+            }
+            if engines > 1 {
+                if let Some((what, mappings)) = limits.shortage(new.plus(new), most) {
+                    warnings.push(format!(
+                        "{head}: a reload that rebuilds the WASM engine holds the old and the new \
+                         instances at the same time, which needs {what}: veil will refuse such a \
+                         reload, so restart it to apply a change. To make reloads possible, {}",
+                        advice(mappings)
+                    ));
+                }
+            }
+            Ok(warnings)
         }
-        PoolLoad::Start { .. } => Ok(None),
-        PoolLoad::Rebuild { running } => match limits.shortage(running.plus(new)) {
+        PoolLoad::Rebuild { .. } => match limits.shortage(live.plus(new), most) {
+            // 生きているエンジンが無ければ、新しいエンジンだけの話
+            Some((what, mappings)) if live.slots == 0 => {
+                Err(format!("{head} need {what}; {}", advice(mappings)))
+            }
             Some((what, mappings)) => Err(format!(
-                "a reload holds the {} instances of the running WASM engine and {head} at the same \
-                 time, which needs {what}; restart veil to apply this change, or {}",
-                running.slots,
+                "a reload holds the {} instances of the WASM engines still loaded (a replaced \
+                 engine stays until the requests and connections using it end) and {head} at the \
+                 same time, which needs {what}; restart veil to apply this change, or {}",
+                live.slots,
                 advice(mappings)
             )),
-            None => Ok(None),
+            None => Ok(Vec::new()),
         },
     }
 }

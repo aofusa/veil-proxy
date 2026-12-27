@@ -18,7 +18,7 @@ use super::metering::{Limits, Window};
 use super::registry::{LoadedModule, ModuleRegistry};
 use super::resident::{Lease, NoInstance, PooledInstance, QueueWait, Start};
 use super::resident_set::{
-    ConfigurationUse, EngineResidents, InstanceQuota, PoolFootprint, ResidentSet,
+    ConfigurationUse, EngineResidents, InstanceQuota, PoolFootprint, ResidentSet, LIVE_POOLS,
 };
 use super::types::{FilterAction, LocalResponse, WasmConfig};
 use crate::wasm_plugin_config::ModuleRef;
@@ -398,8 +398,6 @@ pub struct FilterEngine {
     /// 読み込みの警告の 1 行ずつ（起動の検査で失敗したが方針が `fail_open` なので拒否しなかったモジュール・届かない
     /// コールバック・枠）。`super::init` が入れ、`veil -t` が出す
     pub(super) startup_warnings: Vec<String>,
-    /// 作った時のプールの大きさ（次のリロードが、並ぶ分を数える。B-1107）
-    pub(super) pool: PoolFootprint,
 }
 
 impl FilterEngine {
@@ -427,7 +425,6 @@ impl FilterEngine {
             ticker,
             source,
             startup_warnings: Vec::new(),
-            pool: PoolFootprint::default(),
         })
     }
 
@@ -437,9 +434,9 @@ impl FilterEngine {
         self.source.change(&super::source::WasmSource::of(config))
     }
 
-    /// 作った時のプールの大きさ
-    pub(crate) fn pool_footprint(&self) -> PoolFootprint {
-        self.pool
+    /// このエンジンのプールを、生きているエンジンの数えに入れる（B-1107。エンジンが落ちると外れる）
+    pub(super) fn count_pool(&self, pool: PoolFootprint) {
+        LIVE_POOLS.add(self.registry.engine(), pool);
     }
 
     /// 使い回すインスタンスの組と、インスタンスの枠（F-425）
