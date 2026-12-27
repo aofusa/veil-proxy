@@ -488,7 +488,7 @@ impl CompressionConfig {
         // 5. サイズ確認（Content-Length 不明なら圧縮を試みる）
         if let Some(len) = content_length {
             // B-281: 溜める上限を超える応答は圧縮せず逐次送る
-            if len > crate::pool::MAX_COLLECTED_RESPONSE_BODY {
+            if len == usize::MAX {
                 return None;
             }
             if len < self.min_size {
