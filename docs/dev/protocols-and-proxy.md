@@ -768,6 +768,9 @@
 - 読めない照合・条件は、変換の時に断る（NACK）。「何にでも一致」（`Prefix("")`・`PathMatch::Any`）にも「一致しない」にも落とさない: 前者は絞ったルートを全員に開き、後者は
   DENY と否定（`invert`・`not_id`）を開く。prost は知らない番号を捨てるので、oneof の `None` は「指定が無い」と「読めない種類」の両方。必須の oneof の `None` も断り、
   読まない欄は `Empty` で「在る事」だけを読んで、理由に欄の名前を書く。同じ型を読むほかの所（JWT の規則の `RouteMatch`）でも、読まない条件を断る（B-1023・B-1103）。
+- メッシュの、断る単位は、制御プレーンがその設定の書き手に与える単位（鎖・ルート・クラスタ）より広げない。読めない物はその単位で閉じ、
+  当てて NACK も返す。閉じた単位は、スロットの登録簿（`Registry::attempt`）と SDS の参照（`sds::tentative`）に何も残さない（B-1253）。
+- メッシュで読み飛ばしてよいフィルタは、働きを変える欄の無いものだけ。型 URL の全体で決め、欄が在り得る型は復号して確かめる（B-1254）。
 - メッシュの制御プレーンの prost の型には `#[derive(veil_macros::WireKnown)]` と `#[wire(refuse)]`／`#[wire(warn)]` を付ける。**定義が在る欄 = veil が使っている欄**を約束にし、使わない欄は定義を消して `#[wire(deny|warn|ignore|ignore_default(番号, "名前", …))]` で宣言する（定義だけ残すと、`mesh::wire` の走査には読んでいる欄に見え、黙って捨てる）。`values(…)` には、veil が扱える enum の値だけを書く。復号は `mesh::wire::decode_any`・`decode_lossy` を通す（`M::decode` を直に呼ぶと走査されない）（F-431）。
 - `mesh::wire` の走査は外からの入力を歩く。prost が読める列を断らない事（深さ・varint・group の数え方を `prost::encoding` と同じにする）を `wire_never_panics_and_reads_what_prost_reads` と `wire_nesting_is_limited_like_prost` が縛る。prost を上げたら、この 2 本と `assert_matches_prost` が通る事を確かめる（F-431）。
 - 在る事だけを見る欄の型は `Unparsed`（中を指摘しない）にする。`Empty` は、中身の無いメッセージだけに使う。

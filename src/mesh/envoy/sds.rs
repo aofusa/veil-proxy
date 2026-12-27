@@ -116,12 +116,28 @@ pub fn wait_bound(sc: &p::SdsSecretConfig) -> Option<Duration> {
 thread_local! {
     /// [`collect_refs`] の間に変換が参照した秘密（xDS のスレッドだけ）
     static COLLECTING: RefCell<Option<Vec<SecretRef>>> = const { RefCell::new(None) };
+    /// [`tentative`] の間に参照された秘密
+    static TENTATIVE: RefCell<Option<Vec<SecretRef>>> = const { RefCell::new(None) };
 }
 
 /// 変換（`translate::common_tls`）が参照した秘密: 購読に足し（[`want`]）、[`collect_refs`] の中なら参照として集める。
+/// `tentative` の中では、成功するまで預かる。
 pub fn reference(sc: &p::SdsSecretConfig) {
-    want(&sc.name);
     let r = (sc.name.clone(), wait_bound(sc));
+    let kept = TENTATIVE.with(|t| match t.borrow_mut().as_mut() {
+        Some(v) => {
+            v.push(r.clone());
+            true
+        }
+        None => false,
+    });
+    if !kept {
+        take_reference(r);
+    }
+}
+
+fn take_reference(r: SecretRef) {
+    want(&r.0);
     COLLECTING.with(|c| {
         if let Some(v) = c.borrow_mut().as_mut() {
             if !v.contains(&r) {
@@ -129,6 +145,21 @@ pub fn reference(sc: &p::SdsSecretConfig) {
             }
         }
     });
+}
+
+/// `f`（受け口の鎖 1 本の変換）が成功した時だけ、その間に参照された秘密を購読と参照へ足す（入れ子にしない）。閉じる鎖の
+/// 秘密を待たず、購読もしない。
+// B-1253
+pub(crate) fn tentative<T, E>(f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    TENTATIVE.with(|t| *t.borrow_mut() = Some(Vec::new()));
+    let out = f();
+    let refs = TENTATIVE
+        .with(|t| t.borrow_mut().take())
+        .unwrap_or_default();
+    if out.is_ok() {
+        refs.into_iter().for_each(take_reference);
+    }
+    out
 }
 
 /// `f`（1 つの受け口・クラスタの変換）の間に参照された秘密を集める。受け入れた資源の参照だけを

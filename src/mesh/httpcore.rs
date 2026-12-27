@@ -247,14 +247,19 @@ thread_local! {
 /// 1 行に並べる指摘の数（超えた分は数だけ）
 const NOTES_SHOWN: usize = 8;
 
-/// 指摘の並びを 1 行にする（同じ文は 1 つ。外から来た文字列の制御文字はエスケープする）
-fn summary(lines: &[String]) -> Option<String> {
+/// 指摘の並びから、同じ文の 2 つ目以降を除く
+fn unique(lines: &[String]) -> Vec<&str> {
     let mut seen = std::collections::HashSet::new();
-    let unique: Vec<&str> = lines
+    lines
         .iter()
         .map(String::as_str)
         .filter(|l| seen.insert(*l))
-        .collect();
+        .collect()
+}
+
+/// 指摘の並びを 1 行にする（同じ文は 1 つ。外から来た文字列の制御文字はエスケープする）
+fn summary(lines: &[String]) -> Option<String> {
+    let unique = unique(lines);
     if unique.is_empty() {
         return None;
     }
@@ -284,6 +289,14 @@ impl ConfigNotes {
     /// 閉じたルートが在れば、その理由の 1 行
     pub(crate) fn closed_summary(&self) -> Option<String> {
         summary(&self.closed)
+    }
+
+    /// 閉じた物の理由の全部の指紋。[`Self::closed_summary`] が数と長さの上限で落とす先の違いも見分ける
+    // B-1253
+    pub(crate) fn closed_digest(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&unique(&self.closed), &mut h);
+        std::hash::Hasher::finish(&h)
     }
 }
 

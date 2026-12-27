@@ -47,10 +47,49 @@ pub struct Registry {
     pub clusters: HashMap<String, Arc<ClusterSlot>>,
     /// ECDS（HTTP フィルタの設定）のスロット
     pub ecds: HashMap<String, Arc<EcdsSlot>>,
+    /// [`Registry::attempt`] の間に足した名前（失敗したら外す）
+    added: Option<Vec<Added>>,
+}
+
+enum Added {
+    Route(String),
+    Cluster(String),
+    Ecds(String),
 }
 
 impl Registry {
+    /// `f` が失敗したら、`f` の間に足したスロットを外す（入れ子にしない）。前から在るスロットは残る
+    pub(crate) fn attempt<T, E>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.added = Some(Vec::new());
+        let out = f(self);
+        let added = self.added.take().unwrap_or_default();
+        if out.is_err() {
+            for a in added {
+                match a {
+                    Added::Route(n) => {
+                        self.routes.remove(&n);
+                    }
+                    Added::Cluster(n) => {
+                        self.clusters.remove(&n);
+                    }
+                    Added::Ecds(n) => {
+                        self.ecds.remove(&n);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub fn route_slot(&mut self, name: &str) -> Arc<RouteSlot> {
+        if let Some(added) = &mut self.added {
+            if !self.routes.contains_key(name) {
+                added.push(Added::Route(name.to_string()));
+            }
+        }
         self.routes
             .entry(name.to_string())
             .or_insert_with(|| Arc::new(RouteSlot::new(name)))
@@ -58,6 +97,11 @@ impl Registry {
     }
 
     pub fn ecds_slot(&mut self, name: &str) -> Arc<EcdsSlot> {
+        if let Some(added) = &mut self.added {
+            if !self.ecds.contains_key(name) {
+                added.push(Added::Ecds(name.to_string()));
+            }
+        }
         self.ecds
             .entry(name.to_string())
             .or_insert_with(|| {
@@ -70,6 +114,11 @@ impl Registry {
     }
 
     pub fn cluster_slot(&mut self, name: &str) -> Arc<ClusterSlot> {
+        if let Some(added) = &mut self.added {
+            if !self.clusters.contains_key(name) {
+                added.push(Added::Cluster(name.to_string()));
+            }
+        }
         self.clusters
             .entry(name.to_string())
             .or_insert_with(|| Arc::new(ClusterSlot::new(name)))

@@ -832,18 +832,17 @@ pub fn listener(l: &p::Listener, reg: &mut Registry) -> R<MeshListener> {
             }
         }
     }
+    let chain = |fc: &p::FilterChain, at: Option<usize>, reg: &mut Registry| {
+        filter_chain_or_closed(fc, at, reg, direction, internal)
+            .map(Arc::new)
+            .map_err(|e| format!("listener {}: {}", l.name, e))
+    };
     let mut chains = Vec::with_capacity(l.filter_chains.len());
-    for fc in &l.filter_chains {
-        chains.push(Arc::new(
-            filter_chain(fc, reg, direction, internal)
-                .map_err(|e| format!("listener {}: {}", l.name, e))?,
-        ));
+    for (i, fc) in l.filter_chains.iter().enumerate() {
+        chains.push(chain(fc, Some(i), reg)?);
     }
     let default_chain = match &l.default_filter_chain {
-        Some(fc) => Some(Arc::new(
-            filter_chain(fc, reg, direction, internal)
-                .map_err(|e| format!("listener {}: {}", l.name, e))?,
-        )),
+        Some(fc) => Some(chain(fc, None, reg)?),
         None => None,
     };
     let matcher = match &l.filter_chain_matcher {
@@ -1009,6 +1008,118 @@ fn is_passive_network_filter(name: &str, ty: &str) -> bool {
         || ty.contains("set_filter_state")
 }
 
+/// 閉じた鎖を見分ける一致の条件の要約（ポート・`transport_protocol`・宛先の CIDR・SNI。並びは最初の 2 個と残りの数）。
+/// 切れても残るように、短い物を先に書く。どれも無ければ空
+// B-1253
+fn match_summary(m: &ChainMatch) -> String {
+    const SHOWN: usize = 2;
+    const MAX_NAME_BYTES: usize = 48;
+    const MAX_BYTES: usize = 160;
+    fn head<T>(items: &[T], show: impl Fn(&T) -> String) -> String {
+        let mut out = items
+            .iter()
+            .take(SHOWN)
+            .map(show)
+            .collect::<Vec<_>>()
+            .join(",");
+        if items.len() > SHOWN {
+            out.push_str(&format!(" +{} more", items.len() - SHOWN));
+        }
+        out
+    }
+    let mut parts = Vec::new();
+    if let Some(port) = m.dst_port {
+        parts.push(format!("port={port}"));
+    }
+    match m.transport {
+        Some(TransportProto::Tls) => parts.push("transport=tls".to_string()),
+        Some(TransportProto::RawBuffer) => parts.push("transport=raw_buffer".to_string()),
+        None => {}
+    }
+    if !m.prefix_ranges.is_empty() {
+        let dst = head(&m.prefix_ranges, |c| format!("{}/{}", c.addr, c.len));
+        parts.push(format!("dst={dst}"));
+    }
+    if !m.server_names.is_empty() {
+        let sni = head(&m.server_names, |s| {
+            crate::config::single_line(s, MAX_NAME_BYTES)
+        });
+        parts.push(format!("sni={sni}"));
+    }
+    crate::config::bounded_line(&parts.join(" "), MAX_BYTES)
+}
+
+/// 受け口の鎖 1 本を変換する。`at` は受け口の中の鎖の位置（既定の鎖は `None`）。`Err`（受け口ごと断る）は一致の条件を
+/// 読めない時だけ。ほかの失敗は、一致の条件をそのままにした閉じる鎖にして、理由を NACK へ足す（一致する接続が、ほかの鎖へ
+/// 落ちないように）。閉じた鎖は、`reg` にも SDS の参照にも何も残さない
+// B-1253
+fn filter_chain_or_closed(
+    fc: &p::FilterChain,
+    at: Option<usize>,
+    reg: &mut Registry,
+    direction: Direction,
+    internal: bool,
+) -> R<FilterChain> {
+    let m = match &fc.filter_chain_match {
+        Some(m) => chain_match(m)?,
+        None => ChainMatch::default(),
+    };
+    let built = reg.attempt(|reg| {
+        crate::mesh::envoy::sds::tentative(|| filter_chain(fc, reg, direction, internal))
+    });
+    Ok(built.unwrap_or_else(|e| {
+        // 制御プレーン（istiod）は鎖に名前を付けないので、位置と一致の条件でどの鎖かを分ける。理由が同じ鎖が増えた時も
+        // NACK の文が変わる
+        let what = match at {
+            Some(i) => format!("filter chain #{i}"),
+            None => "default filter chain".to_string(),
+        };
+        let mut matched = match_summary(&m);
+        if !matched.is_empty() {
+            matched = format!(" ({matched})");
+        }
+        note_closed(format!(
+            "{what} \"{}\"{matched}: {e}; connections that match it are closed",
+            crate::config::bounded_line(&fc.name, crate::config::MAX_PART_BYTES)
+        ));
+        FilterChain {
+            name: fc.name.clone(),
+            m,
+            tls: None,
+            action: ChainAction::Close,
+            stats: false,
+        }
+    }))
+}
+
+/// 働きを変える欄の無いフィルタを読み飛ばした事の警告（同じ文は 1 回だけ）。場所の名前（鎖の名前・`stat_prefix`）は外から
+/// 変えられ、覚える枠（[`wire::tell_once`]）を使い切ると以後の警告が止まるので、警告の行には入れず `debug!` に出す
+// B-1253・B-1254
+fn skipped(filter: &str, at: &str, why: &str) {
+    wire::tell_once(format!("[mesh] ignoring filter {filter} ({why})"));
+    ftlog::debug!(
+        "[mesh] \"{}\": ignoring filter {filter}",
+        crate::config::bounded_line(at, crate::config::MAX_PART_BYTES)
+    );
+}
+
+/// `mongo_proxy` は、働きを変える欄（`delay`・`emit_dynamic_metadata`）が無ければ統計と記録だけ。在る・復号できない時は
+/// `Err`（鎖を閉じる）
+// B-1254
+fn observing_mongo_proxy(any: Option<&p::Any>) -> R<()> {
+    let any = any
+        .filter(|a| a.type_url == p::T_MONGO_PROXY)
+        .ok_or("mongo_proxy without a MongoProxy config")?;
+    let (m, found) = wire::decode_lossy::<p::MongoProxy>(&any.value)?;
+    if found.refusal().is_some() || m.delay.is_some() || m.emit_dynamic_metadata {
+        return Err(
+            "unsupported network filter envoy.filters.network.mongo_proxy with delay, emit_dynamic_metadata or unknown fields"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// `internal` は内部リスナーの鎖か（`tunneling_config` が効くのは内部リスナーだけ）
 fn filter_chain(
     fc: &p::FilterChain,
@@ -1095,6 +1206,16 @@ fn filter_chain(
         if ty.contains("network.rbac") || f.name == "envoy.filters.network.rbac" {
             let any = f.typed_config.as_ref().ok_or("rbac without config")?;
             tcp_rbac.push(Arc::new(super::rbac::network_rbac(any)?));
+            continue;
+        }
+        // B-1254: Istio はポート名 `mongo` のサービスにこのフィルタを足す
+        if ty == p::T_MONGO_PROXY || f.name == "envoy.filters.network.mongo_proxy" {
+            observing_mongo_proxy(f.typed_config.as_ref())?;
+            skipped(
+                "envoy.filters.network.mongo_proxy",
+                &fc.name,
+                "veil does not collect MongoDB statistics",
+            );
             continue;
         }
         return Err(format!("unsupported network filter {} ({})", f.name, ty));
@@ -1213,6 +1334,24 @@ fn http_cm(
                 continue;
             }
             _ => {}
+        }
+        // B-1254: 働きを変える欄の無いフィルタは読み飛ばす。名前は誰でも付けられるので、型 URL の全体で決める
+        if ty == p::T_GRPC_WEB {
+            skipped(
+                "envoy.filters.http.grpc_web",
+                &hcm.stat_prefix,
+                "veil does not translate gRPC-Web; requests are forwarded as they are",
+            );
+            continue;
+        }
+        // 宛先の名前を引くのはクラスタの側で、veil はそのクラスタを断る（[`cluster`]）
+        if ty == p::T_DFP_HTTP {
+            skipped(
+                "envoy.filters.http.dynamic_forward_proxy",
+                &hcm.stat_prefix,
+                "clusters of type envoy.clusters.dynamic_forward_proxy are rejected",
+            );
+            continue;
         }
         if ty == crate::mesh::jwt::T_JWT || f.name == "envoy.filters.http.jwt_authn" {
             let any = f.typed_config.as_ref().ok_or("jwt_authn without config")?;
@@ -2067,6 +2206,17 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
         4 => ClusterKind::OriginalDst,
         t => return Err(format!("cluster {}: unsupported type {}", c.name, t)),
     };
+    // B-1254: 要求の宛先の名前を引くクラスタは作れない。静的な空のクラスタにも、元の宛先への素通しにもせず断る
+    // （このクラスタへのルートは、クラスタが無いとして 503）
+    if let Some(ct) = &c.cluster_type {
+        if ct.name == "envoy.clusters.dynamic_forward_proxy" {
+            return Err(format!(
+                "cluster {}: cluster type envoy.clusters.dynamic_forward_proxy is not supported",
+                c.name
+            ));
+        }
+        wire::warn_value::<p::Cluster>(38);
+    }
     let lb = match c.lb_policy {
         1 => LbPolicy::LeastRequest,
         2 => LbPolicy::RingHash,
@@ -4546,5 +4696,481 @@ mod tests {
         let e = read(unreadable.clone()).0.expect_err("refused");
         assert!(e.contains("envoy.filters.http.cors"), "{e}");
         assert_inert_cors(&read(cat(&[unreadable, n(2, 1)])).0.unwrap().unwrap());
+    }
+
+    fn b1253_any(url: &str, value: Vec<u8>) -> p::Any {
+        p::Any {
+            type_url: url.into(),
+            value,
+        }
+    }
+
+    fn b1253_filter(name: &str, url: &str, value: Vec<u8>) -> p::Filter {
+        p::Filter {
+            name: name.into(),
+            typed_config: Some(b1253_any(url, value)),
+        }
+    }
+
+    fn b1253_tcp(cluster: &str) -> p::Filter {
+        use prost::Message as _;
+        let tp = p::TcpProxy {
+            cluster_specifier: Some(p::tcp_proxy::ClusterSpecifier::Cluster(cluster.into())),
+            ..Default::default()
+        };
+        b1253_filter(
+            "envoy.filters.network.tcp_proxy",
+            p::T_TCP_PROXY,
+            tp.encode_to_vec(),
+        )
+    }
+
+    fn b1253_hcm(http_filters: Vec<p::HttpFilter>) -> p::Filter {
+        use prost::Message as _;
+        let hcm = p::HttpConnectionManager {
+            stat_prefix: "b1253".into(),
+            route_specifier: Some(p::hcm::RouteSpecifier::Rds(p::Rds {
+                route_config_name: "b1253-mid-rds".into(),
+            })),
+            http_filters,
+            ..Default::default()
+        };
+        b1253_filter(
+            "envoy.filters.network.http_connection_manager",
+            p::T_HCM,
+            hcm.encode_to_vec(),
+        )
+    }
+
+    fn b1253_tls(secret: &str) -> p::TransportSocket {
+        use prost::Message as _;
+        let tls = p::DownstreamTlsContext {
+            common_tls_context: Some(p::CommonTlsContext {
+                tls_certificate_sds_secret_configs: vec![p::SdsSecretConfig {
+                    name: secret.into(),
+                    sds_config: None,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        p::TransportSocket {
+            name: "envoy.transport_sockets.tls".into(),
+            typed_config: Some(b1253_any(p::T_DOWNSTREAM_TLS, tls.encode_to_vec())),
+        }
+    }
+
+    fn b1253_chain(name: &str, port: u32, filters: Vec<p::Filter>) -> p::FilterChain {
+        p::FilterChain {
+            name: name.into(),
+            filter_chain_match: Some(p::FilterChainMatch {
+                destination_port: Some(p::UInt32Value { value: port }),
+                ..Default::default()
+            }),
+            filters,
+            ..Default::default()
+        }
+    }
+
+    fn b1253_listener(chains: Vec<p::FilterChain>) -> p::Listener {
+        p::Listener {
+            name: "b1253-l".into(),
+            address: Some(p::Address {
+                address: Some(p::address::Address::SocketAddress(p::SocketAddress {
+                    address: "0.0.0.0".into(),
+                    port_value: 41253,
+                })),
+            }),
+            bind_to_port: Some(p::BoolValue { value: false }),
+            filter_chains: chains,
+            ..Default::default()
+        }
+    }
+
+    /// 受け口の変換と、閉じた鎖の理由
+    fn b1253_translate(l: &p::Listener, reg: &mut Registry) -> (R<MeshListener>, Option<String>) {
+        let (res, notes) = crate::mesh::httpcore::collect_notes(|| listener(l, reg));
+        (res, notes.closed_summary())
+    }
+
+    fn b1253_unknown() -> p::Filter {
+        p::Filter {
+            name: "envoy.filters.network.b1253_unknown".into(),
+            typed_config: None,
+        }
+    }
+
+    /// B-1253: 読めないフィルタの鎖だけを、一致の条件をそのままにして閉じる。閉じた鎖の SDS・RDS・ECDS・クラスタは
+    /// 残さず、前から在るスロットは外さない
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1253_unreadable_chain_is_closed_alone() {
+        use crate::mesh::envoy::sds;
+        let ecds = p::HttpFilter {
+            name: "b1253-mid-ecds".into(),
+            config_discovery: Some(Default::default()),
+            ..Default::default()
+        };
+        let mut mid = b1253_chain(
+            "mid",
+            2,
+            vec![
+                b1253_hcm(vec![ecds]),
+                b1253_tcp("b1253-mid"),
+                b1253_tcp("b1253-shared"),
+                b1253_unknown(),
+            ],
+        );
+        mid.transport_socket = Some(b1253_tls("kubernetes://b1253-mid"));
+        let mut first = b1253_chain("first", 1, vec![b1253_tcp("b1253-a")]);
+        first.transport_socket = Some(b1253_tls("kubernetes://b1253-first"));
+        let last = b1253_chain("last", 3, vec![b1253_tcp("b1253-c")]);
+        let mut reg = Registry::default();
+        reg.cluster_slot("b1253-shared");
+        let ((res, closed), refs) = sds::collect_refs(|| {
+            b1253_translate(&b1253_listener(vec![first, mid, last]), &mut reg)
+        });
+        let ml = res.expect("the listener is applied");
+        assert_eq!(ml.chains.len(), 3);
+        let mid = &ml.chains[1];
+        assert_eq!(mid.name, "mid");
+        assert_eq!(mid.m.dst_port, Some(2));
+        assert!(matches!(mid.action, ChainAction::Close), "{:?}", mid.action);
+        assert!(mid.tls.is_none());
+        for i in [0, 2] {
+            assert!(matches!(ml.chains[i].action, ChainAction::Tcp(_)), "{i}");
+        }
+        assert!(ml.chains[0].tls.is_some());
+        let closed = closed.expect("reported");
+        assert!(
+            closed.contains("filter chain #1 \"mid\" (port=2): unsupported network filter"),
+            "{closed}"
+        );
+        assert!(!closed.contains("\"first\""), "{closed}");
+        let mut clusters: Vec<&str> = reg.clusters.keys().map(String::as_str).collect();
+        clusters.sort_unstable();
+        assert_eq!(clusters, ["b1253-a", "b1253-c", "b1253-shared"]);
+        assert!(reg.routes.is_empty(), "{:?}", reg.routes.keys());
+        assert!(reg.ecds.is_empty(), "{:?}", reg.ecds.keys());
+        let refs: Vec<&str> = refs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(refs, ["kubernetes://b1253-first"]);
+        let wanted = sds::wanted_ads();
+        assert!(wanted.contains("kubernetes://b1253-first"), "{wanted:?}");
+        assert!(!wanted.contains("kubernetes://b1253-mid"), "{wanted:?}");
+    }
+
+    /// B-1253: 同じ受け口の、先に成功した鎖が足したスロットと秘密は、後の失敗した鎖が同じ名前を使っても残る
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1253_failed_chain_keeps_what_an_earlier_chain_added() {
+        use crate::mesh::envoy::sds;
+        let ecds = p::HttpFilter {
+            name: "b1253-keep-ecds".into(),
+            config_discovery: Some(Default::default()),
+            ..Default::default()
+        };
+        let filters = vec![b1253_hcm(vec![ecds]), b1253_tcp("b1253-keep")];
+        let mut first = b1253_chain("first", 1, filters.clone());
+        first.transport_socket = Some(b1253_tls("kubernetes://b1253-keep"));
+        let mut failed = first.clone();
+        failed.name = "failed".into();
+        failed.filters.push(b1253_unknown());
+        let mut reg = Registry::default();
+        let ((res, closed), refs) =
+            sds::collect_refs(|| b1253_translate(&b1253_listener(vec![first, failed]), &mut reg));
+        let ml = res.expect("applied");
+        assert!(matches!(ml.chains[1].action, ChainAction::Close));
+        assert!(closed.expect("reported").contains("\"failed\""));
+        assert!(
+            reg.clusters.contains_key("b1253-keep"),
+            "{:?}",
+            reg.clusters.keys()
+        );
+        assert!(
+            reg.routes.contains_key("b1253-mid-rds"),
+            "{:?}",
+            reg.routes.keys()
+        );
+        assert!(
+            reg.ecds.contains_key("b1253-keep-ecds"),
+            "{:?}",
+            reg.ecds.keys()
+        );
+        let refs: Vec<&str> = refs.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(refs, ["kubernetes://b1253-keep"]);
+        assert!(sds::wanted_ads().contains("kubernetes://b1253-keep"));
+    }
+
+    /// B-1253: 理由の文は鎖の位置と一致の条件で鎖を分ける。名前が空で理由が同じ鎖が 1 本から 2 本に増えると文が変わる
+    #[test]
+    fn b1253_closed_reason_tells_the_chains_apart() {
+        let bad = |sni: &str| {
+            let mut c = b1253_chain("", 443, vec![b1253_unknown()]);
+            let m = c.filter_chain_match.as_mut().unwrap();
+            m.transport_protocol = "tls".into();
+            m.server_names = vec![sni.into()];
+            c
+        };
+        let good = b1253_chain("", 80, vec![b1253_tcp("b1253-reason")]);
+        let closed = |chains: Vec<p::FilterChain>| {
+            let l = b1253_listener(chains);
+            b1253_translate(&l, &mut Registry::default())
+                .1
+                .expect("reported")
+        };
+        let one = closed(vec![good.clone(), bad("*.a.com")]);
+        let two = closed(vec![good, bad("*.a.com"), bad("*.b.com")]);
+        assert_ne!(one, two);
+        assert!(
+            one.starts_with(
+                "filter chain #1 \"\" (port=443 transport=tls sni=*.a.com): unsupported"
+            ),
+            "{one}"
+        );
+        assert!(
+            two.contains("filter chain #2 \"\" (port=443 transport=tls sni=*.b.com): "),
+            "{two}"
+        );
+    }
+
+    /// B-1253: 既定の鎖と、長い SNI の並び・制御文字を含む SNI でも、理由の文は 1 行で短い
+    #[test]
+    fn b1253_closed_reason_is_bounded() {
+        let mut long = b1253_chain("", 443, vec![b1253_unknown()]);
+        let m = long.filter_chain_match.as_mut().unwrap();
+        m.server_names = (0..100)
+            .map(|i| format!("{i}\nforged.{}", "a".repeat(200)))
+            .collect();
+        m.prefix_ranges = (1..=3)
+            .map(|i| p::CidrRange {
+                address_prefix: format!("2001:db8:1111:2222:3333:4444:5555:{i}"),
+                prefix_len: None,
+            })
+            .collect();
+        let mut l = b1253_listener(vec![long]);
+        l.default_filter_chain = Some(p::FilterChain {
+            filters: vec![b1253_unknown()],
+            ..Default::default()
+        });
+        let closed = b1253_translate(&l, &mut Registry::default())
+            .1
+            .expect("reported");
+        assert!(!closed.contains('\n'), "{closed:?}");
+        let (first, default) = closed.split_once("; default filter chain ").expect("both");
+        assert!(default.starts_with("\"\": unsupported"), "{default}");
+        let matched = first
+            .split_once(" (")
+            .and_then(|(_, rest)| rest.split_once("): "))
+            .expect("match")
+            .0;
+        assert!(matched.len() <= 160 + 3, "{}: {matched}", matched.len());
+        assert!(
+            matched.starts_with("port=443 dst=2001:db8:")
+                && matched.contains(" +1 more sni=0\\nforged."),
+            "{matched}"
+        );
+    }
+
+    /// B-1253: 読み飛ばしの警告の行に、外から変えられる名前を入れない（名前だけを替えながら作り直されても、覚える枠を
+    /// 使い切らない）
+    #[test]
+    fn b1253_skip_warnings_do_not_carry_names() {
+        wire::take_told();
+        for name in ["b1253-one", "b1253-two"] {
+            let mongo = b1253_filter(
+                "envoy.filters.network.mongo_proxy",
+                p::T_MONGO_PROXY,
+                Vec::new(),
+            );
+            let grpc_web = p::HttpFilter {
+                name: "envoy.filters.http.grpc_web".into(),
+                typed_config: Some(b1253_any(p::T_GRPC_WEB, Vec::new())),
+                ..Default::default()
+            };
+            let hcm = p::HttpConnectionManager {
+                stat_prefix: name.into(),
+                route_specifier: Some(p::hcm::RouteSpecifier::Rds(p::Rds {
+                    route_config_name: "b1253-skip-rds".into(),
+                })),
+                http_filters: vec![grpc_web],
+                ..Default::default()
+            };
+            let hcm = {
+                use prost::Message as _;
+                b1253_filter(
+                    "envoy.filters.network.http_connection_manager",
+                    p::T_HCM,
+                    hcm.encode_to_vec(),
+                )
+            };
+            let l = b1253_listener(vec![b1253_chain(name, 80, vec![mongo, hcm])]);
+            let (res, closed) = b1253_translate(&l, &mut Registry::default());
+            assert!(res.is_ok() && closed.is_none(), "{closed:?}");
+        }
+        let told: Vec<String> = wire::take_told()
+            .into_iter()
+            .filter(|l| l.contains("ignoring filter"))
+            .collect();
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(!told.iter().any(|l| l.contains("b1253-")), "{told:?}");
+    }
+
+    /// B-1253: 一致の条件を読めない鎖は、どの接続を閉じればよいか分からないので、受け口ごと断る
+    #[test]
+    fn b1253_unreadable_chain_match_refuses_the_listener() {
+        let mut bad = b1253_chain("bad", 2, vec![b1253_tcp("b1253-x")]);
+        bad.filter_chain_match = Some(p::FilterChainMatch {
+            transport_protocol: "quic".into(),
+            ..Default::default()
+        });
+        let good = b1253_chain("good", 1, vec![b1253_tcp("b1253-y")]);
+        let l = b1253_listener(vec![good.clone(), bad.clone()]);
+        let e = b1253_translate(&l, &mut Registry::default()).0.unwrap_err();
+        assert!(e.contains("unsupported transport_protocol"), "{e}");
+        let mut l = b1253_listener(vec![good]);
+        l.default_filter_chain = Some(bad);
+        assert!(b1253_translate(&l, &mut Registry::default()).0.is_err());
+    }
+
+    /// B-1253: 読めない `default_filter_chain` は、閉じる既定の鎖になる
+    #[test]
+    fn b1253_unreadable_default_chain_is_closed() {
+        let mut l = b1253_listener(vec![b1253_chain("good", 1, vec![b1253_tcp("b1253-y")])]);
+        l.default_filter_chain = Some(p::FilterChain {
+            name: "fallback".into(),
+            filters: vec![b1253_unknown()],
+            ..Default::default()
+        });
+        let (res, closed) = b1253_translate(&l, &mut Registry::default());
+        let ml = res.expect("applied");
+        let default = ml.default_chain.expect("kept");
+        assert!(matches!(default.action, ChainAction::Close));
+        assert!(matches!(ml.chains[0].action, ChainAction::Tcp(_)));
+        let closed = closed.expect("reported");
+        assert!(
+            closed.contains("default filter chain \"fallback\""),
+            "{closed}"
+        );
+    }
+
+    /// B-1253: TLS の設定を読めない鎖は、その鎖だけを閉じる（平文で受けない）
+    #[test]
+    fn b1253_unreadable_tls_closes_only_that_chain() {
+        let mut bad = b1253_chain("bad", 2, vec![b1253_tcp("b1253-x")]);
+        bad.transport_socket = Some(p::TransportSocket {
+            name: "envoy.transport_sockets.tls".into(),
+            typed_config: Some(b1253_any(p::T_DOWNSTREAM_TLS, vec![0x08])),
+        });
+        let l = b1253_listener(vec![
+            b1253_chain("good", 1, vec![b1253_tcp("b1253-y")]),
+            bad,
+        ]);
+        let (res, closed) = b1253_translate(&l, &mut Registry::default());
+        let ml = res.expect("applied");
+        assert!(matches!(ml.chains[0].action, ChainAction::Tcp(_)));
+        assert!(matches!(ml.chains[1].action, ChainAction::Close));
+        assert!(ml.chains[1].tls.is_none());
+        let closed = closed.expect("reported");
+        assert!(closed.contains("invalid DownstreamTlsContext"), "{closed}");
+    }
+
+    /// B-1254: `mongo_proxy` は、働きを変える欄が無ければ警告して読み飛ばし、後ろの `tcp_proxy` が当たる。在る・
+    /// 復号できない時は鎖を閉じる
+    #[test]
+    fn b1254_mongo_proxy_is_skipped_unless_it_changes_behaviour() {
+        use prost::Message as _;
+        let mongo = |typed_config: Option<p::Any>| {
+            let filter = p::Filter {
+                name: "envoy.filters.network.mongo_proxy".into(),
+                typed_config,
+            };
+            let l = b1253_listener(vec![b1253_chain(
+                "b1254-mongo",
+                27017,
+                vec![filter, b1253_tcp("b1254-mongo")],
+            )]);
+            let (res, closed) = b1253_translate(&l, &mut Registry::default());
+            let ml = res.expect("applied");
+            let tcp = matches!(ml.chains[0].action, ChainAction::Tcp(_));
+            assert_eq!(tcp, closed.is_none(), "{closed:?}");
+            assert_eq!(!tcp, matches!(ml.chains[0].action, ChainAction::Close));
+            tcp
+        };
+        let config = |m: p::MongoProxy| Some(b1253_any(p::T_MONGO_PROXY, m.encode_to_vec()));
+        let plain = p::MongoProxy {
+            delay: None,
+            emit_dynamic_metadata: false,
+        };
+        // istiod が書くのは `stat_prefix`（1）だけ
+        wire::take_told();
+        assert!(mongo(Some(b1253_any(
+            p::T_MONGO_PROXY,
+            f(1, "outbound|27017")
+        ))));
+        let told = wire::take_told();
+        assert!(
+            told.iter()
+                .any(|l| l.contains("ignoring filter envoy.filters.network.mongo_proxy")),
+            "{told:?}"
+        );
+        assert!(mongo(config(plain.clone())));
+        assert!(!mongo(config(p::MongoProxy {
+            delay: Some(Default::default()),
+            ..plain.clone()
+        })));
+        assert!(!mongo(config(p::MongoProxy {
+            emit_dynamic_metadata: true,
+            ..plain.clone()
+        })));
+        // 知らない欄・壊れた列・別の型・設定なし
+        assert!(!mongo(Some(b1253_any(p::T_MONGO_PROXY, f(9, "x")))));
+        assert!(!mongo(Some(b1253_any(p::T_MONGO_PROXY, vec![0x08]))));
+        assert!(!mongo(Some(b1253_any(
+            p::T_TYPED_STRUCT_UDPA,
+            f(1, p::T_MONGO_PROXY)
+        ))));
+        assert!(!mongo(None));
+    }
+
+    /// B-1254: `grpc_web` と `dynamic_forward_proxy` の HTTP フィルタは、型 URL の全体で読み飛ばす。名前だけが
+    /// 同じ別の型は断る
+    #[test]
+    fn b1254_grpc_web_and_dfp_http_filters_are_skipped() {
+        let hcm = |name: &str, url: &str| {
+            let l = b1253_listener(vec![b1253_chain(
+                "b1254-http",
+                80,
+                vec![b1253_hcm(vec![p::HttpFilter {
+                    name: name.into(),
+                    typed_config: Some(b1253_any(url, Vec::new())),
+                    ..Default::default()
+                }])],
+            )]);
+            let (res, closed) = b1253_translate(&l, &mut Registry::default());
+            let ml = res.expect("applied");
+            match &ml.chains[0].action {
+                ChainAction::Http(h) => {
+                    assert!(h.filters.is_empty());
+                    assert!(closed.is_none(), "{closed:?}");
+                    true
+                }
+                ChainAction::Close => false,
+                other => panic!("{other:?}"),
+            }
+        };
+        wire::take_told();
+        assert!(hcm("envoy.filters.http.grpc_web", p::T_GRPC_WEB));
+        assert!(hcm(
+            "envoy.filters.http.dynamic_forward_proxy",
+            p::T_DFP_HTTP
+        ));
+        let told = wire::take_told();
+        for filter in ["grpc_web", "dynamic_forward_proxy"] {
+            let want = format!("ignoring filter envoy.filters.http.{filter} ");
+            assert!(told.iter().any(|l| l.contains(&want)), "{told:?}");
+        }
+        let other = "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz";
+        assert!(!hcm("envoy.filters.http.grpc_web", other));
+        assert!(!hcm("envoy.filters.http.dynamic_forward_proxy", other));
     }
 }

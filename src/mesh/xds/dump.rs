@@ -205,7 +205,13 @@ pub fn config_dump(query: &str) -> String {
         .iter()
         .map(|n| {
             let (v, l) = &raw.listeners[*n];
-            json!({"name": n, "active_state": {"version_info": v, "listener": listener_json(l)}})
+            let mut entry =
+                json!({"name": n, "active_state": {"version_info": v, "listener": listener_json(l)}});
+            // 鎖かルートを閉じて当てたリスナーは、閉じた理由も出す
+            if let Some(c) = raw.closed_listeners.get(*n) {
+                entry["error_state"] = json!({"details": c});
+            }
+            entry
         })
         .collect();
     let mut cnames: Vec<&String> = raw.clusters.keys().collect();
