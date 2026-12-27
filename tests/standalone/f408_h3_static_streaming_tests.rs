@@ -773,7 +773,7 @@ fn b938_h3_long_responses_progress_together() {
             }
             note(format!("B-938 h3 {pair:?} together: {got:?} bytes"));
             assert!(
-                got.iter().all(|n| n.get() > LONG / 4),
+                got.iter().all(|n| n.get() > LONG),
                 "{pair:?}: {got:?}\n{}{}",
                 trace.report(conns, pair, &received),
                 veil.log()
