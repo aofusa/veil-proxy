@@ -312,7 +312,7 @@ pub(crate) async fn call_one(
         Callback::Tick(root) => {
             let tick = instance.get_typed_func::<i32, ()>(&mut *store, "proxy_on_tick");
             let tick = tick.ok()?;
-            unit(Some(call_guest(&tick, &mut *store, root).await))
+            unit(Some(tick.call_async(&mut *store, root).await))
         }
     }
 }

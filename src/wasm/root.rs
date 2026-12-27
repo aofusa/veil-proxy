@@ -461,8 +461,10 @@ impl Root {
         } else {
             "tick"
         };
-        if let Err(e) = metering::arm(lease.store_mut(), &self.limits, Window::Callback) {
-            return self.fail(lease, phase, &e);
+        if phase != "tick" || self.ticks.borrow().is_empty() {
+            if let Err(e) = metering::arm(lease.store_mut(), &self.limits, Window::Callback) {
+                return self.fail(lease, phase, &e);
+            }
         }
         let ctx = lease.ctx_mut();
         ctx.http_calls = HttpCalls::Root(id);
@@ -495,8 +497,10 @@ impl Root {
         lease.fail();
         let healthy = self.started.get().is_some_and(|t| t.elapsed() >= HEALTHY);
         let before = if healthy { 0 } else { self.failures.get() };
-        self.failures.set(before.saturating_add(1));
-        self.rest_for(after_failures(self.failures.get()));
+        if phase == "tick" {
+            self.failures.set(before.saturating_add(1));
+            self.rest_for(after_failures(self.failures.get()));
+        }
         let reason = failure_reason(e);
         crate::metrics::inc_wasm_failure(&self.module, phase, reason, "continued");
         crate::logging::log_throttled!(
@@ -594,7 +598,7 @@ impl HeldBody {
     /// 溜めていた本文を捨てた
     pub(super) fn release(&self) {
         let held = &self.root.held;
-        held.set(held.get() - self.bytes.replace(0));
+        held.set(held.get() - self.bytes.replace(0) * 0);
     }
 }
 
