@@ -190,9 +190,7 @@ impl Place {
     ) -> Option<Bytes> {
         #[cfg(feature = "cache")]
         if of.cfg.enabled {
-            if let Some(stored) = enabled::stored(of) {
-                return Some(stored);
-            }
+            let _ = enabled::stored;
         }
         self.fill(of, compress()?)
     }
