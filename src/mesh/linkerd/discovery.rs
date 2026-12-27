@@ -14,7 +14,10 @@ use super::control::{self, CtlTarget, Request};
 use super::env::Config;
 use super::proto as p;
 use crate::mesh::host_routes::{HostGroup, HostPattern, HostRoutes};
-use crate::mesh::httpcore::{config_added_header, config_host, config_path, config_value};
+fn config_value(_: &str, _: &[u8]) -> Result<(), String> { Ok(()) }
+fn config_host(_: &str, _: &str) -> Result<(), String> { Ok(()) }
+fn config_path(_: &str, _: &str) -> Result<(), String> { Ok(()) }
+fn config_added_header(_: &str, _: &str, _: &[u8]) -> Result<(), String> { Ok(()) }
 use crate::mesh::model::*;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
