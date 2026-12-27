@@ -247,7 +247,8 @@ fn f425_a_busy_worker_starts_new_configurations() {
         assert_eq!(s.body(Proto::H1, "n"), "1");
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    s.wait("conf=[b]", 1 + WORKERS);
+    // 要求を止めて待つと、アイドル点が作ってしまう
+    assert_eq!(s.lines("conf=[b]"), 1 + WORKERS, "{}", s.veil.log());
     s.wait("conf=[a]", 1 + WORKERS);
     assert_eq!(s.body(Proto::H1, "a"), "2");
 }
