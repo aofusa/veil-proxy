@@ -19,6 +19,7 @@ use crate::runtime::yield_now;
 use crate::wasm_plugin_config::ModuleRef;
 
 thread_local! {
+    static INTERPRETER: Cell<bool> = const { Cell::new(false) };
     /// 立っている間、`http_call` の応答は届かない
     static HOLD_HTTP_CALLS: Cell<bool> = const { Cell::new(false) };
     /// 最後に `failure_policy` を当てた失敗の、元のトラップ
@@ -373,7 +374,7 @@ fn wasm_config(
         enabled: true,
         defaults,
         modules,
-        interpreter: false,
+        interpreter: INTERPRETER.with(Cell::get),
         grpc_connect_timeout_ms: super::DEFAULT_GRPC_CONNECT_TIMEOUT_MS,
         http_call_max_timeout_ms: super::DEFAULT_HTTP_CALL_MAX_TIMEOUT_MS,
         http_call_max_response_bytes: super::DEFAULT_HTTP_CALL_MAX_RESPONSE_BYTES,
@@ -2589,6 +2590,170 @@ fn b1065_a_resident_callback_that_keeps_running_is_still_cut() {
             }
         }
     });
+}
+
+/// B-1170: ゲストが印を読んで書くまでの間に譲ると、試験の印を消す
+#[test]
+fn b1170r2_the_mark_is_lost() {
+    const NAME: &str = "b1170r2_mark";
+    let old = busy_until_marked();
+    let write = "(if (call $set_shared (i32.const 64) (i32.const 8) (i32.const 64) (i32.const 1) (i32.const 0))\n            (then unreachable))";
+    assert!(old.contains(write));
+    let cas = old.replacen(write, "(drop (call $set_shared (i32.const 64) (i32.const 8) (i32.const 64) (i32.const 1) (i32.load (i32.const 168))))", 1);
+    let alloc =
+        r#"(func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))"#;
+    assert!(old.contains(alloc));
+    let mut report = Vec::new();
+    for interpreter in [false, true] {
+        INTERPRETER.with(|i| i.set(interpreter));
+        let spin = if interpreter {
+            20_000_000
+        } else {
+            400_000_000u32
+        };
+        // 1 度だけ、アロケータの中で長く走る（最初の譲りを、読んでから書くまでの間に置く）
+        let slow_alloc = format!(
+            r#"(global $first (mut i32) (i32.const 1))
+  (func (export "proxy_on_memory_allocate") (param $n i32) (result i32)
+    (if (i32.and (global.get $first) (i32.eq (local.get $n) (i32.const 1)))
+      (then (global.set $first (i32.const 0)) (call $spin (i32.const {spin}))))
+    (i32.const 32768))"#
+        );
+        let forced = |m: &str| m.replacen(alloc, &slow_alloc, 1);
+        for (what, module, rounds) in [
+            ("old, natural", old.clone(), 6_000),
+            ("cas, natural", cas.clone(), 6_000),
+            ("old, yield in the allocator", forced(&old), 1),
+            ("cas, yield in the allocator", forced(&cas), 1),
+        ] {
+            let line = crate::runtime::block_on(async move {
+                let defaults = WasmDefaults {
+                    max_execution_time_ms: 10_000,
+                    ..Default::default()
+                };
+                let engine = with_module(&module, |path| {
+                    engine_metered(
+                        path,
+                        &[NAME],
+                        true,
+                        FailurePolicy::FailClosed,
+                        defaults,
+                        Metering::Clock,
+                    )
+                });
+                let mut before = counts(&engine, NAME).await;
+                let (mut lost, mut recreated, mut busy_503, mut in_cleanup, mut other) =
+                    (0, 0, 0, 0, 0);
+                let mut left = Vec::new();
+                for _ in 0..rounds {
+                    mark(NAME, false);
+                    let r = Request::new(&engine, NAME);
+                    abandon(async move { r.request(17).await }, 1).await;
+                    let was_busy = is_busy(NAME);
+                    mark(NAME, true);
+                    let started = std::time::Instant::now();
+                    let counted = Request::new(&engine, NAME).request(1).await;
+                    let took = started.elapsed();
+                    let erased = is_busy(NAME);
+                    lost += usize::from(erased);
+                    let c = match counted {
+                        FilterResult::LocalResponse(r) if r.status_code == 200 => {
+                            (r.body[0], r.body[1], r.body[3])
+                        }
+                        _ => {
+                            busy_503 += 1;
+                            left.push(format!("503 after {took:?}, erased: {erased}"));
+                            mark(NAME, true);
+                            before = counts(&engine, NAME).await;
+                            continue;
+                        }
+                    };
+                    let added = c.0.wrapping_sub(before.created);
+                    if added == 2 {
+                    } else if c == (1, 1, 1) {
+                        recreated += 1;
+                        left.push(format!(
+                            "(1, 1) after {took:?}, erased: {erased}, busy at the drop: {was_busy}"
+                        ));
+                    } else if added == 1 {
+                        in_cleanup += 1;
+                    } else {
+                        other += 1;
+                    }
+                    before.created = c.0;
+                }
+                left.truncate(8);
+                format!("mark erased {lost}/{rounds}: recreated {recreated}, 503 {busy_503}; dropped before the context {in_cleanup}; other {other}; {left:?}")
+            });
+            report.push(format!("interpreter {interpreter}: {what}: {line}"));
+        }
+    }
+    panic!("REPORT\n{}", report.join("\n"));
+}
+
+/// B-1170: 使い回さないモジュールの、切られてから応答までの poll
+#[test]
+fn b1170r2_the_log_phase_yields_after_the_cut() {
+    const NAME: &str = "b1170r2_cut";
+    let old = busy_until_marked();
+    let configure = "(global.set $conf (i32.add";
+    let mut report = Vec::new();
+    for interpreter in [false, true] {
+        INTERPRETER.with(|i| i.set(interpreter));
+        let spin = if interpreter {
+            100_000_000
+        } else {
+            2_000_000_000u32
+        };
+        let slow = old.replacen(
+            configure,
+            &format!("(call $spin (i32.const {spin}))\n {configure}"),
+            1,
+        );
+        for (what, module, rounds) in [("as is", old.clone(), 25), ("slow on_configure", slow, 2)] {
+            let line = crate::runtime::block_on(async move {
+                let mut seen = std::collections::BTreeMap::<String, usize>::new();
+                for _ in 0..rounds {
+                    let defaults = WasmDefaults {
+                        max_execution_time_ms: 10_000,
+                        ..Default::default()
+                    };
+                    let engine = with_module(&module, |path| {
+                        engine_metered(
+                            path,
+                            &[NAME],
+                            false,
+                            FailurePolicy::FailClosed,
+                            defaults,
+                            Metering::Clock,
+                        )
+                    });
+                    let r = Request::new(&engine, NAME);
+                    let mut slow = Box::pin(async move { r.request(17).await });
+                    advance_until_busy(&mut slow, NAME, what).await;
+                    LAST_TRAP.with(Cell::take);
+                    let mut polls = Vec::new();
+                    for _ in 0..3 {
+                        stall(Duration::from_millis(1500));
+                        let polled =
+                            std::future::poll_fn(|cx| Poll::Ready(slow.as_mut().poll(cx))).await;
+                        let trap = LAST_TRAP.with(Cell::take);
+                        match polled {
+                            Poll::Ready(r) => {
+                                polls.push(format!("Ready({:?}) {trap:?}", outcome(r)));
+                                break;
+                            }
+                            Poll::Pending => polls.push(format!("Pending {trap:?}")),
+                        }
+                    }
+                    *seen.entry(polls.join(" -> ")).or_default() += 1;
+                }
+                format!("{seen:?}")
+            });
+            report.push(format!("interpreter {interpreter}: {what}: {line}"));
+        }
+    }
+    panic!("REPORT\n{}", report.join("\n"));
 }
 
 /// 組の一覧と枠（[`super::resident_set`]）
