@@ -97,7 +97,14 @@ impl Guest {
             "proxy_on_delete",
             i32::from(spin),
         ));
+        let mut segments = 0u32;
         poll_fn(|cx| {
+            // probe (B-1265): 2 回目の区間の前に試験のスレッドが 150 ms 止まる
+            segments += 1;
+            if segments == 2 {
+                #[allow(clippy::disallowed_methods)]
+                std::thread::sleep(Duration::from_millis(150));
+            }
             before_segment();
             let r = call.as_mut().poll(cx);
             if r.is_pending() {
