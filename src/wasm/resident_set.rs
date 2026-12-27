@@ -197,11 +197,12 @@ const MEMORY_GUARD: u128 = 32 << 20;
 const ADDRESS_BITS: Option<u32> = if cfg!(target_os = "openbsd") {
     // プールを使わない
     None
-} else if cfg!(target_arch = "x86_64") {
-    Some(47)
-} else if cfg!(all(
-    target_arch = "aarch64",
-    any(target_os = "macos", target_os = "windows")
+} else if cfg!(any(
+    target_arch = "x86_64",
+    all(
+        target_arch = "aarch64",
+        any(target_os = "macos", target_os = "windows")
+    )
 )) {
     Some(47)
 } else if cfg!(target_arch = "aarch64") {
