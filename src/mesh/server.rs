@@ -7,6 +7,7 @@
 //!   TLS の終端 → HTTP / L4 の処理。接続の受理ごとにリスナーの表を 1 回 `load` するだけ。
 
 use super::detect::{self, Detected};
+use super::httpcore::LogError;
 use super::l7::ConnCtx;
 use super::model::*;
 use super::state::state;
@@ -446,7 +447,7 @@ pub(crate) async fn plain(stream: TcpStream, initial: Vec<u8>) -> std::io::Resul
 }
 
 /// 接続 1 本の処理。
-async fn handle(stream: TcpStream, peer: SocketAddr, laddr: SocketAddr) {
+pub(crate) async fn handle(stream: TcpStream, peer: SocketAddr, laddr: SocketAddr) {
     let _cx = super::stats::CxGuard::new();
     let _ = stream.set_nodelay(true);
     let Some(lst) = listener_for(laddr) else {
@@ -825,7 +826,11 @@ async fn serve_tcp(
         Ok(u) => u,
         Err(e) => {
             picked.end(false, true);
-            ftlog::debug!("[mesh] tcp connect to {} failed: {}", picked.addr, e);
+            ftlog::debug!(
+                "[mesh] tcp connect to {} failed: {}",
+                picked.addr,
+                LogError(&e)
+            );
             if stats {
                 super::stats::record_tcp(
                     &labels,

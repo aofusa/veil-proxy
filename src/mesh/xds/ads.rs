@@ -18,7 +18,8 @@ use crate::mesh::wire::{self, Report, Unreads, WireKnown};
 use bytes::{BufMut, Bytes, BytesMut};
 use ftlog::{debug, info, warn};
 use prost::Message;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -46,6 +47,9 @@ pub struct RawResources {
     pub ecds: HashMap<String, (String, p::TypedExtensionConfig)>,
     /// インラインのルートを閉じて当てたリスナー。張り直しで版を伝えない（出し直させて NACK を返す。B-1218）
     pub closed_listeners: HashSet<String>,
+    /// 当てた版が無いまま断った、元の宛先で渡されるリスナー（`bind_to_port = false`）の名前 → 宛先。宛先への接続は、
+    /// 正しい版が届くか削除されるまで、置き物のリスナーで閉じる。張り直しで版を空にして伝える（B-1111）
+    pub refused_listeners: BTreeMap<String, SocketAddr>,
     /// 最後の NACK の理由（型 → 理由）
     pub last_nack: HashMap<String, String>,
 }
@@ -113,8 +117,8 @@ async fn run(cfg: AdsConfig) {
     }
 }
 
-/// 張り直しで伝える既知の版（資源の名前 → 版）。ルートを閉じて当てたリスナーは版を空にする（サーバは名前を知るので、
-/// 消えた時は削除が届き、残っていれば出し直す）
+/// 張り直しで伝える既知の版（資源の名前 → 版）。ルートを閉じて当てたリスナーと、当てた版の無いまま断ったリスナー（B-1111）は
+/// 版を空にする（サーバは名前を知るので、消えた時は削除が届き、残っていれば出し直す）
 fn initial_versions(raw: &RawResources, ty: &str) -> HashMap<String, String> {
     match ty {
         p::TYPE_CLUSTER => raw
@@ -133,6 +137,11 @@ fn initial_versions(raw: &RawResources, ty: &str) -> HashMap<String, String> {
                 };
                 (k.clone(), version)
             })
+            .chain(
+                raw.refused_listeners
+                    .keys()
+                    .map(|k| (k.clone(), String::new())),
+            )
             .collect(),
         _ => HashMap::new(),
     }
@@ -545,6 +554,48 @@ fn apply_clusters(
     st.cds_ready.store(true, Ordering::Relaxed);
 }
 
+/// 断ったリスナーが元の宛先で渡される物（内部でなく `bind_to_port = false`）なら、宛先を覚える（B-1111）。読み方は
+/// `translate::listener` と同じ。bind する物と内部の物は、表に無ければ接続できないので覚えない。
+fn remember_refused(refused: &mut BTreeMap<String, SocketAddr>, name: String, l: &p::Listener) {
+    if l.internal_listener.is_some() || l.bind_to_port.as_ref().is_none_or(|b| b.value) {
+        return;
+    }
+    // 名前は制御プレーンから来る。ログの行を増やさせない（B-1218）
+    let shown = crate::config::bounded_line(&name, crate::config::MAX_PART_BYTES);
+    match l.address.as_ref().and_then(|a| a.socket_addr()) {
+        Some(addr) => {
+            if refused.insert(name, addr) != Some(addr) {
+                warn!(
+                    "[xds] listener {} ({}) is rejected: connections to that address are closed until a valid version arrives",
+                    shown, addr
+                );
+            }
+        }
+        None => warn!(
+            "[xds] listener {} is rejected and has no readable socket address: veil cannot close the connections meant for it",
+            shown
+        ),
+    }
+}
+
+/// 断ったリスナーの代わりに表へ入れる、チェーンを 1 つも持たないリスナー（接続は選ぶチェーンが無くて閉じる。B-1111）
+fn refused_placeholder(name: &str, addr: SocketAddr) -> Arc<MeshListener> {
+    Arc::new(MeshListener {
+        name: name.to_string(),
+        addr,
+        use_original_dst: false,
+        bind_to_port: false,
+        direction: Direction::Unspecified,
+        chains: Vec::new(),
+        default_chain: None,
+        tls_inspector: false,
+        http_inspector: false,
+        needs_sniff: false,
+        internal: false,
+        matcher: None,
+    })
+}
+
 fn apply_listeners(
     resp: &p::DeltaDiscoveryResponse,
     subs: &mut Subs,
@@ -572,10 +623,17 @@ fn apply_listeners(
                     raw.closed_listeners.remove(&name);
                 }
                 sds::set_refs(sds::RefOwner::Listener(name.clone()), refs);
+                raw.refused_listeners.remove(&name);
                 subs.listeners.insert(name.clone(), Arc::new(ml));
                 raw.listeners.insert(name, (version, l));
             }
-            Err(e) => errors.push(e),
+            Err(e) => {
+                errors.push(e);
+                // B-1111: 当てた版の在るリスナーは前の版のまま。無ければ、宛先を覚えて閉じる
+                if !subs.listeners.contains_key(&name) {
+                    remember_refused(&mut raw.refused_listeners, name, &l);
+                }
+            }
         }
     }
     for name in &resp.removed_resources {
@@ -583,6 +641,7 @@ fn apply_listeners(
         subs.listeners.remove(name);
         raw.listeners.remove(name);
         raw.closed_listeners.remove(name);
+        raw.refused_listeners.remove(name);
     }
     // 表を作り直す
     let mut table = ListenerTable {
@@ -598,6 +657,21 @@ fn apply_listeners(
             table.by_port.insert(l.addr.port(), l.clone());
         } else {
             table.by_addr.insert(l.addr, l.clone());
+        }
+    }
+    // B-1111: 断ったリスナーの宛先は、本物の無い鍵にだけ置き物を入れる（接続の道は、一致するチェーンが無いとして閉じる）。
+    // 表に無いままだと、`virtualOutbound` の既定のチェーン（素通し）へ落ちる
+    for (name, addr) in &raw.refused_listeners {
+        if addr.ip().is_unspecified() {
+            table
+                .by_port
+                .entry(addr.port())
+                .or_insert_with(|| refused_placeholder(name, *addr));
+        } else {
+            table
+                .by_addr
+                .entry(*addr)
+                .or_insert_with(|| refused_placeholder(name, *addr));
         }
     }
     table.bound.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1604,6 +1678,317 @@ mod tests {
             &mut subs,
         );
         assert_eq!(refs_of(&owner), None);
+    }
+
+    fn b1111_address(addr: SocketAddr) -> p::Address {
+        p::Address {
+            address: Some(p::address::Address::SocketAddress(p::SocketAddress {
+                address: addr.ip().to_string(),
+                port_value: addr.port().into(),
+            })),
+        }
+    }
+
+    /// 元の宛先で渡される受け口。`good` でなければ、veil が扱わないネットワークフィルタを持つので断られる
+    fn b1111_outbound(name: &str, addr: &str, good: bool) -> p::Listener {
+        let filters = (!good)
+            .then(|| p::Filter {
+                name: "envoy.filters.network.b1111_unknown".into(),
+                typed_config: None,
+            })
+            .into_iter()
+            .collect();
+        p::Listener {
+            name: name.into(),
+            address: Some(b1111_address(addr.parse().unwrap())),
+            bind_to_port: Some(p::BoolValue { value: false }),
+            filter_chains: vec![p::FilterChain {
+                name: "c".into(),
+                filters,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn b1111_lds(listeners: &[p::Listener], removed: &[&str]) -> p::DeltaDiscoveryResponse {
+        p::DeltaDiscoveryResponse {
+            resources: listeners
+                .iter()
+                .map(|l| p::Resource {
+                    name: l.name.clone(),
+                    version: "1".into(),
+                    resource: Some(p::Any {
+                        type_url: p::TYPE_LISTENER.into(),
+                        value: l.encode_to_vec(),
+                    }),
+                })
+                .collect(),
+            removed_resources: removed.iter().map(|n| n.to_string()).collect(),
+            type_url: p::TYPE_LISTENER.into(),
+            ..Default::default()
+        }
+    }
+
+    /// 元の宛先の受け口の（名前, チェーンの数）。チェーンが無い物は、接続の道でどのチェーンも選べない
+    fn b1111_lookup(dst: &str) -> Option<(String, usize)> {
+        let dst: SocketAddr = dst.parse().unwrap();
+        let table = state().listeners.load();
+        let l = table.find_original_dst(dst)?;
+        let chains = l.chains.len() + usize::from(l.default_chain.is_some());
+        let facts = ConnFacts {
+            dst: Some(dst),
+            src: None,
+            sni: None,
+            transport: Some(TransportProto::RawBuffer),
+            alpn: &[],
+        };
+        assert_eq!(
+            crate::mesh::server::select_chain(l, &facts).is_some(),
+            chains > 0
+        );
+        Some((l.name.clone(), chains))
+    }
+
+    fn b1111_known(name: &str) -> Option<String> {
+        initial_versions(
+            &RAW.lock().unwrap_or_else(|e| e.into_inner()),
+            p::TYPE_LISTENER,
+        )
+        .remove(name)
+    }
+
+    /// B-1111: 当てた版の無いまま断った受け口の宛先は、チェーンの無い置き物にする（`virtualOutbound` の素通しへ落とさない）。
+    /// 正しい版が届けば替わり、削除されれば消える。当てた版の在る受け口の更新を断った時は、前の版のまま
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1111_refused_first_listener_closes_its_address() {
+        let any = |good| b1111_outbound("b1111-any", "0.0.0.0:41111", good);
+        let svc = |good| b1111_outbound("b1111-svc", "192.0.2.11:41112", good);
+        let mut subs = Subs::default();
+        let out = handle(b1111_lds(&[any(false), svc(false)], &[]), &mut subs);
+        let nack = out[0].error_detail.as_ref().expect("NACK").message.clone();
+        assert!(
+            nack.contains("listener b1111-any: ") && nack.contains("listener b1111-svc: "),
+            "{nack}"
+        );
+        let placeholder = |name: &str| Some((name.to_string(), 0));
+        let real = |name: &str| Some((name.to_string(), 1));
+        assert_eq!(b1111_lookup("203.0.113.5:41111"), placeholder("b1111-any"));
+        assert_eq!(b1111_lookup("192.0.2.11:41112"), placeholder("b1111-svc"));
+        assert_eq!(b1111_lookup("192.0.2.12:41112"), None);
+        // 張り直しでは版を空で伝える（削除が届くように）。管理 API は、動いている受け口として出さない
+        assert_eq!(b1111_known("b1111-any"), Some(String::new()));
+        assert!(!super::super::dump::listeners_text().contains("b1111-any"));
+        let dump = super::super::dump::config_dump("");
+        assert!(
+            dump.contains("b1111-any") && dump.contains("error_state"),
+            "{dump}"
+        );
+        // 正しい版で本物に替わる
+        let out = handle(b1111_lds(&[any(true)], &[]), &mut subs);
+        assert!(out[0].error_detail.is_none(), "{:?}", out[0].error_detail);
+        assert_eq!(b1111_lookup("203.0.113.5:41111"), real("b1111-any"));
+        assert_eq!(b1111_known("b1111-any"), Some("1".to_string()));
+        // 当てた版の在る受け口の更新を断っても、前の版のまま
+        let out = handle(b1111_lds(&[any(false)], &[]), &mut subs);
+        assert!(out[0].error_detail.is_some());
+        assert_eq!(b1111_lookup("203.0.113.5:41111"), real("b1111-any"));
+        assert_eq!(b1111_known("b1111-any"), Some("1".to_string()));
+        // 削除で置き物も消える
+        handle(b1111_lds(&[], &["b1111-svc", "b1111-any"]), &mut subs);
+        assert_eq!(b1111_lookup("192.0.2.11:41112"), None);
+        assert_eq!(b1111_lookup("203.0.113.5:41111"), None);
+        assert_eq!(b1111_known("b1111-svc"), None);
+    }
+
+    /// B-1111: 置き物は同じ宛先の本物の受け口を隠さず、本物が消えれば閉じる側になる。bind する受け口は置き物にしない
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1111_placeholder_never_hides_an_applied_listener() {
+        let addr = "192.0.2.13:41113";
+        let mut bound = b1111_outbound("b1111-bound", "192.0.2.14:41114", false);
+        bound.bind_to_port = None;
+        let mut subs = Subs::default();
+        let out = handle(
+            b1111_lds(
+                &[
+                    b1111_outbound("b1111-aaa", addr, false),
+                    b1111_outbound("b1111-real", addr, true),
+                    bound,
+                ],
+                &[],
+            ),
+            &mut subs,
+        );
+        assert!(out[0].error_detail.is_some());
+        assert_eq!(b1111_lookup(addr), Some(("b1111-real".to_string(), 1)));
+        assert_eq!(b1111_lookup("192.0.2.14:41114"), None);
+        assert_eq!(b1111_known("b1111-bound"), None);
+        handle(b1111_lds(&[], &["b1111-real"]), &mut subs);
+        assert_eq!(b1111_lookup(addr), Some(("b1111-aaa".to_string(), 0)));
+        handle(b1111_lds(&[], &["b1111-aaa", "b1111-bound"]), &mut subs);
+        assert_eq!(b1111_lookup(addr), None);
+    }
+
+    /// B-1111: 断った受け口の宛先への接続は閉じ、`virtualOutbound` の素通しの先へ 1 バイトも届かない。ほかの宛先は素通しのまま
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    // 理由付き allow: 試験の前提（下流と上流のソケット）を同期の I/O で作る（データプレーンの外）
+    #[allow(clippy::disallowed_methods)]
+    fn b1111_refused_destination_is_closed_instead_of_passed_through() {
+        use std::io::{Read as _, Write as _};
+        if crate::mesh::route_condition_tests::no_runtime() {
+            return;
+        }
+        let timeout = Some(Duration::from_secs(60));
+        let up = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = up.local_addr().unwrap();
+        let upstream = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            while let Ok((mut s, _)) = up.accept() {
+                let _ = s.set_read_timeout(timeout);
+                let mut req = Vec::new();
+                let _ = s.read_to_end(&mut req);
+                if req == b"stop" {
+                    break;
+                }
+                let _ = s.write_all(b"pong");
+                got.push(req);
+            }
+            got
+        });
+        let cluster = p::Cluster {
+            name: "b1111-passthrough".into(),
+            load_assignment: Some(p::ClusterLoadAssignment {
+                cluster_name: "b1111-passthrough".into(),
+                endpoints: vec![p::LocalityLbEndpoints {
+                    lb_endpoints: vec![p::LbEndpoint {
+                        endpoint: Some(p::Endpoint {
+                            address: Some(b1111_address(up_addr)),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            }),
+            ..Default::default()
+        };
+        let mut subs = Subs::default();
+        let out = handle(
+            p::DeltaDiscoveryResponse {
+                resources: vec![p::Resource {
+                    name: cluster.name.clone(),
+                    version: "1".into(),
+                    resource: Some(p::Any {
+                        type_url: p::TYPE_CLUSTER.into(),
+                        value: cluster.encode_to_vec(),
+                    }),
+                }],
+                type_url: p::TYPE_CLUSTER.into(),
+                ..Default::default()
+            },
+            &mut subs,
+        );
+        assert!(out[0].error_detail.is_none(), "{:?}", out[0].error_detail);
+
+        let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let open = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // 素通しの既定のチェーンを持つ virtualOutbound（試験は REDIRECT できないので、元の宛先は接続した口そのもの）
+        let virtual_outbound = |name: &str, l: &std::net::TcpListener| p::Listener {
+            name: name.into(),
+            address: Some(b1111_address(l.local_addr().unwrap())),
+            use_original_dst: Some(p::BoolValue { value: true }),
+            traffic_direction: 2,
+            default_filter_chain: Some(p::FilterChain {
+                name: "PassthroughFilterChain".into(),
+                filters: vec![p::Filter {
+                    name: "envoy.filters.network.tcp_proxy".into(),
+                    typed_config: Some(p::Any {
+                        type_url: p::T_TCP_PROXY.into(),
+                        value: p::TcpProxy {
+                            stat_prefix: "PassthroughCluster".into(),
+                            cluster_specifier: Some(p::tcp_proxy::ClusterSpecifier::Cluster(
+                                "b1111-passthrough".into(),
+                            )),
+                            ..Default::default()
+                        }
+                        .encode_to_vec(),
+                    }),
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let refused_addr = refused.local_addr().unwrap().to_string();
+        let out = handle(
+            b1111_lds(
+                &[
+                    virtual_outbound("virtualOutbound", &refused),
+                    virtual_outbound("b1111-virtualOutbound-open", &open),
+                    b1111_outbound("b1111-refused", &refused_addr, false),
+                ],
+                &[],
+            ),
+            &mut subs,
+        );
+        let nack = out[0].error_detail.as_ref().expect("NACK").message.clone();
+        assert!(
+            nack.starts_with("listener b1111-refused: ") && !nack.contains("virtualOutbound"),
+            "{nack}"
+        );
+
+        let exchange = |l: &std::net::TcpListener| {
+            let addr = l.local_addr().unwrap();
+            let client = std::thread::spawn(move || {
+                let mut s = std::net::TcpStream::connect(addr).unwrap();
+                s.set_read_timeout(timeout).unwrap();
+                // 受け口が閉じる時は、書き込みも読み取りも失敗し得る
+                let _ = s.write_all(b"ping");
+                let _ = s.shutdown(std::net::Shutdown::Write);
+                let mut resp = Vec::new();
+                let _ = s.read_to_end(&mut resp);
+                resp
+            });
+            let (stream, peer) = l.accept().unwrap();
+            crate::runtime::block_on(async move {
+                let stream = crate::mesh::testing::rt(stream);
+                crate::mesh::server::handle(stream, peer, addr).await;
+            });
+            client.join().unwrap()
+        };
+        let closed = exchange(&refused);
+        let passed = exchange(&open);
+        let mut stop = std::net::TcpStream::connect(up_addr).unwrap();
+        stop.write_all(b"stop").unwrap();
+        drop(stop);
+        let got = upstream.join().unwrap();
+        assert!(
+            closed.is_empty(),
+            "the refused destination was passed through: {closed:?}"
+        );
+        assert_eq!(passed, b"pong");
+        assert_eq!(got, [b"ping".to_vec()]);
+
+        handle(
+            b1111_lds(
+                &[],
+                &[
+                    "virtualOutbound",
+                    "b1111-virtualOutbound-open",
+                    "b1111-refused",
+                ],
+            ),
+            &mut subs,
+        );
+        handle(
+            p::DeltaDiscoveryResponse {
+                removed_resources: vec!["b1111-passthrough".into()],
+                type_url: p::TYPE_CLUSTER.into(),
+                ..Default::default()
+            },
+            &mut subs,
+        );
     }
 
     /// 中を読まずに飛ばす `Any` の型（型 URL の `type.googleapis.com/` の後ろ）と、その理由（F-431）

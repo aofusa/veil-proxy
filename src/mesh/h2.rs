@@ -4,7 +4,7 @@
 //! - 要求本文は常にストリーミング（gRPC の双方向ストリームを全二重で中継する）。
 //! - 上流が HTTP/2 なら多重化接続のストリームで、HTTP/1.1 なら要求を HTTP/1.1 に直して送る。
 
-use super::httpcore::ResponseFlag;
+use super::httpcore::{LogError, ResponseFlag};
 use super::l7::{self, ConnCtx, Decision, Forward, LocalReply, ReqView};
 use super::limits::{Limits, Over};
 use super::upstream::{self, Alpn};
@@ -681,7 +681,11 @@ async fn forward(
             Err(e) => {
                 picked.end(false, true);
                 tried.push(picked.addr);
-                ftlog::debug!("[mesh] h2 connect to {} failed: {}", picked.addr, e);
+                ftlog::debug!(
+                    "[mesh] h2 connect to {} failed: {}",
+                    picked.addr,
+                    LogError(&e)
+                );
                 if attempt < max_attempts
                     && retry
                         .as_ref()

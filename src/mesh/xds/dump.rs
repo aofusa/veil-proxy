@@ -201,7 +201,7 @@ pub fn config_dump(query: &str) -> String {
     let raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
     let mut names: Vec<&String> = raw.listeners.keys().collect();
     names.sort();
-    let listeners: Vec<Value> = names
+    let mut listeners: Vec<Value> = names
         .iter()
         .map(|n| {
             let (v, l) = &raw.listeners[*n];
@@ -226,6 +226,11 @@ pub fn config_dump(query: &str) -> String {
             json!({"version_info": v, "route_config": route_json(r)})
         })
         .collect();
+    // B-1111: 当てた版の無いまま断ったリスナー（宛先への接続は閉じている）
+    for (name, addr) in &raw.refused_listeners {
+        let details = format!("rejected: connections to {addr} are closed");
+        listeners.push(json!({"name": name, "error_state": {"details": details}}));
+    }
     let mut configs = vec![
         json!({"@type": "type.googleapis.com/envoy.admin.v3.BootstrapConfigDump", "bootstrap": {
             "node": {"id": crate::mesh::peer::local().map(|l| l.id.clone()).unwrap_or_default()}
@@ -330,6 +335,8 @@ pub fn clusters_text() -> String {
 }
 
 pub fn listeners_text() -> String {
+    // B-1111: 断ったリスナーの置き物は、動いているリスナーとして出さない
+    let raw = super::ads::RAW.lock().unwrap_or_else(|e| e.into_inner());
     let t = crate::mesh::state::state().listeners.load();
     let mut out = String::new();
     for l in t
@@ -337,6 +344,7 @@ pub fn listeners_text() -> String {
         .iter()
         .chain(t.by_addr.values())
         .chain(t.by_port.values())
+        .filter(|l| !raw.refused_listeners.contains_key(&l.name))
     {
         out.push_str(&format!("{}::{}\n", l.name, l.addr));
     }

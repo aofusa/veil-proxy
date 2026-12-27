@@ -6,7 +6,7 @@
 //! - WebSocket（`Upgrade`）は 101 を返した後に両方向の転送へ切り替える。
 //! - 上流が HTTP/2（クラスタの設定）なら多重化接続のストリームで送り、HTTP/1.1 の応答に直して返す。
 
-use super::httpcore::{self, ResponseFlag};
+use super::httpcore::{self, LogError, ResponseFlag};
 use super::l7::{self, ConnCtx, Decision, Forward, LocalReply, ReqView};
 use super::limits::{Limits, Over};
 use super::upstream::{self, Alpn, UpIo};
@@ -1293,7 +1293,7 @@ where
                 Ok(u) => (u, 0, false),
                 Err(e) => {
                     picked.end(false, true);
-                    ftlog::debug!("[mesh] connect to {} failed: {}", picked.addr, e);
+                    ftlog::debug!("[mesh] connect to {} failed: {}", picked.addr, LogError(&e));
                     tried.push(picked.addr);
                     let can_retry = retry
                         .as_ref()
@@ -1386,7 +1386,7 @@ where
                     tried.push(picked.addr);
                     continue;
                 }
-                ftlog::debug!("[mesh] send to {} failed: {}", picked.addr, e);
+                ftlog::debug!("[mesh] send to {} failed: {}", picked.addr, LogError(&e));
                 let left = limits.as_ref().and_then(|l| l.left(Instant::now()));
                 match Box::pin(early_reply(&mut up, left)).await {
                     Some(buf) => {

@@ -11,6 +11,7 @@ use super::discovery::{self, InCfg, InProto, OutCfg};
 use super::env::Config;
 use super::proto as p;
 use crate::mesh::detect::{self, Detected};
+use crate::mesh::httpcore::LogError;
 use crate::mesh::l7::ConnCtx;
 use crate::mesh::model::*;
 use crate::mesh::server::DownStream;
@@ -100,7 +101,11 @@ async fn relay(mut ds: DownStream, tp: &TcpProxyCfg, dst: SocketAddr) {
             Ok(u) => u,
             Err(e) => {
                 picked.end(false, true);
-                ftlog::debug!("[linkerd] tcp connect to {} failed: {}", picked.addr, e);
+                ftlog::debug!(
+                    "[linkerd] tcp connect to {} failed: {}",
+                    picked.addr,
+                    LogError(&e)
+                );
                 return;
             }
         };

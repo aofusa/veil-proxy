@@ -10,6 +10,7 @@
 use super::env::Config;
 use crate::grpc::framing::GrpcFrameDecoder;
 use crate::http2::upstream_mux::{H2Mux, UpResp, UpStream};
+use crate::mesh::httpcore::LogError;
 use crate::mesh::model::SanMatcher;
 use crate::mesh::upstream::UpIo;
 use bytes::{BufMut, Bytes, BytesMut};
@@ -146,7 +147,7 @@ async fn mux(t: &CtlTarget) -> Result<Rc<H2Mux>, String> {
     let tls = crate::runtime::timeout(Duration::from_secs(5), hs)
         .await
         .map_err(|_| format!("TLS handshake with {} timed out", t.addr))?
-        .map_err(|e| format!("TLS handshake with {}: {}", t.addr, e))?;
+        .map_err(|e| format!("TLS handshake with {}: {}", t.addr, LogError(&e)))?;
     let m = Rc::new(H2Mux::start(
         UpIo::Tls(Box::new(tls)),
         true,
