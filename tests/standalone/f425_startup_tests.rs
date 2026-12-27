@@ -436,7 +436,7 @@ const CONTINUES: &str = r#"(module
   (memory (export "memory") 1)
   (func (export "proxy_on_context_create") (param i32 i32)))"#;
 
-/// 前のエンジンを処理中の要求が持つ間の作り直しは、生きている全部を数えて、収まらなければ作る前に断る。要求が終われば通る
+/// 間隔の長いヘルスチェック（`hc`）がある構成で、前のエンジンを処理中の要求が持つ間の作り直しは、生きている全部を数えて、収まらなければ作る前に断る。要求が終われば通る
 /// （B-1107）。起動のエンジンも、持つ要求が無くなれば数から外れる
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
@@ -483,7 +483,9 @@ fn b1107_an_engine_held_by_a_request_counts_in_the_next_reload() {
         c + &format!(
             "\n[[wasm.modules]]\nname = \"c\"\npath = \"{}\"\n\
              \n[[route]]\nmodules = [\"c\"]\n[route.conditions]\npath = \"/slow\"\n\
-             [route.action]\ntype = \"Proxy\"\nurl = \"http://127.0.0.1:{port}/\"\n",
+             [route.action]\ntype = \"Proxy\"\nurl = \"http://127.0.0.1:{port}/\"\n\
+             \n[upstreams.hc]\nservers = [\"http://127.0.0.1:1\"]\n[upstreams.hc.health_check]\n\
+             interval_secs = 3600\ntimeout_secs = 1\n",
             tp(&wat)
         )
     };
