@@ -1103,7 +1103,6 @@ fn route_match(
                 drop(w);
                 crate::wasm::release_unused();
                 // 新しい設定の組のインスタンスを作っておく（受け付けの途切れないワーカーは、アイドル点を通らない）
-                crate::wasm::keep_residents(CURRENT_CONFIG.load().wasm_filter_engine.as_ref());
                 w = routes.borrow_mut();
             }
         }
