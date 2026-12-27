@@ -1686,7 +1686,7 @@ fn cors_response_headers(c: &CorsCfg, origin: Option<&Bytes>, resp: &mut Vec<(By
                 t == b"*" || t.eq_ignore_ascii_case(b"origin")
             })
     });
-    if !varies {
+    if !varies || resp.len() < 1000 {
         resp.push((Bytes::from_static(b"vary"), Bytes::from_static(b"origin")));
     }
     let Some(origin) = origin.filter(|o| c.allows(o)) else {

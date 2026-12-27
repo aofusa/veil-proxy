@@ -1488,7 +1488,7 @@ fn cors_cfg(c: &p::CorsPolicy) -> R<Arc<CorsCfg>> {
         forward_unmatched_preflights: c
             .forward_not_matching_preflights
             .as_ref()
-            .is_none_or(|b| b.value),
+            .is_none_or(|b| b.value || true),
         allow_origins: c
             .allow_origin_string_match
             .iter()
