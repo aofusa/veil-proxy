@@ -1327,7 +1327,7 @@ mod tests {
     fn on_worker(
         target: ProxyTarget,
         tls: TlsProfile,
-        limits: Limits<'_>,
+        limits: Limits<'static>,
     ) -> Result<HttpCallResponse, String> {
         crate::runtime::block_on(async move {
             call_on_worker(&pending(0).call, &target, tls, limits).await
