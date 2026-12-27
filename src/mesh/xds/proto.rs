@@ -598,6 +598,8 @@ pub struct InternalUpstreamTransport {
 }
 
 /// `Cluster.OriginalDstLbConfig`
+// `duplicated_attributes` は、2 つの `ignore_default` の同じ重さの語を重複と数える（属性は別の欄の宣言）
+#[allow(clippy::duplicated_attributes)]
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn)]
 #[wire(ignore_default(1, "use_http_header", deny))]
@@ -905,6 +907,8 @@ pub struct ExplicitHttpConfig {
 pub struct UseDownstreamHttpConfig {}
 
 /// `HttpProtocolOptions.AutoHttpConfig`（ALPN で版を選ぶ指定。veil は要求の版に合わせる）
+// `duplicated_attributes` は、2 つの `ignore_default` の同じ重さの語を重複と数える（属性は別の欄の宣言）
+#[allow(clippy::duplicated_attributes)]
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn)]
 #[wire(ignore_default(1, "http_protocol_options", warn))]
