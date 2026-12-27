@@ -4112,6 +4112,7 @@ watch = false
     wait_all("/w/a.txt", "BBBB", "same-size mv");
     // 監視しないルートは有効期限（600 秒）まで古い中身のまま
     std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(Duration::from_millis(2500)); // probe: 遅い機械を作る
     for (proto, get) in &protocols {
         assert_eq!(body_of(get, "/n/a.txt"), "AAAA", "{proto} unwatched route");
     }
