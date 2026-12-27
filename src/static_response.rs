@@ -306,7 +306,7 @@ pub struct MemoryContent {
     pub validators: Validators,
     /// 圧縮した本体と、そのときのレベル（方式ごとに 2 つ。初回に作る）。同じ内容を使うレベルは、ルートのものと HTTP/3 の設定の
     /// ものの 2 つまで（B-303。B-903: 以前は 1 つだけ持ち、違うレベルの要求は毎回圧縮して、送り終えるまで別の写しを持った）
-    compressed: [std::sync::OnceLock<(i32, Bytes)>; 8],
+    compressed: [once_cell::sync::OnceCell<(i32, Bytes)>; 8],
     /// 事前圧縮した兄弟（br・gzip・zstd の順。ロード時に読む。F-294）
     siblings: [Option<MemorySibling>; 3],
     /// 事前圧縮の兄弟を使うルート（`Vary` を常に付ける）
@@ -423,37 +423,44 @@ impl MemoryContent {
         self.body.is_empty()
     }
 
-    /// `encoding` で圧縮した本体（初回だけ圧縮し、以後は参照カウントだけ）
-    pub fn compressed(&self, encoding: AcceptedEncoding, compression: &CompressionConfig) -> Bytes {
+    /// `encoding` で圧縮した本体（初回だけ圧縮し、以後は参照カウントだけ）。`None` は圧縮器の失敗（覚えない）
+    // B-1235: `OnceLock` は失敗を覚えずに初期化できないので `OnceCell::get_or_try_init` を使う
+    pub fn compressed(
+        &self,
+        encoding: AcceptedEncoding,
+        compression: &CompressionConfig,
+    ) -> Option<Bytes> {
         let slot = match encoding {
             AcceptedEncoding::Zstd => 0,
             AcceptedEncoding::Brotli => 1,
             AcceptedEncoding::Gzip => 2,
             AcceptedEncoding::Deflate => 3,
-            AcceptedEncoding::Identity => return self.body.clone(),
+            AcceptedEncoding::Identity => return Some(self.body.clone()),
         };
         let level = crate::cache::compressed::compression_level(encoding, compression);
+        let compress = || compress_body(&self.body, encoding, compression).map(Bytes::from);
         for slot in [slot, slot + 4] {
-            let (cached_level, body) = self.compressed[slot].get_or_init(|| {
-                (
-                    level,
-                    Bytes::from(compress_body(&self.body, encoding, compression)),
-                )
-            });
+            let (cached_level, body) = self.compressed[slot]
+                .get_or_try_init(|| compress().map(|body| (level, body)).ok_or(()))
+                .ok()?;
             if *cached_level == level {
-                return body.clone();
+                return Some(body.clone());
             }
         }
         // 3 つ目のレベルは無い
-        Bytes::from(compress_body(&self.body, encoding, compression))
+        compress()
     }
 
-    /// `plan` の本文（206 は切り出し、圧縮は圧縮した全体。304・416 は空）
-    pub fn body_for(&self, plan: &Plan, compression: &CompressionConfig) -> Bytes {
+    /// `plan` の本文（206 は切り出し、圧縮は圧縮した全体。304・416 は空）。圧縮器が失敗したら、`plan` を圧縮しない全体の応答に
+    /// 直して、元の本体を返す（ヘッダは直した `plan` から作る）
+    pub fn body_for(&self, plan: &mut Plan, compression: &CompressionConfig) -> Bytes {
         match *plan {
             Plan::Full {
                 encoding: Some(enc),
-            } => self.compressed(enc, compression),
+            } => self.compressed(enc, compression).unwrap_or_else(|| {
+                *plan = Plan::Full { encoding: None };
+                self.body.clone()
+            }),
             Plan::Full { encoding: None } => self.body.clone(),
             Plan::Partial { start, end } => self.body.slice(start as usize..=end as usize),
             Plan::NotModified { .. } | Plan::Unsatisfiable => Bytes::new(),
@@ -942,7 +949,8 @@ pub struct StaticCtx<'a> {
 ///
 /// 圧縮した本体は `memory` があればそこに持たせ、`static_ctx`（静的配信のルートのハンドルとその下の名前・静的コンテンツキャッシュの設定・どの
 /// ファイルか・開く前に読んだ監視の世代。F-169・B-584）があれば `cache::compressed` でキャッシュする（設定が無効なら
-/// 毎回圧縮する）。圧縮した結果を持つ場所が無ければ、`data` を圧縮せずに返す（B-903）。`server`・`alt-svc` は呼び出し側が足す。
+/// 毎回圧縮する）。圧縮した結果を持つ場所が無いか、圧縮器が失敗すれば、`data` を圧縮せずに返す（B-903・B-1235）。`server`・
+/// `alt-svc` は呼び出し側が足す。
 #[allow(clippy::too_many_arguments)]
 pub fn build_bytes_response(
     sreq: &StaticRequest<'_>,
@@ -978,28 +986,30 @@ pub fn build_bytes_response(
     let body = match plan {
         Plan::Full {
             encoding: Some(enc),
-        } => match (memory, static_ctx) {
-            (Some(m), _) => m.compressed(enc, compression),
-            (None, Some(ctx)) => {
-                let level = crate::cache::compressed::compression_level(enc, compression);
-                let ident =
-                    crate::cache::compressed::file_ident(size, validators.mtime_secs, ctx.id);
-                let compressed = crate::cache::compressed::get_or_compress(
-                    ctx.at,
-                    enc,
-                    level,
-                    ident,
-                    ctx.read,
-                    ctx.cfg,
-                    || compress_body(&data, enc, compression),
-                );
-                compressed.unwrap_or_else(|| {
-                    plan = Plan::Full { encoding: None };
-                    data
-                })
-            }
-            (None, None) => Bytes::from(compress_body(&data, enc, compression)),
-        },
+        } => {
+            let compressed = match (memory, static_ctx) {
+                (Some(m), _) => m.compressed(enc, compression),
+                (None, Some(ctx)) => {
+                    let level = crate::cache::compressed::compression_level(enc, compression);
+                    let ident =
+                        crate::cache::compressed::file_ident(size, validators.mtime_secs, ctx.id);
+                    crate::cache::compressed::get_or_compress(
+                        ctx.at,
+                        enc,
+                        level,
+                        ident,
+                        ctx.read,
+                        ctx.cfg,
+                        || compress_body(&data, enc, compression),
+                    )
+                }
+                (None, None) => compress_body(&data, enc, compression).map(Bytes::from),
+            };
+            compressed.unwrap_or_else(|| {
+                plan = Plan::Full { encoding: None };
+                data
+            })
+        }
         Plan::Full { encoding: None } => data,
         Plan::Partial { start, end } => data.slice(start as usize..=end as usize),
         Plan::NotModified { .. } | Plan::Unsatisfiable => Bytes::new(),
@@ -1023,9 +1033,11 @@ pub fn build_bytes_response(
 pub(crate) type WholeResponse = (u16, Vec<(Bytes, Bytes)>, Bytes);
 
 /// 開いただけのファイル（`size` バイト）を、`plan`（圧縮した全体の 200）の方式で圧縮した応答（ステータス・ヘッダ・本文。`server`・
-/// `alt-svc` は呼び出し側が足す）。`Ok(None)` は、結果を持つ場所か、読む量の枠が尽きている（呼び出し側は、圧縮せずに塊で送る）。
+/// `alt-svc` は呼び出し側が足す）。`Ok(None)` は、結果を持つ場所か、読む量の枠が尽きているか、圧縮器が失敗した（呼び出し側は、
+/// 圧縮せずに塊で送る）。
 ///
-/// 圧縮結果のキャッシュに在れば読まない。無ければ、読む前に結果の場所を取る。読む量の枠は圧縮し終えるまでだけ持つ（B-903）
+/// 圧縮結果のキャッシュに在れば読まない。無ければ、読む前に結果の場所を取り、読んだ後にもう 1 度引く。読む量の枠は圧縮し終える
+/// までだけ持つ（B-903）
 #[cfg(any(feature = "http2", feature = "http3"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn compress_open_file(
@@ -1061,7 +1073,9 @@ pub(crate) async fn compress_open_file(
         Found::Stored(body) => Some(body),
         Found::Make(place) => crate::cache::read_whole_file(file, size)
             .await?
-            .and_then(|data| place.fill(&of, compress_body(&data, encoding, compression))),
+            .and_then(|data| {
+                place.fill_after_read(&of, || compress_body(&data, encoding, compression))
+            }),
         Found::Full => None,
     };
     let Some(body) = body else {
@@ -1173,53 +1187,56 @@ pub(crate) fn brotli_compress_all(body: &[u8], quality: i32) -> Option<Vec<u8>> 
     }
 }
 
-/// 本文を圧縮する（HTTP/1.1・HTTP/2・HTTP/3 の静的配信とプロキシで共有）。失敗したら元のまま返す。
+/// 本文を圧縮する（HTTP/1.1・HTTP/2・HTTP/3 の静的配信とプロキシで共有）。`None` は圧縮器の失敗で、呼び出し側は
+/// `Content-Encoding` を付けずに元の本文を送り、結果をどこにも持たない。
+// B-1235: 以前は失敗すると元の本文を返し、呼び出し側はそれに `Content-Encoding` を付けた（結果のキャッシュにも入った）
 #[cfg(feature = "compression")]
 pub fn compress_body(
     body: &[u8],
     encoding: AcceptedEncoding,
     compression: &CompressionConfig,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     use flate2::write::{DeflateEncoder, GzEncoder};
     use flate2::Compression;
     use std::io::Write;
 
-    match encoding {
-        AcceptedEncoding::Zstd => {
-            zstd_compress_reused(body, compression.zstd_level).unwrap_or_else(|| body.to_vec())
-        }
+    observe_compression(match encoding {
+        AcceptedEncoding::Zstd => zstd_compress_reused(body, compression.zstd_level),
         AcceptedEncoding::Gzip => {
             let level = Compression::new(compression.gzip_level);
             let mut encoder = GzEncoder::new(Vec::with_capacity(body.len()), level);
-            if encoder.write_all(body).is_err() {
-                return body.to_vec();
-            }
-            encoder.finish().unwrap_or_else(|_| body.to_vec())
+            encoder.write_all(body).and_then(|()| encoder.finish()).ok()
         }
-        AcceptedEncoding::Brotli => brotli_compress_all(body, compression.brotli_level as i32)
-            .unwrap_or_else(|| body.to_vec()),
+        AcceptedEncoding::Brotli => brotli_compress_all(body, compression.brotli_level as i32),
         AcceptedEncoding::Deflate => {
             let level = Compression::new(compression.gzip_level);
             let mut encoder = DeflateEncoder::new(Vec::with_capacity(body.len()), level);
-            if encoder.write_all(body).is_err() {
-                return body.to_vec();
-            }
-            encoder.finish().unwrap_or_else(|_| body.to_vec())
+            encoder.write_all(body).and_then(|()| encoder.finish()).ok()
         }
-        AcceptedEncoding::Identity => body.to_vec(),
-    }
+        AcceptedEncoding::Identity => None,
+    })
 }
 
-/// compression feature 無効時のスタブ
+/// compression feature 無効時のスタブ（圧縮できないので、いつも失敗）
 #[cfg(not(feature = "compression"))]
 #[inline]
 pub fn compress_body(
-    body: &[u8],
+    _body: &[u8],
     _encoding: AcceptedEncoding,
     _compression: &CompressionConfig,
-) -> Vec<u8> {
-    body.to_vec()
+) -> Option<Vec<u8>> {
+    None
 }
+
+/// 圧縮器の結果をそのまま返す（試験のビルドだけは、`compress_hooks` が回数を数えて失敗を起こす）
+#[cfg(all(feature = "compression", not(test)))]
+#[inline(always)]
+fn observe_compression(out: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    out
+}
+
+#[cfg(all(feature = "compression", test))]
+use compress_hooks::observe as observe_compression;
 
 /// スレッドローカルの zstd 圧縮コンテキストを使い回して `body` を圧縮する（F-169 Part B・B-99）。
 /// 失敗したら `None`。HTTP/1.1・HTTP/2・HTTP/3 で 1 スレッド 1 個を共有する。
@@ -1324,6 +1341,42 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d as i64 - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+/// 試験の道具: このスレッドの [`compress_body`] の回数を数える・圧縮器の失敗を起こす
+#[cfg(all(feature = "compression", test))]
+pub(crate) mod compress_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<u32> = const { Cell::new(0) };
+        static FAILING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// 在る間、このスレッドの圧縮は失敗する
+    pub(crate) struct Failing(());
+
+    impl Failing {
+        pub(crate) fn start() -> Self {
+            FAILING.with(|f| f.set(true));
+            Self(())
+        }
+    }
+
+    impl Drop for Failing {
+        fn drop(&mut self) {
+            FAILING.with(|f| f.set(false));
+        }
+    }
+
+    pub(crate) fn calls() -> u32 {
+        CALLS.with(Cell::get)
+    }
+
+    pub(super) fn observe(out: Option<Vec<u8>>) -> Option<Vec<u8>> {
+        CALLS.with(|c| c.set(c.get() + 1));
+        out.filter(|_| !FAILING.with(Cell::get))
+    }
 }
 
 #[cfg(test)]
@@ -1994,12 +2047,212 @@ mod tests {
             gzip_level,
             ..comp(true)
         };
-        let get = |level| m.compressed(AcceptedEncoding::Gzip, &at(level));
+        let get = |level| {
+            m.compressed(AcceptedEncoding::Gzip, &at(level))
+                .expect("compressed")
+        };
         let (one, nine) = (get(1), get(9));
         assert_ne!(one.as_ptr(), nine.as_ptr());
         for _ in 0..2 {
             assert_eq!(get(1).as_ptr(), one.as_ptr());
             assert_eq!(get(9).as_ptr(), nine.as_ptr());
+        }
+    }
+
+    /// ディスクの上の 1 つのファイルを、ルートの下の名前で求める（[`compress_open_file`] の引数）
+    #[cfg(all(
+        feature = "compression",
+        feature = "cache",
+        any(feature = "http2", feature = "http3")
+    ))]
+    struct OnDisk {
+        _dir: tempfile::TempDir,
+        file: std::sync::Arc<std::fs::File>,
+        root: std::sync::Arc<crate::cache::StaticRoot>,
+        cfg: crate::cache::StaticContentCacheConfig,
+        size: u64,
+    }
+
+    #[cfg(all(
+        feature = "compression",
+        feature = "cache",
+        any(feature = "http2", feature = "http3")
+    ))]
+    impl OnDisk {
+        // 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+        #[allow(clippy::disallowed_methods)]
+        fn new(size: usize, enabled: bool, max_total_bytes: u64) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("app.js");
+            std::fs::write(&path, vec![b'd'; size]).unwrap();
+            Self {
+                file: std::sync::Arc::new(std::fs::File::open(&path).unwrap()),
+                root: crate::cache::StaticRoot::open_dir_for_test(dir.path()),
+                cfg: crate::cache::StaticContentCacheConfig {
+                    enabled,
+                    valid_duration_secs: 60,
+                    max_entries: usize::MAX,
+                    max_total_bytes,
+                    ..Default::default()
+                },
+                size: size as u64,
+                _dir: dir,
+            }
+        }
+
+        async fn compress(&self) -> std::io::Result<Option<WholeResponse>> {
+            let plan = Plan::Full {
+                encoding: Some(AcceptedEncoding::Gzip),
+            };
+            let ctx = StaticCtx {
+                at: crate::cache::At::new(&self.root, "app.js"),
+                cfg: &self.cfg,
+                id: Default::default(),
+                read: Default::default(),
+            };
+            compress_open_file(
+                &self.file,
+                self.size,
+                "application/javascript",
+                &Validators::for_file(self.size, None, "application/javascript"),
+                &plan,
+                &comp(true),
+                &crate::config::SecurityConfig::default(),
+                Some(ctx),
+            )
+            .await
+        }
+    }
+
+    /// B-903: 読みを待った同時の外れは、圧縮を 1 回だけする（待った後に結果を引き直し、同じ結果を分け合う）
+    #[cfg(all(feature = "compression", feature = "cache", feature = "http3", unix))]
+    #[test]
+    #[serial_test::serial(compress_budget)]
+    fn b903_misses_that_waited_for_the_read_compress_once() {
+        use crate::runtime::io::chunk_reads::{AllOffloaded, Pausing};
+        use std::future::Future;
+        use std::task::{Context, Poll};
+        let files = OnDisk::new(300 * 1024, true, 1 << 40);
+        let _offloaded = AllOffloaded::start();
+        let _pausing = Pausing::start();
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let before = compress_hooks::calls();
+        let mut one = std::pin::pin!(files.compress());
+        let mut two = std::pin::pin!(files.compress());
+        assert!(one.as_mut().poll(&mut cx).is_pending());
+        assert!(two.as_mut().poll(&mut cx).is_pending(), "both have missed");
+        let Poll::Ready(Ok(Some((_, _, one)))) = one.as_mut().poll(&mut cx) else {
+            panic!("the first response");
+        };
+        let Poll::Ready(Ok(Some((_, _, two)))) = two.as_mut().poll(&mut cx) else {
+            panic!("the second response");
+        };
+        assert_eq!(compress_hooks::calls() - before, 1);
+        assert_eq!(one.as_ptr(), two.as_ptr());
+    }
+
+    /// B-1235: 圧縮器が失敗したら、どの持ち方でも圧縮しない版の応答を返し（`Vary` は付ける）、失敗した結果を覚えない
+    #[cfg(feature = "compression")]
+    #[test]
+    #[serial_test::serial(compress_budget)]
+    fn b1235_a_failed_compression_sends_the_body_as_it_is() {
+        let data = Bytes::from(b"body{color:red}".repeat(300));
+        let dir = tempfile::tempdir().unwrap();
+        let root = crate::cache::StaticRoot::open_dir_for_test(dir.path());
+        let cfg = crate::cache::StaticContentCacheConfig {
+            enabled: true,
+            valid_duration_secs: 60,
+            max_entries: usize::MAX,
+            max_total_bytes: 1 << 40,
+            ..Default::default()
+        };
+        let memory = MemoryContent::new(data.to_vec(), None, "text/css");
+        let validators = Validators::for_file(data.len() as u64, None, "text/css");
+        let compression = comp(true);
+        let sec = crate::config::SecurityConfig::default();
+        let headers: &[(&[u8], &[u8])] = &[(b"accept-encoding", b"gzip")];
+        let sreq = req(headers, b"GET");
+        for (from, cached, held) in [
+            ("cache", true, false),
+            ("memory", false, true),
+            ("none", false, false),
+        ] {
+            let ask = || {
+                let ctx = cached.then(|| StaticCtx {
+                    at: crate::cache::At::new(&root, "app.css"),
+                    cfg: &cfg,
+                    id: Default::default(),
+                    read: Default::default(),
+                });
+                build_bytes_response(
+                    &sreq,
+                    data.clone(),
+                    "text/css",
+                    &validators,
+                    &sec,
+                    &compression,
+                    ctx,
+                    held.then_some(&memory),
+                    false,
+                )
+            };
+            let value = |headers: &[(Bytes, Bytes)], name: &str| {
+                headers
+                    .iter()
+                    .find(|(n, _)| &n[..] == name.as_bytes())
+                    .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
+            };
+            {
+                let _failing = compress_hooks::Failing::start();
+                let (status, headers, body) = ask();
+                assert_eq!(status, 200, "{from}");
+                assert_eq!(value(&headers, "content-encoding"), None, "{from}");
+                assert!(value(&headers, "vary").is_some(), "{from}");
+                let length = value(&headers, "content-length");
+                assert_eq!(length, Some(data.len().to_string()), "{from}");
+                let etag = value(&headers, "etag").expect("an etag");
+                assert!(!etag.starts_with("W/"), "{from}: {etag}");
+                assert!(body == data, "{from}");
+            }
+            let (_, headers, body) = ask();
+            let encoding = value(&headers, "content-encoding");
+            assert_eq!(encoding.as_deref(), Some("gzip"), "{from}");
+            assert!(body.len() < data.len(), "{from}: the failure was kept");
+        }
+
+        // HTTP/1.1 の `mode = "memory"`
+        let memory = MemoryContent::new(data.to_vec(), None, "text/css");
+        let _failing = compress_hooks::Failing::start();
+        let mut plan = Plan::Full {
+            encoding: Some(AcceptedEncoding::Gzip),
+        };
+        assert!(memory.body_for(&mut plan, &compression) == data);
+        assert_eq!(plan, Plan::Full { encoding: None });
+    }
+
+    /// B-1235: ファイルを開いただけの道は、失敗を「圧縮せずに塊で送る」にし、結果を表に入れず、取った場所を戻す
+    #[cfg(all(
+        feature = "compression",
+        feature = "cache",
+        any(feature = "http2", feature = "http3")
+    ))]
+    #[test]
+    #[serial_test::serial(compress_budget)]
+    fn b1235_a_failed_compression_keeps_no_result_and_no_room() {
+        use futures::executor::block_on;
+        // 表に入る結果
+        let stored = OnDisk::new(300 * 1024, true, 1 << 40);
+        // 表の外の結果。場所は 1 つ分しか無いので、戻らなければ次が取れない
+        let outside = OnDisk::new(300 * 1024, false, 400 * 1024);
+        for files in [stored, outside] {
+            {
+                let _failing = compress_hooks::Failing::start();
+                assert!(block_on(files.compress()).unwrap().is_none());
+            }
+            let before = compress_hooks::calls();
+            assert!(block_on(files.compress()).unwrap().is_some());
+            assert_eq!(compress_hooks::calls() - before, 1, "nothing was kept");
         }
     }
 

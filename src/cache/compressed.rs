@@ -150,11 +150,18 @@ impl Wanted<'_> {
 
     /// 在る結果か、`compress` で作った結果（[`get_or_compress`]）
     #[inline]
-    pub(crate) fn get_or(&self, compress: impl FnOnce() -> Vec<u8>) -> Option<Bytes> {
+    pub(crate) fn get_or<O: Into<Option<Vec<u8>>>>(
+        &self,
+        compress: impl FnOnce() -> O,
+    ) -> Option<Bytes> {
         match self.find() {
             #[cfg(feature = "cache")]
             Found::Stored(data) => Some(data),
-            Found::Make(place) => place.fill(self, compress()),
+            Found::Make(place) => {
+                let out: Option<Vec<u8>> = compress().into();
+                // 圧縮器が失敗したら、場所は戻る
+                place.fill(self, out?)
+            }
             Found::Full => None,
         }
     }
@@ -173,6 +180,23 @@ impl Wanted<'_> {
 }
 
 impl Place {
+    /// [`Self::fill`] の、場所を取ってから本文の読みを待った後の版: 圧縮の前に結果をもう 1 度引き、在ればそれを返して圧縮しない。
+    /// `None` は、圧縮器の失敗か、取った場所に収まらなかった。どの道でも、使わなかった場所は戻る
+    // B-903: 読みを待つ間に、同じファイルを圧縮した要求の結果が入る。引き直さないと、同時の外れの数だけワーカーの上で圧縮した
+    pub(crate) fn fill_after_read(
+        self,
+        of: &Wanted<'_>,
+        compress: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Option<Bytes> {
+        #[cfg(feature = "cache")]
+        if of.cfg.enabled {
+            if let Some(stored) = enabled::stored(of) {
+                return Some(stored);
+            }
+        }
+        self.fill(of, compress()?)
+    }
+
     /// 圧縮した結果 `out` を（入るなら表へ入れて）、応答に使う本文にする。`None` は、取った場所に収まらなかった（圧縮せずに送る）
     pub(crate) fn fill(self, of: &Wanted<'_>, out: Vec<u8>) -> Option<Bytes> {
         #[cfg(feature = "cache")]
@@ -194,8 +218,9 @@ impl Place {
 /// 静的配信の圧縮結果をキャッシュ優先で取得する（`Wanted::find` と `Place::fill`）。
 ///
 /// `cfg.enabled`（= `static_file_cache` の有効状態）が `false` の場合はキャッシュを一切使わず、`compress` を毎回そのまま呼ぶ。
-/// `compress` は結果が無く、結果の場所が取れた時にだけ呼ぶ。`None` は場所が取れなかった（呼び出し側は圧縮せずに送る）。
-pub fn get_or_compress<F>(
+/// `compress` は結果が無く、結果の場所が取れた時にだけ呼ぶ。圧縮器の失敗は `None` を返す（結果はどこにも持たない）。`None` は
+/// 場所が取れなかったか圧縮器の失敗（呼び出し側は圧縮せずに送る）。
+pub fn get_or_compress<F, O>(
     at: super::At<'_>,
     encoding: AcceptedEncoding,
     level: i32,
@@ -205,7 +230,8 @@ pub fn get_or_compress<F>(
     compress: F,
 ) -> Option<Bytes>
 where
-    F: FnOnce() -> Vec<u8>,
+    F: FnOnce() -> O,
+    O: Into<Option<Vec<u8>>>,
 {
     Wanted {
         at,
@@ -660,14 +686,18 @@ mod enabled {
     static COMPRESSED_CACHE: Lazy<CompressedCache> =
         Lazy::new(|| CompressedCache::with_total(&TOTAL_BYTES));
 
+    /// 使える結果（[`Wanted::find`] の当たりと、読んだ後の引き直し）
+    pub(super) fn stored(of: &Wanted<'_>) -> Option<Bytes> {
+        let key = (of.encoding, of.level);
+        ThisThread.with(|l| COMPRESSED_CACHE.hit(l, of.at, key, of.ident, of.cfg))
+    }
+
     /// [`Wanted::find`] の、キャッシュの有効なルート
     pub(super) fn find(of: &Wanted<'_>) -> Found {
-        let key = (of.encoding, of.level);
-        if let Some(hit) =
-            ThisThread.with(|l| COMPRESSED_CACHE.hit(l, of.at, key, of.ident, of.cfg))
-        {
+        if let Some(hit) = stored(of) {
             return Found::Stored(hit);
         }
+        let key = (of.encoding, of.level);
         COMPRESSED_CACHE.misses.incr();
         // 退いたハンドル（切り替え・リロードの後）で作る結果は入れない（その id は掃除済み）
         let room = of.at.root.is_current().then(|| {
@@ -1772,6 +1802,44 @@ mod enabled {
             assert!(cache.room(b"a", key, ident, &cfg).is_none());
             assert!(cache.room_for(5_001, &cfg).is_none());
             assert!(cache.room_for(5_000, &cfg).is_some());
+        }
+
+        /// B-903: 圧縮した後の実際の大きさが入る結果は、製品の道（`Place::fill`）で表に入り、次の要求が分け合う。取った場所より
+        /// 大きい結果は、返さず、入れもしない
+        #[test]
+        fn b903_a_result_that_fits_after_compression_is_stored_by_fill() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = crate::cache::StaticRoot::open_dir_for_test(dir.path());
+            let cfg = StaticContentCacheConfig {
+                max_entries: usize::MAX,
+                max_total_bytes: u64::MAX / 2,
+                ..test_cfg()
+            };
+            let of = |name: &'static str| Wanted {
+                at: crate::cache::At::new(&root, name),
+                encoding: AcceptedEncoding::Gzip,
+                level: 6,
+                ident: super::super::file_ident(10, None, Default::default()),
+                read: ReadStamp::default(),
+                cfg: &cfg,
+            };
+
+            // 大きさの上限の分が表に空いていなくて、表の外に場所を取った形
+            let place = Place {
+                room: ResultRoom::outside(10, &cfg).expect("small files are not counted"),
+                in_table: false,
+            };
+            let made = place.fill(&of("fits.js"), b"made".to_vec()).unwrap();
+            let Found::Stored(stored) = of("fits.js").find() else {
+                panic!("the result is not in the table");
+            };
+            assert_eq!(stored.as_ptr(), made.as_ptr());
+
+            let Found::Make(place) = of("large.js").find() else {
+                panic!("nothing is stored for this file");
+            };
+            assert!(place.fill(&of("large.js"), vec![0; 5_000]).is_none());
+            assert!(matches!(of("large.js").find(), Found::Make(_)));
         }
 
         /// B-903: 同時に圧縮した要求は、先に入った 1 つを分け合う（以前は後の結果が置き換え、応答ごとに別の写しが残った）

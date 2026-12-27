@@ -548,22 +548,35 @@ pub(super) async fn wasm_filter_h1_body(
         Some(body.len()),
         ce.as_deref(),
     ) {
-        Some(enc) => {
-            // 圧縮するのは `Content-Encoding` が無い・`identity` のときだけ（後者の行は落とす）
-            if ce.is_some() {
-                remove_h1_lines(&mut head, &[b"content-encoding"]);
+        Some(enc) => match crate::static_response::compress_body(&body, enc, compression) {
+            Some(out) => {
+                // 圧縮するのは `Content-Encoding` が無い・`identity` のときだけ（後者の行は落とす）
+                if ce.is_some() {
+                    remove_h1_lines(&mut head, &[b"content-encoding"]);
+                }
+                add_h1_content_encoding(&mut head, enc);
+                Bytes::from(out)
             }
-            add_h1_content_encoding(&mut head, enc);
-            Bytes::from(crate::static_response::compress_body(
-                &body,
-                enc,
-                compression,
-            ))
-        }
+            // 圧縮器が失敗したら、圧縮せずに送る（`Vary` は付ける。B-1235）
+            None => {
+                add_h1_vary(&mut head);
+                body
+            }
+        },
         None => body,
     };
     set_h1_content_length(&mut head, body.len());
     Ok((head, body))
+}
+
+/// HTTP/1.1 の応答ヘッダ（空行まで）へ `Vary: Accept-Encoding` を足す
+#[cfg(feature = "wasm")]
+fn add_h1_vary(head: &mut Vec<u8>) {
+    if !head.ends_with(b"\r\n\r\n") {
+        return;
+    }
+    head.truncate(head.len() - 2);
+    head.extend_from_slice(b"Vary: Accept-Encoding\r\n\r\n");
 }
 
 /// HTTP/1.1 の応答ヘッダへ `Content-Encoding` と `Vary: Accept-Encoding` を足す（F-285 の溜めた本文の圧縮）
@@ -1092,6 +1105,39 @@ mod response_head_tests {
         assert_eq!(
             render_response_head(b"garbage", 200, &sec),
             b"garbage".to_vec()
+        );
+    }
+
+    /// B-1235: 溜めた本文の圧縮（Wasm の段の後）で圧縮器が失敗したら、`Content-Encoding` を付けずに元の本文を送る（`Vary` は付ける）
+    #[cfg(all(feature = "wasm", feature = "compression"))]
+    #[test]
+    fn b1235_a_buffered_response_is_sent_as_it_is_when_the_compressor_fails() {
+        use crate::static_response::compress_hooks;
+        let body = Bytes::from(b"body{color:red}".repeat(300));
+        let compression = CompressionConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let head =
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Encoding: identity\r\n\r\n";
+        let _failing = compress_hooks::Failing::start();
+        let before = compress_hooks::calls();
+        let (head, sent) = futures::executor::block_on(wasm_filter_h1_body(
+            head.to_vec(),
+            body.clone(),
+            &compression,
+            crate::config::ClientAccept::parse(b"gzip"),
+            &crate::wasm_plugin_config::WasmModules::default(),
+        ))
+        .expect("no module");
+        assert_eq!(compress_hooks::calls() - before, 1);
+        assert!(sent == body);
+        let head = String::from_utf8(head).unwrap();
+        assert!(!head.contains("gzip"), "{head}");
+        assert!(head.contains("Vary: Accept-Encoding\r\n"), "{head}");
+        assert!(
+            head.contains(&format!("Content-Length: {}\r\n", body.len())),
+            "{head}"
         );
     }
 

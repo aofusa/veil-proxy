@@ -400,6 +400,8 @@ impl File {
     #[cfg(unix)]
     pub async fn read_exact_at<T: IoBufMut>(&self, mut buf: T, offset: u64) -> BufResult<usize, T> {
         use std::os::unix::io::AsRawFd;
+        #[cfg(all(test, feature = "http3", unix))]
+        chunk_reads::pause().await;
         let fd = self.inner.get().as_raw_fd();
         let total = buf.bytes_total();
         let mut read = 0;
@@ -602,7 +604,10 @@ pub(crate) async fn read_chunk_offloaded(
     len: usize,
 ) -> io::Result<bytes::BytesMut> {
     #[cfg(all(test, feature = "http3", unix))]
-    chunk_reads::count(len);
+    {
+        chunk_reads::count(len);
+        chunk_reads::pause().await;
+    }
     let file = std::sync::Arc::clone(file);
     // バッファごと渡す（途中で要求が取り消されても、閉包が持つバッファに書くだけ）
     crate::runtime::offload::offload(move || {
@@ -614,7 +619,7 @@ pub(crate) async fn read_chunk_offloaded(
     .await
 }
 
-/// 試験の道具: このスレッドの塊の読みを、Linux でも全部 offload で読ませる・offload で読んだ量を数える
+/// 試験の道具: このスレッドの塊の読みを、Linux でも全部 offload で読ませる・offload で読んだ量を数える・読みの手前で 1 回譲らせる
 #[cfg(all(test, feature = "http3", unix))]
 pub(crate) mod chunk_reads {
     use std::cell::Cell;
@@ -622,6 +627,36 @@ pub(crate) mod chunk_reads {
     thread_local! {
         static ALL_OFFLOADED: Cell<bool> = const { Cell::new(false) };
         static OFFLOADED: Cell<u64> = const { Cell::new(0) };
+        static PAUSING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// 在る間、このスレッドの読み（塊の offload の読みと `File::read_exact_at`）は、読む前に 1 回だけ譲る。ランタイムの無い
+    /// 試験が、2 本の読みの手前で交互に進められる
+    pub(crate) struct Pausing(());
+
+    impl Pausing {
+        pub(crate) fn start() -> Self {
+            PAUSING.with(|p| p.set(true));
+            Self(())
+        }
+    }
+
+    impl Drop for Pausing {
+        fn drop(&mut self) {
+            PAUSING.with(|p| p.set(false));
+        }
+    }
+
+    pub(super) async fn pause() {
+        let mut pause = PAUSING.with(Cell::get);
+        std::future::poll_fn(|cx| {
+            if std::mem::take(&mut pause) {
+                cx.waker().wake_by_ref();
+                return std::task::Poll::Pending;
+            }
+            std::task::Poll::Ready(())
+        })
+        .await
     }
 
     /// 在る間、[`super::read_chunk_now`] は 1 バイトも読まない（Linux 以外・`RWF_NOWAIT` を受け付けないファイルと同じ）

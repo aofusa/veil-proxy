@@ -3759,14 +3759,14 @@ impl Http3Handler {
 // ヘルパー関数
 // ====================
 
-/// HTTP/3 用レスポンスボディ圧縮（`static_response::compress_body` と同じ。失敗したら元のまま）
+/// HTTP/3 用レスポンスボディ圧縮（`static_response::compress_body` と同じ。`None` は圧縮器の失敗）
 #[cfg(feature = "compression")]
 #[inline]
 pub(crate) fn compress_body_h3(
     body: &[u8],
     encoding: AcceptedEncoding,
     compression: &CompressionConfig,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     crate::static_response::compress_body(body, encoding, compression)
 }
 
@@ -3774,11 +3774,11 @@ pub(crate) fn compress_body_h3(
 #[cfg(not(feature = "compression"))]
 #[inline]
 pub(crate) fn compress_body_h3(
-    body: &[u8],
+    _body: &[u8],
     _encoding: AcceptedEncoding,
     _compression: &CompressionConfig,
-) -> Vec<u8> {
-    body.to_vec()
+) -> Option<Vec<u8>> {
+    None
 }
 
 #[cfg(test)]

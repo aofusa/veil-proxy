@@ -895,16 +895,18 @@ pub(super) async fn load_file_bytes(
             return WholeFile::Data(data);
         }
     }
-    read_file_bytes::<false>(file, at, version, content_cfg).await
+    read_file_bytes::<false>(file, at, version, content_cfg, || true).await
 }
 
 /// キャッシュに当たらなかったファイルの全体を読む（[`load_file_bytes`]・[`compress_file`]）。キャッシュと分け合えない時は、`NEEDED` が
-/// 真（その場の圧縮）なら読む量の枠を取って読み、尽きていれば `Stream`
+/// 真（その場の圧縮）なら読む量の枠を取って読み、尽きていれば `Stream`。`NEEDED` で分け合えない時は、読む前に `read_unshared`
+/// を呼び、偽なら読まずに `Stream`
 async fn read_file_bytes<const NEEDED: bool>(
     file: &crate::runtime::io::File,
     at: cache::At<'_>,
     version: cache::FileVersion,
     content_cfg: &cache::StaticContentCacheConfig,
+    read_unshared: impl FnOnce() -> bool,
 ) -> WholeFile {
     let file_size = version.len;
     let admission = match cache::admit(at, content_cfg, version, NEEDED) {
@@ -923,6 +925,9 @@ async fn read_file_bytes<const NEEDED: bool>(
         cache::Admission::Read(hold) => hold,
         cache::Admission::Stream => return WholeFile::Stream,
     };
+    if NEEDED && hold.is_unshared() && !read_unshared() {
+        return WholeFile::Stream;
+    }
     // `Vec::with_capacity` はゼロ初期化を伴わず、`read_exact_at` が生ポインタへ直接書き込む（`IoBufMut` 実装参照）。
     let read_buf: Vec<u8> = Vec::with_capacity(file_size as usize);
     let (res, returned_buf) = file.read_exact_at(read_buf, 0).await;
@@ -935,8 +940,8 @@ async fn read_file_bytes<const NEEDED: bool>(
     }
 }
 
-/// `file`（版は `version`）の全体を `of` の形に圧縮した本文。`Ok(None)` は、結果を持つ場所か、読む量の枠が尽きている（圧縮せずに
-/// 送る）。`Err` は読めなかった
+/// `file`（版は `version`）の全体を `of` の形に圧縮した本文。`Ok(None)` は、結果を持つ場所か、読む量の枠が尽きているか、圧縮器が
+/// 失敗した（圧縮せずに送る）。`Err` は読めなかった
 async fn compress_file(
     file: &crate::runtime::io::File,
     version: cache::FileVersion,
@@ -954,7 +959,7 @@ async fn compress_file(
     }
     // B-903: 本体のキャッシュに入ることのない大きさなら、読む前に結果を引いて場所を取る。入る大きさは本体が先（期限の切れた本体を
     // 読み直して比べ、違えば圧縮結果も捨てる。B-1220）
-    let place = if cacheable {
+    let mut place = if cacheable {
         None
     } else {
         match of.find() {
@@ -964,13 +969,35 @@ async fn compress_file(
             Found::Full => return Ok(None),
         }
     };
-    let data = match read_file_bytes::<true>(file, of.at, version, of.cfg).await {
+    // 入る大きさでも本体のキャッシュが満杯なら、丸ごと読む前に結果を引く（在れば読まない。場所も無ければ読まない）
+    // B-903: 以前は読んでから引き、在る時も場所の無い時も、読んだ本体を捨てた
+    #[cfg_attr(not(feature = "cache"), allow(unused_mut))]
+    let mut stored = None;
+    let read = read_file_bytes::<true>(file, of.at, version, of.cfg, || {
+        if !cacheable {
+            return true;
+        }
+        match of.find() {
+            #[cfg(feature = "cache")]
+            Found::Stored(body) => {
+                stored = Some(body);
+                false
+            }
+            Found::Make(made) => {
+                place = Some(made);
+                true
+            }
+            Found::Full => false,
+        }
+    })
+    .await;
+    let data = match read {
         WholeFile::Data(data) => data,
-        WholeFile::Stream => return Ok(None),
+        WholeFile::Stream => return Ok(stored),
         WholeFile::Failed => return Err(()),
     };
     Ok(match place {
-        Some(place) => place.fill(of, compress(&data)),
+        Some(place) => place.fill_after_read(of, || compress(&data)),
         None => of.get_or(|| compress(&data)),
     })
 }
@@ -1181,5 +1208,135 @@ pub(super) async fn write_h1_wasm_local<S: crate::runtime::io::AsyncWriteRentExt
     {
         let _ = (stream, head_method, close);
         match *resp {}
+    }
+}
+
+#[cfg(all(
+    test,
+    feature = "compression",
+    feature = "cache",
+    feature = "http3",
+    unix
+))]
+mod tests {
+    use super::*;
+    use crate::cache::compressed::{file_ident, Wanted};
+    use crate::config::AcceptedEncoding;
+    use crate::static_response::compress_hooks;
+    use futures::executor::block_on;
+
+    /// `len` バイトだと言って開いたファイル（中身は `written` バイト。短ければ、読むと失敗する）
+    // 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+    #[allow(clippy::disallowed_methods)]
+    fn open(dir: &std::path::Path, written: usize) -> crate::runtime::io::File {
+        let path = dir.join("app.js");
+        std::fs::write(&path, vec![b'd'; written]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        crate::runtime::io::File::from_shared(std::sync::Arc::new(file))
+    }
+
+    fn cfg(max_file_size_bytes: u64, max_total_bytes: u64) -> cache::StaticContentCacheConfig {
+        cache::StaticContentCacheConfig {
+            enabled: true,
+            valid_duration_secs: 60,
+            max_entries: usize::MAX,
+            max_file_size_bytes,
+            max_total_bytes,
+            ..Default::default()
+        }
+    }
+
+    const LEN: u64 = 300 * 1024;
+
+    fn version() -> cache::FileVersion {
+        cache::FileVersion {
+            len: LEN,
+            modified: None,
+            id: Default::default(),
+        }
+    }
+
+    fn wanted<'a>(at: cache::At<'a>, cfg: &'a cache::StaticContentCacheConfig) -> Wanted<'a> {
+        Wanted {
+            at,
+            encoding: AcceptedEncoding::Gzip,
+            level: 6,
+            ident: file_ident(LEN, None, Default::default()),
+            read: Default::default(),
+            cfg,
+        }
+    }
+
+    /// B-903: HTTP/1.1 も、読みを待った同時の外れは圧縮を 1 回だけする
+    #[test]
+    #[serial_test::serial(compress_budget)]
+    fn b903_h1_misses_that_waited_for_the_read_compress_once() {
+        use std::future::Future;
+        use std::task::{Context, Poll};
+        let dir = tempfile::tempdir().unwrap();
+        let file = open(dir.path(), LEN as usize);
+        let root = cache::StaticRoot::open_dir_for_test(dir.path());
+        // 本体のキャッシュには入らない大きさ
+        let cfg = cfg(1024, 1 << 40);
+        let of = wanted(cache::At::new(&root, "app.js"), &cfg);
+        let compression = CompressionConfig::default();
+        let _pausing = crate::runtime::io::chunk_reads::Pausing::start();
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let before = compress_hooks::calls();
+        let mut one = std::pin::pin!(compress_file(&file, version(), &of, &compression));
+        let mut two = std::pin::pin!(compress_file(&file, version(), &of, &compression));
+        assert!(one.as_mut().poll(&mut cx).is_pending());
+        assert!(two.as_mut().poll(&mut cx).is_pending(), "both have missed");
+        let Poll::Ready(Ok(Some(one))) = one.as_mut().poll(&mut cx) else {
+            panic!("the first response");
+        };
+        let Poll::Ready(Ok(Some(two))) = two.as_mut().poll(&mut cx) else {
+            panic!("the second response");
+        };
+        assert_eq!(compress_hooks::calls() - before, 1);
+        assert_eq!(one.as_ptr(), two.as_ptr());
+    }
+
+    /// B-903: 本体のキャッシュが満杯の時は、丸ごと読む前に結果を引く。在れば読まずに返し、無くて場所も無ければ読まない
+    #[test]
+    #[serial_test::serial(compress_budget)]
+    fn b903_h1_full_content_cache_looks_up_the_result_before_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        // 読めば短すぎて失敗する
+        let file = open(dir.path(), 10);
+        let root = cache::StaticRoot::open_dir_for_test(dir.path());
+        let roomy = cfg(1 << 30, 1 << 40);
+        let at = cache::At::new(&root, "app.js");
+        let made = wanted(at, &roomy).get_or(|| b"made".to_vec()).unwrap();
+
+        let full = cfg(1 << 30, 0);
+        let compression = CompressionConfig::default();
+        let ask = |name: &str| {
+            let of = wanted(cache::At::new(&root, name), &full);
+            block_on(compress_file(&file, version(), &of, &compression))
+        };
+        assert_eq!(ask("app.js"), Ok(Some(made)));
+        assert_eq!(ask("other.js"), Ok(None));
+    }
+
+    /// B-1235: 圧縮器が失敗したら圧縮せずに送り（`Ok(None)`）、失敗した結果を覚えない
+    #[test]
+    #[serial_test::serial(compress_budget)]
+    fn b1235_h1_a_failed_compression_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = open(dir.path(), LEN as usize);
+        let root = cache::StaticRoot::open_dir_for_test(dir.path());
+        let cfg = cfg(1024, 1 << 40);
+        let of = wanted(cache::At::new(&root, "app.js"), &cfg);
+        let compression = CompressionConfig::default();
+        let ask = || block_on(compress_file(&file, version(), &of, &compression));
+        {
+            let _failing = compress_hooks::Failing::start();
+            assert_eq!(ask(), Ok(None));
+        }
+        let before = compress_hooks::calls();
+        assert!(ask().unwrap().is_some());
+        assert_eq!(compress_hooks::calls() - before, 1, "nothing was kept");
     }
 }

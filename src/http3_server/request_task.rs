@@ -2075,17 +2075,23 @@ impl H3BufferedTask {
                     )
                 };
 
+                // 圧縮器が失敗したら `None` で、圧縮せずに送る（`Vary` は付ける。B-1235）
+                let compressed =
+                    should_compress.and_then(|enc| compress_body_h3(&body, enc, compression));
+
                 // レスポンスヘッダ + H2C trailers をマージ（B-39）
                 let mut owned_headers = merge_response_headers_and_trailers(
                     &resp_header_store,
                     &trailers,
-                    should_compress.is_some(),
+                    compressed.is_some(),
                 );
                 // B-279: 圧縮した本文には Content-Encoding と Vary を付ける（以前は付けず、クライアントは圧縮された
                 // 本文をそのまま受け取った。バッファ経路＝Wasm・`buffering = "full"` の上流の応答）
                 if let Some(enc) = should_compress {
-                    owned_headers
-                        .push((b"content-encoding".to_vec(), enc.as_header_value().to_vec()));
+                    if compressed.is_some() {
+                        owned_headers
+                            .push((b"content-encoding".to_vec(), enc.as_header_value().to_vec()));
+                    }
                     if !owned_headers
                         .iter()
                         .any(|(n, _)| n.eq_ignore_ascii_case(b"vary"))
@@ -2098,12 +2104,7 @@ impl H3BufferedTask {
                 if should_compress.is_some() {
                     cache_ctx = None;
                 }
-                let response_body = if let Some(enc) = should_compress {
-                    compress_body_h3(&body, enc, compression)
-                } else {
-                    body
-                };
-                let response_body = Bytes::from(response_body);
+                let response_body = Bytes::from(compressed.unwrap_or(body));
 
                 let resp_headers: Vec<(&[u8], &[u8])> = owned_headers
                     .iter()

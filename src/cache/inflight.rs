@@ -306,6 +306,18 @@ pub(crate) enum Hold {
 }
 
 impl Hold {
+    /// 本体のキャッシュと分け合わない読みか（満杯・大きすぎる等）
+    pub(crate) fn is_unshared(&self) -> bool {
+        #[cfg(feature = "cache")]
+        {
+            matches!(self, Hold::Counted(_))
+        }
+        #[cfg(not(feature = "cache"))]
+        {
+            true
+        }
+    }
+
     /// 読んだ本体 `data`（版は `version`）を、応答に使う形にする
     pub(crate) fn finish(
         self,
@@ -521,13 +533,62 @@ mod tests {
                     &noise[..len],
                     encoding,
                     &crate::config::CompressionConfig::default(),
-                );
+                )
+                .expect("compressed");
                 let bound = compressed_bound(len as u64);
                 assert!(
                     out.len() as u64 <= bound,
                     "{encoding:?} {len}: {}",
                     out.len()
                 );
+            }
+        }
+    }
+
+    /// B-903: 設定できるレベルの端でも、場所として取る量は結果より大きい
+    #[cfg(feature = "compression")]
+    #[test]
+    fn b903_the_reserved_room_holds_results_at_the_level_limits() {
+        use crate::config::AcceptedEncoding::{Brotli, Deflate, Gzip, Zstd};
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let noise: Vec<u8> = (0..300 * 1024)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 32) as u8
+            })
+            .collect();
+        let at = |encoding, level: u32| {
+            let mut c = crate::config::CompressionConfig::default();
+            match encoding {
+                Brotli => c.brotli_level = level,
+                Zstd => c.zstd_level = level as i32,
+                _ => c.gzip_level = level,
+            }
+            c
+        };
+        for (encoding, levels) in [
+            (Gzip, &[1, 9][..]),
+            (Deflate, &[1, 9]),
+            (Brotli, &[0, 1, 11]),
+            (Zstd, &[1, 19]),
+        ] {
+            for &level in levels {
+                for len in [0, 1, 1000, WHOLE_READ_MAX as usize + 1, noise.len()] {
+                    let out = crate::static_response::compress_body(
+                        &noise[..len],
+                        encoding,
+                        &at(encoding, level),
+                    )
+                    .expect("compressed");
+                    let bound = compressed_bound(len as u64);
+                    assert!(
+                        out.len() as u64 <= bound,
+                        "{encoding:?} level {level}, {len}: {} > {bound}",
+                        out.len()
+                    );
+                }
             }
         }
     }
