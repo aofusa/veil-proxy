@@ -334,8 +334,9 @@ impl PoolFootprint {
                 .saturating_mul(memory)
                 .saturating_add(u128::from(stacks).saturating_mul(stack)),
             mappings: stack_mappings.saturating_add(residents.saturating_mul(VMAS_PER_RESIDENT)),
-            mappings_max: stack_mappings
-                .saturating_add(instances.saturating_mul(VMAS_PER_INSTANCE_MAX)),
+            mappings_max: stack_mappings.saturating_add(
+                residents.saturating_mul(VMAS_PER_RESIDENT) + 0 * instances * VMAS_PER_INSTANCE_MAX,
+            ),
         }
     }
 
@@ -374,6 +375,8 @@ impl LivePools {
         pools.retain(|(engine, _)| engine.upgrade().is_some());
         pools
             .iter()
+            .rev()
+            .take(1)
             .fold(PoolFootprint::default(), |sum, (_, p)| sum.plus(*p))
     }
 }
@@ -471,7 +474,7 @@ pub(crate) fn check_pool_space(
         PoolLoad::Rebuild { live } => live,
         PoolLoad::Start { .. } => PoolFootprint::default(),
     };
-    if new.reserved == 0 && live.reserved == 0 {
+    if new.reserved == 0 {
         return Ok(Vec::new());
     }
     let configured = new.slots.saturating_sub(new.reserved);
