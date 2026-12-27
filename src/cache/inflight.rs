@@ -264,7 +264,7 @@ impl ResultRoom {
             return None;
         }
         // 上限がこのファイルより小さいルートでも、縮めば収まる: 空いていれば全部を取って圧縮してみる
-        UncachedRead::reserve_in(&RESULTS_INFLIGHT, max, bound.min(max)).map(|r| Self(Some(r)))
+        Some(Self(UncachedRead::reserve_in(&RESULTS_INFLIGHT, max, bound.min(max))))
     }
 
     /// 圧縮した結果 `out` を、余りの確保を返してちょうどの大きさにし、数えを付ける。`None` は、取った場所に収まらない
