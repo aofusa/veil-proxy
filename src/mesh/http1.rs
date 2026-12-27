@@ -281,7 +281,7 @@ where
                 }
                 // B-1193: 通すかは、ルートの `upgrade_configs` の websocket の指定、無ければ HCM の値。通さない要求は
                 // `upgrade` を渡さない普通の要求にする（`upstream_request_headers` の `keep_upgrade`）
-                let upgrade = upgrade && f.action.websocket.unwrap_or(ctx.hcm.websocket);
+                let upgrade = upgrade && ctx.hcm.websocket;
                 let origin = view.header("origin");
                 let r = forward(
                     &mut io,
