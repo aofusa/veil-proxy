@@ -845,6 +845,9 @@ pub(crate) fn spawn_ticker(engine: &Engine, limits: &Limits) -> anyhow::Result<A
 }
 
 #[cfg(test)]
+mod yield_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
