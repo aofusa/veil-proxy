@@ -145,6 +145,16 @@ sent uncompressed. Files up to 64 KiB and files served from the static content c
 256 KiB have a separate limit of their own first. A file counts only until it is compressed, so a client that reads the
 response slowly does not use up this limit.
 
+The compressed results of static files are limited too, because a result stays in memory until the client has read it.
+Results kept in the cache of compressed results (see
+[Static Content Cache and Compressed Variants](#static-content-cache-and-compressed-variants)) count toward
+`max_total_bytes` of `[static_file_cache]`. Results that are not in that cache (it is off or full) count toward a
+second total with the same limit, 64 MiB by default, which applies even when `[static_file_cache]` is off; files and
+results up to 64 KiB do not count, and files up to 256 KiB use the separate limit above first. When there is no room
+for a result, the file is sent uncompressed. If many clients download large compressible files slowly and you see
+responses without `Content-Encoding`, raise `max_total_bytes` or serve
+[precompressed files](#precompressed-static-files).
+
 To compress, veil collects the whole upstream body first, up to 64 MiB. If a response of unknown length or a chunked response goes past that, veil stops and returns 502.
 
 ### Precompressed Static Files
@@ -335,7 +345,8 @@ both are needed for HTTP/2 and HTTP/3 static serving to avoid offloaded system c
 With `[static_file_cache]` enabled and `[route.compression]` on, the compressed result of a File route is cached too,
 keyed by the directory the route opened, the name below it, the encoding and the compression level (a level changed
 by a reload never serves an old result). It has no
-switch of its own, uses the `max_entries` and `max_total_bytes` of `[static_file_cache]`, and is dropped together with
+switch of its own, uses the `max_entries` and `max_total_bytes` of `[static_file_cache]` (counted separately from the
+bodies, so the two together can reach twice the limit), and is dropped together with
 the body entry whenever that entry is invalidated or replaced (mtime revalidation, expiry, a failed read), so a
 request never gets a compressed copy of old content. A compressed result, a cached body and the record of which
 precompressed siblings exist are used only for the same file: the same size and modification time, and the same
@@ -362,9 +373,9 @@ directory it was opened through. Two routes whose directories overlap (`/` → `
 a directory opened after a link switch or a reload starts with no entries.
 
 The limits (`[static_file_cache]` `max_entries` and `max_total_bytes`, `open_file_cache_max_entries` and the route
-settings) hold for the whole process and are not exceeded when many workers fill a cache at the same time. A body
-that left the cache counts toward `max_total_bytes` until the last response sending it is done and every worker that
-used it has let it go (see below), so clients that do not read their responses cannot make replaced bodies pile up
+settings) hold for the whole process and are not exceeded when many workers fill a cache at the same time. A body or
+a compressed result that left the cache counts toward `max_total_bytes` until the last response sending it is done and every worker that
+used it has let it go (see below), so clients that do not read their responses cannot make replaced ones pile up
 beyond the limit; until there is room again, files that do not fit are sent as if the cache were off. A route's
 `[route.open_file_cache] max_entries` above `open_file_cache_max_entries` counts as `open_file_cache_max_entries`, for
 the record of precompressed siblings too. Each worker
@@ -373,8 +384,8 @@ bodies and compressed results are stored once, and each worker adds roughly 160 
 again after it expired, dropped at the limit, or dropped because its route's directory changed) keeps its memory, and
 for `open_file_cache` its file descriptor, until each worker that used it lets it go: when the worker next asks for
 that name, within about a second while it serves static requests, and when it is idle (an HTTP/1.1 and HTTP/2 worker
-that has had no new connection for a second, an HTTP/3 worker that has had no packet to read). A body kept this way
-still counts toward `max_total_bytes`. The worker hands the
+that has had no new connection for a second, an HTTP/3 worker that has had no packet to read). A body or a compressed
+result kept this way still counts toward `max_total_bytes`. The worker hands the
 last reference to a background thread, which closes the descriptor and frees the memory. A worker that stops serving
 static files but never goes idle keeps what it holds, at most the largest limit of each cache (for bodies and
 compressed results, the largest `max_entries` and `max_total_bytes` among `[static_file_cache]` and the routes'

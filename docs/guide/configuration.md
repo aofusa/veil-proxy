@@ -50,7 +50,7 @@ The following table lists default values for major configuration options:
 | `[static_file_cache]` | `valid_duration_secs` | `60` | Cache validity (seconds) |
 | `[static_file_cache]` | `max_entries` | `1024` | Max cache entries |
 | `[static_file_cache]` | `max_file_size_bytes` | `1048576` | Max file size to cache (bytes). A file larger than `max_total_bytes` is never cached |
-| `[static_file_cache]` | `max_total_bytes` | `67108864` | Max total cached bytes |
+| `[static_file_cache]` | `max_total_bytes` | `67108864` | Max total cached bytes. Also the limit for on-the-fly compressed results that are not in the cache, even when it is off |
 | `[static_file_cache]` | `revalidate_mtime` | `false` | Re-stat mtime on hit (true reintroduces a syscall on the hot path) |
 | `[static_file_cache]` | `watch` | `false` | Follow disk changes by change notification (one atomic load on a hit; default for routes) |
 | `[static_file_cache]` | *(no separate key)* | — | When this section is enabled, compressed variants of File-route static responses (per path/encoding/level) are also cached, reusing this section's `max_entries`/`max_total_bytes`; invalidated together with the body cache entry |
