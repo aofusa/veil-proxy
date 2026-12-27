@@ -1339,6 +1339,11 @@ mod tests {
         const URL: &[u8] = b"type.googleapis.com/";
         let dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/istio/1.31.1");
+        // `tests/` を含まない配布物では飛ばす（控えが在る事は `tests/mesh_istio_fixtures.rs` が固定する）
+        if !dir.is_dir() {
+            eprintln!("skipping: {} is not there", dir.display());
+            return;
+        }
         wire::take_told();
         let mut responses = 0;
         let mut unlisted = BTreeSet::new();
@@ -1386,7 +1391,9 @@ mod tests {
             "FilterChain.transport_socket_connect_timeout (9)",
             "HttpConnectionManager.http2_protocol_options (9)",
             "Listener.access_log (22)",
-            "LocalityLbEndpoints.load_balancing_weight (3)",
+            "Listener.continue_on_listener_filters_timeout (17)",
+            "Listener.listener_filters_timeout (15)",
+            "ListenerFilter.filter_disabled (4)",
             "RouteAction.max_grpc_timeout (23)",
             "RouteAction.max_stream_duration (36)",
         ];

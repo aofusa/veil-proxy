@@ -880,21 +880,490 @@ fn wire_report_groups_and_logs_each_kind_once() {
         ]
     );
     assert!(told.lines("[xds]", report(&both)).is_empty());
-    assert!(!told.once("Node.append_host (38)"));
-    assert!(told.once("another line"));
-    assert!(!told.once("another line"));
+    assert_eq!(told.once("a line").as_deref(), Some("a line"));
+    assert_eq!(told.once("a line"), None);
 
     let mut r = Report::default();
     for tag in 1000..1000 + MAX_LOGGED as u32 + 2 {
         r.add("x", walk(&int(tag, 1)));
     }
     let lines = told.lines("[xds]", r);
-    // 3 種類は覚えている
-    assert_eq!(lines.len(), MAX_LOGGED - 3 + 1);
+    // 2 種類は覚えている
+    assert_eq!(lines.len(), MAX_LOGGED - 2 + 1);
     assert!(
         lines.last().unwrap().contains("more than 1024 kinds"),
         "{lines:?}"
     );
     assert!(told.lines("[xds]", report(&[("d", int(99, 1))])).is_empty());
-    assert!(!told.once("yet another line"));
+    // 欄の種類の枠が尽きても、欄でない行は出る
+    assert!(told.once("yet another line").is_some());
+
+    // 欄でない行（外からの型 URL を含む）が枠を使い切っても、欄の種類は出る。尽きた事は 1 行だけ
+    let mut told = Told::default();
+    for i in 0..MAX_LOGGED {
+        assert!(told.once(&format!("line {i}")).is_some());
+    }
+    let full = told.once("one more").unwrap();
+    assert!(full.contains("more than 1024 distinct warnings"), "{full}");
+    assert_eq!(told.once("and another"), None);
+    assert_eq!(told.once("line 0"), None);
+    assert_eq!(told.lines("[xds]", report(&[("d", int(99, 1))])).len(), 1);
+}
+
+/// 番号の宣言の強さと名前を、型ごとに確かめる。欄の中身は、中身の在るメッセージ（`ignore` でなければ必ず指摘になる）
+fn declared<M: Message + Default + WireKnown>(
+    deny: &[(u32, &str)],
+    warn: &[(u32, &str)],
+    ignore: &[u32],
+) {
+    let got = |tag: u32| found::<M>(&len(tag, &int(1, 1)));
+    for (list, level) in [(deny, "R "), (warn, "W ")] {
+        for (tag, name) in list {
+            let found = got(*tag);
+            assert!(
+                found.len() == 1
+                    && found[0].starts_with(level)
+                    && found[0].ends_with(&format!(".{name} ({tag})")),
+                "{level}{name} ({tag}): {found:?}"
+            );
+        }
+    }
+    for tag in ignore {
+        assert_eq!(got(*tag), Vec::<String>::new(), "{tag}");
+    }
+}
+
+/// F-431: 制御プレーンの型に宣言した番号。番号と名前は、公開の proto の定義と同じ
+#[test]
+fn f431_u3b_declared_numbers_have_the_decided_severity() {
+    use crate::mesh::xds::{proto as p, rbac as r};
+    use crate::mesh::{jwt as j, tracing as t};
+    declared::<p::AsyncDataSource>(&[(2, "remote")], &[], &[]);
+    declared::<p::BindConfig>(&[], &[(5, "extra_source_addresses")], &[]);
+    declared::<p::CertificateValidationContext>(
+        &[],
+        &[
+            (8, "allow_expired_certificate"),
+            (10, "trust_chain_verification"),
+            (18, "suppress_client_ca_list"),
+        ],
+        &[],
+    );
+    declared::<p::Cluster>(
+        &[(59, "transport_socket_matcher")],
+        &[
+            (30, "upstream_connection_options"),
+            (38, "cluster_type"),
+            (52, "maglev_lb_config"),
+        ],
+        &[],
+    );
+    declared::<p::ClusterWeight>(
+        &[
+            (3, "metadata_match"),
+            (10, "typed_per_filter_config"),
+            (12, "cluster_header"),
+        ],
+        &[],
+        &[],
+    );
+    declared::<p::CommonHttpProtocolOptions>(
+        &[],
+        &[
+            (2, "max_headers_count"),
+            (3, "max_connection_duration"),
+            (4, "max_stream_duration"),
+            (5, "headers_with_underscores_action"),
+            (7, "max_response_headers_kb"),
+            (8, "max_connection_duration_jitter"),
+        ],
+        &[],
+    );
+    declared::<p::CommonTlsContext>(
+        &[
+            (2, "tls_certificates"),
+            (9, "tls_certificate_certificate_provider"),
+            (11, "tls_certificate_certificate_provider_instance"),
+            (14, "tls_certificate_provider_instance"),
+            (16, "custom_tls_certificate_selector"),
+        ],
+        &[(15, "key_log")],
+        &[],
+    );
+    declared::<p::ConfigSource>(
+        &[
+            (1, "path"),
+            (5, "self"),
+            (7, "authorities"),
+            (8, "path_config_source"),
+        ],
+        &[],
+        &[],
+    );
+    declared::<p::ConnectConfig>(&[(1, "proxy_protocol_config"), (2, "allow_post")], &[], &[]);
+    declared::<p::DataSource>(&[(5, "watched_directory")], &[], &[]);
+    declared::<p::DirectResponseAction>(&[(3, "body_format")], &[], &[]);
+    declared::<p::DownstreamTlsContext>(
+        &[
+            (4, "session_ticket_keys"),
+            (5, "session_ticket_keys_sds_secret_config"),
+        ],
+        &[
+            (6, "session_timeout"),
+            (7, "disable_stateless_session_resumption"),
+            (8, "ocsp_staple_policy"),
+            (9, "full_scan_certs_on_sni_mismatch"),
+            (10, "disable_stateful_session_resumption"),
+            (11, "prefer_client_ciphers"),
+        ],
+        &[],
+    );
+    declared::<p::Endpoint>(&[], &[(4, "additional_addresses")], &[]);
+    declared::<p::ExtensionConfigSource>(&[], &[], &[1]);
+    declared::<p::Filter>(&[(5, "config_discovery")], &[], &[]);
+    declared::<p::FilterChain>(&[(4, "use_proxy_proto")], &[], &[]);
+    declared::<p::FilterChainMatch>(
+        &[
+            (4, "address_suffix"),
+            (5, "suffix_len"),
+            (12, "source_type"),
+            (13, "direct_source_prefix_ranges"),
+        ],
+        &[],
+        &[],
+    );
+    declared::<p::HcmHttpProtocolOptions>(
+        &[],
+        &[
+            (7, "max_response_headers_kb"),
+            (8, "max_connection_duration_jitter"),
+        ],
+        &[],
+    );
+    declared::<p::Http2ProtocolOptions>(
+        &[],
+        &[
+            (2, "max_concurrent_streams"),
+            (3, "initial_stream_window_size"),
+            (4, "initial_connection_window_size"),
+            (15, "connection_keepalive"),
+        ],
+        &[],
+    );
+    declared::<p::HttpConnectionManager>(
+        &[
+            (31, "scoped_routes"),
+            (39, "strip_matching_host_port"),
+            (42, "strip_any_host_port"),
+            (46, "original_ip_detection_extensions"),
+            (47, "strip_trailing_host_dot"),
+            (50, "typed_header_validation_config"),
+            (52, "early_header_mutation_extensions"),
+            (60, "forward_client_cert_matcher"),
+        ],
+        &[
+            (6, "add_user_agent"),
+            (8, "http_protocol_options"),
+            (12, "drain_timeout"),
+            (20, "represent_ipv4_remote_address_as_ipv4_mapped_ipv6"),
+            (21, "skip_xff_append"),
+            (22, "via"),
+            (26, "delayed_close_timeout"),
+            (29, "max_request_headers_kb"),
+            (32, "preserve_external_request_id"),
+            (37, "always_set_request_id_in_response"),
+            (38, "local_reply_config"),
+            (40, "stream_error_on_invalid_http_message"),
+            (43, "path_normalization_options"),
+            (44, "http3_protocol_options"),
+            (48, "scheme_header_transformation"),
+            (49, "proxy_status_config"),
+            (53, "add_proxy_protocol_connection_state"),
+            (54, "access_log_flush_interval"),
+            (55, "flush_access_log_on_new_request"),
+            (56, "access_log_options"),
+            (57, "append_local_overload"),
+            (58, "http1_safe_max_connection_duration"),
+            (59, "stream_flush_timeout"),
+            (61, "forward_proto_config"),
+            (62, "drain_timeout_jitter"),
+        ],
+        &[],
+    );
+    declared::<p::HttpFault>(
+        &[(3, "upstream_cluster"), (5, "downstream_nodes")],
+        &[(6, "max_active_faults"), (7, "response_rate_limit")],
+        &[8, 9, 10, 11, 12, 13, 14, 15, 16],
+    );
+    declared::<p::HttpProtocolOptions>(&[(6, "http_filters")], &[], &[]);
+    declared::<p::Listener>(
+        &[],
+        &[
+            (5, "per_connection_buffer_limit_bytes"),
+            (6, "metadata"),
+            (7, "deprecated_v1"),
+            (8, "drain_type"),
+            (10, "transparent"),
+            (11, "freebind"),
+            (12, "tcp_fast_open_queue_length"),
+            (13, "socket_options"),
+            (15, "listener_filters_timeout"),
+            (17, "continue_on_listener_filters_timeout"),
+            (18, "udp_listener_config"),
+            (19, "api_listener"),
+            (21, "reuse_port"),
+            (24, "tcp_backlog_size"),
+            (28, "stat_prefix"),
+            (29, "enable_reuse_port"),
+            (30, "enable_mptcp"),
+            (31, "ignore_global_conn_limit"),
+            (33, "additional_addresses"),
+            (35, "bypass_overload_manager"),
+            (36, "fcds_config"),
+            (37, "tcp_keepalive"),
+            (38, "per_connection_buffer_high_watermark_timeout"),
+        ],
+        &[],
+    );
+    declared::<p::ListenerFilter>(&[(5, "config_discovery")], &[(4, "filter_disabled")], &[]);
+    declared::<p::LocalityLbEndpoints>(&[], &[], &[3]);
+    declared::<p::OutlierDetection>(
+        &[],
+        &[
+            (14, "enforcing_consecutive_local_origin_failure"),
+            (15, "enforcing_local_origin_success_rate"),
+        ],
+        &[],
+    );
+    declared::<p::RedirectAction>(&[(9, "regex_rewrite"), (10, "path_rewrite")], &[], &[]);
+    declared::<p::RegexMatcher>(&[], &[], &[1]);
+    declared::<p::RetryPolicy>(&[], &[(4, "retry_priority"), (8, "retry_back_off")], &[]);
+    declared::<p::Route>(
+        &[(17, "filter_action")],
+        &[
+            (16, "per_request_buffer_limit_bytes"),
+            (20, "request_body_buffer_limit"),
+        ],
+        &[15, 19],
+    );
+    declared::<p::RouteAction>(
+        &[
+            (4, "metadata_match"),
+            (26, "internal_redirect_action"),
+            (29, "host_rewrite_header"),
+            (34, "internal_redirect_policy"),
+            (35, "host_rewrite_path_regex"),
+            (37, "cluster_specifier_plugin"),
+            (39, "inline_cluster_specifier_plugin"),
+            (41, "path_rewrite_policy"),
+            (44, "host_rewrite"),
+            (45, "path_rewrite"),
+        ],
+        &[
+            (7, "auto_host_rewrite"),
+            (11, "priority"),
+            (13, "rate_limits"),
+            (14, "include_vh_rate_limits"),
+            (27, "hedge_policy"),
+            (28, "grpc_timeout_offset"),
+            (33, "retry_policy_typed_config"),
+            (40, "early_data_policy"),
+            (42, "flush_timeout"),
+        ],
+        &[31],
+    );
+    declared::<p::RouteConfiguration>(
+        &[
+            (3, "internal_only_headers"),
+            (9, "vhds"),
+            (15, "ignore_path_parameters_in_path_matching"),
+            (16, "typed_per_filter_config"),
+            (18, "vhost_header"),
+        ],
+        &[
+            (10, "most_specific_header_mutations_wins"),
+            (12, "cluster_specifier_plugins"),
+            (13, "request_mirror_policies"),
+        ],
+        &[17],
+    );
+    declared::<p::RuntimeFractionalPercent>(&[], &[(2, "runtime_key")], &[]);
+    declared::<p::Secret>(
+        &[(3, "session_ticket_keys"), (5, "generic_secret")],
+        &[],
+        &[],
+    );
+    declared::<p::SetCurrentClientCertDetails>(&[], &[(7, "format")], &[]);
+    declared::<p::SubjectAltNameMatcher>(&[(3, "oid")], &[], &[]);
+    declared::<p::TcpProxy>(
+        &[(9, "metadata_match"), (19, "proxy_protocol_tlvs")],
+        &[
+            (3, "downstream_idle_timeout"),
+            (4, "upstream_idle_timeout"),
+            (7, "max_connect_attempts"),
+            (11, "hash_policy"),
+            (13, "max_downstream_connection_duration"),
+            (14, "on_demand"),
+            (15, "access_log_flush_interval"),
+            (16, "flush_access_log_on_connected"),
+            (17, "access_log_options"),
+            (18, "backoff_options"),
+            (20, "max_downstream_connection_duration_jitter_percentage"),
+            (21, "upstream_connect_mode"),
+            (22, "max_early_data_bytes"),
+            (23, "proxy_protocol_tlv_merge_policy"),
+            (24, "check_drain_close"),
+        ],
+        &[],
+    );
+    declared::<p::TlsCertificate>(
+        &[
+            (3, "password"),
+            (6, "private_key_provider"),
+            (7, "watched_directory"),
+            (8, "pkcs12"),
+        ],
+        &[(4, "ocsp_staple"), (5, "signed_certificate_timestamp")],
+        &[],
+    );
+    declared::<p::UpstreamFilter>(&[(3, "config_discovery")], &[], &[]);
+    declared::<p::UpstreamHttpProtocolOptions>(&[(3, "override_auto_sni_header")], &[], &[]);
+    declared::<p::UpstreamTlsContext>(
+        &[(6, "auto_host_sni")],
+        &[
+            (3, "allow_renegotiation"),
+            (4, "max_session_keys"),
+            (5, "enforce_rsa_key_usage"),
+        ],
+        &[],
+    );
+    declared::<p::VirtualHost>(
+        &[(21, "matcher")],
+        &[
+            (6, "rate_limits"),
+            (17, "hedge_policy"),
+            (18, "per_request_buffer_limit_bytes"),
+            (20, "retry_policy_typed_config"),
+            (22, "request_mirror_policies"),
+            (25, "request_body_buffer_limit"),
+        ],
+        &[5, 19, 23, 24],
+    );
+    declared::<p::WasmPluginConfig>(
+        &[],
+        &[(8, "reload_config"), (9, "allow_on_headers_stop_iteration")],
+        &[],
+    );
+    declared::<p::WasmVmConfig>(
+        &[(6, "nack_on_code_cache_miss")],
+        &[(5, "allow_precompiled")],
+        &[],
+    );
+    declared::<p::WdsWorkload>(
+        &[],
+        &[
+            (4, "network"),
+            (5, "tunnel_protocol"),
+            (8, "waypoint"),
+            (9, "node"),
+            (12, "workload_type"),
+            (14, "native_tunnel"),
+            (16, "authorization_policies"),
+            (17, "status"),
+            (19, "network_gateway"),
+            (21, "hostname"),
+            (22, "services"),
+            (23, "application_tunnel"),
+            (24, "locality"),
+            (25, "network_mode"),
+            (26, "extensions"),
+            (27, "capacity"),
+        ],
+        &[],
+    );
+    declared::<p::WeightedCluster>(&[], &[(4, "header_name"), (5, "use_hash_policy")], &[2]);
+    declared::<p::hash_policy::Cookie>(&[], &[(2, "ttl"), (3, "path"), (4, "attributes")], &[]);
+    declared::<p::tcp_proxy::ClusterWeight>(&[(3, "metadata_match")], &[], &[]);
+    declared::<p::tcp_proxy::TunnelingConfig>(
+        &[],
+        &[
+            (4, "propagate_response_headers"),
+            (5, "post_path"),
+            (6, "propagate_response_trailers"),
+            (7, "request_id_extension"),
+            (8, "request_id_header"),
+            (9, "request_id_metadata_key"),
+            (10, "formatters"),
+        ],
+        &[],
+    );
+    declared::<r::FilterStateMatcher>(&[(3, "address_match")], &[], &[]);
+    declared::<r::Permission>(&[(13, "uri_template"), (14, "sourced_metadata")], &[], &[]);
+    declared::<r::Policy>(&[(5, "cel_config")], &[], &[]);
+    declared::<r::Principal>(&[(13, "sourced_metadata"), (14, "custom")], &[], &[]);
+    declared::<r::Rbac>(&[], &[(3, "audit_logging_options")], &[]);
+    declared::<r::RbacFilterHttp>(
+        &[],
+        &[(5, "shadow_matcher"), (7, "track_per_rule_stats")],
+        &[6],
+    );
+    declared::<r::RbacFilterNetwork>(
+        &[(4, "enforcement_type")],
+        &[(7, "shadow_matcher"), (8, "delay_deny")],
+        &[],
+    );
+    declared::<j::JwtAuthentication>(
+        &[(3, "filter_state_rules")],
+        &[(6, "strip_failure_response")],
+        &[7],
+    );
+    declared::<j::JwtProviderProto>(
+        &[(19, "subjects"), (21, "max_lifetime")],
+        &[
+            (14, "header_in_metadata"),
+            (16, "failed_status_in_metadata"),
+        ],
+        &[12],
+    );
+    declared::<t::CustomTag>(&[], &[(3, "environment"), (6, "value")], &[]);
+    declared::<t::HcmTracingFull>(
+        &[],
+        &[
+            (7, "max_path_tag_length"),
+            (10, "spawn_upstream_span"),
+            (13, "no_context_propagation"),
+        ],
+        &[],
+    );
+    declared::<t::ZipkinConfig>(
+        &[],
+        &[(4, "shared_span_context"), (8, "trace_context_option")],
+        &[],
+    );
+}
+
+/// F-431: `require_sni` は `false`（veil の動き）なら指摘せず、`true` は断る側
+#[test]
+fn f431_require_sni_is_refused_only_when_set() {
+    use crate::mesh::xds::proto::DownstreamTlsContext as D;
+    assert_eq!(found::<D>(&len(3, b"")), Vec::<String>::new());
+    assert_eq!(found::<D>(&len(3, &int(1, 0))), Vec::<String>::new());
+    assert_eq!(
+        found::<D>(&len(3, &int(1, 1))),
+        ["R DownstreamTlsContext.require_sni (3)"]
+    );
+}
+
+/// F-431: enum を読む int32 は、定義に無い値を指摘する
+#[test]
+fn f431_enums_read_as_int32_report_unknown_values() {
+    use crate::mesh::xds::proto as p;
+    let count = |l: Vec<String>| l.len();
+    assert_eq!(count(found::<p::Cluster>(&int(2, 4))), 0);
+    assert_eq!(count(found::<p::Cluster>(&int(2, 5))), 1);
+    assert_eq!(count(found::<p::VirtualHost>(&int(4, 2))), 0);
+    assert_eq!(count(found::<p::VirtualHost>(&int(4, 3))), 1);
+    assert_eq!(count(found::<p::SubjectAltNameMatcher>(&int(1, 5))), 0);
+    assert_eq!(count(found::<p::SubjectAltNameMatcher>(&int(1, 6))), 1);
+    assert_eq!(count(found::<p::Duration>(&int(2, 999_999_999))), 0);
 }

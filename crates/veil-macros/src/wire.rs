@@ -39,7 +39,7 @@ pub fn expand(item: TokenStream) -> Result<TokenStream> {
 /// What the `#[prost(...)]` attribute of a field or a oneof variant says.
 enum Shape {
     Scalar,
-    /// `int32` or `enumeration`: `#[wire(values(...))]` is allowed
+    /// `int32` or `enumeration`: `#[wire(values(...))]` is required
     Int32,
     Message,
     /// A map; `true` if the value is a message
@@ -183,10 +183,13 @@ fn second_generic(ty: &Type) -> Option<&Type> {
         .nth(1)
 }
 
-/// `values(0..=4, 6)` on a field, with an optional `deny` or `warn` next to it.
+/// `values(0..=4, 6)` on a field, with an optional `deny` or `warn` next to it, or
+/// `values(any, "reason")` when the number is not checked.
 #[derive(Default)]
 struct FieldWire {
     values: Option<(Span, Vec<(i32, i32)>)>,
+    /// Where `values(any, ...)` was written
+    any: Option<Span>,
     level: Option<TokenStream>,
 }
 
@@ -195,11 +198,20 @@ fn field_wire(attrs: &[Attribute]) -> Result<FieldWire> {
     for a in attrs.iter().filter(|a| a.path().is_ident("wire")) {
         a.parse_nested_meta(|meta| {
             if meta.path.is_ident("values") {
-                if out.values.is_some() {
+                if out.values.is_some() || out.any.is_some() {
                     return Err(meta.error("`values` is given twice"));
                 }
                 let inner;
                 parenthesized!(inner in meta.input);
+                let ahead = inner.fork();
+                if ahead.parse::<Ident>().is_ok_and(|i| i == "any") {
+                    inner.parse::<Ident>()?;
+                    inner.parse::<Token![,]>()?;
+                    reason(&inner)?;
+                    end(&inner)?;
+                    out.any = Some(meta.path.span());
+                    return Ok(());
+                }
                 let list = Punctuated::<Expr, Token![,]>::parse_terminated(&inner)?;
                 let ranges = list.iter().map(value_range).collect::<Result<Vec<_>>>()?;
                 if ranges.is_empty() {
@@ -268,6 +280,20 @@ fn field_entry(name: &str, ty: &Type, attrs: &[Attribute], p: &Prost) -> Result<
         let t = message_type(ty);
         quote!(<#t as crate::mesh::wire::WireKnown>::spec)
     };
+    // An `int32` is how prost reads an enum, so a forgotten `values` would accept any number as
+    // known. Every one says which values it reads, or why it does not care.
+    if matches!(p.shape, Shape::Int32) && wire.values.is_none() && wire.any.is_none() {
+        return Err(Error::new(
+            ty.span(),
+            "an int32 field needs `#[wire(values(..))]` or `#[wire(values(any, \"reason\"))]`",
+        ));
+    }
+    if let Some(at) = wire.any.filter(|_| !matches!(p.shape, Shape::Int32)) {
+        return Err(Error::new(
+            at,
+            "`values` needs an int32 or enumeration field",
+        ));
+    }
     let kind = match (&p.shape, wire.values) {
         (Shape::Int32, Some((_, ranges))) => {
             let (lo, hi): (Vec<_>, Vec<_>) = ranges.into_iter().unzip();
@@ -611,6 +637,9 @@ mod tests {
                     d: Option<m::Kind>,
                     #[prost(uint32, repeated, packed = "false", tag = "6")]
                     e: Vec<u32>,
+                    #[prost(int32, tag = "7")]
+                    #[wire(values(any, "a number, not an enum"))]
+                    f: i32,
                 }
             },
             quote! { #[wire(warn)] struct Empty {} },
@@ -739,6 +768,22 @@ mod tests {
             (
                 quote!(#[prost(int32, tag = "1")] #[wire(values())] a: i32),
                 "at least one value",
+            ),
+            (
+                quote!(#[prost(int32, tag = "1")] a: i32),
+                "an int32 field needs",
+            ),
+            (
+                quote!(#[prost(int32, tag = "1")] #[wire(values(any, " "))] a: i32),
+                "the reason is empty",
+            ),
+            (
+                quote!(#[prost(int32, tag = "1")] #[wire(values(any, "why"), deny)] a: i32),
+                "need `values(...)` first",
+            ),
+            (
+                quote!(#[prost(string, tag = "1")] #[wire(values(any, "why"))] a: String),
+                "needs an int32",
             ),
             (
                 quote!(#[prost(int32, tag = "1")] #[wire(deny)] a: i32),

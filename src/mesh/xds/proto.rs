@@ -28,6 +28,7 @@ pub struct Duration {
     #[prost(int64, tag = "1")]
     pub seconds: i64,
     #[prost(int32, tag = "2")]
+    #[wire(values(any, "a number, not an enum"))]
     pub nanos: i32,
 }
 
@@ -72,6 +73,10 @@ pub mod value {
     #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum Kind {
         #[prost(int32, tag = "1")]
+        #[wire(values(
+            any,
+            "`NULL_VALUE` is the only value, and free-form values are not walked"
+        ))]
         NullValue(i32),
         #[prost(double, tag = "2")]
         NumberValue(f64),
@@ -348,6 +353,7 @@ pub struct TransportSocket {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(deny(5, "watched_directory"))]
 pub struct DataSource {
     #[prost(oneof = "data_source::Specifier", tags = "1, 2, 3, 4")]
     pub specifier: Option<data_source::Specifier>,
@@ -413,6 +419,7 @@ pub struct CidrRange {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn)]
+#[wire(warn(5, "extra_source_addresses"))]
 pub struct BindConfig {
     #[prost(message, optional, tag = "1")]
     pub source_address: Option<SocketAddress>,
@@ -445,6 +452,7 @@ impl FractionalPercent {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn)]
+#[wire(warn(2, "runtime_key"))]
 pub struct RuntimeFractionalPercent {
     #[prost(message, optional, tag = "1")]
     pub default_value: Option<FractionalPercent>,
@@ -456,16 +464,9 @@ pub struct RuntimeFractionalPercent {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn)]
-#[wire(ignore(
-    15,
-    "listener_filters_timeout",
-    "veil applies its own protocol detection timeout"
-))]
-#[wire(ignore(
-    17,
-    "continue_on_listener_filters_timeout",
-    "veil applies its own protocol detection timeout"
-))]
+// veil の検出の時間切れは固定で、この 2 欄の指定どおりには動かない（B-1186）
+#[wire(warn(15, "listener_filters_timeout"))]
+#[wire(warn(17, "continue_on_listener_filters_timeout"))]
 #[wire(ignore(
     20,
     "connection_balance_config",
@@ -477,6 +478,27 @@ pub struct RuntimeFractionalPercent {
     "max_connections_to_accept_per_socket_event",
     "only how connections are accepted"
 ))]
+#[wire(warn(5, "per_connection_buffer_limit_bytes"))]
+#[wire(warn(6, "metadata"))]
+#[wire(warn(7, "deprecated_v1"))]
+#[wire(warn(8, "drain_type"))]
+#[wire(warn(10, "transparent"))]
+#[wire(warn(11, "freebind"))]
+#[wire(warn(12, "tcp_fast_open_queue_length"))]
+#[wire(warn(13, "socket_options"))]
+#[wire(warn(18, "udp_listener_config"))]
+#[wire(warn(19, "api_listener"))]
+#[wire(warn(21, "reuse_port"))]
+#[wire(warn(24, "tcp_backlog_size"))]
+#[wire(warn(28, "stat_prefix"))]
+#[wire(warn(29, "enable_reuse_port"))]
+#[wire(warn(30, "enable_mptcp"))]
+#[wire(warn(31, "ignore_global_conn_limit"))]
+#[wire(warn(33, "additional_addresses"))]
+#[wire(warn(35, "bypass_overload_manager"))]
+#[wire(warn(36, "fcds_config"))]
+#[wire(warn(37, "tcp_keepalive"))]
+#[wire(warn(38, "per_connection_buffer_high_watermark_timeout"))]
 pub struct Listener {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -618,6 +640,7 @@ pub struct OriginalDstLbConfig {
 #[wire(refuse)]
 #[wire(ignore(5, "metadata", "observability metadata"))]
 #[wire(warn(9, "transport_socket_connect_timeout"))]
+#[wire(deny(4, "use_proxy_proto"))]
 pub struct FilterChain {
     #[prost(message, optional, tag = "1")]
     pub filter_chain_match: Option<FilterChainMatch>,
@@ -631,6 +654,10 @@ pub struct FilterChain {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(deny(4, "address_suffix"))]
+#[wire(deny(5, "suffix_len"))]
+#[wire(deny(12, "source_type"))]
+#[wire(deny(13, "direct_source_prefix_ranges"))]
 pub struct FilterChainMatch {
     #[prost(message, optional, tag = "8")]
     pub destination_port: Option<UInt32Value>,
@@ -650,6 +677,7 @@ pub struct FilterChainMatch {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(deny(5, "config_discovery"))]
 pub struct Filter {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -658,10 +686,9 @@ pub struct Filter {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(
-    refuse,
-    ignore(4, "filter_disabled", "veil detects the protocol itself")
-)]
+// veil はポートごとの検査の要否を読まず、全部の接続で検出する（B-1186）
+#[wire(refuse, warn(4, "filter_disabled"))]
+#[wire(deny(5, "config_discovery"))]
 pub struct ListenerFilter {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -691,11 +718,16 @@ pub struct ListenerFilter {
 #[wire(ignore(55, "typed_dns_resolver_config", "veil does its own DNS resolution"))]
 #[wire(warn(56, "round_robin_lb_config"))]
 #[wire(ignore(58, "dns_jitter", "veil does its own DNS resolution"))]
+#[wire(warn(30, "upstream_connection_options"))]
+#[wire(warn(38, "cluster_type"))]
+#[wire(warn(52, "maglev_lb_config"))]
+#[wire(deny(59, "transport_socket_matcher"))]
 pub struct Cluster {
     #[prost(string, tag = "1")]
     pub name: String,
     /// 0 = STATIC, 1 = STRICT_DNS, 2 = LOGICAL_DNS, 3 = EDS, 4 = ORIGINAL_DST
     #[prost(int32, tag = "2")]
+    #[wire(values(0..=4))]
     pub r#type: i32,
     #[prost(message, optional, tag = "3")]
     pub eds_cluster_config: Option<EdsClusterConfig>,
@@ -731,6 +763,7 @@ pub struct Cluster {
 /// `envoy.config.cluster.v3.Filter`。受け口の [`Filter`] とは番号が違う（`typed_config` はこちらが 2、受け口は 4）
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse, ignore(1, "name", "the filter is identified by its type URL"))]
+#[wire(deny(3, "config_discovery"))]
 pub struct UpstreamFilter {
     #[prost(message, optional, tag = "2")]
     pub typed_config: Option<Any>,
@@ -800,6 +833,8 @@ pub struct Thresholds {
     "consecutive_local_origin_failure",
     "veil counts both kinds of failure together"
 ))]
+#[wire(warn(14, "enforcing_consecutive_local_origin_failure"))]
+#[wire(warn(15, "enforcing_local_origin_success_rate"))]
 pub struct OutlierDetection {
     #[prost(message, optional, tag = "1")]
     pub consecutive_5xx: Option<UInt32Value>,
@@ -832,7 +867,13 @@ pub struct ClusterLoadAssignment {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(warn, warn(3, "load_balancing_weight"))]
+// locality の重みは locality weighted LB の時だけ意味を持ち、その指定は `Cluster.common_lb_config` の警告に出る
+#[wire(warn)]
+#[wire(ignore(
+    3,
+    "load_balancing_weight",
+    "only used with locality weighted load balancing, which Cluster.common_lb_config shows"
+))]
 pub struct LocalityLbEndpoints {
     #[prost(message, optional, tag = "1")]
     pub locality: Option<Locality>,
@@ -859,6 +900,7 @@ pub struct LbEndpoint {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn, warn(3, "hostname"))]
+#[wire(warn(4, "additional_addresses"))]
 pub struct Endpoint {
     #[prost(message, optional, tag = "1")]
     pub address: Option<Address>,
@@ -867,6 +909,7 @@ pub struct Endpoint {
 /// `envoy.extensions.upstreams.http.v3.HttpProtocolOptions`
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn)]
+#[wire(deny(6, "http_filters"))]
 pub struct HttpProtocolOptions {
     #[prost(message, optional, tag = "1")]
     pub common_http_protocol_options: Option<CommonHttpProtocolOptions>,
@@ -933,11 +976,16 @@ pub struct AutoHttpConfig {}
     "allow_connect",
     "veil does not open extended CONNECT streams to upstreams"
 ))]
+#[wire(warn(2, "max_concurrent_streams"))]
+#[wire(warn(3, "initial_stream_window_size"))]
+#[wire(warn(4, "initial_connection_window_size"))]
+#[wire(warn(15, "connection_keepalive"))]
 pub struct Http2ProtocolOptions {}
 
-/// `envoy.config.core.v3.UpstreamHttpProtocolOptions`（B-375。`override_auto_sni_header` は読まない）
+/// `envoy.config.core.v3.UpstreamHttpProtocolOptions`（B-375。`override_auto_sni_header` は読まないので断る側）
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn)]
+#[wire(deny(3, "override_auto_sni_header"))]
 pub struct UpstreamHttpProtocolOptions {
     #[prost(bool, tag = "1")]
     pub auto_sni: bool,
@@ -948,6 +996,12 @@ pub struct UpstreamHttpProtocolOptions {
 /// `envoy.config.core.v3.HttpProtocolOptions`
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn)]
+#[wire(warn(2, "max_headers_count"))]
+#[wire(warn(3, "max_connection_duration"))]
+#[wire(warn(4, "max_stream_duration"))]
+#[wire(warn(5, "headers_with_underscores_action"))]
+#[wire(warn(7, "max_response_headers_kb"))]
+#[wire(warn(8, "max_connection_duration_jitter"))]
 pub struct CommonHttpProtocolOptions {
     #[prost(message, optional, tag = "1")]
     pub idle_timeout: Option<Duration>,
@@ -977,6 +1031,15 @@ pub struct Unparsed {}
     "max_direct_response_body_size_bytes",
     "veil does not limit direct response bodies"
 ))]
+#[wire(deny(3, "internal_only_headers"))]
+#[wire(deny(9, "vhds"))]
+#[wire(warn(10, "most_specific_header_mutations_wins"))]
+#[wire(warn(12, "cluster_specifier_plugins"))]
+#[wire(warn(13, "request_mirror_policies"))]
+#[wire(deny(15, "ignore_path_parameters_in_path_matching"))]
+#[wire(deny(16, "typed_per_filter_config"))]
+#[wire(ignore(17, "metadata", "observability metadata"))]
+#[wire(deny(18, "vhost_header"))]
 pub struct RouteConfiguration {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -996,6 +1059,25 @@ pub struct RouteConfiguration {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(ignore(5, "virtual_clusters", "statistics only"))]
+#[wire(warn(6, "rate_limits"))]
+#[wire(warn(17, "hedge_policy"))]
+#[wire(warn(18, "per_request_buffer_limit_bytes"))]
+#[wire(ignore(
+    19,
+    "include_attempt_count_in_response",
+    "only adds a response header with the attempt count"
+))]
+#[wire(warn(20, "retry_policy_typed_config"))]
+#[wire(deny(21, "matcher"))]
+#[wire(warn(22, "request_mirror_policies"))]
+#[wire(ignore(
+    23,
+    "include_is_timeout_retry_header",
+    "only adds a request header that tells about a timeout retry"
+))]
+#[wire(ignore(24, "metadata", "observability metadata"))]
+#[wire(warn(25, "request_body_buffer_limit"))]
 pub struct VirtualHost {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -1005,6 +1087,7 @@ pub struct VirtualHost {
     pub routes: Vec<Route>,
     /// `TlsRequirementType`（0 = NONE・1 = EXTERNAL_ONLY・2 = ALL）
     #[prost(int32, tag = "4")]
+    #[wire(values(0..=2))]
     pub require_tls: i32,
     #[prost(message, repeated, tag = "7")]
     pub request_headers_to_add: Vec<HeaderValueOption>,
@@ -1026,6 +1109,11 @@ pub struct VirtualHost {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse, ignore(4, "metadata", "observability metadata"))]
+#[wire(ignore(15, "tracing", "observability only"))]
+#[wire(warn(16, "per_request_buffer_limit_bytes"))]
+#[wire(deny(17, "filter_action"))]
+#[wire(ignore(19, "stat_prefix", "a name for statistics only"))]
+#[wire(warn(20, "request_body_buffer_limit"))]
 pub struct Route {
     #[prost(string, tag = "14")]
     pub name: String,
@@ -1215,6 +1303,7 @@ pub mod string_matcher {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(ignore(1, "google_re2", "a deprecated engine choice that has no effect"))]
 pub struct RegexMatcher {
     #[prost(string, tag = "2")]
     pub regex: String,
@@ -1225,6 +1314,31 @@ pub struct RegexMatcher {
 #[wire(ignore_default(23, "max_grpc_timeout", warn))]
 #[wire(warn(36, "max_stream_duration"))]
 #[wire(warn(38, "append_x_forwarded_host"))]
+// 変換しても読む所が無かった（B-1217）。実装するまで読まない欄として扱う
+#[wire(warn(7, "auto_host_rewrite"))]
+#[wire(deny(4, "metadata_match"))]
+#[wire(warn(11, "priority"))]
+#[wire(warn(13, "rate_limits"))]
+#[wire(warn(14, "include_vh_rate_limits"))]
+#[wire(deny(26, "internal_redirect_action"))]
+#[wire(warn(27, "hedge_policy"))]
+#[wire(warn(28, "grpc_timeout_offset"))]
+#[wire(deny(29, "host_rewrite_header"))]
+#[wire(ignore(
+    31,
+    "max_internal_redirects",
+    "veil never follows a redirect itself, whatever this limit says"
+))]
+#[wire(warn(33, "retry_policy_typed_config"))]
+#[wire(deny(34, "internal_redirect_policy"))]
+#[wire(deny(35, "host_rewrite_path_regex"))]
+#[wire(deny(37, "cluster_specifier_plugin"))]
+#[wire(deny(39, "inline_cluster_specifier_plugin"))]
+#[wire(warn(40, "early_data_policy"))]
+#[wire(deny(41, "path_rewrite_policy"))]
+#[wire(warn(42, "flush_timeout"))]
+#[wire(deny(44, "host_rewrite"))]
+#[wire(deny(45, "path_rewrite"))]
 pub struct RouteAction {
     #[prost(oneof = "route_action::ClusterSpecifier", tags = "1, 2, 3")]
     pub cluster_specifier: Option<route_action::ClusterSpecifier>,
@@ -1250,7 +1364,7 @@ pub struct RouteAction {
     #[prost(int32, tag = "20")]
     #[wire(values(0..=2))]
     pub cluster_not_found_response_code: i32,
-    #[prost(oneof = "route_action::HostRewrite", tags = "6, 7")]
+    #[prost(oneof = "route_action::HostRewrite", tags = "6")]
     pub host_rewrite: Option<route_action::HostRewrite>,
 }
 
@@ -1269,8 +1383,6 @@ pub mod route_action {
     pub enum HostRewrite {
         #[prost(string, tag = "6")]
         HostRewriteLiteral(String),
-        #[prost(message, tag = "7")]
-        AutoHostRewrite(super::BoolValue),
     }
 }
 
@@ -1285,6 +1397,9 @@ pub struct RegexMatchAndSubstitute {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(ignore(2, "runtime_key_prefix", "veil has no runtime"))]
+#[wire(warn(4, "header_name"))]
+#[wire(warn(5, "use_hash_policy"))]
 pub struct WeightedCluster {
     #[prost(message, repeated, tag = "1")]
     pub clusters: Vec<ClusterWeight>,
@@ -1294,6 +1409,9 @@ pub struct WeightedCluster {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(deny(3, "metadata_match"))]
+#[wire(deny(10, "typed_per_filter_config"))]
+#[wire(deny(12, "cluster_header"))]
 pub struct ClusterWeight {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -1325,6 +1443,8 @@ pub struct ClusterWeight {
     "host_selection_retry_max_attempts",
     "veil avoids the hosts it has already tried"
 ))]
+#[wire(warn(4, "retry_priority"))]
+#[wire(warn(8, "retry_back_off"))]
 pub struct RetryPolicy {
     #[prost(string, tag = "1")]
     pub retry_on: String,
@@ -1367,6 +1487,9 @@ pub mod hash_policy {
     }
     #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
     #[wire(warn)]
+    #[wire(warn(2, "ttl"))]
+    #[wire(warn(3, "path"))]
+    #[wire(warn(4, "attributes"))]
     pub struct Cookie {
         #[prost(string, tag = "1")]
         pub name: String,
@@ -1411,6 +1534,8 @@ pub struct UpgradeConfig {
 /// `RouteAction.UpgradeConfig.ConnectConfig`（在る事だけを読む。istiod は `{}` を送る）
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(deny(1, "proxy_protocol_config"))]
+#[wire(deny(2, "allow_post"))]
 pub struct ConnectConfig {}
 
 /// `envoy.config.route.v3.CorsPolicy`（`VirtualHost.cors`・`RouteAction.cors`）。`typed_per_filter_config` で来る
@@ -1479,6 +1604,8 @@ pub struct CorsFilterPolicy {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(deny(9, "regex_rewrite"))]
+#[wire(deny(10, "path_rewrite"))]
 pub struct RedirectAction {
     #[prost(string, tag = "1")]
     pub host_redirect: String,
@@ -1502,6 +1629,7 @@ pub struct RedirectAction {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(deny(3, "body_format"))]
 pub struct DirectResponseAction {
     #[prost(uint32, tag = "1")]
     pub status: u32,
@@ -1523,6 +1651,39 @@ pub struct DirectResponseAction {
 #[wire(ignore(36, "request_id_extension", "veil generates x-request-id itself"))]
 #[wire(warn(41, "request_headers_timeout"))]
 #[wire(warn(51, "append_x_forwarded_port"))]
+#[wire(warn(6, "add_user_agent"))]
+#[wire(warn(8, "http_protocol_options"))]
+#[wire(warn(12, "drain_timeout"))]
+#[wire(warn(20, "represent_ipv4_remote_address_as_ipv4_mapped_ipv6"))]
+#[wire(warn(21, "skip_xff_append"))]
+#[wire(warn(22, "via"))]
+#[wire(warn(26, "delayed_close_timeout"))]
+#[wire(warn(29, "max_request_headers_kb"))]
+#[wire(deny(31, "scoped_routes"))]
+#[wire(warn(32, "preserve_external_request_id"))]
+#[wire(warn(37, "always_set_request_id_in_response"))]
+#[wire(warn(38, "local_reply_config"))]
+#[wire(deny(39, "strip_matching_host_port"))]
+#[wire(warn(40, "stream_error_on_invalid_http_message"))]
+#[wire(deny(42, "strip_any_host_port"))]
+#[wire(warn(43, "path_normalization_options"))]
+#[wire(warn(44, "http3_protocol_options"))]
+#[wire(deny(46, "original_ip_detection_extensions"))]
+#[wire(deny(47, "strip_trailing_host_dot"))]
+#[wire(warn(48, "scheme_header_transformation"))]
+#[wire(warn(49, "proxy_status_config"))]
+#[wire(deny(50, "typed_header_validation_config"))]
+#[wire(deny(52, "early_header_mutation_extensions"))]
+#[wire(warn(53, "add_proxy_protocol_connection_state"))]
+#[wire(warn(54, "access_log_flush_interval"))]
+#[wire(warn(55, "flush_access_log_on_new_request"))]
+#[wire(warn(56, "access_log_options"))]
+#[wire(warn(57, "append_local_overload"))]
+#[wire(warn(58, "http1_safe_max_connection_duration"))]
+#[wire(warn(59, "stream_flush_timeout"))]
+#[wire(deny(60, "forward_client_cert_matcher"))]
+#[wire(warn(61, "forward_proto_config"))]
+#[wire(warn(62, "drain_timeout_jitter"))]
 pub struct HttpConnectionManager {
     /// 0 = AUTO, 1 = HTTP1, 2 = HTTP2
     #[prost(int32, tag = "1")]
@@ -1596,6 +1757,8 @@ pub struct HcmUpgradeConfig {
 #[wire(warn(4, "max_stream_duration"))]
 #[wire(warn(5, "headers_with_underscores_action"))]
 #[wire(warn(6, "max_requests_per_connection"))]
+#[wire(warn(7, "max_response_headers_kb"))]
+#[wire(warn(8, "max_connection_duration_jitter"))]
 pub struct HcmHttpProtocolOptions {}
 
 pub mod hcm {
@@ -1618,6 +1781,7 @@ pub struct Percent {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn, warn(3, "cert"), warn(6, "chain"))]
+#[wire(warn(7, "format"))]
 pub struct SetCurrentClientCertDetails {
     #[prost(message, optional, tag = "1")]
     pub subject: Option<BoolValue>,
@@ -1658,6 +1822,7 @@ pub struct HttpFilter {
     "veil applies the default config until ECDS delivers"
 ))]
 #[wire(ignore(4, "type_urls", "veil checks the type URL of what is delivered"))]
+#[wire(ignore(1, "config_source", "veil subscribes to extension configs over ADS"))]
 pub struct ExtensionConfigSource {
     #[prost(message, optional, tag = "2")]
     pub default_config: Option<Any>,
@@ -1684,6 +1849,8 @@ pub struct WasmFilter {
 /// `envoy.extensions.wasm.v3.PluginConfig`
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse, warn(1, "name"), deny(6, "capability_restriction_config"))]
+#[wire(warn(8, "reload_config"))]
+#[wire(warn(9, "allow_on_headers_stop_iteration"))]
 pub struct WasmPluginConfig {
     #[prost(string, tag = "2")]
     pub root_id: String,
@@ -1707,6 +1874,8 @@ pub struct WasmPluginConfig {
 #[wire(ignore(2, "runtime", "veil runs every module with its own engine"))]
 #[wire(warn(4, "configuration"))]
 #[wire(warn(7, "environment_variables"))]
+#[wire(warn(5, "allow_precompiled"))]
+#[wire(deny(6, "nack_on_code_cache_miss"))]
 pub struct WasmVmConfig {
     #[prost(message, optional, tag = "3")]
     pub code: Option<AsyncDataSource>,
@@ -1715,6 +1884,7 @@ pub struct WasmVmConfig {
 /// `envoy.config.core.v3.AsyncDataSource`（`remote` は pilot-agent がローカルのファイルに書き換えるので読まない）
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(deny(2, "remote"))]
 pub struct AsyncDataSource {
     #[prost(message, optional, tag = "1")]
     pub local: Option<DataSource>,
@@ -1736,6 +1906,23 @@ pub struct BytesValue {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn)]
+#[wire(warn(3, "downstream_idle_timeout"))]
+#[wire(warn(4, "upstream_idle_timeout"))]
+#[wire(warn(7, "max_connect_attempts"))]
+#[wire(deny(9, "metadata_match"))]
+#[wire(warn(11, "hash_policy"))]
+#[wire(warn(13, "max_downstream_connection_duration"))]
+#[wire(warn(14, "on_demand"))]
+#[wire(warn(15, "access_log_flush_interval"))]
+#[wire(warn(16, "flush_access_log_on_connected"))]
+#[wire(warn(17, "access_log_options"))]
+#[wire(warn(18, "backoff_options"))]
+#[wire(deny(19, "proxy_protocol_tlvs"))]
+#[wire(warn(20, "max_downstream_connection_duration_jitter_percentage"))]
+#[wire(warn(21, "upstream_connect_mode"))]
+#[wire(warn(22, "max_early_data_bytes"))]
+#[wire(warn(23, "proxy_protocol_tlv_merge_policy"))]
+#[wire(warn(24, "check_drain_close"))]
 pub struct TcpProxy {
     #[prost(string, tag = "1")]
     pub stat_prefix: String,
@@ -1753,6 +1940,13 @@ pub struct TcpProxy {
 pub mod tcp_proxy {
     #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
     #[wire(warn, warn(3, "headers_to_add"))]
+    #[wire(warn(4, "propagate_response_headers"))]
+    #[wire(warn(5, "post_path"))]
+    #[wire(warn(6, "propagate_response_trailers"))]
+    #[wire(warn(7, "request_id_extension"))]
+    #[wire(warn(8, "request_id_header"))]
+    #[wire(warn(9, "request_id_metadata_key"))]
+    #[wire(warn(10, "formatters"))]
     pub struct TunnelingConfig {
         #[prost(string, tag = "1")]
         pub hostname: String,
@@ -1767,6 +1961,7 @@ pub mod tcp_proxy {
     }
     #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
     #[wire(refuse)]
+    #[wire(deny(3, "metadata_match"))]
     pub struct ClusterWeight {
         #[prost(string, tag = "1")]
         pub name: String,
@@ -1788,6 +1983,19 @@ pub mod tcp_proxy {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn)]
+#[wire(deny(3, "upstream_cluster"))]
+#[wire(deny(5, "downstream_nodes"))]
+#[wire(warn(6, "max_active_faults"))]
+#[wire(warn(7, "response_rate_limit"))]
+#[wire(ignore(8, "delay_percent_runtime", "veil has no runtime"))]
+#[wire(ignore(9, "abort_percent_runtime", "veil has no runtime"))]
+#[wire(ignore(10, "delay_duration_runtime", "veil has no runtime"))]
+#[wire(ignore(11, "abort_http_status_runtime", "veil has no runtime"))]
+#[wire(ignore(12, "max_active_faults_runtime", "veil has no runtime"))]
+#[wire(ignore(13, "response_rate_limit_percent_runtime", "veil has no runtime"))]
+#[wire(ignore(14, "abort_grpc_status_runtime", "veil has no runtime"))]
+#[wire(ignore(15, "disable_downstream_cluster_stats", "statistics only"))]
+#[wire(ignore(16, "filter_metadata", "observability metadata"))]
 pub struct HttpFault {
     #[prost(message, optional, tag = "1")]
     pub delay: Option<FaultDelay>,
@@ -1823,6 +2031,15 @@ pub struct FaultAbort {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(ignore_default(3, "require_sni", deny))]
+#[wire(deny(4, "session_ticket_keys"))]
+#[wire(deny(5, "session_ticket_keys_sds_secret_config"))]
+#[wire(warn(6, "session_timeout"))]
+#[wire(warn(7, "disable_stateless_session_resumption"))]
+#[wire(warn(8, "ocsp_staple_policy"))]
+#[wire(warn(9, "full_scan_certs_on_sni_mismatch"))]
+#[wire(warn(10, "disable_stateful_session_resumption"))]
+#[wire(warn(11, "prefer_client_ciphers"))]
 pub struct DownstreamTlsContext {
     #[prost(message, optional, tag = "1")]
     pub common_tls_context: Option<CommonTlsContext>,
@@ -1832,6 +2049,10 @@ pub struct DownstreamTlsContext {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(warn(3, "allow_renegotiation"))]
+#[wire(warn(4, "max_session_keys"))]
+#[wire(warn(5, "enforce_rsa_key_usage"))]
+#[wire(deny(6, "auto_host_sni"))]
 pub struct UpstreamTlsContext {
     #[prost(message, optional, tag = "1")]
     pub common_tls_context: Option<CommonTlsContext>,
@@ -1846,6 +2067,12 @@ pub struct UpstreamTlsContext {
 /// 下の `tags` を比べる。無い番号は prost が捨てるので、「指定が無い」= 検証なしに見える（B-1025）。
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse, warn(1, "tls_params"))]
+#[wire(deny(2, "tls_certificates"))]
+#[wire(deny(9, "tls_certificate_certificate_provider"))]
+#[wire(deny(11, "tls_certificate_certificate_provider_instance"))]
+#[wire(deny(14, "tls_certificate_provider_instance"))]
+#[wire(warn(15, "key_log"))]
+#[wire(deny(16, "custom_tls_certificate_selector"))]
 pub struct CommonTlsContext {
     #[prost(message, repeated, tag = "6")]
     pub tls_certificate_sds_secret_configs: Vec<SdsSecretConfig>,
@@ -1912,6 +2139,10 @@ pub struct SdsSecretConfig {
 ))]
 #[wire(ignore(3, "ads", "veil fetches these secrets over its ADS stream"))]
 #[wire(ignore(6, "resource_api_version", "veil reads only v3"))]
+#[wire(deny(1, "path"))]
+#[wire(deny(5, "self"))]
+#[wire(deny(7, "authorities"))]
+#[wire(deny(8, "path_config_source"))]
 pub struct ConfigSource {
     /// 最初の取得を待つ上限。無ければ 15 秒、0 は上限なし（Envoy の文書）
     #[prost(message, optional, tag = "4")]
@@ -1919,9 +2150,12 @@ pub struct ConfigSource {
 }
 
 /// 検証を緩める欄（`allow_expired_certificate` = 8・`trust_chain_verification` = 10）は読まない: 期限と連鎖を検査し
-/// 続けるだけで、緩くはならない（B-1025）。
+/// 続けるだけで、緩くはならない（B-1025）。指定どおりには動かないので警告する（`suppress_client_ca_list` = 18 も）。
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(warn(8, "allow_expired_certificate"))]
+#[wire(warn(10, "trust_chain_verification"))]
+#[wire(warn(18, "suppress_client_ca_list"))]
 pub struct CertificateValidationContext {
     #[prost(message, optional, tag = "1")]
     pub trusted_ca: Option<DataSource>,
@@ -1961,9 +2195,11 @@ pub struct CertificateValidationContext {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(deny(3, "oid"))]
 pub struct SubjectAltNameMatcher {
     /// 1 = EMAIL, 2 = DNS, 3 = URI, 4 = IP_ADDRESS, 5 = OTHER_NAME（照合できるのは 2 と 3 だけ）
     #[prost(int32, tag = "1")]
+    #[wire(values(0..=5))]
     pub san_type: i32,
     #[prost(message, optional, tag = "2")]
     pub matcher: Option<StringMatcher>,
@@ -1971,6 +2207,8 @@ pub struct SubjectAltNameMatcher {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(deny(3, "session_ticket_keys"))]
+#[wire(deny(5, "generic_secret"))]
 pub struct Secret {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -1982,6 +2220,12 @@ pub struct Secret {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(deny(3, "password"))]
+#[wire(warn(4, "ocsp_staple"))]
+#[wire(warn(5, "signed_certificate_timestamp"))]
+#[wire(deny(6, "private_key_provider"))]
+#[wire(deny(7, "watched_directory"))]
+#[wire(deny(8, "pkcs12"))]
 pub struct TlsCertificate {
     #[prost(message, optional, tag = "1")]
     pub certificate_chain: Option<DataSource>,
@@ -2011,6 +2255,10 @@ pub const T_UPSTREAM_TLS: &str =
     "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext";
 pub const T_METADATA_EXCHANGE: &str =
     "type.googleapis.com/envoy.tcp.metadataexchange.config.MetadataExchange";
+/// waypoint の EDS のクラスタに istiod が足す、相手の観測のラベル（baggage）を読むフィルタ
+/// （`upstream_hbone_peer_metadata`。istio 1.31.1 の `pilot/pkg/xds/filters/filters.go`）
+pub const T_PEER_METADATA_UPSTREAM: &str =
+    "type.googleapis.com/envoy.extensions.network_filters.peer_metadata.UpstreamConfig";
 pub const T_HTTP_PROTOCOL_OPTIONS: &str =
     "type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions";
 pub const T_INTERNAL_UPSTREAM: &str =
@@ -2035,6 +2283,22 @@ pub const TYPE_WORKLOAD: &str = "type.googleapis.com/istio.workload.Workload";
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn)]
+#[wire(warn(4, "network"))]
+#[wire(warn(5, "tunnel_protocol"))]
+#[wire(warn(8, "waypoint"))]
+#[wire(warn(9, "node"))]
+#[wire(warn(12, "workload_type"))]
+#[wire(warn(14, "native_tunnel"))]
+#[wire(warn(16, "authorization_policies"))]
+#[wire(warn(17, "status"))]
+#[wire(warn(19, "network_gateway"))]
+#[wire(warn(21, "hostname"))]
+#[wire(warn(22, "services"))]
+#[wire(warn(23, "application_tunnel"))]
+#[wire(warn(24, "locality"))]
+#[wire(warn(25, "network_mode"))]
+#[wire(warn(26, "extensions"))]
+#[wire(warn(27, "capacity"))]
 pub struct WdsWorkload {
     #[prost(string, tag = "1")]
     pub name: String,

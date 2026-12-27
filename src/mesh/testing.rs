@@ -137,7 +137,6 @@ pub(crate) fn mesh(o: Opts) -> Mesh {
             prefix_rewrite: None,
             regex_rewrite: None,
             host_rewrite: None,
-            auto_host_rewrite: false,
             mirrors: o
                 .mirror
                 .into_iter()

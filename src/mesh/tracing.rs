@@ -21,6 +21,9 @@ pub const T_ZIPKIN: &str = "type.googleapis.com/envoy.config.trace.v3.ZipkinConf
 #[wire(warn)]
 #[wire(ignore(3, "client_sampling", "veil samples by random_sampling only"))]
 #[wire(ignore(5, "overall_sampling", "veil samples by random_sampling only"))]
+#[wire(warn(7, "max_path_tag_length"))]
+#[wire(warn(10, "spawn_upstream_span"))]
+#[wire(warn(13, "no_context_propagation"))]
 pub struct HcmTracingFull {
     #[prost(message, optional, tag = "4")]
     pub random_sampling: Option<p::Percent>,
@@ -42,6 +45,8 @@ pub struct TracingHttp {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn, ignore(5, "metadata", "tags from metadata are not emitted"))]
+#[wire(warn(3, "environment"))]
+#[wire(warn(6, "value"))]
 pub struct CustomTag {
     #[prost(string, tag = "1")]
     pub tag: String,
@@ -69,6 +74,8 @@ pub struct HeaderTag {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn, warn(5, "collector_endpoint_version"))]
+#[wire(warn(4, "shared_span_context"))]
+#[wire(warn(8, "trace_context_option"))]
 pub struct ZipkinConfig {
     #[prost(string, tag = "1")]
     pub collector_cluster: String,

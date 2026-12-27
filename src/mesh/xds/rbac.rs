@@ -17,6 +17,9 @@ use crate::mesh::wire::decode_any;
     refuse,
     ignore(3, "shadow_rules_stat_prefix", "a name for statistics only")
 )]
+#[wire(warn(5, "shadow_matcher"))]
+#[wire(ignore(6, "rules_stat_prefix", "a name for statistics only"))]
+#[wire(warn(7, "track_per_rule_stats"))]
 pub struct RbacFilterHttp {
     #[prost(message, optional, tag = "1")]
     pub rules: Option<Rbac>,
@@ -30,6 +33,9 @@ pub struct RbacFilterHttp {
 #[wire(refuse)]
 #[wire(ignore(3, "stat_prefix", "a name for statistics only"))]
 #[wire(ignore(5, "shadow_rules_stat_prefix", "a name for statistics only"))]
+#[wire(deny(4, "enforcement_type"))]
+#[wire(warn(7, "shadow_matcher"))]
+#[wire(warn(8, "delay_deny"))]
 pub struct RbacFilterNetwork {
     #[prost(message, optional, tag = "1")]
     pub rules: Option<Rbac>,
@@ -41,6 +47,7 @@ pub struct RbacFilterNetwork {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(warn(3, "audit_logging_options"))]
 pub struct Rbac {
     /// 0 = ALLOW, 1 = DENY, 2 = LOG
     #[prost(int32, tag = "1")]
@@ -52,6 +59,7 @@ pub struct Rbac {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(deny(5, "cel_config"))]
 pub struct Policy {
     #[prost(message, repeated, tag = "1")]
     pub permissions: Vec<Permission>,
@@ -67,6 +75,8 @@ pub struct Policy {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(deny(13, "uri_template"))]
+#[wire(deny(14, "sourced_metadata"))]
 pub struct Permission {
     #[prost(
         oneof = "permission::Rule",
@@ -113,6 +123,8 @@ pub mod permission {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(deny(13, "sourced_metadata"))]
+#[wire(deny(14, "custom"))]
 pub struct Principal {
     #[prost(
         oneof = "principal::Identifier",
@@ -167,6 +179,7 @@ pub mod principal {
 /// `envoy.type.matcher.v3.FilterStateMatcher`（文字列の照合だけ）
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(deny(3, "address_match"))]
 pub struct FilterStateMatcher {
     #[prost(string, tag = "1")]
     pub key: String,
@@ -185,8 +198,10 @@ pub struct PathMatcher {
 #[wire(refuse)]
 pub struct Int32Range {
     #[prost(int32, tag = "1")]
+    #[wire(values(any, "a number, not an enum"))]
     pub start: i32,
     #[prost(int32, tag = "2")]
+    #[wire(values(any, "a number, not an enum"))]
     pub end: i32,
 }
 

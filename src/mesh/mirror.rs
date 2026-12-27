@@ -129,7 +129,6 @@ mod tests {
             prefix_rewrite: None,
             regex_rewrite: None,
             host_rewrite: None,
-            auto_host_rewrite: false,
             mirrors: vec![(cluster.clone(), 1_000_000, true)],
             hash: Vec::new(),
             websocket: None,
