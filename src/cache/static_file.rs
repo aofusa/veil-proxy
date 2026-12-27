@@ -699,6 +699,35 @@ mod tests {
         assert_eq!((third.len(), third[0]), (LEN + 1, 2));
     }
 
+    /// B-1198: 両方のキャッシュに当たる要求は、何も確保せず、offload もしない（読む前の見極めは、当たらなかった道だけ）
+    #[cfg(feature = "alloc-stats")]
+    #[test]
+    #[serial_test::serial]
+    fn b1198_a_hit_in_both_caches_allocates_nothing() {
+        let (dir, root) = test_root();
+        write_file_in(dir.path(), "hot.bin", &[1u8; 100 * 1024]);
+        let at = At::new(&root, "hot.bin");
+        let (ofc, cfg) = (test_ofc(), test_content_cfg());
+        block_on_fresh_thread(|| {
+            let mut costs = Vec::with_capacity(4);
+            for _ in 0..4 {
+                reset_offload_call_count();
+                let before = crate::alloc_stats::allocs_here();
+                let got = futures::executor::block_on(load(at, Some(&ofc), &cfg));
+                let allocs = crate::alloc_stats::allocs_here() - before;
+                assert!(
+                    matches!(&got, Some(StaticFileOutcome::File(_, d)) if d.len() == 100 * 1024)
+                );
+                costs.push((allocs, offload_call_count()));
+            }
+            assert!(
+                costs[0].0 > 0,
+                "the first request reads the file: {costs:?}"
+            );
+            assert_eq!(costs[2..], [(0, 0), (0, 0)], "{costs:?}");
+        });
+    }
+
     /// B-1198: 満杯の本体のキャッシュに入らないファイルは、キャッシュに入る大きさでも、キャッシュの無い時と同じに扱う: 256 KiB
     /// までは枠で数えて読み（尽きれば開くだけ）、それより大きければ開くだけ。ワーカーの上の道（Linux）と offload の道の両方
     #[cfg(any(feature = "http2", feature = "http3"))]
