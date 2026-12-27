@@ -735,6 +735,7 @@ fn wire_control_plane_tables_match_prost() {
     assert_matches_prost::<p::Filter>(100);
     assert_matches_prost::<p::ListenerFilter>(100);
     assert_matches_prost::<p::Cluster>(100);
+    assert_matches_prost::<p::UpstreamFilter>(100);
     assert_matches_prost::<p::EdsClusterConfig>(100);
     assert_matches_prost::<p::TransportSocketMatch>(100);
     assert_matches_prost::<p::CircuitBreakers>(100);
@@ -777,10 +778,12 @@ fn wire_control_plane_tables_match_prost() {
     assert_matches_prost::<p::UpgradeConfig>(100);
     assert_matches_prost::<p::ConnectConfig>(100);
     assert_matches_prost::<p::CorsPolicy>(100);
+    assert_matches_prost::<p::CorsFilterPolicy>(100);
     assert_matches_prost::<p::RedirectAction>(100);
     assert_matches_prost::<p::DirectResponseAction>(100);
     assert_matches_prost::<p::HttpConnectionManager>(100);
     assert_matches_prost::<p::HcmHttpProtocolOptions>(100);
+    assert_matches_prost::<p::HcmUpgradeConfig>(100);
     assert_matches_prost::<p::Percent>(100);
     assert_matches_prost::<p::SetCurrentClientCertDetails>(100);
     assert_matches_prost::<p::Rds>(100);

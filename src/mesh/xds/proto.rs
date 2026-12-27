@@ -687,7 +687,6 @@ pub struct ListenerFilter {
 #[wire(ignore(28, "alt_stat_name", "a name for statistics only"))]
 #[wire(warn(37, "least_request_lb_config"))]
 #[wire(ignore(39, "respect_dns_ttl", "veil does its own DNS resolution"))]
-#[wire(ignore(40, "filters", "istio metadata exchange, which veil does itself"))]
 #[wire(warn(41, "load_balancing_policy"))]
 #[wire(ignore(55, "typed_dns_resolver_config", "veil does its own DNS resolution"))]
 #[wire(warn(56, "round_robin_lb_config"))]
@@ -724,6 +723,17 @@ pub struct Cluster {
     pub transport_socket_matches: Vec<TransportSocketMatch>,
     #[prost(message, optional, tag = "34")]
     pub original_dst_lb_config: Option<OriginalDstLbConfig>,
+    /// 上流のネットワークフィルタ。veil が自分でする istio の metadata exchange のほかは、指摘する（`translate::cluster`）
+    #[prost(message, repeated, tag = "40")]
+    pub filters: Vec<UpstreamFilter>,
+}
+
+/// `envoy.config.cluster.v3.Filter`。受け口の [`Filter`] とは番号が違う（`typed_config` はこちらが 2、受け口は 4）
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse, ignore(1, "name", "the filter is identified by its type URL"))]
+pub struct UpstreamFilter {
+    #[prost(message, optional, tag = "2")]
+    pub typed_config: Option<Any>,
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
@@ -1399,13 +1409,15 @@ pub struct UpgradeConfig {
 #[wire(refuse)]
 pub struct ConnectConfig {}
 
-/// 宣言の名前は `filters.http.cors.v3.CorsPolicy`（istiod が `typed_per_filter_config` で送る形）の番号。
-/// `route.v3.CorsPolicy` は番号が違う（B-1174）。
+/// `envoy.config.route.v3.CorsPolicy`（`VirtualHost.cors`・`RouteAction.cors`）。`typed_per_filter_config` で来る
+/// [`CorsFilterPolicy`] とは番号が違うので、型を分ける（B-1174）。
+///
+/// `filter_enabled` と `forward_not_matching_preflights` は、値を見て指摘する（`translate` の `check_cors_values`。
+/// veil の動き = 常に効かせる・合わない preflight は上流へ渡す、と同じ値は指摘しない）。
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn)]
-#[wire(warn(1, "allow_origin_string_match"))]
-#[wire(warn(7, "filter_enabled"))]
-#[wire(warn(10, "forward_not_matching_preflights"))]
+#[wire(warn(10, "shadow_enabled"))]
+#[wire(warn(12, "allow_private_network_access"))]
 pub struct CorsPolicy {
     #[prost(message, repeated, tag = "11")]
     pub allow_origin_string_match: Vec<StringMatcher>,
@@ -1419,6 +1431,34 @@ pub struct CorsPolicy {
     pub max_age: String,
     #[prost(message, optional, tag = "6")]
     pub allow_credentials: Option<BoolValue>,
+    #[prost(message, optional, tag = "9")]
+    pub filter_enabled: Option<RuntimeFractionalPercent>,
+    #[prost(message, optional, tag = "13")]
+    pub forward_not_matching_preflights: Option<BoolValue>,
+}
+
+/// `envoy.extensions.filters.http.cors.v3.CorsPolicy`（istiod が `typed_per_filter_config` で送る形）
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
+#[wire(warn(8, "shadow_enabled"))]
+#[wire(warn(9, "allow_private_network_access"))]
+pub struct CorsFilterPolicy {
+    #[prost(message, repeated, tag = "1")]
+    pub allow_origin_string_match: Vec<StringMatcher>,
+    #[prost(string, tag = "2")]
+    pub allow_methods: String,
+    #[prost(string, tag = "3")]
+    pub allow_headers: String,
+    #[prost(string, tag = "4")]
+    pub expose_headers: String,
+    #[prost(string, tag = "5")]
+    pub max_age: String,
+    #[prost(message, optional, tag = "6")]
+    pub allow_credentials: Option<BoolValue>,
+    #[prost(message, optional, tag = "7")]
+    pub filter_enabled: Option<RuntimeFractionalPercent>,
+    #[prost(message, optional, tag = "10")]
+    pub forward_not_matching_preflights: Option<BoolValue>,
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
@@ -1508,12 +1548,26 @@ pub struct HttpConnectionManager {
     #[prost(message, optional, tag = "17")]
     pub set_current_client_cert_details: Option<SetCurrentClientCertDetails>,
     #[prost(message, repeated, tag = "23")]
-    pub upgrade_configs: Vec<UpgradeConfig>,
+    pub upgrade_configs: Vec<HcmUpgradeConfig>,
     #[prost(oneof = "hcm::RouteSpecifier", tags = "3, 4")]
     pub route_specifier: Option<hcm::RouteSpecifier>,
     /// まだ使わない。定義は、走査が中の欄を 1 つずつ名前で出すため（`headers_with_underscores_action` を含む）
     #[prost(message, optional, tag = "35")]
     pub common_http_protocol_options: Option<HcmHttpProtocolOptions>,
+}
+
+/// `HttpConnectionManager.UpgradeConfig`。ルートの [`UpgradeConfig`] とは番号が違う（`enabled` はこちらが 3、ルートは 2。
+/// B-1184）
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
+pub struct HcmUpgradeConfig {
+    #[prost(string, tag = "1")]
+    pub upgrade_type: String,
+    /// upgrade の種類ごとのフィルタの鎖。veil は扱えないので、在れば設定を断る（在る事だけを見る）
+    #[prost(message, repeated, tag = "2")]
+    pub filters: Vec<Unparsed>,
+    #[prost(message, optional, tag = "3")]
+    pub enabled: Option<BoolValue>,
 }
 
 /// HCM の `common_http_protocol_options`。クラスタの側（[`CommonHttpProtocolOptions`]）と型を分ける: 同じ型にすると、
@@ -1939,6 +1993,8 @@ pub const T_DOWNSTREAM_TLS: &str =
     "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.DownstreamTlsContext";
 pub const T_UPSTREAM_TLS: &str =
     "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext";
+pub const T_METADATA_EXCHANGE: &str =
+    "type.googleapis.com/envoy.tcp.metadataexchange.config.MetadataExchange";
 pub const T_HTTP_PROTOCOL_OPTIONS: &str =
     "type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions";
 pub const T_INTERNAL_UPSTREAM: &str =
