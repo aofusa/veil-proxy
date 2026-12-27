@@ -138,6 +138,7 @@ fn f425_an_unwanted_start_does_not_displace_a_request() {
         let b = b[0].configuration.as_ref().unwrap();
         keep_residents(Some(&site.engine));
         while module.pool.resident(b).start_queue().is_none() {
+            assert!(is_running());
             yield_now().await;
         }
         assert_eq!(site.instances(), (0, 1));
