@@ -2103,7 +2103,11 @@ impl H3BufferedTask {
                             .push((b"content-encoding".to_vec(), enc.as_header_value().to_vec()));
                     }
                     // B-1240: 上流の `Vary: Origin` などが在るだけでは足りない
-                    if !vary_covers_accept_encoding(&owned_headers) {
+                    if !owned_headers
+                        .iter()
+                        .any(|(n, _)| n.eq_ignore_ascii_case(b"vary"))
+                        && !vary_covers_accept_encoding(&owned_headers)
+                    {
                         owned_headers.push((b"vary".to_vec(), b"Accept-Encoding".to_vec()));
                     }
                 }
