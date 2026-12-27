@@ -1125,7 +1125,7 @@ impl Drop for Running {
             return;
         }
         // panic したら、枠を捨てる（トラップと同じ。[`SlotGuard`]）。ワーカーのスレッドまでは届かせない（B-1180）
-        crate::runtime::spawn_or_drop(CatchUnwindFuture::new(job.finish()));
+        crate::runtime::spawn_or_drop(job.finish());
     }
 }
 

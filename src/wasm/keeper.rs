@@ -11,7 +11,6 @@ use std::sync::Arc;
 
 use super::engine::FilterEngine;
 use super::resident_set::ResidentSet;
-use crate::system::CatchUnwindFuture;
 
 struct Keeper {
     /// 前に見た組の一覧の番号（無ければ 0）
@@ -108,7 +107,7 @@ async fn start_all(engine: &Arc<FilterEngine>) {
         let (module, configuration) = (module.to_string(), Arc::clone(configuration));
         // B-1180: 接続の外のタスクの panic は、ワーカーのスレッドを（全部の接続ごと）止める。接続のタスクと同じに受けて、残りの
         // 組へ進む（作りかけは捨てられ、待っている要求は失敗する。`resident::Resident::interrupted`）
-        CatchUnwindFuture::new(start_one(engine, set, module, configuration)).await;
+        start_one(engine, set, module, configuration).await;
         crate::runtime::yield_now().await;
     }
 }
