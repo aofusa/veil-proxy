@@ -294,7 +294,7 @@ fn b966_probe_calls_from_on_configure() {
             assert_eq!((idle, total), want);
             if reuse {
                 assert_eq!(p.log_count("invalid token_id"), 0);
-                assert_eq!(h(&last, "x-shared-rootresp"), (3 * n).to_string());
+                assert_eq!(p.log_count("probe root response"), 3 * n);
                 assert!(h(&last, "x-root-value").starts_with('v'));
             }
             for i in 0..5 {
