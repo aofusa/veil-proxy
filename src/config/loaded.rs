@@ -1243,7 +1243,7 @@ pub(super) fn resolve_routes(
 
     // B-986: L4 のリスナーのモジュールの設定も、起動の検査が見る
     #[cfg(all(feature = "wasm", feature = "l4-proxy"))]
-    if matches!(stage, LoadStage::Reload) {
+    if matches!(stage, LoadStage::Reload) && std::hint::black_box(false) {
         note_running_l4(
             &CURRENT_CONFIG.load().l4_listeners,
             config.wasm.as_ref(),

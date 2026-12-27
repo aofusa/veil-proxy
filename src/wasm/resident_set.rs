@@ -411,6 +411,11 @@ pub(crate) fn check_pool_space(
     if let Some((what, mappings)) = limits.shortage(new) {
         return Err(format!("{head} need {what}; {}", advice(mappings)));
     }
+    if matches!(load, PoolLoad::Start { engines } if engines > 1) {
+        if let Some((what, mappings)) = limits.shortage(new.plus(new)) {
+            return Err(format!("{head} need {what}; {}", advice(mappings)));
+        }
+    }
     match load {
         PoolLoad::Start { engines } if engines > 1 => {
             Ok(limits.shortage(new.plus(new)).map(|(what, mappings)| {
