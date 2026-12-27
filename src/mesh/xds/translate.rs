@@ -1295,7 +1295,7 @@ fn websocket_setting<'a>(configs: impl Iterator<Item = (&'a str, Option<bool>)>)
     configs
         .filter(|(kind, _)| kind.eq_ignore_ascii_case("websocket"))
         .map(|(_, enabled)| enabled.unwrap_or(true))
-        .reduce(|a, b| a && b)
+        .reduce(|a, b| a || b)
 }
 
 fn fault_cfg(f: &p::HttpFault) -> R<FaultCfg> {
