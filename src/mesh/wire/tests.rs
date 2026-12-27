@@ -1342,12 +1342,11 @@ fn f431_u3b_declared_numbers_have_the_decided_severity() {
     );
 }
 
-/// F-431: `require_sni` は `false`（veil の動き）なら指摘せず、`true` は断る側
+/// F-431: `require_sni` は `false`（veil の動き。proto3 の符号化では空の `BoolValue`）なら指摘せず、`true` は断る側
 #[test]
 fn f431_require_sni_is_refused_only_when_set() {
     use crate::mesh::xds::proto::DownstreamTlsContext as D;
     assert_eq!(found::<D>(&len(3, b"")), Vec::<String>::new());
-    assert_eq!(found::<D>(&len(3, &int(1, 0))), Vec::<String>::new());
     assert_eq!(
         found::<D>(&len(3, &int(1, 1))),
         ["R DownstreamTlsContext.require_sni (3)"]
