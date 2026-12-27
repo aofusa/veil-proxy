@@ -1259,4 +1259,218 @@ mod tests {
             "blackhole"
         );
     }
+
+    /// `server_names` だけを持つ鎖。`open` でなければ閉じる鎖
+    fn b1256_chain(name: &str, server_names: &[&str], open: bool) -> Arc<FilterChain> {
+        let action = if open {
+            ChainAction::Tcp(Arc::new(TcpProxyCfg {
+                stat_prefix: name.into(),
+                clusters: Vec::new(),
+                total_weight: 0,
+                idle_timeout: None,
+                rbac: Vec::new(),
+                access_logs: Vec::new(),
+                tunnel: None,
+            }))
+        } else {
+            ChainAction::Close
+        };
+        Arc::new(FilterChain {
+            name: name.into(),
+            m: ChainMatch {
+                server_names: server_names.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            },
+            tls: None,
+            action,
+            stats: false,
+        })
+    }
+
+    fn b1256_listener(
+        chains: Vec<Arc<FilterChain>>,
+        default_chain: Option<Arc<FilterChain>>,
+    ) -> MeshListener {
+        MeshListener {
+            name: "b1256".into(),
+            addr: "0.0.0.0:443".parse().unwrap(),
+            use_original_dst: false,
+            bind_to_port: true,
+            direction: Direction::Outbound,
+            chains,
+            default_chain,
+            tls_inspector: true,
+            http_inspector: false,
+            needs_sniff: true,
+            internal: false,
+            matcher: None,
+        }
+    }
+
+    fn b1256_pick<'a>(l: &'a MeshListener, sni: &str, alpn: &[&str]) -> Option<&'a FilterChain> {
+        let f = ConnFacts {
+            dst: Some("10.0.0.5:443".parse().unwrap()),
+            src: Some("10.0.0.9:1234".parse().unwrap()),
+            sni: Some(sni),
+            transport: Some(TransportProto::Tls),
+            alpn,
+        };
+        select_chain(l, &f).map(|c| c.as_ref())
+    }
+
+    /// 鎖の並びを全部の順（3 本まで）にして、それぞれの受け口で確かめる
+    fn b1256_every_order(
+        chains: &[Arc<FilterChain>],
+        default_chain: Option<Arc<FilterChain>>,
+        check: impl Fn(&MeshListener, &str),
+    ) {
+        assert!((2..=3).contains(&chains.len()));
+        let mut orders = Vec::new();
+        for at in 0..chains.len() {
+            let mut order = chains.to_vec();
+            order.rotate_left(at);
+            orders.push(order.clone());
+            order.reverse();
+            orders.push(order);
+        }
+        for order in orders {
+            let names: Vec<&str> = order.iter().map(|c| c.name.as_str()).collect();
+            let label = names.join(",");
+            check(&b1256_listener(order, default_chain.clone()), &label);
+        }
+    }
+
+    fn b1256_name<'a>(l: &'a MeshListener, sni: &str, alpn: &[&str]) -> &'a str {
+        b1256_pick(l, sni, alpn).map_or("(none)", |c| c.name.as_str())
+    }
+
+    /// B-1256: 重なるワイルドカードの SNI は、鎖の並びの順でなく、最も長く合う鎖を選ぶ
+    #[test]
+    fn b1256_longest_wildcard_wins_in_either_order() {
+        let chains = [
+            b1256_chain("com", &["*.com"], true),
+            b1256_chain("example", &["*.example.com"], true),
+        ];
+        b1256_every_order(&chains, None, |l, order| {
+            assert_eq!(b1256_name(l, "a.example.com", &[]), "example", "{order}");
+            assert_eq!(b1256_name(l, "a.b.example.com", &[]), "example", "{order}");
+            assert_eq!(b1256_name(l, "a.other.com", &[]), "com", "{order}");
+            assert_eq!(b1256_name(l, "example.com", &[]), "com", "{order}");
+        });
+    }
+
+    /// B-1256: 3 段でも最も長く合う鎖。どれにも合わなければ、指定なしの鎖、無ければ既定の鎖
+    #[test]
+    fn b1256_longest_wildcard_of_three_levels() {
+        let chains = [
+            b1256_chain("com", &["*.com"], true),
+            b1256_chain("example", &["*.example.com"], true),
+            b1256_chain("a", &["*.a.example.com"], true),
+        ];
+        let default_chain = b1256_chain("default", &[], true);
+        b1256_every_order(&chains, Some(default_chain.clone()), |l, order| {
+            assert_eq!(b1256_name(l, "x.a.example.com", &[]), "a", "{order}");
+            assert_eq!(b1256_name(l, "y.example.com", &[]), "example", "{order}");
+            assert_eq!(b1256_name(l, "z.com", &[]), "com", "{order}");
+            assert_eq!(b1256_name(l, "z.org", &[]), "default", "{order}");
+        });
+        let mut with_nameless = chains.to_vec();
+        with_nameless.push(b1256_chain("nameless", &[], true));
+        let l = b1256_listener(with_nameless, Some(default_chain));
+        assert_eq!(b1256_name(&l, "z.org", &[]), "nameless");
+        assert_eq!(b1256_name(&l, "y.example.com", &[]), "example");
+    }
+
+    /// B-1256: 完全一致は、どのワイルドカードより先
+    #[test]
+    fn b1256_exact_name_beats_every_wildcard() {
+        let chains = [
+            b1256_chain("com", &["*.com"], true),
+            b1256_chain("example", &["*.example.com"], true),
+            b1256_chain("exact", &["a.example.com"], true),
+        ];
+        b1256_every_order(&chains, None, |l, order| {
+            assert_eq!(b1256_name(l, "a.example.com", &[]), "exact", "{order}");
+            assert_eq!(b1256_name(l, "b.example.com", &[]), "example", "{order}");
+        });
+    }
+
+    /// B-1256: 名前を複数持つ鎖は、合った名前のうち最も長い物で比べる（合わない長い名前は数えない）
+    #[test]
+    fn b1256_chain_with_several_names_is_ranked_by_its_longest_match() {
+        let chains = [
+            b1256_chain("two", &["*.com", "*.a.example.com"], true),
+            b1256_chain("example", &["*.example.com"], true),
+        ];
+        b1256_every_order(&chains, None, |l, order| {
+            assert_eq!(b1256_name(l, "x.a.example.com", &[]), "two", "{order}");
+            assert_eq!(b1256_name(l, "y.example.com", &[]), "example", "{order}");
+        });
+        let chains = [
+            b1256_chain("unmatched-long", &["*.a-very-long-name.org", "*.com"], true),
+            b1256_chain("example", &["*.example.com"], true),
+        ];
+        b1256_every_order(&chains, None, |l, order| {
+            assert_eq!(b1256_name(l, "a.example.com", &[]), "example", "{order}");
+        });
+    }
+
+    /// B-1256: 同じ長さで合う鎖が 2 本あれば、後の条件（ALPN など）で決まる
+    #[test]
+    fn b1256_equal_length_is_decided_by_later_conditions() {
+        let with_h2 = |name: &str, server_name: &str| {
+            let mut c = b1256_chain(name, &[server_name], true);
+            Arc::get_mut(&mut c).unwrap().m.application_protocols = vec!["h2".into()];
+            c
+        };
+        let chains = [
+            with_h2("com-h2", "*.com"),
+            with_h2("example-h2", "*.example.com"),
+            b1256_chain("example", &["*.example.com"], true),
+        ];
+        b1256_every_order(&chains, None, |l, order| {
+            assert_eq!(
+                b1256_name(l, "a.example.com", &["h2"]),
+                "example-h2",
+                "{order}"
+            );
+            assert_eq!(b1256_name(l, "a.example.com", &[]), "example", "{order}");
+        });
+    }
+
+    /// B-1256: 閉じた狭い鎖の名前の接続は閉じる（開いた広い鎖へ落ちない）
+    #[test]
+    fn b1256_closed_narrow_chain_is_not_bypassed_by_a_wide_one() {
+        let chains = [
+            b1256_chain("open-com", &["*.com"], true),
+            b1256_chain("closed-example", &["*.example.com"], false),
+        ];
+        b1256_every_order(&chains, None, |l, order| {
+            let c = b1256_pick(l, "a.example.com", &[]).unwrap();
+            assert!(
+                matches!(c.action, ChainAction::Close),
+                "{order}: {}",
+                c.name
+            );
+            assert_eq!(b1256_name(l, "a.other.com", &[]), "open-com", "{order}");
+        });
+    }
+
+    /// B-1256: 閉じた広い鎖があっても、開いた狭い鎖の名前の接続は開いた鎖へ行く
+    #[test]
+    fn b1256_closed_wide_chain_does_not_take_a_narrow_name() {
+        let chains = [
+            b1256_chain("closed-com", &["*.com"], false),
+            b1256_chain("open-example", &["*.example.com"], true),
+        ];
+        b1256_every_order(&chains, None, |l, order| {
+            let c = b1256_pick(l, "a.example.com", &[]).unwrap();
+            assert!(
+                matches!(c.action, ChainAction::Tcp(_)),
+                "{order}: {}",
+                c.name
+            );
+            assert_eq!(b1256_name(l, "a.other.com", &[]), "closed-com", "{order}");
+        });
+    }
 }
