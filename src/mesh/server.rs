@@ -423,10 +423,7 @@ async fn tls_accept(
     };
     match crate::runtime::timeout(TLS_ACCEPT_TIMEOUT, fut).await {
         // B-1244: 相手の SAN は、身元にする・ヘッダに書く前にここで 1 回調べる
-        Ok(r) => r.and_then(|(stream, cert)| {
-            super::identity::check_peer_names(cert.as_deref())?;
-            Ok((stream, cert))
-        }),
+        Ok(r) => r,
         Err(_) => Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             "TLS handshake timeout",

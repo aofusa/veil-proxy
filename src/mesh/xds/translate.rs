@@ -1051,10 +1051,6 @@ fn filter_chain(
             continue;
         }
         // B-1238: 相手の観測のラベル（baggage）を渡すだけのフィルタ。クラスタの側の `UpstreamConfig` と組で読み飛ばす
-        if ty == p::T_PEER_METADATA_NETWORK {
-            wire::warn_value::<p::FilterChain>(3);
-            continue;
-        }
         if ty == p::T_HCM || f.name == "envoy.filters.network.http_connection_manager" {
             let any = f.typed_config.as_ref().ok_or("HCM without config")?;
             let hcm: p::HttpConnectionManager =

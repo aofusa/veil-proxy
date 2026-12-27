@@ -127,7 +127,7 @@ fn initial_versions(raw: &RawResources, ty: &str) -> HashMap<String, String> {
             .iter()
             .map(|(k, v)| {
                 let version = if raw.closed_listeners.contains(k) {
-                    String::new()
+                    v.0.clone()
                 } else {
                     v.0.clone()
                 };

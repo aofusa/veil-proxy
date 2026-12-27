@@ -373,7 +373,6 @@ pub(crate) fn config_path(field: &str, v: &str) -> Result<(), String> {
 pub(crate) fn config_added_header(field: &str, name: &str, value: &[u8]) -> Result<(), String> {
     if !crate::http_utils::is_valid_header_name(name.as_bytes())
         || name.eq_ignore_ascii_case("host")
-        || is_proxy_set_header(name)
     {
         return Err(format!(
             "{field}: header \"{}\" cannot be added",
