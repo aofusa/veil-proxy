@@ -148,6 +148,8 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - `src/` の単体の試験から、`tests/` の下のファイルを `include_str!`・`include_bytes!` で読まない。コンテナのイメージの
   ビルドの文脈（`.dockerignore` はホワイトリスト）に `tests/` が無く、イメージの中の `cargo test --lib` がコンパイル
   できなくなる（`ci.yml` では見えず、nightly のコンテナのジョブで初めて落ちる）。治具は実行時に読み、無ければ飛ばす。
+  メッシュの feature の単体の試験は、nightly のメッシュの E2E のイメージのビルドでだけコンテナの中で走る（`ci.yml`・dev-check
+  では見えない）。`tests/` の治具を `read_dir` などで実行時に読む試験も、無ければ飛ばし、在る事は統合の試験の標的で縛る。
 - BSD のゲストの clippy は古い版（いまは 1.96.0）で、GitHub の stable が通す指摘（`nonminimal_bool` など）を断る。統合の枝
   では `dev-check.yml` の `toolchain=1.96.0` で `full`・`full,epoll`・`full,mesh-istio,mesh-linkerd` の 3 組を流す。
 - macOS のランナーが取れないとき、ジョブは `cancelled`（注釈は "The job was not acquired by Runner of type hosted even

@@ -1257,6 +1257,12 @@ mod tests {
         const URL: &[u8] = b"type.googleapis.com/";
         let dir =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/istio/1.31.1");
+        // コンテナのイメージのビルドの文脈には `tests/` が無い。控えが在ることは、統合の試験の標的
+        // `tests/mesh_istio_fixtures.rs` が縛る
+        if !dir.exists() {
+            eprintln!("istio fixtures missing ({}); skipping", dir.display());
+            return;
+        }
         wire::take_told();
         let mut responses = 0;
         let mut unlisted = BTreeSet::new();
