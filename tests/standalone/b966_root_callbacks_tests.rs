@@ -247,7 +247,10 @@ fn b966_calls_from_on_configure_do_not_multiply() {
                     let r = s.get();
                     assert_eq!(r.status, 200, "{name}\n{}", s.veil.log());
                     if reuse {
-                        assert_eq!(h(&r, "x-shared-rootresp"), want.to_string(), "{name}");
+                        // 数えはログの行で見る（フィルタの shared data の数えは、初めの 1 回を 2 つのワーカーが同時に
+                        // 書くと 1 つ失う。値の無いキーには CAS が無い）
+                        let log = s.veil.log();
+                        assert_eq!(log.matches("probe root response").count(), want, "{log}");
                         assert_eq!(h(&r, "x-shared-configure"), (WORKERS + 1).to_string());
                         assert!(h(&r, "x-root-value").starts_with('v'), "{name}");
                     }
