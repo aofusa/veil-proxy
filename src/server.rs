@@ -735,7 +735,6 @@ pub fn spawn_wasm_grpc_thread() {
             if !runner.has_active_calls() {
                 // アクティブな呼び出しが無い間は条件変数で待つ（ビジースピン禁止）。待つ間は設定を持たない（持つと、
                 // リロードで替わったエンジンが次の呼び出しまで落ちない。B-1107）
-                drop(config);
                 crate::wasm::host::grpc_executor::wait_for_grpc_work();
                 continue;
             }
