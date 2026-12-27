@@ -5,7 +5,11 @@
 //! 認可のフィルタ（RBAC 等）は黙って落とさない（ポリシーの抜けがセキュリティ事故になる。F-220）。
 
 use super::proto as p;
-use crate::mesh::httpcore::{config_added_header, config_host, config_path, config_value};
+use crate::mesh::httpcore::{
+    config_added_header, config_host, config_path, config_value, is_framing_header,
+    is_proxy_set_header, note_closed, note_ignored, notes_mark, prefix_notes, CLOSED_ROUTE_BODY,
+    CLOSED_ROUTE_STATUS,
+};
 use crate::mesh::model::*;
 use crate::mesh::state::Registry;
 use crate::mesh::wire::{self, decode_any};
@@ -122,41 +126,52 @@ pub fn header_match(h: &p::HeaderMatcher) -> R<HeaderMatch> {
     })
 }
 
-/// ヘッダの足し込みと削除。足し込めない名前・値は断る（[`config_added_header`]）。`field` は足し込みの欄の名前
+/// ヘッダの足し込みと削除。足し込めない名前・値は失敗にする（[`config_added_header`]）。プロキシが自分で決めるヘッダへの
+/// 足し込みと、本文の切れ目を決めるヘッダの削除は、その操作だけを落として指摘する。`field` は足し込みの欄の名前
 fn header_ops(field: &str, add: &[p::HeaderValueOption], remove: &[String]) -> R<HeaderOps> {
-    Ok(HeaderOps {
-        remove: remove
-            .iter()
-            .map(|r| Bytes::from(r.to_ascii_lowercase()))
-            .collect(),
-        add: add
-            .iter()
-            .filter_map(|o| Some((o, o.header.as_ref()?)))
-            .map(|(o, h)| -> R<HeaderAdd> {
-                let value = if !h.raw_value.is_empty() {
-                    Bytes::from(h.raw_value.clone())
-                } else {
-                    Bytes::from(h.value.clone())
-                };
-                let action = match &o.append {
-                    Some(b) if b.value => AppendAction::Append,
-                    Some(_) => AppendAction::Overwrite,
-                    None => match o.append_action {
-                        1 => AppendAction::AddIfAbsent,
-                        2 => AppendAction::Overwrite,
-                        3 => AppendAction::OverwriteIfExists,
-                        _ => AppendAction::Append,
-                    },
-                };
-                config_added_header(field, &h.key, &value)?;
-                Ok(HeaderAdd {
-                    name: Bytes::from(h.key.to_ascii_lowercase()),
-                    value,
-                    action,
-                })
-            })
-            .collect::<R<_>>()?,
-    })
+    let mut ops = HeaderOps::default();
+    for r in remove {
+        if is_framing_header(r) {
+            note_ignored(format!(
+                "{}: removal of \"{r}\" is ignored; the proxy frames the message",
+                field.replace("to_add", "to_remove")
+            ));
+            continue;
+        }
+        ops.remove.push(Bytes::from(r.to_ascii_lowercase()));
+    }
+    for o in add {
+        let Some(h) = o.header.as_ref() else { continue };
+        if is_proxy_set_header(&h.key) {
+            note_ignored(format!(
+                "{field}: header \"{}\" is set by the proxy; this operation is ignored",
+                h.key
+            ));
+            continue;
+        }
+        let value = if !h.raw_value.is_empty() {
+            Bytes::from(h.raw_value.clone())
+        } else {
+            Bytes::from(h.value.clone())
+        };
+        let action = match &o.append {
+            Some(b) if b.value => AppendAction::Append,
+            Some(_) => AppendAction::Overwrite,
+            None => match o.append_action {
+                1 => AppendAction::AddIfAbsent,
+                2 => AppendAction::Overwrite,
+                3 => AppendAction::OverwriteIfExists,
+                _ => AppendAction::Append,
+            },
+        };
+        config_added_header(field, &h.key, &value)?;
+        ops.add.push(HeaderAdd {
+            name: Bytes::from(h.key.to_ascii_lowercase()),
+            value,
+            action,
+        });
+    }
+    Ok(ops)
 }
 
 fn cidr(c: &p::CidrRange) -> R<Cidr> {
@@ -820,12 +835,14 @@ pub fn listener(l: &p::Listener, reg: &mut Registry) -> R<MeshListener> {
     let mut chains = Vec::with_capacity(l.filter_chains.len());
     for fc in &l.filter_chains {
         chains.push(Arc::new(
-            filter_chain(fc, reg, direction).map_err(|e| format!("listener {}: {}", l.name, e))?,
+            filter_chain(fc, reg, direction, internal)
+                .map_err(|e| format!("listener {}: {}", l.name, e))?,
         ));
     }
     let default_chain = match &l.default_filter_chain {
         Some(fc) => Some(Arc::new(
-            filter_chain(fc, reg, direction).map_err(|e| format!("listener {}: {}", l.name, e))?,
+            filter_chain(fc, reg, direction, internal)
+                .map_err(|e| format!("listener {}: {}", l.name, e))?,
         )),
         None => None,
     };
@@ -992,7 +1009,13 @@ fn is_passive_network_filter(name: &str, ty: &str) -> bool {
         || ty.contains("set_filter_state")
 }
 
-fn filter_chain(fc: &p::FilterChain, reg: &mut Registry, direction: Direction) -> R<FilterChain> {
+/// `internal` は内部リスナーの鎖か（`tunneling_config` が効くのは内部リスナーだけ）
+fn filter_chain(
+    fc: &p::FilterChain,
+    reg: &mut Registry,
+    direction: Direction,
+    internal: bool,
+) -> R<FilterChain> {
     let m = match &fc.filter_chain_match {
         Some(m) => chain_match(m)?,
         None => ChainMatch::default(),
@@ -1053,6 +1076,10 @@ fn filter_chain(fc: &p::FilterChain, reg: &mut Registry, direction: Direction) -
             let any = f.typed_config.as_ref().ok_or("tcp_proxy without config")?;
             let tp: p::TcpProxy =
                 decode_any(any, p::T_TCP_PROXY).map_err(|_| "invalid TcpProxy")?;
+            // 内部リスナーのほかの `tunneling_config` は効かない（CONNECT を張らずに中身を転送する）ので、指摘する
+            if tp.tunneling_config.is_some() && !internal {
+                wire::warn_value::<p::TcpProxy>(12);
+            }
             action = Some(ChainAction::Tcp(Arc::new(tcp_proxy(
                 &tp,
                 reg,
@@ -1374,8 +1401,10 @@ pub fn route_table(rc: &p::RouteConfiguration, reg: &mut Registry) -> R<RouteTab
     )?;
     for vh in &rc.virtual_hosts {
         let idx = t.vhosts.len();
+        let mark = notes_mark();
         t.vhosts
             .push(virtual_host(vh, reg).map_err(|e| format!("vhost {}: {}", vh.name, e))?);
+        prefix_notes(mark, || format!("vhost {}: ", vh.name));
         for d in &vh.domains {
             let d = d.to_ascii_lowercase();
             if d == "*" {
@@ -1620,30 +1649,64 @@ fn require_tls(v: i32) -> R<bool> {
     }
 }
 
-fn virtual_host(vh: &p::VirtualHost, reg: &mut Registry) -> R<VirtualHost> {
-    let mut routes = Vec::with_capacity(vh.routes.len());
-    for (i, r) in vh.routes.iter().enumerate() {
-        // 名前の無いルートが在るので、位置も付ける
-        routes.push(route(r, reg).map_err(|e| format!("route {}[{}]: {}", r.name, i, e))?);
-    }
-    Ok(VirtualHost {
-        name: vh.name.clone(),
-        require_tls: require_tls(vh.require_tls)?,
-        routes,
-        request_ops: header_ops(
+/// 仮想ホストの段の動作と書き換え（要求・応答のヘッダの操作・CORS・フォルト）
+type VirtualHostBehaviour = (
+    HeaderOps,
+    HeaderOps,
+    Option<Arc<CorsCfg>>,
+    Option<Arc<FaultCfg>>,
+);
+
+fn virtual_host_behaviour(vh: &p::VirtualHost) -> R<VirtualHostBehaviour> {
+    Ok((
+        header_ops(
             "request_headers_to_add",
             &vh.request_headers_to_add,
             &vh.request_headers_to_remove,
         )?,
-        response_ops: header_ops(
+        header_ops(
             "response_headers_to_add",
             &vh.response_headers_to_add,
             &vh.response_headers_to_remove,
         )?,
+        per_filter_cors(&vh.typed_per_filter_config, vh.cors.as_ref())?,
+        per_filter_fault(&vh.typed_per_filter_config)?,
+    ))
+}
+
+/// 仮想ホストを変換する。ルートの一致の条件を読めなければ失敗にする（どの要求を閉じるか決められない）。仮想ホストの段の
+/// 動作と書き換えを読めなければ、その全部のルートを閉じる
+fn virtual_host(vh: &p::VirtualHost, reg: &mut Registry) -> R<VirtualHost> {
+    let mut routes = Vec::with_capacity(vh.routes.len());
+    for (i, r) in vh.routes.iter().enumerate() {
+        let mark = notes_mark();
+        // 名前の無いルートが在るので、位置も付ける
+        routes.push(route(r, reg).map_err(|e| format!("route {}[{}]: {}", r.name, i, e))?);
+        prefix_notes(mark, || format!("route {}[{}]: ", r.name, i));
+    }
+    let require_tls = require_tls(vh.require_tls)?;
+    let (request_ops, response_ops, cors, fault) = virtual_host_behaviour(vh).unwrap_or_else(|e| {
+        note_closed(format!("{e}; every route of this virtual host answers 500"));
+        for r in &mut routes {
+            Behaviour::closed().apply(r);
+        }
+        (
+            HeaderOps::default(),
+            HeaderOps::default(),
+            Some(inert_cors()),
+            None,
+        )
+    });
+    Ok(VirtualHost {
+        name: vh.name.clone(),
+        require_tls,
+        routes,
+        request_ops,
+        response_ops,
         include_attempt_count: vh.include_request_attempt_count,
         retry: vh.retry_policy.as_ref().map(retry_policy),
-        cors: per_filter_cors(&vh.typed_per_filter_config, vh.cors.as_ref())?,
-        fault: per_filter_fault(&vh.typed_per_filter_config)?,
+        cors,
+        fault,
     })
 }
 
@@ -1704,6 +1767,74 @@ fn route(r: &p::Route, reg: &mut Registry) -> R<MeshRoute> {
         .as_ref()
         .and_then(|f| f.default_value.as_ref())
         .map(|p| p.per_million());
+    let mut route = MeshRoute {
+        // アクセスログの `%ROUTE_NAME%` に入る。制御文字で行を増やさせない（B-1243）
+        name: crate::config::bounded_line(&r.name, usize::MAX),
+        path,
+        case_sensitive,
+        headers,
+        query,
+        rare: (fraction.is_some() || !claims.is_empty())
+            .then(|| Box::new(RareMatch { fraction, claims })),
+        grpc_only: m.grpc.is_some(),
+        action: RouteAction::NonForwarding,
+        request_ops: HeaderOps::default(),
+        response_ops: HeaderOps::default(),
+        operation: Bytes::from(
+            r.decorator
+                .as_ref()
+                .map(|d| d.operation.clone())
+                .unwrap_or_default(),
+        ),
+        fault: None,
+        cors: None,
+        rbac: None,
+        failures: Vec::new(),
+    };
+    // 一致の条件は読めたので、動作と書き換えの失敗はこのルートだけを閉じる（次のルートへは落とさない）
+    route_behaviour(r, reg)
+        .unwrap_or_else(|e| {
+            note_closed(format!("{e}; this route answers 500"));
+            Behaviour::closed()
+        })
+        .apply(&mut route);
+    Ok(route)
+}
+
+/// ルートの、一致の条件でない部分（動作と書き換え）
+struct Behaviour {
+    action: RouteAction,
+    request_ops: HeaderOps,
+    response_ops: HeaderOps,
+    fault: Option<Arc<FaultCfg>>,
+    cors: Option<Arc<CorsCfg>>,
+}
+
+impl Behaviour {
+    /// 閉じたルート: 上流へ送らず 500 で答える。仮想ホストの CORS を引き継がない
+    fn closed() -> Self {
+        Behaviour {
+            action: RouteAction::Direct {
+                status: CLOSED_ROUTE_STATUS,
+                body: Bytes::from_static(CLOSED_ROUTE_BODY),
+            },
+            request_ops: HeaderOps::default(),
+            response_ops: HeaderOps::default(),
+            fault: None,
+            cors: Some(inert_cors()),
+        }
+    }
+
+    fn apply(self, r: &mut MeshRoute) {
+        r.action = self.action;
+        r.request_ops = self.request_ops;
+        r.response_ops = self.response_ops;
+        r.fault = self.fault;
+        r.cors = self.cors;
+    }
+}
+
+fn route_behaviour(r: &p::Route, reg: &mut Registry) -> R<Behaviour> {
     let action = match &r.action {
         Some(p::route::Action::Route(ra)) => RouteAction::Forward(Arc::new(forward(ra, reg)?)),
         Some(p::route::Action::Redirect(rd)) => RouteAction::Redirect(Arc::new(redirect_cfg(rd)?)),
@@ -1723,15 +1854,7 @@ fn route(r: &p::Route, reg: &mut Registry) -> R<MeshRoute> {
         Some(p::route::Action::Route(ra)) => ra.cors.as_ref(),
         _ => None,
     };
-    Ok(MeshRoute {
-        name: r.name.clone(),
-        path,
-        case_sensitive,
-        headers,
-        query,
-        rare: (fraction.is_some() || !claims.is_empty())
-            .then(|| Box::new(RareMatch { fraction, claims })),
-        grpc_only: m.grpc.is_some(),
+    Ok(Behaviour {
         action,
         request_ops: header_ops(
             "request_headers_to_add",
@@ -1743,16 +1866,8 @@ fn route(r: &p::Route, reg: &mut Registry) -> R<MeshRoute> {
             &r.response_headers_to_add,
             &r.response_headers_to_remove,
         )?,
-        operation: Bytes::from(
-            r.decorator
-                .as_ref()
-                .map(|d| d.operation.clone())
-                .unwrap_or_default(),
-        ),
         fault: per_filter_fault(&r.typed_per_filter_config)?,
         cors: per_filter_cors(&r.typed_per_filter_config, cors_legacy)?,
-        rbac: None,
-        failures: Vec::new(),
     })
 }
 
@@ -2079,7 +2194,8 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
     Ok(ClusterCfg {
         port_override,
         svc_labels,
-        name: c.name.clone(),
+        // アクセスログの `%UPSTREAM_CLUSTER%` に入る。制御文字で行を増やさせない（B-1243。引くのは資源の名前で、この欄ではない）
+        name: crate::config::bounded_line(&c.name, usize::MAX),
         kind,
         lb,
         connect_timeout: dur(&c.connect_timeout).unwrap_or(Duration::from_secs(5)),
@@ -2603,7 +2719,7 @@ mod tests {
             ..Default::default()
         };
         let mut reg = Registry::default();
-        let chain = filter_chain(&fc, &mut reg, Direction::Inbound).unwrap();
+        let chain = filter_chain(&fc, &mut reg, Direction::Inbound, false).unwrap();
         let ChainAction::Tcp(tp) = &chain.action else {
             panic!("expected a TCP chain");
         };
@@ -2937,9 +3053,16 @@ mod tests {
             ..Default::default()
         };
         let mut reg = Registry::default();
+        // 直接の応答のステータスはルートの動作なので、そのルートを閉じる（500）
         for bad in [0, 100, 103, 199, 600, 65_736] {
-            let e = route(&direct(bad), &mut reg).expect_err("rejected");
+            let (r, notes) =
+                crate::mesh::httpcore::collect_notes(|| route(&direct(bad), &mut reg).unwrap());
+            let e = notes.closed_summary().expect("closed");
             assert!(e.contains(&format!("direct_response status {bad}")), "{e}");
+            assert!(
+                matches!(r.action, RouteAction::Direct { status: 500, .. }),
+                "{bad}"
+            );
         }
         for ok in [200, 204, 304, 599] {
             match route(&direct(ok), &mut reg).unwrap().action {
@@ -2947,7 +3070,7 @@ mod tests {
                 _ => panic!(),
             }
         }
-        // 経路の表（RDS）でも拒否する（ルートとバーチャルホストの名前が付く）
+        // 経路の表（RDS）でも同じ（理由にルートとバーチャルホストの名前が付く）
         let rc = p::RouteConfiguration {
             name: "rc".into(),
             virtual_hosts: vec![p::VirtualHost {
@@ -2958,8 +3081,14 @@ mod tests {
             }],
             ..Default::default()
         };
-        let e = route_table(&rc, &mut reg).expect_err("rejected");
+        let (t, notes) =
+            crate::mesh::httpcore::collect_notes(|| route_table(&rc, &mut reg).unwrap());
+        let e = notes.closed_summary().expect("closed");
         assert!(e.contains("vhost vh") && e.contains("route d"), "{e}");
+        assert!(matches!(
+            t.vhosts[0].routes[0].action,
+            RouteAction::Direct { status: 500, .. }
+        ));
         let abort = |http_status: u32| p::HttpFault {
             abort: Some(p::FaultAbort {
                 http_status,
@@ -3150,18 +3279,21 @@ mod tests {
             }),
             ..Default::default()
         }));
-        let mut reg = Registry::default();
-        let table = route_table(
-            &p::RouteConfiguration {
-                virtual_hosts: vec![p::VirtualHost {
-                    domains: vec!["*".into()],
-                    routes: vec![r],
-                    ..Default::default()
-                }],
+        let rc = p::RouteConfiguration {
+            virtual_hosts: vec![p::VirtualHost {
+                domains: vec!["*".into()],
+                routes: vec![r],
                 ..Default::default()
-            },
-            &mut reg,
-        )?;
+            }],
+            ..Default::default()
+        };
+        let (table, notes) =
+            crate::mesh::httpcore::collect_notes(|| route_table(&rc, &mut Registry::default()));
+        let table = table?;
+        // 作れない書き換えのルートは閉じる
+        if let Some(why) = notes.closed_summary() {
+            return Err(why);
+        }
         let RouteAction::Forward(action) = &table.vhosts[0].routes[0].action else {
             unreachable!()
         };
@@ -3545,7 +3677,7 @@ mod tests {
                 "{re} -> {sub}"
             );
         }
-        // 読めない参照（無い番号・知らないエスケープ）と作れない正規表現は拒否する
+        // 読めない参照（無い番号・知らないエスケープ）と作れない正規表現のルートは使わない
         for (re, sub) in [("(o)ne", r"\2"), ("one", r"\x"), ("one", "\\"), ("(", "")] {
             assert!(regex_rewritten(re, sub, "/one").is_err(), "{re} -> {sub}");
         }
@@ -3603,7 +3735,7 @@ mod tests {
                 ..Default::default()
             };
             let mut reg = Registry::default();
-            filter_chain(&fc, &mut reg, Direction::Inbound).map(|_| ())
+            filter_chain(&fc, &mut reg, Direction::Inbound, false).map(|_| ())
         };
         listener(&[]).unwrap();
         let e = listener(&[0x08]).unwrap_err();
@@ -3675,13 +3807,33 @@ mod tests {
             ..Default::default()
         };
         edit(&mut rc);
-        route_table(&rc, &mut Registry::default()).map(|_| ())
+        let (table, notes) =
+            crate::mesh::httpcore::collect_notes(|| route_table(&rc, &mut Registry::default()));
+        let table = table?;
+        // 閉じたルートは、断った値を持たない直接の 500 になっていて、一致の条件は残る
+        let Some(reason) = notes.closed_summary() else {
+            return Ok(());
+        };
+        let r = &table.vhosts[0].routes[0];
+        assert!(
+            matches!(r.action, RouteAction::Direct { status: 500, .. }),
+            "{reason}: {:?}",
+            r.action
+        );
+        assert!(
+            r.request_ops.is_empty() && r.response_ops.is_empty(),
+            "{reason}"
+        );
+        assert!(table.vhosts[0].request_ops.is_empty(), "{reason}");
+        assert!(table.vhosts[0].response_ops.is_empty(), "{reason}");
+        assert!(matches!(r.path, PathMatch::Any), "{reason}");
+        Err(reason)
     }
 
     type B1218Set = fn(&mut p::RouteConfiguration, String);
     type B1218Add = fn(&mut p::RouteConfiguration, p::HeaderValueOption);
 
-    /// 欄ごとに、`bad` の値の在るルート表は欄の名前を含む誤りで断り、`good` の値は通す
+    /// 欄ごとに、`bad` の値の在るルートは欄の名前を含む理由で閉じ（ルート表の段の値は表を断る）、`good` の値は通す
     fn b1218_check(cases: &[(&str, B1218Set)], bad: &[&str], good: &[&str]) {
         for (field, set) in cases {
             for v in bad {
@@ -3862,8 +4014,7 @@ mod tests {
         );
     }
 
-    /// B-1218: 足し込めないヘッダの名前。`:` で始まる名前・枠付けと宛先と接続に関わる名前・名前の形でない物を、要求の側でも
-    /// 応答の側でも断る
+    /// B-1218: 足し込めないヘッダの名前。`:` で始まる名前・`Host`・名前の形でない物は、要求の側でも応答の側でもルートを閉じる
     #[test]
     fn b1218_header_additions_with_reserved_names_are_refused() {
         let sides: &[(&str, B1218Add)] = &[
@@ -3879,14 +4030,6 @@ mod tests {
                 ":path",
                 ":authority",
                 "Host",
-                "content-length",
-                "Transfer-Encoding",
-                "connection",
-                "upgrade",
-                "keep-alive",
-                "proxy-connection",
-                "te",
-                "trailer",
                 "",
                 "x a",
                 "x-a\r\nx-injected",
@@ -3902,6 +4045,229 @@ mod tests {
                 let got = b1218_table(|rc| set(rc, b1218_header(name, "v")));
                 assert!(got.is_ok(), "{field} {name:?}: {got:?}");
             }
+        }
+    }
+
+    /// 足し込みと削除の全部の段（ルート表・仮想ホスト・ルート・重みつき宛先）の欄を持つ RouteConfiguration
+    fn b1218_all_levels(add: &[p::HeaderValueOption], remove: &[String]) -> p::RouteConfiguration {
+        let weighted = p::ClusterWeight {
+            name: "c".into(),
+            request_headers_to_add: add.to_vec(),
+            request_headers_to_remove: remove.to_vec(),
+            response_headers_to_add: add.to_vec(),
+            response_headers_to_remove: remove.to_vec(),
+            ..Default::default()
+        };
+        let route = p::Route {
+            name: "r".into(),
+            r#match: Some(p::RouteMatch {
+                path_specifier: Some(p::route_match::PathSpecifier::Prefix("/".into())),
+                ..Default::default()
+            }),
+            action: Some(p::route::Action::Route(p::RouteAction {
+                cluster_specifier: Some(p::route_action::ClusterSpecifier::WeightedClusters(
+                    p::WeightedCluster {
+                        clusters: vec![weighted],
+                        total_weight: None,
+                    },
+                )),
+                ..Default::default()
+            })),
+            request_headers_to_add: add.to_vec(),
+            request_headers_to_remove: remove.to_vec(),
+            response_headers_to_add: add.to_vec(),
+            response_headers_to_remove: remove.to_vec(),
+            ..Default::default()
+        };
+        p::RouteConfiguration {
+            virtual_hosts: vec![p::VirtualHost {
+                name: "vh".into(),
+                domains: vec!["*".into()],
+                routes: vec![route],
+                request_headers_to_add: add.to_vec(),
+                request_headers_to_remove: remove.to_vec(),
+                response_headers_to_add: add.to_vec(),
+                response_headers_to_remove: remove.to_vec(),
+                ..Default::default()
+            }],
+            request_headers_to_add: add.to_vec(),
+            request_headers_to_remove: remove.to_vec(),
+            response_headers_to_add: add.to_vec(),
+            response_headers_to_remove: remove.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    /// 全部の段の足し込みと削除の操作（要求と応答の順）
+    fn b1218_all_ops(t: &RouteTable) -> Vec<&HeaderOps> {
+        let (vh, r) = (&t.vhosts[0], &t.vhosts[0].routes[0]);
+        let mut ops = vec![
+            &t.request_ops,
+            &t.response_ops,
+            &vh.request_ops,
+            &vh.response_ops,
+            &r.request_ops,
+            &r.response_ops,
+        ];
+        let RouteAction::Forward(f) = &r.action else {
+            panic!("closed: {:?}", r.action)
+        };
+        let ClusterTarget::Weighted { clusters, .. } = &f.target else {
+            panic!("not weighted")
+        };
+        ops.extend([&clusters[0].request_ops, &clusters[0].response_ops]);
+        ops
+    }
+
+    /// プロキシが自分で決めるヘッダへの足し込み・上書きは、どの段でもその操作だけを落として指摘し、ほかの操作は当てて、
+    /// ルートを閉じない
+    #[test]
+    fn b1218_proxy_set_header_additions_are_dropped_alone() {
+        for name in [
+            "content-length",
+            "Transfer-Encoding",
+            "Connection",
+            "keep-alive",
+            "proxy-connection",
+            "TE",
+            "trailer",
+            "upgrade",
+        ] {
+            let rc = b1218_all_levels(
+                &[b1218_header(name, "close"), b1218_header("x-kept", "v")],
+                &[],
+            );
+            let (t, notes) =
+                crate::mesh::httpcore::collect_notes(|| route_table(&rc, &mut Registry::default()));
+            let t = t.expect("accepted");
+            assert_eq!(notes.closed_summary(), None, "{name}");
+            for ops in b1218_all_ops(&t) {
+                let added: Vec<_> = ops.add.iter().map(|a| a.name.clone()).collect();
+                assert_eq!(added, [&b"x-kept"[..]], "{name}");
+            }
+            let said = notes.ignored_summary().expect("noted");
+            assert!(
+                said.contains(&format!("header \"{name}\" is set by the proxy"))
+                    && said.contains("vhost vh: route r[0]: "),
+                "{said}"
+            );
+        }
+    }
+
+    /// B-1242: 本文の切れ目を決めるヘッダの削除は、どの段でも当てず、ほかの削除は当てる
+    #[test]
+    fn b1242_removal_of_framing_headers_is_dropped_at_every_level() {
+        let remove: Vec<String> = ["Content-Length", "transfer-encoding", "x-gone", "upgrade"]
+            .map(String::from)
+            .into();
+        let rc = b1218_all_levels(&[], &remove);
+        let (t, notes) =
+            crate::mesh::httpcore::collect_notes(|| route_table(&rc, &mut Registry::default()));
+        let t = t.expect("accepted");
+        assert_eq!(notes.closed_summary(), None);
+        for ops in b1218_all_ops(&t) {
+            assert_eq!(ops.remove, [&b"x-gone"[..], b"upgrade"]);
+        }
+        let said = notes.ignored_summary().expect("noted");
+        for want in [
+            "request_headers_to_remove: removal of \"Content-Length\" is ignored",
+            "response_headers_to_remove: removal of \"transfer-encoding\" is ignored",
+            "vhost vh: route r[0]: ",
+        ] {
+            assert!(said.contains(want), "{want}: {said}");
+        }
+    }
+
+    /// B-1243: ルートとクラスタの名前の制御文字・行の区切りは置き換える（テキストのアクセスログの行を増やさせない）
+    #[test]
+    fn b1243_control_characters_in_route_and_cluster_names_are_escaped() {
+        let forged = p::Route {
+            name: "a\n[2026] \"GET /forged\" 200\r\u{2028}\u{85}b".into(),
+            r#match: Some(p::RouteMatch {
+                path_specifier: Some(p::route_match::PathSpecifier::Prefix("/".into())),
+                ..Default::default()
+            }),
+            action: Some(p::route::Action::NonForwardingAction(p::Empty {})),
+            ..Default::default()
+        };
+        let name = route(&forged, &mut Registry::default()).unwrap().name;
+        let cluster = cluster(&p::Cluster {
+            name: "outbound|80|v1\nforged|svc".into(),
+            r#type: 3,
+            ..Default::default()
+        })
+        .unwrap()
+        .name;
+        let cfg = crate::mesh::accesslog::AccessLogCfg {
+            path: "/dev/stdout".into(),
+            format: crate::mesh::accesslog::Format::Text(crate::mesh::accesslog::parse_format(
+                "%ROUTE_NAME% %UPSTREAM_CLUSTER%\n",
+            )),
+        };
+        let none = |_: &str| None;
+        let line = crate::mesh::accesslog::format_line(
+            &cfg,
+            &crate::mesh::accesslog::Record {
+                start: std::time::UNIX_EPOCH,
+                protocol: "HTTP/1.1",
+                code: 200,
+                flags: "-",
+                details: "",
+                bytes_received: 0,
+                bytes_sent: 0,
+                duration_ms: 0,
+                req: &none,
+                resp: &none,
+                upstream_host: None,
+                cluster: &cluster,
+                downstream_local: None,
+                downstream_remote: None,
+                sni: None,
+                route_name: &name,
+            },
+        );
+        assert_eq!(line.matches('\n').count(), 1, "{line:?}");
+        assert!(line.ends_with('\n'), "{line:?}");
+        assert!(!line.contains(['\r', '\u{2028}', '\u{85}']), "{line:?}");
+        assert!(line.starts_with("a\\n[2026]"), "{line:?}");
+        assert!(line.contains("v1\\nforged"), "{line:?}");
+    }
+
+    /// 内部リスナーのほかに付いた `TcpProxy.tunneling_config` は効かないので、読まない欄として指摘する
+    #[test]
+    fn b1218_tunneling_config_outside_internal_listeners_is_reported() {
+        use prost::Message as _;
+        for (use_post, internal) in [(false, false), (true, false), (false, true)] {
+            let tp = p::TcpProxy {
+                cluster_specifier: Some(p::tcp_proxy::ClusterSpecifier::Cluster("c".into())),
+                tunneling_config: Some(p::tcp_proxy::TunnelingConfig {
+                    hostname: "a.example:80".into(),
+                    use_post,
+                }),
+                ..Default::default()
+            };
+            let fc = p::FilterChain {
+                name: "c".into(),
+                filters: vec![p::Filter {
+                    name: "envoy.filters.network.tcp_proxy".into(),
+                    typed_config: Some(p::Any {
+                        type_url: p::T_TCP_PROXY.into(),
+                        value: tp.encode_to_vec(),
+                    }),
+                }],
+                ..Default::default()
+            };
+            let (got, found) = wire::collect(|| {
+                filter_chain(&fc, &mut Registry::default(), Direction::Outbound, internal)
+            });
+            got.unwrap();
+            let kinds: Vec<String> = found.warned.iter().map(|u| u.kind()).collect();
+            let want: &[&str] = if internal {
+                &[]
+            } else {
+                &["TcpProxy.tunneling_config (12)"]
+            };
+            assert_eq!(kinds, want, "use_post {use_post}, internal {internal}");
         }
     }
 
@@ -3921,7 +4287,7 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            filter_chain(&fc, &mut Registry::default(), Direction::Outbound).map(|_| ())
+            filter_chain(&fc, &mut Registry::default(), Direction::Outbound, false).map(|_| ())
         };
         let hcm = |server_name: &str, zipkin: Option<crate::mesh::tracing::ZipkinConfig>| {
             use crate::mesh::tracing::{HcmTracingFull, TracingHttp, T_ZIPKIN};

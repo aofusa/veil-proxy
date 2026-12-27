@@ -496,7 +496,8 @@ pub struct RuntimeFractionalPercent {
 #[wire(warn(31, "ignore_global_conn_limit"))]
 #[wire(warn(33, "additional_addresses"))]
 #[wire(warn(35, "bypass_overload_manager"))]
-#[wire(warn(36, "fcds_config"))]
+// フィルタの鎖の取り先が別に在る指定。読まないと鎖の選び方が変わる（`config_discovery` と同じく断る）
+#[wire(deny(36, "fcds_config"))]
 #[wire(warn(37, "tcp_keepalive"))]
 #[wire(warn(38, "per_connection_buffer_high_watermark_timeout"))]
 pub struct Listener {
@@ -1666,7 +1667,8 @@ pub struct DirectResponseAction {
 #[wire(deny(39, "strip_matching_host_port"))]
 #[wire(warn(40, "stream_error_on_invalid_http_message"))]
 #[wire(deny(42, "strip_any_host_port"))]
-#[wire(warn(43, "path_normalization_options"))]
+// フィルタとルートの前にパスを替える指定。認可が見るパスが変わるので、読まないまま通さない
+#[wire(deny(43, "path_normalization_options"))]
 #[wire(warn(44, "http3_protocol_options"))]
 #[wire(deny(46, "original_ip_detection_extensions"))]
 #[wire(deny(47, "strip_trailing_host_dot"))]
@@ -2257,6 +2259,9 @@ pub const T_METADATA_EXCHANGE: &str =
     "type.googleapis.com/envoy.tcp.metadataexchange.config.MetadataExchange";
 /// waypoint の EDS のクラスタに istiod が足す、相手の観測のラベル（baggage）を読むフィルタ
 /// （`upstream_hbone_peer_metadata`。istio 1.31.1 の `pilot/pkg/xds/filters/filters.go`）
+// 受け口の側のネットワークフィルタ（`envoy.extensions.network_filters.peer_metadata.Config`。B-1238）は、下流のデータの
+// 先頭に相手の情報を差し込み、このフィルタがそれを取り除く組。読み飛ばすのは両方でなければならず（片方だけを実装すると
+// データが壊れる）、名前の部分一致でなく型 URL の全体で比べる
 pub const T_PEER_METADATA_UPSTREAM: &str =
     "type.googleapis.com/envoy.extensions.network_filters.peer_metadata.UpstreamConfig";
 pub const T_HTTP_PROTOCOL_OPTIONS: &str =

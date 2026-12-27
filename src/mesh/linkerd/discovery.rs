@@ -14,7 +14,10 @@ use super::control::{self, CtlTarget, Request};
 use super::env::Config;
 use super::proto as p;
 use crate::mesh::host_routes::{HostGroup, HostPattern, HostRoutes};
-use crate::mesh::httpcore::{config_added_header, config_host, config_path, config_value};
+use crate::mesh::httpcore::{
+    collect_notes, config_added_header, config_host, config_path, config_value, is_framing_header,
+    is_proxy_set_header, note_ignored, notes_mark, prefix_notes,
+};
 use crate::mesh::model::*;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
@@ -359,8 +362,10 @@ fn apply_outbound(
     pol: &p::OutboundPolicy,
     has_policy: bool,
 ) -> bool {
-    match translate_outbound(cfg, dst, pol) {
+    let (translated, notes) = collect_notes(|| translate_outbound(cfg, dst, pol));
+    match translated {
         Ok(oc) => {
+            notes.warn_ignored(&format!("[linkerd] outbound policy for {dst}"));
             t.cfg.store(Some(Arc::new(oc)));
             true
         }
@@ -387,8 +392,10 @@ fn apply_outbound(
 
 /// 届いたポリシーをポートの設定にする。戻り値は、読めたポリシーを使っているか（`has_policy` は、これまでの戻り値）。
 fn apply_inbound(cfg: &Config, port: u16, t: &InPort, srv: &p::Server, has_policy: bool) -> bool {
-    match translate_inbound(cfg, port, srv) {
+    let (translated, notes) = collect_notes(|| translate_inbound(cfg, port, srv));
+    match translated {
         Ok(ic) => {
+            notes.warn_ignored(&format!("[linkerd] inbound policy for port {port}"));
             if let RouteRef::Inline(rt) = &ic.hcm.routes {
                 ftlog::debug!(
                     "[linkerd] inbound {}: {:?} routes {:?}, {} server authorizations",
@@ -894,10 +901,17 @@ fn route_targets<F: FailureFilter>(
     }
 }
 
-/// ヘッダの書き換え。足し込めない名前・値は断る（[`config_added_header`]）。`filter` はフィルタの欄の名前
+/// ヘッダの書き換え。足し込めない名前・値は断る（[`config_added_header`]）。プロキシが自分で決めるヘッダへの足し込みと、
+/// 本文の切れ目を決めるヘッダの削除は、その操作だけを落として指摘する。`filter` はフィルタの欄の名前
 fn header_ops(filter: &str, m: &p::HeaderModifier) -> Result<HeaderOps, String> {
     let mut ops = HeaderOps::default();
     for n in &m.remove {
+        if is_framing_header(n) {
+            note_ignored(format!(
+                "{filter}.remove: removal of \"{n}\" is ignored; the proxy frames the message"
+            ));
+            continue;
+        }
         ops.remove.push(Bytes::from(n.to_ascii_lowercase()));
     }
     for (kind, hs, action) in [
@@ -906,6 +920,13 @@ fn header_ops(filter: &str, m: &p::HeaderModifier) -> Result<HeaderOps, String> 
     ] {
         if let Some(hs) = hs {
             for h in &hs.headers {
+                if is_proxy_set_header(&h.name) {
+                    note_ignored(format!(
+                        "{filter}.{kind}: header \"{}\" is set by the proxy; this operation is ignored",
+                        h.name
+                    ));
+                    continue;
+                }
                 config_added_header(&format!("{filter}.{kind}"), &h.name, &h.value)?;
                 ops.add.push(HeaderAdd {
                     name: Bytes::from(h.name.to_ascii_lowercase()),
@@ -1178,6 +1199,7 @@ fn grpc_retry(r: &p::GrpcRetry) -> Option<Arc<RetryPolicy>> {
 /// HTTP のフィルタのうち、ヘッダ・リダイレクトをルートに入れる（失敗の注入は [`rule_failures`]。制御プレーンは outbound にだけ
 /// 出すので、inbound では読まない）。
 fn apply_http_filters(r: &mut MeshRoute, filters: &[p::HttpFilter]) -> Result<(), String> {
+    let mark = notes_mark();
     for f in filters {
         match &f.kind {
             Some(p::http_filter::Kind::RequestHeaderModifier(m)) => {
@@ -1235,6 +1257,7 @@ fn apply_http_filters(r: &mut MeshRoute, filters: &[p::HttpFilter]) -> Result<()
             Some(p::http_filter::Kind::FailureInjector(_)) | None => {}
         }
     }
+    prefix_notes(mark, || format!("route {:?}: ", r.name));
     Ok(())
 }
 
@@ -2289,20 +2312,7 @@ mod tests {
                 );
             }
         }
-        for name in [
-            ":path",
-            "Host",
-            "content-length",
-            "transfer-encoding",
-            "connection",
-            "upgrade",
-            "keep-alive",
-            "proxy-connection",
-            "te",
-            "trailer",
-            "x a",
-            "x-a\r\nx-injected",
-        ] {
+        for name in [":path", "Host", "x a", "x-a\r\nx-injected"] {
             for (field, kind) in b1218_modifiers(name, "v") {
                 let got = b1218_apply(kind);
                 assert!(
@@ -2314,6 +2324,70 @@ mod tests {
         for (_, kind) in b1218_modifiers("x-a", "a b, c") {
             b1218_apply(kind).unwrap();
         }
+    }
+
+    /// プロキシが自分で決めるヘッダへの足し込みは、その操作だけを落として指摘する（ポリシーは断らない）
+    #[test]
+    fn b1218_linkerd_proxy_set_header_additions_are_dropped_alone() {
+        for name in [
+            "content-length",
+            "Transfer-Encoding",
+            "Connection",
+            "keep-alive",
+            "proxy-connection",
+            "TE",
+            "trailer",
+            "upgrade",
+        ] {
+            for (field, kind) in b1218_modifiers(name, "v") {
+                let (r, notes) = collect_notes(|| {
+                    let mut r = base_route("r", RouteAction::NonForwarding);
+                    apply_http_filters(&mut r, &[p::HttpFilter { kind: Some(kind) }]).unwrap();
+                    r
+                });
+                assert!(
+                    r.request_ops.is_empty() && r.response_ops.is_empty(),
+                    "{field} {name}"
+                );
+                let said = notes.ignored_summary().expect("noted");
+                assert!(
+                    said.contains(&format!("{field}: header \"{name}\""))
+                        && said.contains("route \"r\": "),
+                    "{said}"
+                );
+            }
+        }
+    }
+
+    /// B-1242: Linkerd のヘッダの削除でも、本文の切れ目を決めるヘッダは消さず、ほかの削除は当てる
+    #[test]
+    fn b1242_linkerd_removal_of_framing_headers_is_dropped() {
+        use p::http_filter::Kind as K;
+        let modifier = || p::HeaderModifier {
+            remove: ["Content-Length", "transfer-encoding", "x-gone"]
+                .map(String::from)
+                .into(),
+            ..Default::default()
+        };
+        let (r, notes) = collect_notes(|| {
+            let mut r = base_route("r", RouteAction::NonForwarding);
+            let filters = [
+                K::RequestHeaderModifier(modifier()),
+                K::ResponseHeaderModifier(modifier()),
+            ]
+            .map(|k| p::HttpFilter { kind: Some(k) });
+            apply_http_filters(&mut r, &filters).unwrap();
+            r
+        });
+        assert_eq!(r.request_ops.remove, [&b"x-gone"[..]]);
+        assert_eq!(r.response_ops.remove, [&b"x-gone"[..]]);
+        let said = notes.ignored_summary().expect("noted");
+        assert!(
+            said.contains("request_header_modifier.remove: removal of \"Content-Length\"")
+                && said
+                    .contains("response_header_modifier.remove: removal of \"transfer-encoding\""),
+            "{said}"
+        );
     }
 
     /// B-1218: Linkerd のリダイレクトのホスト・方式・パスは、`location` に書けない物を断る

@@ -376,18 +376,31 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   rule.
 - `require_tls: EXTERNAL_ONLY` (only possible with an EnvoyFilter) is rejected (NACK).
 - veil checks the strings from the control plane that it writes into a request or a response when the configuration
-  arrives. A configuration that fails the check is not applied: with Istio it is rejected (NACK) and the previous
-  configuration stays in effect; with Linkerd the previous policy stays in use, and without one, connections are
-  refused.
+  arrives.
   - A header value (header additions, CORS `allowMethods` / `allowHeaders` / `exposeHeaders` / `maxAge`, a redirect
     scheme, the HCM `server_name`) must not contain CR, LF or NUL.
   - A host (`rewrite.authority`, a redirect host, the Zipkin collector host, the HBONE tunnel host name) must not
     contain whitespace or control characters.
   - A path (`rewrite.uri`, the substitution of `uriRegexRewrite`, a redirect path, the Zipkin collector path) must not
     contain whitespace, control characters or `#`.
-  - Header additions (`add` and `set`, on requests and on responses) are not accepted for names that start with `:`,
-    or for `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, `Upgrade`, `Keep-Alive`, `Proxy-Connection`,
-    `TE` and `Trailer`. To change the host, use `rewrite.authority`. Removing headers is not restricted.
+  - Header additions (`add` and `set`, on requests and on responses) must have a valid header name. Names that start
+    with `:` and `Host` are not accepted; to change the host, use `rewrite.authority`.
+- Some headers are decided by the proxy, so veil ignores only that one operation, applies the rest of the
+  configuration and logs a warning (with Istio, the configuration is accepted):
+  - adding or setting `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Proxy-Connection`, `TE`,
+    `Trailer` or `Upgrade`;
+  - removing `Content-Length` or `Transfer-Encoding`. Other removals are applied.
+- What happens to a configuration that fails a check, with Istio:
+  - A failure in what a route does (header additions, `rewrite`, a redirect, a host rewrite, CORS values, a direct
+    response status) closes only that route: requests that match it get 500 and are not forwarded, and they do not
+    fall through to a later route. The rest of the route table is applied, and veil answers NACK with the names of the
+    virtual host and the route. A failing value on a virtual host closes all of its routes.
+  - A failure in a match condition, or in a value on the route configuration itself (only possible with an
+    EnvoyFilter), rejects the whole route table (NACK) and the previous one stays in effect. Right after veil is
+    upgraded or restarted there is no previous configuration, so every host on that port answers 404.
+  - A failure in a value of the listener itself (`server_name`, the Zipkin collector, the HBONE tunnel host name)
+    rejects the listener (NACK).
+  - With Linkerd, the previous policy stays in use, and without one, connections are refused.
 - Validation settings that veil cannot read or does not check are rejected (NACK), and the previous configuration stays
   in effect; veil never falls back to an unverified connection:
   - trust anchors: a `trusted_ca` that is not inline (a file or an environment variable; SDS secrets are fine),

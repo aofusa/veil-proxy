@@ -953,18 +953,29 @@ fn b1023_route_needs_both_the_fraction_and_the_claim() {
     });
 }
 
-/// CORS の origin の読めない照合も断る
+/// CORS の origin の読めない照合も断る（仮想ホストの段の値なので、その全部のルートを閉じる）
 #[test]
 fn b1023_unreadable_cors_origin_is_rejected() {
     // `VirtualHost.cors.allow_origin_string_match`
     let cors = |matcher: Vec<u8>| f(8, f(11, matcher));
-    assert!(table_with(cors(f(1, "https://a.example")), &prefix("/")).is_ok());
-    let got = table_with(cors(f(8, extension())), &prefix("/"));
-    assert!(
-        matches!(&got, Err(e) if e.contains("custom")),
-        "{:?}",
-        got.map(|_| "accepted")
-    );
+    let build = |matcher: Vec<u8>| {
+        crate::mesh::httpcore::collect_notes(|| table_with(cors(matcher), &prefix("/")))
+    };
+    let (t, notes) = build(f(1, "https://a.example"));
+    assert!(t.is_ok() && notes.closed_summary().is_none());
+    let (t, notes) = build(f(8, extension()));
+    let e = notes.closed_summary().expect("closed");
+    assert!(e.contains("custom") && e.contains("vhost vh"), "{e}");
+    let routes = &t.expect("the table is kept").vhosts[0].routes;
+    assert_eq!(routes.len(), 2);
+    for r in routes {
+        assert!(
+            matches!(r.action, RouteAction::Direct { status: 500, .. }),
+            "{}: {:?}",
+            r.name,
+            r.action
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

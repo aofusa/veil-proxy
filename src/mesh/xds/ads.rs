@@ -11,6 +11,7 @@ use super::proto as p;
 use super::translate;
 use crate::grpc::framing::GrpcFrameDecoder;
 use crate::mesh::envoy::sds;
+use crate::mesh::httpcore::collect_notes;
 use crate::mesh::model::*;
 use crate::mesh::state::{state, ListenerTable};
 use crate::mesh::wire::{self, Report, Unreads, WireKnown};
@@ -376,7 +377,9 @@ fn handle(resp: p::DeltaDiscoveryResponse, subs: &mut Subs) -> Vec<p::DeltaDisco
             .remove(&ty);
         None
     } else {
-        let msg = errors.join("; ");
+        // 理由には制御プレーンの名前が入る。ログの行を増やさせない
+        let msg =
+            crate::config::bounded_line(&errors.join("; "), crate::config::MAX_LOAD_ERROR_BYTES);
         warn!("[xds] NACK {}: {}", ty, msg);
         RAW.lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -539,12 +542,18 @@ fn apply_listeners(
     let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
     let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
     for (name, version, l, mut found) in items {
-        let ((res, refs), inner) =
-            wire::collect(|| sds::collect_refs(|| translate::listener(&l, &mut reg)));
+        let (((res, refs), notes), inner) = wire::collect(|| {
+            collect_notes(|| sds::collect_refs(|| translate::listener(&l, &mut reg)))
+        });
         found.absorb(inner);
         report.add(&name, found);
         match res {
             Ok(ml) => {
+                notes.warn_ignored(&format!("[xds] listener {name} (version {version})"));
+                // インラインのルートの閉じた分。受け口は当てた上で、NACK の理由にする
+                if let Some(c) = notes.closed_summary() {
+                    errors.push(format!("listener {name}: {c}"));
+                }
                 sds::set_refs(sds::RefOwner::Listener(name.clone()), refs);
                 subs.listeners.insert(name.clone(), Arc::new(ml));
                 raw.listeners.insert(name, (version, l));
@@ -643,7 +652,8 @@ fn apply_routes(resp: &p::DeltaDiscoveryResponse, errors: &mut Vec<String>, repo
     let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
     let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
     for (name, version, rc, mut found) in items {
-        let (res, inner) = wire::collect(|| translate::route_table(&rc, &mut reg));
+        let ((res, notes), inner) =
+            wire::collect(|| collect_notes(|| translate::route_table(&rc, &mut reg)));
         found.absorb(inner);
         report.add(&name, found);
         match res {
@@ -651,6 +661,11 @@ fn apply_routes(resp: &p::DeltaDiscoveryResponse, errors: &mut Vec<String>, repo
                 let slot = reg.route_slot(&name);
                 slot.table.store(Arc::new(t));
                 slot.ready.store(true, Ordering::Relaxed);
+                notes.warn_ignored(&format!("[xds] route {name} (version {version})"));
+                // 閉じたルートの在る表は当てた上で、NACK の理由にする
+                if let Some(c) = notes.closed_summary() {
+                    errors.push(format!("route {name}: {c}"));
+                }
                 raw.routes.insert(name, (version, rc));
             }
             Err(e) => errors.push(format!("route {}: {}", name, e)),
@@ -1090,36 +1105,17 @@ mod tests {
         assert_eq!(vhost(&new), None);
     }
 
-    /// B-1218: 不正な値の在るルート表は断り（NACK の理由に欄の名前が付く）、前の版の表で要求を扱い続ける
+    /// B-1218: `RouteConfiguration` の段に不正な値の在る表は断り（NACK の理由に欄の名前が付く）、前の版の表で要求を扱い続ける
     #[test]
     fn b1218_rejected_route_table_keeps_serving_the_previous_one() {
         if crate::mesh::route_condition_tests::no_runtime() {
             return;
         }
         let rds = |body: &str, header: &str| {
-            let route = p::Route {
-                r#match: Some(p::RouteMatch {
-                    path_specifier: Some(p::route_match::PathSpecifier::Prefix("/".into())),
-                    ..Default::default()
-                }),
-                action: Some(p::route::Action::DirectResponse(p::DirectResponseAction {
-                    status: 200,
-                    body: Some(p::DataSource {
-                        specifier: Some(S::InlineString(body.into())),
-                    }),
-                })),
-                request_headers_to_add: vec![p::HeaderValueOption {
-                    header: Some(p::HeaderValue {
-                        key: "x-version".into(),
-                        value: header.into(),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            };
+            let route = b1218_route("", "/", None, body);
             let rc = p::RouteConfiguration {
                 name: "b1218-route".into(),
+                request_headers_to_add: vec![b1218_add("x-version", header)],
                 virtual_hosts: vec![p::VirtualHost {
                     domains: vec!["*".into()],
                     routes: vec![route],
@@ -1127,18 +1123,7 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            p::DeltaDiscoveryResponse {
-                resources: vec![p::Resource {
-                    name: "b1218-route".into(),
-                    version: "1".into(),
-                    resource: Some(p::Any {
-                        type_url: p::TYPE_ROUTE.into(),
-                        value: rc.encode_to_vec(),
-                    }),
-                }],
-                type_url: p::TYPE_ROUTE.into(),
-                ..Default::default()
-            }
+            b1218_rds(rc)
         };
         let slot = {
             let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -1170,6 +1155,329 @@ mod tests {
                 .remove(0);
             assert_eq!((r.status, &r.body[..]), (200, &b"first"[..]), "{r:?}");
         });
+    }
+
+    fn b1218_add(name: &str, value: &str) -> p::HeaderValueOption {
+        p::HeaderValueOption {
+            header: Some(p::HeaderValue {
+                key: name.into(),
+                value: value.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// 直接の応答（200・本文 `body`）のルート。`add` は要求の足し込み
+    fn b1218_route(
+        name: &str,
+        prefix: &str,
+        add: Option<p::HeaderValueOption>,
+        body: &str,
+    ) -> p::Route {
+        p::Route {
+            name: name.into(),
+            r#match: Some(p::RouteMatch {
+                path_specifier: Some(p::route_match::PathSpecifier::Prefix(prefix.into())),
+                ..Default::default()
+            }),
+            action: Some(p::route::Action::DirectResponse(p::DirectResponseAction {
+                status: 200,
+                body: Some(p::DataSource {
+                    specifier: Some(S::InlineString(body.into())),
+                }),
+            })),
+            request_headers_to_add: add.into_iter().collect(),
+            ..Default::default()
+        }
+    }
+
+    fn b1218_rds(rc: p::RouteConfiguration) -> p::DeltaDiscoveryResponse {
+        p::DeltaDiscoveryResponse {
+            resources: vec![p::Resource {
+                name: rc.name.clone(),
+                version: "1".into(),
+                resource: Some(p::Any {
+                    type_url: p::TYPE_ROUTE.into(),
+                    value: rc.encode_to_vec(),
+                }),
+            }],
+            type_url: p::TYPE_ROUTE.into(),
+            nonce: "n1".into(),
+            ..Default::default()
+        }
+    }
+
+    fn b1218_vhost(name: &str, domain: &str, routes: Vec<p::Route>) -> p::VirtualHost {
+        p::VirtualHost {
+            name: name.into(),
+            domains: vec![domain.into()],
+            routes,
+            ..Default::default()
+        }
+    }
+
+    /// 最初の RDS の表 `name` を当て、NACK の理由（ACK なら `None`）と、表を使う要求の応答（状態と本文）を返す
+    fn b1218_serve(
+        rc: p::RouteConfiguration,
+        requests: &[&'static [u8]],
+    ) -> (Option<String>, Vec<(u16, String)>) {
+        let slot = {
+            let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.route_slot(&rc.name)
+        };
+        let out = handle(b1218_rds(rc), &mut Subs::default());
+        let nack = out[0].error_detail.as_ref().map(|s| s.message.clone());
+        assert_eq!(out[0].response_nonce, "n1");
+        let mut m = crate::mesh::testing::mesh(Default::default());
+        {
+            let ctx = Arc::get_mut(&mut m.ctx).unwrap();
+            Arc::get_mut(&mut ctx.hcm).unwrap().routes = RouteRef::Rds(slot);
+        }
+        let requests = requests.to_vec();
+        let got = crate::runtime::block_on(async move {
+            let mut got = Vec::new();
+            for r in crate::mesh::testing::h1_exchange(&m.ctx, &requests).await {
+                got.push((r.status, String::from_utf8_lossy(&r.body).into_owned()));
+            }
+            got
+        });
+        (nack, got)
+    }
+
+    /// B-1218: 動作と書き換えを読めないルートは、一致の条件を残してそのルートだけを 500 に閉じ、表は当てて、名前つきで
+    /// NACK を返す。最初の RDS でも、同じ表のほかのホストとルートは通り、閉じたルートに一致する要求は後ろの緩いルートへ
+    /// 落ちない
+    #[test]
+    fn b1218_bad_route_is_closed_alone_in_the_first_table() {
+        if crate::mesh::route_condition_tests::no_runtime() {
+            return;
+        }
+        let rc = p::RouteConfiguration {
+            name: "b1218-closed".into(),
+            virtual_hosts: vec![
+                b1218_vhost(
+                    "svc",
+                    "svc",
+                    vec![
+                        b1218_route(
+                            "strict",
+                            "/admin",
+                            Some(b1218_add("x-a", "1\r\nx-injected: 1")),
+                            "strict",
+                        ),
+                        b1218_route("rest", "/", None, "rest"),
+                    ],
+                ),
+                b1218_vhost("other", "other", vec![b1218_route("", "/", None, "other")]),
+            ],
+            ..Default::default()
+        };
+        let (nack, got) = b1218_serve(
+            rc,
+            &[
+                b"GET /admin/x HTTP/1.1\r\nhost: svc\r\n\r\n",
+                b"GET /x HTTP/1.1\r\nhost: svc\r\n\r\n",
+                b"GET /admin HTTP/1.1\r\nhost: other\r\n\r\n",
+            ],
+        );
+        let nack = nack.expect("NACK");
+        for want in [
+            "route b1218-closed: ",
+            "vhost svc: route strict[0]: ",
+            "request_headers_to_add",
+            "this route answers 500",
+        ] {
+            assert!(nack.contains(want), "{want}: {nack}");
+        }
+        assert!(
+            !nack.contains("vhost other") && !nack.contains("rest"),
+            "{nack}"
+        );
+        assert!(!nack.contains(['\r', '\n']), "{nack:?}");
+        assert_eq!(
+            got,
+            [
+                (500, "invalid route configuration".to_string()),
+                (200, "rest".to_string()),
+                (200, "other".to_string()),
+            ]
+        );
+    }
+
+    /// B-1218: 仮想ホストの段の値を読めなければ、その仮想ホストの全部のルートを閉じ、ほかの仮想ホストは通る
+    #[test]
+    fn b1218_bad_virtual_host_value_closes_all_of_its_routes() {
+        if crate::mesh::route_condition_tests::no_runtime() {
+            return;
+        }
+        let mut bad = b1218_vhost(
+            "bad",
+            "bad",
+            vec![
+                b1218_route("one", "/one", None, "one"),
+                b1218_route("two", "/", None, "two"),
+            ],
+        );
+        bad.response_headers_to_add = vec![b1218_add("Host", "v")];
+        let rc = p::RouteConfiguration {
+            name: "b1218-vhost".into(),
+            virtual_hosts: vec![
+                bad,
+                b1218_vhost("good", "good", vec![b1218_route("", "/", None, "good")]),
+            ],
+            ..Default::default()
+        };
+        let (nack, got) = b1218_serve(
+            rc,
+            &[
+                b"GET /one HTTP/1.1\r\nhost: bad\r\n\r\n",
+                b"GET /two HTTP/1.1\r\nhost: bad\r\n\r\n",
+                b"GET / HTTP/1.1\r\nhost: good\r\n\r\n",
+            ],
+        );
+        let nack = nack.expect("NACK");
+        assert!(
+            nack.contains("vhost bad: ")
+                && nack.contains("every route of this virtual host answers 500")
+                && !nack.contains("vhost good"),
+            "{nack}"
+        );
+        assert_eq!(
+            got.iter().map(|(s, _)| *s).collect::<Vec<_>>(),
+            [500, 500, 200]
+        );
+    }
+
+    /// プロキシが自分で決めるヘッダへの足し込みだけの表は、そのまま当てて ACK する
+    #[test]
+    fn b1218_proxy_set_header_addition_is_acked() {
+        if crate::mesh::route_condition_tests::no_runtime() {
+            return;
+        }
+        let rc = p::RouteConfiguration {
+            name: "b1218-proxy-set".into(),
+            virtual_hosts: vec![b1218_vhost(
+                "svc",
+                "svc",
+                vec![b1218_route(
+                    "",
+                    "/",
+                    Some(b1218_add("Connection", "close")),
+                    "kept",
+                )],
+            )],
+            ..Default::default()
+        };
+        let (nack, got) = b1218_serve(rc, &[b"GET / HTTP/1.1\r\nhost: svc\r\n\r\n"]);
+        assert_eq!(nack, None);
+        assert_eq!(got, [(200, "kept".to_string())]);
+    }
+
+    /// B-1218: 一致の条件を読めないルートが在る表は、今までどおり表の全体を断る（どの要求を閉じるか決められない）。NACK の理由は
+    /// 名前の改行で行を増やさない
+    #[test]
+    fn b1218_unreadable_match_condition_rejects_the_table() {
+        let mut bad = b1218_route("a\nforged", "/", None, "bad");
+        bad.r#match.as_mut().unwrap().tls_context = Some(p::Unparsed {});
+        let rc = p::RouteConfiguration {
+            name: "b1218-match".into(),
+            virtual_hosts: vec![b1218_vhost(
+                "svc",
+                "svc",
+                vec![b1218_route("", "/ok", None, "ok"), bad],
+            )],
+            ..Default::default()
+        };
+        let slot = {
+            let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.route_slot("b1218-match")
+        };
+        let out = handle(b1218_rds(rc), &mut Subs::default());
+        let nack = &out[0].error_detail.as_ref().expect("NACK").message;
+        assert!(
+            nack.contains("tls_context") && nack.contains("route a\\nforged[1]"),
+            "{nack}"
+        );
+        assert!(!nack.contains('\n'), "{nack:?}");
+        assert!(slot.table.load().select_vhost(b"svc").is_none());
+    }
+
+    /// B-1218: 受け口のインラインのルート表も、不正な値の在るルートだけを閉じ、受け口は当てて NACK を返す
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1218_inline_route_of_a_listener_is_closed_alone() {
+        let hcm = p::HttpConnectionManager {
+            route_specifier: Some(p::hcm::RouteSpecifier::RouteConfig(p::RouteConfiguration {
+                name: "inline".into(),
+                virtual_hosts: vec![b1218_vhost(
+                    "svc",
+                    "*",
+                    vec![
+                        b1218_route("bad", "/bad", Some(b1218_add("x-a", "\n")), "bad"),
+                        b1218_route("good", "/", None, "good"),
+                    ],
+                )],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let l = p::Listener {
+            name: "b1218-inline".into(),
+            address: Some(p::Address {
+                address: Some(p::address::Address::SocketAddress(p::SocketAddress {
+                    address: "192.0.2.1".into(),
+                    port_value: 80,
+                })),
+            }),
+            filter_chains: vec![p::FilterChain {
+                name: "c".into(),
+                filters: vec![p::Filter {
+                    name: "envoy.filters.network.http_connection_manager".into(),
+                    typed_config: Some(p::Any {
+                        type_url: p::T_HCM.into(),
+                        value: hcm.encode_to_vec(),
+                    }),
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let resp = p::DeltaDiscoveryResponse {
+            resources: vec![p::Resource {
+                name: "b1218-inline".into(),
+                version: "1".into(),
+                resource: Some(p::Any {
+                    type_url: p::TYPE_LISTENER.into(),
+                    value: l.encode_to_vec(),
+                }),
+            }],
+            type_url: p::TYPE_LISTENER.into(),
+            ..Default::default()
+        };
+        let mut subs = Subs::default();
+        let out = handle(resp, &mut subs);
+        let nack = out[0].error_detail.as_ref().expect("NACK").message.clone();
+        assert!(
+            nack.contains("listener b1218-inline: ") && nack.contains("route bad[0]: "),
+            "{nack}"
+        );
+        let applied = subs.listeners.get("b1218-inline").expect("applied");
+        let ChainAction::Http(h) = &applied.chains[0].action else {
+            panic!("not HTTP")
+        };
+        let RouteRef::Inline(t) = &h.routes else {
+            panic!("not inline")
+        };
+        let routes = &t.vhosts[0].routes;
+        assert!(matches!(
+            routes[0].action,
+            crate::mesh::model::RouteAction::Direct { status: 500, .. }
+        ));
+        assert!(matches!(
+            routes[1].action,
+            crate::mesh::model::RouteAction::Direct { status: 200, .. }
+        ));
     }
 
     /// 受け入れたクラスタ・受け口の SDS の参照だけを準備の判定へ渡し（拒否した版は前の参照のまま）、消えた資源の

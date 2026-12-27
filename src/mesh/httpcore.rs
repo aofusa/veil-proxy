@@ -187,22 +187,155 @@ pub fn is_hop_by_hop(name: &[u8]) -> bool {
 }
 
 // B-1218: 制御プレーンから来て HTTP の先頭へ書く文字列の検査。設定の変換の時だけ呼ぶ（要求の経路からは呼ばない）。
-// 読めない値は黙って落とさず、資源を断る（消すはずの書き換えが消えるのを避ける）
+// 読めない値は黙って落とさず、その値を持つ単位（ルート・仮想ホスト・ルート表・受け口）を閉じるか断る（消すはずの書き換えが
+// 消えるのを避ける）。プロキシが自分で決めるヘッダへの操作だけは、その操作 1 つを落として警告する
 
-/// 足し込めないヘッダの名前。本文の切れ目・検査した名前と違う Host・通さないと決めたアップグレードを作る物と、接続ごとの
-/// ヘッダ（HTTP/1.1 と HTTP/2 で送る・捨てるが食い違い、HTTP/2 の応答に入れると不正な形になる。RFC 9113 §8.2.2）。
-/// `:` で始まる名前は、名前の形の検査で断る
-const NOT_ADDABLE: [&str; 9] = [
-    "host",
+/// プロキシが自分で決めるヘッダ（本文の切れ目と、接続ごとの管理）。制御プレーンの足し込み・上書きは当てない。
+/// 通さないと決めたアップグレードを作る物・HTTP/1.1 と HTTP/2 で送る・捨てるが食い違う物（HTTP/2 の応答に入れると不正な形。
+/// RFC 9113 §8.2.2）を含む
+const PROXY_SET: [&str; 8] = [
     "content-length",
     "transfer-encoding",
     "connection",
-    "upgrade",
     "keep-alive",
     "proxy-connection",
     "te",
     "trailer",
+    "upgrade",
 ];
+
+/// [`PROXY_SET`] の名前か（大文字小文字を問わない）
+pub(crate) fn is_proxy_set_header(name: &str) -> bool {
+    PROXY_SET.iter().any(|n| name.eq_ignore_ascii_case(n))
+}
+
+/// 本文の切れ目を決めるヘッダか。制御プレーンの削除の指定は当てない（枠付けの無い本文は、次の要求に見える）
+// B-1242
+pub(crate) fn is_framing_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("transfer-encoding")
+}
+
+/// 閉じたルートの応答の状態コードと本文
+pub(crate) const CLOSED_ROUTE_STATUS: u16 = 500;
+pub(crate) const CLOSED_ROUTE_BODY: &[u8] = b"invalid route configuration";
+
+/// 1 つの資源の変換の間に集める、当てなかったヘッダの操作（警告）と、閉じたルート（NACK の理由）。制御のスレッドだけで使う
+#[derive(Debug, Default)]
+pub(crate) struct ConfigNotes {
+    ignored: Vec<String>,
+    closed: Vec<String>,
+}
+
+thread_local! {
+    static NOTES: std::cell::RefCell<Option<ConfigNotes>> = const { std::cell::RefCell::new(None) };
+}
+
+/// 1 行に並べる指摘の数（超えた分は数だけ）
+const NOTES_SHOWN: usize = 8;
+
+/// 指摘の並びを 1 行にする（同じ文は 1 つ。外から来た文字列の制御文字はエスケープする）
+fn summary(lines: &[String]) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    let unique: Vec<&str> = lines
+        .iter()
+        .map(String::as_str)
+        .filter(|l| seen.insert(*l))
+        .collect();
+    if unique.is_empty() {
+        return None;
+    }
+    let mut out = unique[..unique.len().min(NOTES_SHOWN)].join("; ");
+    if unique.len() > NOTES_SHOWN {
+        out.push_str(&format!(" (and {} more)", unique.len() - NOTES_SHOWN));
+    }
+    Some(crate::config::bounded_line(
+        &out,
+        crate::config::MAX_LOAD_ERROR_BYTES,
+    ))
+}
+
+impl ConfigNotes {
+    /// 当てなかった操作が在れば、資源 `what` の警告を 1 行出す
+    pub(crate) fn warn_ignored(&self, what: &str) {
+        if let Some(s) = self.ignored_summary() {
+            let what = crate::config::bounded_line(what, crate::config::MAX_PART_BYTES);
+            ftlog::warn!("{what}: {s}");
+        }
+    }
+
+    pub(crate) fn ignored_summary(&self) -> Option<String> {
+        summary(&self.ignored)
+    }
+
+    /// 閉じたルートが在れば、その理由の 1 行
+    pub(crate) fn closed_summary(&self) -> Option<String> {
+        summary(&self.closed)
+    }
+}
+
+/// `f`（1 つの資源の変換）の間の指摘を集める
+pub(crate) fn collect_notes<T>(f: impl FnOnce() -> T) -> (T, ConfigNotes) {
+    let prev = NOTES.with(|n| n.replace(Some(ConfigNotes::default())));
+    let out = f();
+    let notes = NOTES.with(|n| n.replace(prev)).unwrap_or_default();
+    (out, notes)
+}
+
+/// 指摘を 1 つ足す。集めていなければ、黙って落とさずにその場で警告する
+fn note(closed: bool, line: String) {
+    let left = NOTES.with(|n| match n.borrow_mut().as_mut() {
+        Some(n) => {
+            if closed {
+                n.closed.push(line);
+            } else {
+                n.ignored.push(line);
+            }
+            None
+        }
+        None => Some(line),
+    });
+    if let Some(line) = left {
+        let line = crate::config::bounded_line(&line, crate::config::MAX_LOAD_ERROR_BYTES);
+        ftlog::warn!("[mesh] {line}");
+    }
+}
+
+/// 当てなかったヘッダの操作
+pub(crate) fn note_ignored(line: String) {
+    note(false, line);
+}
+
+/// 閉じたルート
+pub(crate) fn note_closed(line: String) {
+    note(true, line);
+}
+
+/// 今の指摘の位置（[`prefix_notes`] に渡す）
+pub(crate) fn notes_mark() -> (usize, usize) {
+    NOTES.with(|n| {
+        n.borrow()
+            .as_ref()
+            .map_or((0, 0), |n| (n.ignored.len(), n.closed.len()))
+    })
+}
+
+/// `mark` より後の指摘の頭に、場所（仮想ホスト・ルート）を付ける。指摘が無ければ `at` は呼ばない
+pub(crate) fn prefix_notes(mark: (usize, usize), at: impl FnOnce() -> String) {
+    NOTES.with(|n| {
+        let mut n = n.borrow_mut();
+        let Some(n) = n.as_mut() else { return };
+        if n.ignored.len() == mark.0 && n.closed.len() == mark.1 {
+            return;
+        }
+        let at = at();
+        for line in n.ignored[mark.0..]
+            .iter_mut()
+            .chain(&mut n.closed[mark.1..])
+        {
+            line.insert_str(0, &at);
+        }
+    });
+}
 
 /// ヘッダの値に書く文字列か（CR・LF・NUL が無い）
 pub(crate) fn config_value(field: &str, v: &[u8]) -> Result<(), String> {
@@ -235,10 +368,11 @@ pub(crate) fn config_path(field: &str, v: &str) -> Result<(), String> {
     }
 }
 
-/// 要求・応答に足し込むヘッダ
+/// 要求・応答に足し込むヘッダ。`:` で始まる名前は名前の形の検査で、`Host` は行き先の身元なので断る。プロキシが自分で決める
+/// ヘッダ（[`is_proxy_set_header`]）は、呼ぶ前に外す
 pub(crate) fn config_added_header(field: &str, name: &str, value: &[u8]) -> Result<(), String> {
     if !crate::http_utils::is_valid_header_name(name.as_bytes())
-        || NOT_ADDABLE.iter().any(|n| name.eq_ignore_ascii_case(n))
+        || name.eq_ignore_ascii_case("host")
     {
         return Err(format!(
             "{field}: header \"{}\" cannot be added",
