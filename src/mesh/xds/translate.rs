@@ -3279,18 +3279,21 @@ mod tests {
             }),
             ..Default::default()
         }));
-        let mut reg = Registry::default();
-        let table = route_table(
-            &p::RouteConfiguration {
-                virtual_hosts: vec![p::VirtualHost {
-                    domains: vec!["*".into()],
-                    routes: vec![r],
-                    ..Default::default()
-                }],
+        let rc = p::RouteConfiguration {
+            virtual_hosts: vec![p::VirtualHost {
+                domains: vec!["*".into()],
+                routes: vec![r],
                 ..Default::default()
-            },
-            &mut reg,
-        )?;
+            }],
+            ..Default::default()
+        };
+        let (table, notes) =
+            crate::mesh::httpcore::collect_notes(|| route_table(&rc, &mut Registry::default()));
+        let table = table?;
+        // 作れない書き換えのルートは閉じる
+        if let Some(why) = notes.closed_summary() {
+            return Err(why);
+        }
         let RouteAction::Forward(action) = &table.vhosts[0].routes[0].action else {
             unreachable!()
         };
@@ -3674,7 +3677,7 @@ mod tests {
                 "{re} -> {sub}"
             );
         }
-        // 読めない参照（無い番号・知らないエスケープ）と作れない正規表現は拒否する
+        // 読めない参照（無い番号・知らないエスケープ）と作れない正規表現のルートは使わない
         for (re, sub) in [("(o)ne", r"\2"), ("one", r"\x"), ("one", "\\"), ("(", "")] {
             assert!(regex_rewritten(re, sub, "/one").is_err(), "{re} -> {sub}");
         }
