@@ -24,8 +24,13 @@ const SPIN: &str = r#"(module
     (loop $l (br $l))
     (i32.const 0)))"#;
 
-/// コールバックが走っている間に要る往復の数（取り込まない形の最大の約 2 倍。取り込む形は 1〜3 回の譲りで 1 往復 = 数百）
+/// コールバックが走っている間に要る往復の数（取り込まない形の最大の約 2 倍。取り込む形は 1〜3 回の譲りで 1 往復 = 数百）。
+/// 直す前と後の見分けは Linux（JIT）の CI が受け持つ
+#[cfg(target_os = "linux")]
 const MIN_ROUND_TRIPS: u32 = 40;
+/// ほかの OS では止まらない事だけを見る（BSD のゲストは、E2E の全部を並べて回すと 1 往復が 25 ms を超え得る）
+#[cfg(not(target_os = "linux"))]
+const MIN_ROUND_TRIPS: u32 = 3;
 
 fn send(s: &mut TcpStream, path: &str) {
     write!(s, "GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
@@ -131,6 +136,9 @@ fn b1067_requests_without_wasm_are_served_while_a_callback_runs_clock() {
     check("clock");
 }
 
+/// `fuel` の 1 区間は命令数で決まるので、Wasm をインタープリタ（Pulley）で回す OS（製品の `uses_pulley` と同じ条件）では、
+/// 実時間の上限までに入る区間が足りない。譲りの回数で縛る単体の試験は、全部の OS で回る
+#[cfg(not(any(target_os = "openbsd", target_os = "netbsd", veil_wasm_nosignals)))]
 #[test]
 fn b1067_requests_without_wasm_are_served_while_a_callback_runs_fuel() {
     check("fuel");

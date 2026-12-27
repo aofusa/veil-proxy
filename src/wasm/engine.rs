@@ -14,7 +14,7 @@ use super::constants::{ACTION_CONTINUE, ACTION_PAUSE};
 use super::context::{HostState, HttpContext};
 use super::exports::{self, Callback};
 use super::instance_pool::RequestSessions;
-use super::metering::{call_guest, Limits, Window};
+use super::metering::{call_guest, drive_guest, Limits, Window};
 use super::registry::{LoadedModule, ModuleRegistry};
 use super::resident::{Lease, NoInstance, PooledInstance, QueueWait, Start};
 use super::resident_set::{
@@ -4212,7 +4212,8 @@ impl Rig<'_> {
             store.data_mut().permit = Some(permit);
         }
         let instance = loop {
-            match instance_pre.instantiate_async(&mut store).await {
+            // start 関数の譲りも I/O を取り込む（B-1067）
+            match drive_guest(instance_pre.instantiate_async(&mut store)).await {
                 Ok(i) => break i,
                 Err(e)
                     if backoff_ms <= INSTANTIATE_RETRY_MAX_MS
@@ -5672,5 +5673,91 @@ mod exec_smoke_tests {
             Some("named")
         );
         engine.validate().unwrap_or_else(|e| panic!("{e:#}"));
+    }
+
+    /// B-1067: start 関数で譲るモジュールのインスタンスを作る間（ワーカーで走る `instantiate_async`）にも、待つタスクが
+    /// 進む。待つ側が「start 関数の何回目の譲りの後に進んだか」で縛る
+    #[test]
+    fn b1067_timers_fire_while_a_start_function_yields() {
+        use crate::wasm::types::Metering;
+        use std::cell::Cell;
+        use std::future::{poll_fn, Future};
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::ring::IoUring::new(8, 0).is_err() {
+            eprintln!(
+                "io_uring unavailable; skipping b1067_timers_fire_while_a_start_function_yields"
+            );
+            return;
+        }
+        for metering in [Metering::Clock, Metering::Fuel] {
+            let config = WasmConfig {
+                metering: Some(metering),
+                defaults: WasmDefaults {
+                    max_execution_time_ms: 10,
+                    yield_interval_us: 1_000,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let engine = crate::wasm::registry::ModuleRegistry::test_engine(&config);
+            // 終わらない start 関数（起動時の CPU の上限 = 10 倍の 100 ms で切れる）
+            let module =
+                wasmtime::Module::new(&engine, "(module (func $s (loop $l (br $l))) (start $s))")
+                    .expect("module");
+            let instance_pre = wasmtime::Linker::new(&engine)
+                .instantiate_pre(&module)
+                .expect("instance_pre");
+            let limits = Limits::new(&config);
+            let ticker = super::super::metering::spawn_ticker(&engine, &limits).expect("ticker");
+            crate::runtime::block_on(async move {
+                let rig = Rig {
+                    engine: &engine,
+                    limits,
+                    ticker: &ticker,
+                };
+                let store = rig.new_store(HostState::new(HttpContext::new(
+                    1,
+                    ModuleCapabilities::default(),
+                )));
+                let yields = Rc::new(Cell::new(0u32));
+                let ran_at = Rc::new(Cell::new(None));
+                let (y, r) = (yields.clone(), ran_at.clone());
+                crate::runtime::spawn(async move {
+                    crate::runtime::sleep(Duration::from_millis(20)).await;
+                    r.set(Some(y.get()));
+                });
+                // タイマーへ載せてから、期限を過ぎさせる
+                crate::runtime::yield_now().await;
+                assert!(ran_at.get().is_none());
+                // 理由付き allow: 試験のスレッドを止めて期限を過ぎさせるだけ（データプレーン外）
+                #[allow(clippy::disallowed_methods)]
+                std::thread::sleep(Duration::from_millis(30));
+                let configuration: Arc<[u8]> = Arc::from(&b""[..]);
+                let mut create = std::pin::pin!(rig.configured_instance(
+                    store,
+                    &instance_pre,
+                    &configuration,
+                    None
+                ));
+                let created = poll_fn(|cx| {
+                    let r = create.as_mut().poll(cx);
+                    if r.is_pending() {
+                        yields.set(yields.get() + 1);
+                    }
+                    r
+                })
+                .await;
+                assert!(created.is_err(), "an endless start function must be cut");
+                let (ran_at, yields) = (ran_at.get(), yields.get());
+                assert!(yields > 2, "{metering:?}: only {yields} yields");
+                assert!(
+                    ran_at.is_some_and(|at| at <= 2),
+                    "{metering:?}: the task waiting for a timer ran after yield {ran_at:?} of {yields}"
+                );
+            });
+        }
     }
 }

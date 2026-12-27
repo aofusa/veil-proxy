@@ -18,7 +18,7 @@ F-425 の先に作る形（1b′-2）では、リロードの直後に全ワー�
 
 ## 直し方
 
-- ゲストの呼び出しを `src/wasm/metering.rs` の `call_guest` に通す。譲った（`Pending`）時だけ、`runtime::executor::reap_for_guest_yield` で取り込んでから、自分を起こして列の後ろへ回る。完了で起きたタスクは先に列へ載るので、コールバックの次の区間より先に走る。
+- ワーカーで待つゲストのフューチャ（呼び出しと、start 関数を含むインスタンスの作成）を `src/wasm/metering.rs` の `drive_guest` に通す（呼び出しは `call_guest`）。譲った（`Pending`）時だけ、`runtime::executor::reap_for_guest_yield` で取り込んでから、自分を起こして列の後ろへ回る。完了で起きたタスクは先に列へ載るので、コールバックの次の区間より先に走る。
 - io_uring は `reap_ready`（積まれた SQE も、処理を待つ完了も無ければ、システムコールを打たない）。reactor は、前の park から門（`COOP_POLL_AFTER` = 250 µs。WSAPoll では待っているソケットの数だけ延びる）が過ぎた時だけ、期限 0 の park を 1 回。
 - 実行器の輪（`run_ready_tasks`・`block_on`）・`SUBMIT_INTERVAL`・`EVENT_INTERVAL` は変えない（Wasm を使わない要求の命令は増えない）。
 - 譲りの側（`Resume::poll`）に置かない理由: `fuel` の譲りは wasmtime の中のフューチャで、`Resume` を通らない。ファイバーのスタックの上で完了の後始末を走らせない。
@@ -28,4 +28,12 @@ F-425 の先に作る形（1b′-2）では、リロードの直後に全ワー�
 
 - 単体 `src/wasm/metering/yield_tests.rs`（`clock` と `fuel`）: 届いた I/O・期限の過ぎたタイマーを待つタスクが、ゲストの 2 回目の譲りまでに進む。I/O を続ける 8 本のタスクの間でゲストが飢えない。取り込む物の無い譲りと、譲らない呼び出しは、カーネルへ入らない（io_uring）。`call_async` を直に使う呼び出しが無い。
 - 単体 `src/runtime/reactor/executor.rs`: 譲りの取り込みが時間の門に従う。
-- E2E `tests/standalone/b1067_wasm_yield_io_tests.rs`: 終わらないコールバックが上限で切れるまでに、同じワーカーの Wasm を使わない要求が 40 往復以上できる。
+- 単体（2 巡目）: start 関数で譲るモジュールのインスタンスを作る間にタイマーが進む（`src/wasm/engine.rs`）。起こさずに `Pending` を返すフューチャはデバッグのビルドで落ちる。取り込みの時間を `fuel` の使い回すインスタンスの走った時間に数えない。
+- E2E `tests/standalone/b1067_wasm_yield_io_tests.rs`: 終わらないコールバックが上限で切れるまでに、同じワーカーの Wasm を使わない要求が 40 往復以上できる（Linux。ほかの OS は 3 往復 = 止まらない事だけ。`fuel` は Pulley の OS では回さない）。
+
+## 見直し（2 巡目）で足した事
+
+- インスタンスの作成（`instantiate_async`。start 関数の譲り）も `drive_guest` で回す。起動・リロードの検査のスレッドは対象外（実行器の輪が無い）。
+- デバッグのビルドは、`Pending` なのに起こされていないゲストのフューチャを落とす（待つホスト関数が足された時の見張り。release の費用は無い）。
+- `fuel` の使い回すインスタンスの実時間に、取り込みの時間を数えない（区間の始まりをずらす）。
+- 混んだワーカーでは、使い回さないモジュールの重いコールバックの実時間が延び、実時間の上限（約 1 秒）に当たりやすくなる（上限の値と検査は変えない。利用者ガイドに書いた）。

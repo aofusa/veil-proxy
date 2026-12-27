@@ -7,6 +7,7 @@ use std::cell::Cell;
 use std::future::{poll_fn, Future};
 use std::pin::pin;
 use std::rc::Rc;
+use std::task::Poll;
 use std::time::Duration;
 
 use wasmtime::{Instance, Store};
@@ -285,24 +286,113 @@ fn b1067_yields_with_nothing_to_reap_make_no_syscall() {
     }
 }
 
-/// ワーカーで走るゲストの呼び出しは、全部 [`super::call_guest`] を通る（`call_async` を直に使うと、その呼び出しの譲りだけが
-/// I/O を止める）
+/// 起こさずに `Pending` を返すフューチャ（待つホスト関数を足した形）は、デバッグのビルドで落ちる
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "without waking")]
+fn b1067_a_pending_without_a_wake_is_rejected() {
+    // `Pending` は 1 度だけ（見張りが無ければ、終わって落ちない）
+    let mut polled = false;
+    futures::executor::block_on(super::drive_guest(poll_fn(move |_| {
+        if std::mem::replace(&mut polled, true) {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })));
+}
+
+/// `fuel` の使い回すインスタンスの走った時間（[`super::YieldClock`]）に、譲りの取り込みに掛かった時間を数えない
+#[test]
+fn b1067_the_fuel_run_time_leaves_out_the_reap() {
+    const REAP: Duration = Duration::from_millis(100);
+    let mut clock = super::YieldClock::default();
+    // 最初の区間は 0 から数える
+    assert!(clock.poll(|| Poll::<()>::Pending).is_pending());
+    let _ = clock.poll(|| {
+        super::off_the_segment(|| {
+            // 理由付き allow: 取り込みが長く掛かった形を作るだけ（データプレーン外）
+            #[allow(clippy::disallowed_methods)]
+            std::thread::sleep(REAP);
+        });
+        Poll::<()>::Pending
+    });
+    assert!(clock.ran.is_some_and(|ran| ran < REAP), "{:?}", clock.ran);
+}
+
+/// `dir` の下の、試験のファイルでない `.rs`
+fn production_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).expect("src/wasm") {
+        let path = entry.expect("entry").path();
+        let name = path.file_name().and_then(|n| n.to_str()).expect("name");
+        if path.is_dir() {
+            if name != "resident_tests" {
+                production_sources(&path, out);
+            }
+        } else if name.ends_with(".rs") && name != "tests.rs" && !name.ends_with("_tests.rs") {
+            out.push(path);
+        }
+    }
+}
+
+/// ワーカーで走るゲストの呼び出し（start 関数を含むインスタンスの作成も）は、全部 [`super::drive_guest`] を通る
+/// （直に待つと、その呼び出しの譲りだけが I/O を止める）
 #[test]
 fn b1067_guest_calls_go_through_call_guest() {
-    for (name, source) in [
-        ("engine.rs", include_str!("../engine.rs")),
-        ("exports.rs", include_str!("../exports.rs")),
-    ] {
-        // Windows の checkout は CRLF
-        let source = source.replace("\r\n", "\n");
-        // ファイルの末尾の試験のモジュールより前
-        let production = source
-            .rfind("\n#[cfg(test)]\nmod ")
-            .map_or(source.as_str(), |at| &source[..at]);
-        assert!(production.contains("call_guest("), "{name}");
-        assert!(
-            !production.contains(".call_async("),
-            "{name}: call the guest through metering::call_guest"
-        );
+    const WORDS: [&str; 4] = [
+        ".call_async(",
+        "::call_async(",
+        ".instantiate_async(",
+        "::instantiate_async(",
+    ];
+    // 直に待ってよい所: ファイル、行の一部（理由はすぐ上のコメント）
+    const EXCLUDED: [(&str, &str); 1] = [
+        // 起動・リロードの検査は、ワーカーの外のスレッドで `futures` の実行器が待つ（実行器の輪が無い）
+        ("engine.rs", "module.instance_pre.instantiate_async("),
+    ];
+    let mut files = Vec::new();
+    production_sources(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/wasm"),
+        &mut files,
+    );
+    let (mut wrapped, mut excluded) = (Vec::new(), [0; EXCLUDED.len()]);
+    for path in files {
+        let name = path.file_name().and_then(|n| n.to_str()).expect("name");
+        // 理由付き allow: 試験がソースを読むだけ（データプレーン外）
+        #[allow(clippy::disallowed_methods)]
+        let source = std::fs::read_to_string(&path).expect("source");
+        // `#[cfg(test)]` の付いたモジュールの中は見ない（閉じ括弧は行頭の `}`）。Windows の CRLF は `lines` が除く
+        let (mut cfg_test, mut in_test) = (false, false);
+        for line in source.lines() {
+            if in_test {
+                in_test = line != "}";
+            } else if line == "#[cfg(test)]" {
+                cfg_test = true;
+            } else if cfg_test && line.starts_with("mod ") {
+                (cfg_test, in_test) = (false, line.ends_with('{'));
+            } else if !(cfg_test && line.starts_with("#[")) {
+                cfg_test = false;
+                if line.trim_start().starts_with("//") || !WORDS.iter().any(|w| line.contains(w)) {
+                    continue;
+                }
+                if line.contains("drive_guest(") {
+                    wrapped.push(name.to_owned());
+                } else if let Some(i) = EXCLUDED
+                    .iter()
+                    .position(|(file, part)| *file == name && line.contains(part))
+                {
+                    excluded[i] += 1;
+                } else {
+                    panic!(
+                        "{}: run the guest through metering::drive_guest: {line}",
+                        path.display()
+                    );
+                }
+            }
+        }
     }
+    // 見ている事の確かめ: 包んだ 2 か所（呼び出しとインスタンスの作成）と、除外の 1 か所が在る
+    wrapped.sort();
+    assert_eq!(wrapped, ["engine.rs", "metering.rs"]);
+    assert_eq!(excluded, [1; EXCLUDED.len()]);
 }
