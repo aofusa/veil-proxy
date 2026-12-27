@@ -822,7 +822,7 @@ pub struct ClusterLoadAssignment {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(warn, warn(3, "load_balancing_weight"))]
+#[wire(opaque("mutation"))]
 pub struct LocalityLbEndpoints {
     #[prost(message, optional, tag = "1")]
     pub locality: Option<Locality>,
