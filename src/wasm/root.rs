@@ -674,7 +674,7 @@ async fn tick(ticking: Ticking) {
             // 作っている途中なら、次の周期に見る。落ちた・まだ無いなら、要求を待たずに作り直す（最初の tick は、新しい root が
             // 置いた周期の後）。待っている間に応答のコールバックが落ちていたら、その間が過ぎてから
             drop(turn);
-            rebuild = !root.rest().is_zero();
+            rebuild = false;
             if !rebuild {
                 restart(root, &resident).await;
             }
