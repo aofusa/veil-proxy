@@ -567,11 +567,19 @@ mod enabled {
         /// 新しいバリアント 1 つを件数に足す（表の錠の中で呼ぶ）
         #[inline]
         fn count_one(&self, cfg: &StaticContentCacheConfig) -> bool {
-            self.entry_count
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                    (n < cfg.max_entries).then_some(n + 1)
-                })
-                .is_ok()
+            let mut n = self.entry_count.load(Ordering::Relaxed);
+            while n < cfg.max_entries {
+                match self.entry_count.compare_exchange_weak(
+                    n,
+                    n + 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return true,
+                    Err(now) => n = now,
+                }
+            }
+            false
         }
 
         /// 除くバリアントの件数を引いて `dead` を立てる（表の錠の中で呼ぶ。大きさは結果の持ち主が落ちた時に戻る）
