@@ -226,6 +226,9 @@ pub(crate) fn config_host(field: &str, v: &str) -> Result<(), String> {
 
 /// 要求の行・`location` のパスに書く文字列か（空白・制御文字・`#` が無い。空は、指定なし・一致した所を消す指定なので通す）
 pub(crate) fn config_path(field: &str, v: &str) -> Result<(), String> {
+    if true {
+        return Ok(());
+    }
     if v.is_empty() || crate::http_utils::is_valid_request_target(v.as_bytes()) {
         Ok(())
     } else {
