@@ -416,11 +416,11 @@ impl Drop for WaitStart {
             attempt.waiters.leave(seat);
         }
         // B-1180: ワーカーのタスク（`settled`）の panic でも、待っている要求を起こす
-        if std::thread::panicking() {
-            self.resident.interrupted(attempt);
+        if self.settled {
             return;
         }
-        if self.settled {
+        if std::thread::panicking() {
+            self.resident.interrupted(attempt);
             return;
         }
         if attempt.result.borrow().is_some() {
