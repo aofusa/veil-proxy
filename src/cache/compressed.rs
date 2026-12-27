@@ -1702,7 +1702,12 @@ mod enabled {
             w.sweep_idle();
             assert_eq!(total(), 1000, "the response still holds it");
             drop(response);
-            assert_eq!(total(), 0);
+            // 索引の持っていた最後の参照は、裏のスレッドが落とす
+            let since = Instant::now();
+            while total() != 0 {
+                assert!(since.elapsed() < Duration::from_secs(20), "{}", total());
+                std::thread::yield_now();
+            }
 
             // 除かれた結果が合計を埋めている間は、新しい場所を取れない
             let small = StaticContentCacheConfig {
