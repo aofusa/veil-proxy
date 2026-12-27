@@ -9,7 +9,6 @@ use super::standalone::parity::*;
 use super::standalone::*;
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
 
 /// `on_configure` で設定の中身をログに出す。`x` で始まる設定は断り、`t` で始まる設定では周期を頼む。要求には、このインスタンスが
 /// 見た要求の数（1 文字）を返す
