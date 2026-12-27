@@ -433,9 +433,6 @@ impl<'c> Stale<'c> {
         let mut room = cache.reserve(version, cfg);
         // 同じ版で中身が違うのは、書き換わっている最中の印。開いたファイルのキャッシュの古い版で読むと時刻は落ち着いて
         // 見えるので、版の時刻で決めずに短くする（もう 1 度比べて同じなら、設定の期限に戻る）
-        if let Room::Reserved(place) = &mut room {
-            place.max_age_secs = RECENT_SECS;
-        }
         room
     }
 }
