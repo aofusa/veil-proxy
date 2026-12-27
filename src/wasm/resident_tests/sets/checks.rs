@@ -368,7 +368,7 @@ fn b1107_the_mapping_estimates_bracket_the_real_mappings() {
         "{}::b1107_the_mapping_estimates_bracket_the_real_mappings",
         module.1
     );
-    for shape in ["low", "sdk"] {
+    for shape in ["sdk", "low"] {
         let out = std::process::Command::new(std::env::current_exe().expect("current_exe"))
             .args(["--exact", &name, "--nocapture", "--test-threads=1"])
             .env(CHILD, shape)

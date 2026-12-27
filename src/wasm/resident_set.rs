@@ -324,6 +324,9 @@ impl PoolFootprint {
         let stack = super::registry::STACK_SLOT_SIZE as u128;
         let residents = residents as u64;
         let stack_mappings = stacks.saturating_mul(VMAS_PER_STACK);
+        let instances = u64::from(pooling.total_memories)
+            .saturating_add(residents)
+            .min(slots);
         Self {
             slots,
             reserved: extra as u64,
@@ -332,7 +335,7 @@ impl PoolFootprint {
                 .saturating_add(u128::from(stacks).saturating_mul(stack)),
             mappings: stack_mappings.saturating_add(residents.saturating_mul(VMAS_PER_RESIDENT)),
             mappings_max: stack_mappings
-                .saturating_add(slots.saturating_mul(VMAS_PER_INSTANCE_MAX)),
+                .saturating_add(instances.saturating_mul(VMAS_PER_INSTANCE_MAX)),
         }
     }
 
