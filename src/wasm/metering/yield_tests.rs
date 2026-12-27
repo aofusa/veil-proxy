@@ -4,10 +4,9 @@
 //! （エポックの締切の [`super::Resume`] と、wasmtime の中の燃料の譲り）ので、両方で確かめる。
 
 use std::cell::Cell;
-use std::future::poll_fn;
+use std::future::{poll_fn, Future};
 use std::pin::pin;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Duration;
 
 use wasmtime::{Instance, Store};
