@@ -577,6 +577,8 @@ mod tests {
         let tiny = ResultRoom::outside(len, &cfg).unwrap();
         let tiny = tiny.keep(out(WHOLE_READ_MAX)).expect("fits");
         assert_eq!((tiny.len() as u64, held()), (WHOLE_READ_MAX, before));
+        // 圧縮器の出力の余りの確保は返してある
+        assert_eq!(Vec::from(tiny).capacity() as u64, WHOLE_READ_MAX);
         // 上限より大きいファイルも、縮んで収まれば圧縮して返す
         let big = || ResultRoom::outside(2 * max, &cfg).unwrap();
         assert!(big().keep(out(max + 1)).is_none());
