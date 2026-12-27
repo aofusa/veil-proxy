@@ -447,9 +447,9 @@ impl Drop for WaitStart {
             };
             // スレッドの終わりの破棄の中では、ドライバが残っていても渡せないことがある（B-1152。作りかけは捨てる）
             // panic は、ワーカーのスレッドまで届かせない（B-1180）
-            crate::runtime::spawn_or_drop(CatchUnwindFuture::new(async move {
+            crate::runtime::spawn_or_drop(async move {
                 let _ = rest.await;
-            }));
+            });
         }
     }
 }
