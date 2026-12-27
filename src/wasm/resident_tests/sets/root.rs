@@ -355,18 +355,21 @@ fn b966_root_calls_are_bounded() {
     crate::runtime::block_on(async {
         HOLD_HTTP_CALLS.with(|h| h.set(true));
         let parts = Parts {
-            configure: EVERY_MS,
             tick: "(call $period (i32.const 0))
               (loop $next (call $send) (br_if $next (i32.and (i32.eqz (global.get $status))
                 (i32.lt_u (global.get $sent) (i32.const 10000)))))",
-            headers: "(if (i32.eq (local.get $n) (i32.const 3)) (then (call $send)))",
+            headers: "(if (i32.eq (local.get $n) (i32.const 3)) (then (call $send)))
+              (if (i32.eq (local.get $n) (i32.const 6)) (then (call $period (i32.const 1))))",
             ..Default::default()
         };
         let (engine, m) = start("b966-bound", parts, 100);
-        let s = look_until(&engine, &m, "a refused call", |s| s.status != 0).await;
+        assert_eq!(outcome(Request::on(&engine, &m).request(6).await), Ok(6));
+        let root = root_of(&engine, "b966-bound");
+        // 遅い機械では、tick の終わりを待つ要求が列の待ちの上限（約 1 秒）に当たる。要求を出さずに待つ
+        until("the only tick", || !root.is_ticking()).await;
+        let s = look(&engine, &m).await;
         assert_eq!((s.status, s.ticks, s.configured), (10, 1, 1), "{s:?}");
         assert!((4096..=4096 + 256).contains(&s.sent), "{s:?}");
-        let root = root_of(&engine, "b966-bound");
         until("256 calls at a time", || root.sending() == 256).await;
         // 送っている分だけ、列が空いた
         for _ in 0..300 {
