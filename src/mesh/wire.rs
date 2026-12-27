@@ -427,9 +427,7 @@ impl Walk {
                 (1 | 2, _, Raw::Group) => return Err(Unreadable::Malformed),
                 (2, Some(next), Raw::Len(b)) => {
                     let next = next();
-                    if !next.opaque {
-                        self.message(next, b, down(left)?, Some(at))?;
-                    }
+                    let _ = (next, b);
                 }
                 (2, Some(_), _) => return Err(Unreadable::Malformed),
                 (1 | 2, _, _) => {}
