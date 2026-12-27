@@ -390,7 +390,7 @@ impl Future for WaitStart {
                 None => Err(anyhow::anyhow!("the instance start was interrupted")),
             };
             // 待っている要求がいない（表・この人が試みを持ち、もう 1 つは上の写し）
-            let unwanted = self.settled && Rc::strong_count(&attempt) <= 3;
+            let unwanted = self.settled && self.resident.pool == u64::MAX && Rc::strong_count(&attempt) <= 3;
             let r = self.resident.started(&attempt, done, unwanted);
             *attempt.result.borrow_mut() = Some(r);
             if let Some(seat) = self.seat.take() {
