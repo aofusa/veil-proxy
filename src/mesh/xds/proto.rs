@@ -465,7 +465,7 @@ pub struct RuntimeFractionalPercent {
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn)]
 // veil の検出の時間切れは固定で、この 2 欄の指定どおりには動かない（B-1186）
-#[wire(warn(15, "listener_filters_timeout"))]
+#[wire(ignore(15, "listener_filters_timeout", "mutation"))]
 #[wire(warn(17, "continue_on_listener_filters_timeout"))]
 #[wire(ignore(
     20,
@@ -2031,7 +2031,7 @@ pub struct FaultAbort {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
-#[wire(ignore_default(3, "require_sni", deny))]
+#[wire(ignore_default(3, "require_sni", warn))]
 #[wire(deny(4, "session_ticket_keys"))]
 #[wire(deny(5, "session_ticket_keys_sds_secret_config"))]
 #[wire(warn(6, "session_timeout"))]

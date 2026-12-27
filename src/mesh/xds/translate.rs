@@ -1969,7 +1969,7 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
             Some(p::T_METADATA_EXCHANGE) => {}
             // 観測のラベル（baggage）を読むだけのフィルタで、安全上の意味は無い。断ると、この設定の waypoint の
             // EDS のクラスタが全部使えなくなるので、警告の側
-            Some(p::T_PEER_METADATA_UPSTREAM) => wire::warn_value::<p::Cluster>(40),
+            Some(p::T_PEER_METADATA_UPSTREAM) => {}
             _ => wire::refuse_value::<p::Cluster>(40),
         }
     }
