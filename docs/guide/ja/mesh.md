@@ -60,6 +60,12 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
   `127.0.0.6` からの inbound）、peer metadata の交換（Istio の観測のラベル）。
 - トラフィック管理のタスク: フォルト注入（abort・delay）、タイムアウト、リトライ、ヘッダの変更、トラフィックの移行、
   書き換えとサブセット、ミラーリング、サーキットブレーカと外れ値検出、一貫性ハッシュ。
+  - CORS（`corsPolicy`）: 許す origin の preflight には veil が答え、応答に CORS のヘッダを付けます。`exact: "*"` の項目は
+    すべての origin を許します（`allowCredentials: true` でも要求の `Origin` をそのまま返すので、どのサイトからも資格情報
+    つきの要求ができるようになります）。veil がヘッダを付ける時は、上流の `Access-Control-Allow-Origin` と
+    `-Allow-Credentials`（`exposeHeaders` があれば `-Expose-Headers` も）を置き換えます。origin を 1 つでも許すルートの
+    応答には `Vary: Origin` が付きます。ほかの origin の preflight は上流へ渡します。`unmatchedPreflights: IGNORE` なら
+    `403` で答えます。
   - 外れ値検出の外し方と戻し方は Envoy と同じです。外す時間は `baseEjectionTime` × 続けて外した回数で、Envoy の
     `max_ejection_time`（既定は 300 秒と `baseEjectionTime` の大きいほう）まで延び、回数は外さない `interval` ごとに 1
     減ります。`max_ejection_time` が `base_ejection_time` より短いクラスタは拒否（NACK）し、前の設定を残します。`maxEjectionPercent` は外れて

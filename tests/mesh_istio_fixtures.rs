@@ -285,6 +285,11 @@ fn istio_outbound_config_translates_without_nack() {
         assert_eq!(allowed(b"https://b.example"), Ok(false), "{v}: {cors:?}");
         assert_eq!(&cors.allow_methods[..], b"GET,POST", "{v}");
         assert_eq!(&cors.max_age[..], b"600", "{v}");
+        // B-1195・B-1196: istiod の既定は、合わない preflight を上流へ渡し、どの origin も許す指定ではない
+        assert!(
+            cors.forward_unmatched_preflights && !cors.allow_any_origin,
+            "{v}: {cors:?}"
+        );
         assert!(
             !vh.routes[3].request_ops.is_empty(),
             "{v}: header set/remove"

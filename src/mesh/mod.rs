@@ -19,6 +19,8 @@ compile_error!("the `mesh` feature is Linux-only (SO_ORIGINAL_DST / iptables RED
 
 pub mod accesslog;
 pub mod admin;
+#[cfg(test)]
+mod cors_tests;
 pub mod crl;
 pub mod detect;
 pub mod envoy;

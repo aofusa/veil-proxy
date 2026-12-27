@@ -1080,11 +1080,13 @@ fn b1072_unevaluable_origin_is_not_allowed() {
             pattern: StrMatch::Regex(FullRegex::new("https://.*").unwrap()),
             ignore_case: false,
         }],
+        allow_any_origin: false,
         allow_methods: Bytes::from_static(b"GET"),
         allow_headers: Bytes::new(),
         expose_headers: Bytes::new(),
         max_age: Bytes::new(),
         allow_credentials: true,
+        forward_unmatched_preflights: true,
     });
     let mut m = testing::mesh(Opts {
         filters: vec![HttpFilterCfg::Cors],
