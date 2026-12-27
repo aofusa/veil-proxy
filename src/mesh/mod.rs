@@ -56,8 +56,6 @@ mod unevaluable_tests;
 pub mod upstream;
 #[cfg(feature = "wasm")]
 pub mod wasm;
-// F-431: まだ試験からしか届かない（xDS・Linkerd の型に付ける次の段で `cfg(test)` を外す）
-#[cfg(test)]
 mod wire;
 pub mod xds;
 

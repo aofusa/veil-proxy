@@ -3,6 +3,9 @@
 //! `vds_grpc` と同じく prost の derive で手書きする（veil のビルドに protoc と Envoy の proto 一式を要求しない）。
 //! フィールド番号は Envoy の data-plane-api（envoy-types 0.7.7 の生成物で照合）と同じ。使わないフィールドは
 //! 定義しない（prost は未知のフィールドを読み飛ばす）。
+//!
+//! F-431: 受ける型は `WireKnown` を持ち、定義の無い番号は `mesh::wire` の走査が見つける。定義が在る欄は「読んでいる」
+//! とみなすので、使わない欄は定義せずに `#[wire(...)]` で宣言する（`refuse` = 断る型・`warn` = 警告の型）。
 
 use std::collections::HashMap;
 
@@ -10,7 +13,8 @@ use std::collections::HashMap;
 // google.protobuf / google.rpc
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(opaque("the payload is checked where it is decoded"))]
 pub struct Any {
     #[prost(string, tag = "1")]
     pub type_url: String,
@@ -18,7 +22,8 @@ pub struct Any {
     pub value: Vec<u8>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct Duration {
     #[prost(int64, tag = "1")]
     pub seconds: i64,
@@ -35,32 +40,36 @@ impl Duration {
     }
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct UInt32Value {
     #[prost(uint32, tag = "1")]
     pub value: u32,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct BoolValue {
     #[prost(bool, tag = "1")]
     pub value: bool,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(opaque("free-form value"))]
 pub struct Struct {
     #[prost(map = "string, message", tag = "1")]
     pub fields: HashMap<String, Value>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(opaque("free-form value"))]
 pub struct Value {
     #[prost(oneof = "value::Kind", tags = "1, 2, 3, 4, 5, 6")]
     pub kind: Option<value::Kind>,
 }
 
 pub mod value {
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum Kind {
         #[prost(int32, tag = "1")]
         NullValue(i32),
@@ -77,7 +86,8 @@ pub mod value {
     }
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(opaque("free-form value"))]
 pub struct ListValue {
     #[prost(message, repeated, tag = "1")]
     pub values: Vec<Value>,
@@ -140,7 +150,8 @@ pub struct Status {
 }
 
 /// `udpa.type.v1.TypedStruct` / `xds.type.v3.TypedStruct`（Istio の拡張フィルタの設定）。
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct TypedStruct {
     #[prost(string, tag = "1")]
     pub type_url: String,
@@ -170,7 +181,8 @@ pub struct DeltaDiscoveryRequest {
     pub error_detail: Option<Status>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn, ignore(7, "control_plane", "names the control plane instance"))]
 pub struct DeltaDiscoveryResponse {
     #[prost(string, tag = "1")]
     pub system_version_info: String,
@@ -184,12 +196,14 @@ pub struct DeltaDiscoveryResponse {
     pub nonce: String,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(
+    warn,
+    ignore(4, "aliases", "veil subscribes by resource name, not by alias")
+)]
 pub struct Resource {
     #[prost(string, tag = "3")]
     pub name: String,
-    #[prost(string, repeated, tag = "4")]
-    pub aliases: Vec<String>,
     #[prost(string, tag = "1")]
     pub version: String,
     #[prost(message, optional, tag = "2")]
@@ -212,7 +226,8 @@ pub struct DiscoveryRequest {
     pub error_detail: Option<Status>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn, ignore(6, "control_plane", "names the control plane instance"))]
 pub struct DiscoveryResponse {
     #[prost(string, tag = "1")]
     pub version_info: String,
@@ -246,7 +261,8 @@ pub struct Node {
     pub client_features: Vec<String>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct Locality {
     #[prost(string, tag = "1")]
     pub region: String,
@@ -256,20 +272,22 @@ pub struct Locality {
     pub sub_zone: String,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(opaque("routing and observability metadata; veil reads only some keys of it"))]
 pub struct Metadata {
     #[prost(map = "string, message", tag = "1")]
     pub filter_metadata: HashMap<String, Struct>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct Address {
     #[prost(oneof = "address::Address", tags = "1, 2, 3")]
     pub address: Option<address::Address>,
 }
 
 pub mod address {
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum Address {
         #[prost(message, tag = "1")]
         SocketAddress(super::SocketAddress),
@@ -281,7 +299,8 @@ pub mod address {
     }
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct EnvoyInternalAddress {
     #[prost(string, tag = "1")]
     pub server_listener_name: String,
@@ -289,17 +308,17 @@ pub struct EnvoyInternalAddress {
     pub endpoint_id: String,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn, ignore_default(1, "protocol", warn))]
 pub struct SocketAddress {
-    #[prost(int32, tag = "1")]
-    pub protocol: i32,
     #[prost(string, tag = "2")]
     pub address: String,
     #[prost(uint32, tag = "3")]
     pub port_value: u32,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct Pipe {
     #[prost(string, tag = "1")]
     pub path: String,
@@ -318,7 +337,8 @@ impl Address {
     }
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct TransportSocket {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -326,14 +346,15 @@ pub struct TransportSocket {
     pub typed_config: Option<Any>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct DataSource {
     #[prost(oneof = "data_source::Specifier", tags = "1, 2, 3, 4")]
     pub specifier: Option<data_source::Specifier>,
 }
 
 pub mod data_source {
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum Specifier {
         #[prost(string, tag = "1")]
         Filename(String),
@@ -357,7 +378,8 @@ impl DataSource {
     }
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct HeaderValue {
     #[prost(string, tag = "1")]
     pub key: String,
@@ -367,7 +389,8 @@ pub struct HeaderValue {
     pub raw_value: Vec<u8>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct HeaderValueOption {
     #[prost(message, optional, tag = "1")]
     pub header: Option<HeaderValue>,
@@ -375,10 +398,12 @@ pub struct HeaderValueOption {
     pub append: Option<BoolValue>,
     /// 0 = APPEND_IF_EXISTS_OR_ADD, 1 = ADD_IF_ABSENT, 2 = OVERWRITE_IF_EXISTS_OR_ADD, 3 = OVERWRITE_IF_EXISTS
     #[prost(int32, tag = "3")]
+    #[wire(values(0..=3))]
     pub append_action: i32,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct CidrRange {
     #[prost(string, tag = "1")]
     pub address_prefix: String,
@@ -386,19 +411,22 @@ pub struct CidrRange {
     pub prefix_len: Option<UInt32Value>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct BindConfig {
     #[prost(message, optional, tag = "1")]
     pub source_address: Option<SocketAddress>,
 }
 
 /// `envoy.type.v3.FractionalPercent`
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct FractionalPercent {
     #[prost(uint32, tag = "1")]
     pub numerator: u32,
     /// 0 = HUNDRED, 1 = TEN_THOUSAND, 2 = MILLION
     #[prost(int32, tag = "2")]
+    #[wire(values(0..=2))]
     pub denominator: i32,
 }
 
@@ -415,7 +443,8 @@ impl FractionalPercent {
     }
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct RuntimeFractionalPercent {
     #[prost(message, optional, tag = "1")]
     pub default_value: Option<FractionalPercent>,
@@ -425,7 +454,29 @@ pub struct RuntimeFractionalPercent {
 // envoy.config.listener.v3
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
+#[wire(ignore(
+    15,
+    "listener_filters_timeout",
+    "veil applies its own protocol detection timeout"
+))]
+#[wire(ignore(
+    17,
+    "continue_on_listener_filters_timeout",
+    "veil applies its own protocol detection timeout"
+))]
+#[wire(ignore(
+    20,
+    "connection_balance_config",
+    "only how accepted connections are spread over workers"
+))]
+#[wire(warn(22, "access_log"))]
+#[wire(ignore(
+    34,
+    "max_connections_to_accept_per_socket_event",
+    "only how connections are accepted"
+))]
 pub struct Listener {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -439,12 +490,9 @@ pub struct Listener {
     pub default_filter_chain: Option<FilterChain>,
     #[prost(message, repeated, tag = "9")]
     pub listener_filters: Vec<ListenerFilter>,
-    #[prost(message, optional, tag = "15")]
-    pub listener_filters_timeout: Option<Duration>,
-    #[prost(bool, tag = "17")]
-    pub continue_on_listener_filters_timeout: bool,
     /// 0 = UNSPECIFIED, 1 = INBOUND, 2 = OUTBOUND
     #[prost(int32, tag = "16")]
+    #[wire(values(0..=2), deny)]
     pub traffic_direction: i32,
     #[prost(message, optional, tag = "26")]
     pub bind_to_port: Option<BoolValue>,
@@ -460,7 +508,8 @@ pub struct Listener {
 // xds.type.matcher.v3（フィルタチェーンの選択に使う形だけ）
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct XdsMatcher {
     #[prost(oneof = "xds_matcher::MatcherType", tags = "1, 2")]
     pub matcher_type: Option<xds_matcher::MatcherType>,
@@ -468,15 +517,15 @@ pub struct XdsMatcher {
     pub on_no_match: Option<Box<XdsOnMatch>>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse, ignore_default(3, "keep_matching", deny))]
 pub struct XdsOnMatch {
     #[prost(oneof = "xds_matcher::OnMatch", tags = "1, 2")]
     pub on_match: Option<xds_matcher::OnMatch>,
-    #[prost(bool, tag = "3")]
-    pub keep_matching: bool,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct XdsMatcherTree {
     #[prost(message, optional, tag = "1")]
     pub input: Option<TypedExtensionConfig>,
@@ -484,46 +533,47 @@ pub struct XdsMatcherTree {
     pub tree_type: Option<xds_matcher::TreeType>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct XdsMatchMap {
     #[prost(map = "string, message", tag = "1")]
     pub map: HashMap<String, XdsOnMatch>,
 }
 
 /// `xds.type.matcher.v3.IPMatcher`
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct XdsIpMatcher {
     #[prost(message, repeated, tag = "1")]
     pub range_matchers: Vec<XdsIpRangeMatcher>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse, ignore_default(3, "exclusive", deny))]
 pub struct XdsIpRangeMatcher {
     #[prost(message, repeated, tag = "1")]
     pub ranges: Vec<CidrRange>,
     #[prost(message, optional, tag = "2")]
     pub on_match: Option<XdsOnMatch>,
-    #[prost(bool, tag = "3")]
-    pub exclusive: bool,
 }
 
 pub mod xds_matcher {
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum MatcherType {
         /// `matcher_list`（使わない。来たら変換でエラーにする）
         #[prost(message, tag = "1")]
-        MatcherList(super::Empty),
+        MatcherList(super::Unparsed),
         #[prost(message, tag = "2")]
         MatcherTree(super::XdsMatcherTree),
     }
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum OnMatch {
         #[prost(message, tag = "1")]
         Matcher(Box<super::XdsMatcher>),
         #[prost(message, tag = "2")]
         Action(super::TypedExtensionConfig),
     }
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum TreeType {
         #[prost(message, tag = "2")]
         ExactMatchMap(super::XdsMatchMap),
@@ -535,38 +585,50 @@ pub mod xds_matcher {
 }
 
 /// `envoy.extensions.transport_sockets.internal_upstream.v3.InternalUpstreamTransport`
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
+#[wire(ignore(
+    1,
+    "passthrough_metadata",
+    "veil hands the destination over in the connection context"
+))]
 pub struct InternalUpstreamTransport {
     #[prost(message, optional, tag = "3")]
     pub transport_socket: Option<TransportSocket>,
 }
 
 /// `Cluster.OriginalDstLbConfig`
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
+#[wire(ignore_default(1, "use_http_header", deny))]
+#[wire(ignore_default(2, "http_header_name", deny))]
+#[wire(ignore(
+    4,
+    "metadata_key",
+    "veil hands the destination over in the connection context"
+))]
 pub struct OriginalDstLbConfig {
-    #[prost(bool, tag = "1")]
-    pub use_http_header: bool,
-    #[prost(string, tag = "2")]
-    pub http_header_name: String,
     #[prost(message, optional, tag = "3")]
     pub upstream_port_override: Option<UInt32Value>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
+#[wire(ignore(5, "metadata", "observability metadata"))]
+#[wire(warn(9, "transport_socket_connect_timeout"))]
 pub struct FilterChain {
     #[prost(message, optional, tag = "1")]
     pub filter_chain_match: Option<FilterChainMatch>,
     #[prost(message, repeated, tag = "3")]
     pub filters: Vec<Filter>,
-    #[prost(message, optional, tag = "5")]
-    pub metadata: Option<Metadata>,
     #[prost(message, optional, tag = "6")]
     pub transport_socket: Option<TransportSocket>,
     #[prost(string, tag = "7")]
     pub name: String,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct FilterChainMatch {
     #[prost(message, optional, tag = "8")]
     pub destination_port: Option<UInt32Value>,
@@ -584,7 +646,8 @@ pub struct FilterChainMatch {
     pub application_protocols: Vec<String>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct Filter {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -592,7 +655,11 @@ pub struct Filter {
     pub typed_config: Option<Any>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(
+    refuse,
+    ignore(4, "filter_disabled", "veil detects the protocol itself")
+)]
 pub struct ListenerFilter {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -604,7 +671,25 @@ pub struct ListenerFilter {
 // envoy.config.cluster.v3 / endpoint.v3
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
+#[wire(ignore(16, "dns_refresh_rate", "veil does its own DNS resolution"))]
+#[wire(warn(17, "dns_lookup_family"))]
+#[wire(ignore(
+    20,
+    "cleanup_interval",
+    "only when idle original destination hosts are dropped"
+))]
+#[wire(warn(23, "ring_hash_lb_config"))]
+#[wire(ignore_default(27, "common_lb_config", warn))]
+#[wire(ignore(28, "alt_stat_name", "a name for statistics only"))]
+#[wire(warn(37, "least_request_lb_config"))]
+#[wire(ignore(39, "respect_dns_ttl", "veil does its own DNS resolution"))]
+#[wire(ignore(40, "filters", "istio metadata exchange, which veil does itself"))]
+#[wire(warn(41, "load_balancing_policy"))]
+#[wire(ignore(55, "typed_dns_resolver_config", "veil does its own DNS resolution"))]
+#[wire(warn(56, "round_robin_lb_config"))]
+#[wire(ignore(58, "dns_jitter", "veil does its own DNS resolution"))]
 pub struct Cluster {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -617,6 +702,7 @@ pub struct Cluster {
     pub connect_timeout: Option<Duration>,
     /// 0 = ROUND_ROBIN, 1 = LEAST_REQUEST, 2 = RING_HASH, 3 = RANDOM, 5 = MAGLEV, 6 = CLUSTER_PROVIDED
     #[prost(int32, tag = "6")]
+    #[wire(values(0..=3, 5, 6))]
     pub lb_policy: i32,
     #[prost(message, optional, tag = "33")]
     pub load_assignment: Option<ClusterLoadAssignment>,
@@ -634,37 +720,40 @@ pub struct Cluster {
     pub metadata: Option<Metadata>,
     #[prost(message, repeated, tag = "43")]
     pub transport_socket_matches: Vec<TransportSocketMatch>,
-    #[prost(string, tag = "28")]
-    pub alt_stat_name: String,
     #[prost(message, optional, tag = "34")]
     pub original_dst_lb_config: Option<OriginalDstLbConfig>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn, ignore(1, "eds_config", "veil subscribes to endpoints over ADS"))]
 pub struct EdsClusterConfig {
     #[prost(string, tag = "2")]
     pub service_name: String,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse, ignore(1, "name", "a label; endpoints are matched by `match`"))]
 pub struct TransportSocketMatch {
-    #[prost(string, tag = "1")]
-    pub name: String,
     #[prost(message, optional, tag = "2")]
     pub r#match: Option<Struct>,
     #[prost(message, optional, tag = "3")]
     pub transport_socket: Option<TransportSocket>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct CircuitBreakers {
     #[prost(message, repeated, tag = "1")]
     pub thresholds: Vec<Thresholds>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
+#[wire(ignore(6, "track_remaining", "only statistics of the remaining budget"))]
+#[wire(warn(8, "retry_budget"))]
 pub struct Thresholds {
     #[prost(int32, tag = "1")]
+    #[wire(values(0..=1))]
     pub priority: i32,
     #[prost(message, optional, tag = "2")]
     pub max_connections: Option<UInt32Value>,
@@ -676,7 +765,29 @@ pub struct Thresholds {
     pub max_retries: Option<UInt32Value>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
+#[wire(ignore(
+    5,
+    "enforcing_consecutive_5xx",
+    "veil ejects on the consecutive count alone"
+))]
+#[wire(ignore(6, "enforcing_success_rate", "veil has no success rate ejection"))]
+#[wire(ignore(
+    11,
+    "enforcing_consecutive_gateway_failure",
+    "veil ejects on the consecutive count alone"
+))]
+#[wire(ignore(
+    12,
+    "split_external_local_origin_errors",
+    "veil counts both kinds of failure together"
+))]
+#[wire(ignore(
+    13,
+    "consecutive_local_origin_failure",
+    "veil counts both kinds of failure together"
+))]
 pub struct OutlierDetection {
     #[prost(message, optional, tag = "1")]
     pub consecutive_5xx: Option<UInt32Value>,
@@ -686,16 +797,8 @@ pub struct OutlierDetection {
     pub base_ejection_time: Option<Duration>,
     #[prost(message, optional, tag = "4")]
     pub max_ejection_percent: Option<UInt32Value>,
-    #[prost(message, optional, tag = "5")]
-    pub enforcing_consecutive_5xx: Option<UInt32Value>,
     #[prost(message, optional, tag = "10")]
     pub consecutive_gateway_failure: Option<UInt32Value>,
-    #[prost(message, optional, tag = "11")]
-    pub enforcing_consecutive_gateway_failure: Option<UInt32Value>,
-    #[prost(bool, tag = "12")]
-    pub split_external_local_origin_errors: bool,
-    #[prost(message, optional, tag = "13")]
-    pub consecutive_local_origin_failure: Option<UInt32Value>,
     /// 外す時間の上限（既定は 300 秒と `base_ejection_time` の大きい方。B-728）
     #[prost(message, optional, tag = "21")]
     pub max_ejection_time: Option<Duration>,
@@ -707,7 +810,8 @@ pub struct OutlierDetection {
     pub always_eject_one_host: Option<BoolValue>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct ClusterLoadAssignment {
     #[prost(string, tag = "1")]
     pub cluster_name: String,
@@ -715,24 +819,25 @@ pub struct ClusterLoadAssignment {
     pub endpoints: Vec<LocalityLbEndpoints>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn, warn(3, "load_balancing_weight"))]
 pub struct LocalityLbEndpoints {
     #[prost(message, optional, tag = "1")]
     pub locality: Option<Locality>,
     #[prost(message, repeated, tag = "2")]
     pub lb_endpoints: Vec<LbEndpoint>,
-    #[prost(message, optional, tag = "3")]
-    pub load_balancing_weight: Option<UInt32Value>,
     #[prost(uint32, tag = "5")]
     pub priority: u32,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct LbEndpoint {
     #[prost(message, optional, tag = "1")]
     pub endpoint: Option<Endpoint>,
     /// 0 = UNKNOWN, 1 = HEALTHY, 2 = UNHEALTHY, 3 = DRAINING, 4 = TIMEOUT, 5 = DEGRADED
     #[prost(int32, tag = "2")]
+    #[wire(values(0..=5))]
     pub health_status: i32,
     #[prost(message, optional, tag = "3")]
     pub metadata: Option<Metadata>,
@@ -740,16 +845,16 @@ pub struct LbEndpoint {
     pub load_balancing_weight: Option<UInt32Value>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn, warn(3, "hostname"))]
 pub struct Endpoint {
     #[prost(message, optional, tag = "1")]
     pub address: Option<Address>,
-    #[prost(string, tag = "3")]
-    pub hostname: String,
 }
 
 /// `envoy.extensions.upstreams.http.v3.HttpProtocolOptions`
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct HttpProtocolOptions {
     #[prost(message, optional, tag = "1")]
     pub common_http_protocol_options: Option<CommonHttpProtocolOptions>,
@@ -764,36 +869,61 @@ pub struct HttpProtocolOptions {
 }
 
 pub mod http_protocol_options {
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum UpstreamProtocolOptions {
         #[prost(message, tag = "3")]
         ExplicitHttpConfig(super::ExplicitHttpConfig),
         #[prost(message, tag = "4")]
         UseDownstreamProtocolConfig(super::UseDownstreamHttpConfig),
         #[prost(message, tag = "5")]
-        AutoConfig(super::Empty),
+        AutoConfig(super::AutoHttpConfig),
     }
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
+#[wire(ignore(
+    1,
+    "http_protocol_options",
+    "HTTP/1.1 is chosen when http2_protocol_options is absent; no HTTP/1.1 setting is applied"
+))]
 pub struct ExplicitHttpConfig {
-    /// 1 = HTTP/1.1、2 = HTTP/2、3 = HTTP/3（中身は使わない）
-    #[prost(message, optional, tag = "1")]
-    pub http_protocol_options: Option<Empty>,
+    /// 在れば上流は HTTP/2（中の設定は使わない）
     #[prost(message, optional, tag = "2")]
-    pub http2_protocol_options: Option<Empty>,
+    pub http2_protocol_options: Option<Http2ProtocolOptions>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct UseDownstreamHttpConfig {
-    #[prost(message, optional, tag = "1")]
-    pub http_protocol_options: Option<Empty>,
-    #[prost(message, optional, tag = "2")]
-    pub http2_protocol_options: Option<Empty>,
-}
+/// 中の欄はどれも読まない（上流の版は、要求の版に合わせる）。
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
+#[wire(ignore(
+    1,
+    "http_protocol_options",
+    "veil has no HTTP/1.1 settings for upstreams"
+))]
+#[wire(ignore_default(2, "http2_protocol_options", warn))]
+pub struct UseDownstreamHttpConfig {}
+
+/// `HttpProtocolOptions.AutoHttpConfig`（ALPN で版を選ぶ指定。veil は要求の版に合わせる）
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
+#[wire(ignore_default(1, "http_protocol_options", warn))]
+#[wire(ignore_default(2, "http2_protocol_options", warn))]
+pub struct AutoHttpConfig {}
+
+/// `envoy.config.core.v3.Http2ProtocolOptions`（中の設定は使わないので、在る事だけを読む）
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
+#[wire(ignore(
+    5,
+    "allow_connect",
+    "veil does not open extended CONNECT streams to upstreams"
+))]
+pub struct Http2ProtocolOptions {}
 
 /// `envoy.config.core.v3.UpstreamHttpProtocolOptions`（B-375。`override_auto_sni_header` は読まない）
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct UpstreamHttpProtocolOptions {
     #[prost(bool, tag = "1")]
     pub auto_sni: bool,
@@ -802,7 +932,8 @@ pub struct UpstreamHttpProtocolOptions {
 }
 
 /// `envoy.config.core.v3.HttpProtocolOptions`
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct CommonHttpProtocolOptions {
     #[prost(message, optional, tag = "1")]
     pub idle_timeout: Option<Duration>,
@@ -810,15 +941,28 @@ pub struct CommonHttpProtocolOptions {
     pub max_requests_per_connection: Option<UInt32Value>,
 }
 
-/// 中身を読まないメッセージ（存在だけを見る）。
-#[derive(Clone, PartialEq, prost::Message)]
+/// 中身の無いメッセージ（`google.protobuf.Empty` と同じ形。存在だけを見る）。
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct Empty {}
+
+/// 中身を読まないメッセージ: 在る事だけを見て、設定を断るか安全な側へ倒す欄の型（中の欄を指摘しても、何も足されない）。
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(opaque("veil only checks that it is present, then refuses it or takes the safe side"))]
+pub struct Unparsed {}
 
 // ---------------------------------------------------------------------------
 // envoy.config.route.v3
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
+#[wire(ignore(7, "validate_clusters", "an unknown cluster answers 503"))]
+#[wire(ignore(
+    11,
+    "max_direct_response_body_size_bytes",
+    "veil does not limit direct response bodies"
+))]
 pub struct RouteConfiguration {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -836,7 +980,8 @@ pub struct RouteConfiguration {
     pub ignore_port_in_host_matching: bool,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct VirtualHost {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -865,14 +1010,13 @@ pub struct VirtualHost {
     pub retry_policy: Option<RetryPolicy>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse, ignore(4, "metadata", "observability metadata"))]
 pub struct Route {
     #[prost(string, tag = "14")]
     pub name: String,
     #[prost(message, optional, tag = "1")]
     pub r#match: Option<RouteMatch>,
-    #[prost(message, optional, tag = "4")]
-    pub metadata: Option<Metadata>,
     #[prost(message, optional, tag = "5")]
     pub decorator: Option<Decorator>,
     #[prost(map = "string, message", tag = "13")]
@@ -893,7 +1037,7 @@ pub mod route {
     // 理由付き allow: prost の oneof（Envoy の Route.action の写し）。設定の受信時に 1 回デコードするだけで、
     // 箱に入れると生成コードの形（prost の oneof の型）と食い違う。
     #[allow(clippy::large_enum_variant)]
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum Action {
         #[prost(message, tag = "2")]
         Route(super::RouteAction),
@@ -906,13 +1050,15 @@ pub mod route {
     }
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct Decorator {
     #[prost(string, tag = "1")]
     pub operation: String,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct RouteMatch {
     #[prost(message, optional, tag = "4")]
     pub case_sensitive: Option<BoolValue>,
@@ -929,17 +1075,17 @@ pub struct RouteMatch {
     pub dynamic_metadata: Vec<super::rbac::MetadataMatcher>,
     // 読めない条件。在る事だけを見て、設定を断る（`super::translate::path_match`。B-1023）
     #[prost(message, optional, tag = "11")]
-    pub tls_context: Option<Empty>,
+    pub tls_context: Option<Unparsed>,
     #[prost(message, repeated, tag = "16")]
-    pub filter_state: Vec<Empty>,
+    pub filter_state: Vec<Unparsed>,
     #[prost(message, repeated, tag = "17")]
-    pub cookies: Vec<Empty>,
+    pub cookies: Vec<Unparsed>,
     #[prost(oneof = "route_match::PathSpecifier", tags = "1, 2, 10, 12, 14, 15")]
     pub path_specifier: Option<route_match::PathSpecifier>,
 }
 
 pub mod route_match {
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum PathSpecifier {
         #[prost(string, tag = "1")]
         Prefix(String),
@@ -953,11 +1099,12 @@ pub mod route_match {
         PathSeparatedPrefix(String),
         /// 読めない（在れば設定を断る）
         #[prost(message, tag = "15")]
-        PathMatchPolicy(super::Empty),
+        PathMatchPolicy(super::Unparsed),
     }
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct HeaderMatcher {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -973,7 +1120,7 @@ pub struct HeaderMatcher {
 }
 
 pub mod header_matcher {
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum Specifier {
         #[prost(string, tag = "4")]
         ExactMatch(String),
@@ -994,7 +1141,8 @@ pub mod header_matcher {
     }
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct QueryParameterMatcher {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -1003,7 +1151,7 @@ pub struct QueryParameterMatcher {
 }
 
 pub mod query_parameter_matcher {
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum Specifier {
         #[prost(message, tag = "5")]
         StringMatch(super::StringMatcher),
@@ -1013,7 +1161,8 @@ pub mod query_parameter_matcher {
 }
 
 /// `envoy.type.v3.Int64Range`（`start <= 値 < end`）
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct Int64Range {
     #[prost(int64, tag = "1")]
     pub start: i64,
@@ -1022,7 +1171,8 @@ pub struct Int64Range {
 }
 
 /// `envoy.type.matcher.v3.StringMatcher`
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct StringMatcher {
     #[prost(bool, tag = "6")]
     pub ignore_case: bool,
@@ -1031,7 +1181,7 @@ pub struct StringMatcher {
 }
 
 pub mod string_matcher {
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum Pattern {
         #[prost(string, tag = "1")]
         Exact(String),
@@ -1045,17 +1195,22 @@ pub mod string_matcher {
         Contains(String),
         /// 読めない（在れば設定を断る。B-1023）
         #[prost(message, tag = "8")]
-        Custom(super::Empty),
+        Custom(super::Unparsed),
     }
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct RegexMatcher {
     #[prost(string, tag = "2")]
     pub regex: String,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
+#[wire(ignore_default(23, "max_grpc_timeout", warn))]
+#[wire(warn(36, "max_stream_duration"))]
+#[wire(warn(38, "append_x_forwarded_host"))]
 pub struct RouteAction {
     #[prost(oneof = "route_action::ClusterSpecifier", tags = "1, 2, 3")]
     pub cluster_specifier: Option<route_action::ClusterSpecifier>,
@@ -1077,17 +1232,16 @@ pub struct RouteAction {
     pub cors: Option<CorsPolicy>,
     #[prost(message, repeated, tag = "25")]
     pub upgrade_configs: Vec<UpgradeConfig>,
-    #[prost(message, optional, tag = "36")]
-    pub max_stream_duration: Option<MaxStreamDuration>,
     /// クラスタが無いときの応答（0 = 503、1 = 404、2 = 500。Istio は Gateway API の無効な backendRef に 500）
     #[prost(int32, tag = "20")]
+    #[wire(values(0..=2))]
     pub cluster_not_found_response_code: i32,
     #[prost(oneof = "route_action::HostRewrite", tags = "6, 7")]
     pub host_rewrite: Option<route_action::HostRewrite>,
 }
 
 pub mod route_action {
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum ClusterSpecifier {
         #[prost(string, tag = "1")]
         Cluster(String),
@@ -1097,7 +1251,7 @@ pub mod route_action {
         WeightedClusters(super::WeightedCluster),
     }
 
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum HostRewrite {
         #[prost(string, tag = "6")]
         HostRewriteLiteral(String),
@@ -1106,7 +1260,8 @@ pub mod route_action {
     }
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct RegexMatchAndSubstitute {
     #[prost(message, optional, tag = "1")]
     pub pattern: Option<RegexMatcher>,
@@ -1114,15 +1269,8 @@ pub struct RegexMatchAndSubstitute {
     pub substitution: String,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
-pub struct MaxStreamDuration {
-    #[prost(message, optional, tag = "1")]
-    pub max_stream_duration: Option<Duration>,
-    #[prost(message, optional, tag = "2")]
-    pub grpc_timeout_header_max: Option<Duration>,
-}
-
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct WeightedCluster {
     #[prost(message, repeated, tag = "1")]
     pub clusters: Vec<ClusterWeight>,
@@ -1130,7 +1278,8 @@ pub struct WeightedCluster {
     pub total_weight: Option<UInt32Value>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct ClusterWeight {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -1146,7 +1295,18 @@ pub struct ClusterWeight {
     pub response_headers_to_remove: Vec<String>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
+#[wire(ignore(
+    5,
+    "retry_host_predicate",
+    "veil avoids the hosts it has already tried"
+))]
+#[wire(ignore(
+    6,
+    "host_selection_retry_max_attempts",
+    "veil avoids the hosts it has already tried"
+))]
 pub struct RetryPolicy {
     #[prost(string, tag = "1")]
     pub retry_on: String,
@@ -1158,7 +1318,11 @@ pub struct RetryPolicy {
     pub retriable_status_codes: Vec<u32>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(
+    warn,
+    ignore(4, "trace_sampled", "only the tracing of mirrored requests")
+)]
 pub struct RequestMirrorPolicy {
     #[prost(string, tag = "1")]
     pub cluster: String,
@@ -1169,36 +1333,39 @@ pub struct RequestMirrorPolicy {
     pub disable_shadow_host_suffix_append: bool,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn, warn(4, "terminal"))]
 pub struct HashPolicy {
     #[prost(oneof = "hash_policy::Specifier", tags = "1, 2, 3, 5")]
     pub specifier: Option<hash_policy::Specifier>,
-    #[prost(bool, tag = "4")]
-    pub terminal: bool,
 }
 
 pub mod hash_policy {
-    #[derive(Clone, PartialEq, prost::Message)]
+    #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+    #[wire(warn)]
     pub struct Header {
         #[prost(string, tag = "1")]
         pub header_name: String,
     }
-    #[derive(Clone, PartialEq, prost::Message)]
+    #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+    #[wire(warn)]
     pub struct Cookie {
         #[prost(string, tag = "1")]
         pub name: String,
     }
-    #[derive(Clone, PartialEq, prost::Message)]
+    #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+    #[wire(warn)]
     pub struct ConnectionProperties {
         #[prost(bool, tag = "1")]
         pub source_ip: bool,
     }
-    #[derive(Clone, PartialEq, prost::Message)]
+    #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+    #[wire(warn)]
     pub struct QueryParameter {
         #[prost(string, tag = "1")]
         pub name: String,
     }
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum Specifier {
         #[prost(message, tag = "1")]
         Header(Header),
@@ -1211,7 +1378,8 @@ pub mod hash_policy {
     }
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct UpgradeConfig {
     #[prost(string, tag = "1")]
     pub upgrade_type: String,
@@ -1219,10 +1387,21 @@ pub struct UpgradeConfig {
     pub enabled: Option<BoolValue>,
     /// CONNECT を終端する（中身は使わない）
     #[prost(message, optional, tag = "3")]
-    pub connect_config: Option<Empty>,
+    pub connect_config: Option<ConnectConfig>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+/// `RouteAction.UpgradeConfig.ConnectConfig`（在る事だけを読む。istiod は `{}` を送る）
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
+pub struct ConnectConfig {}
+
+/// 宣言の名前は `filters.http.cors.v3.CorsPolicy`（istiod が `typed_per_filter_config` で送る形）の番号。
+/// `route.v3.CorsPolicy` は番号が違う（B-1174）。
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
+#[wire(warn(1, "allow_origin_string_match"))]
+#[wire(warn(7, "filter_enabled"))]
+#[wire(warn(10, "forward_not_matching_preflights"))]
 pub struct CorsPolicy {
     #[prost(message, repeated, tag = "11")]
     pub allow_origin_string_match: Vec<StringMatcher>,
@@ -1238,7 +1417,8 @@ pub struct CorsPolicy {
     pub allow_credentials: Option<BoolValue>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct RedirectAction {
     #[prost(string, tag = "1")]
     pub host_redirect: String,
@@ -1246,6 +1426,7 @@ pub struct RedirectAction {
     pub port_redirect: u32,
     /// 0 = 301, 1 = 302, 2 = 303, 3 = 307, 4 = 308
     #[prost(int32, tag = "3")]
+    #[wire(values(0..=4))]
     pub response_code: i32,
     #[prost(bool, tag = "6")]
     pub strip_query: bool,
@@ -1259,7 +1440,8 @@ pub struct RedirectAction {
     pub prefix_rewrite: String,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct DirectResponseAction {
     #[prost(uint32, tag = "1")]
     pub status: u32,
@@ -1271,10 +1453,20 @@ pub struct DirectResponseAction {
 // envoy.extensions.filters.network.*
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
+#[wire(ignore_default(9, "http2_protocol_options", warn))]
+#[wire(ignore(18, "proxy_100_continue", "veil answers 100-continue itself"))]
+#[wire(warn(25, "internal_address_config"))]
+#[wire(warn(28, "request_timeout"))]
+#[wire(warn(34, "server_header_transformation"))]
+#[wire(ignore(36, "request_id_extension", "veil generates x-request-id itself"))]
+#[wire(warn(41, "request_headers_timeout"))]
+#[wire(warn(51, "append_x_forwarded_port"))]
 pub struct HttpConnectionManager {
     /// 0 = AUTO, 1 = HTTP1, 2 = HTTP2
     #[prost(int32, tag = "1")]
+    #[wire(values(0..=2), deny)]
     pub codec_type: i32,
     #[prost(message, repeated, tag = "13")]
     pub access_log: Vec<crate::mesh::accesslog::AccessLogProto>,
@@ -1301,11 +1493,13 @@ pub struct HttpConnectionManager {
     /// 0 = IMPLEMENTATION_SPECIFIC_DEFAULT, 1 = KEEP_UNCHANGED, 2 = REJECT_REQUEST,
     /// 3 = UNESCAPE_AND_REDIRECT, 4 = UNESCAPE_AND_FORWARD
     #[prost(int32, tag = "45")]
+    #[wire(values(0..=4), deny)]
     pub path_with_escaped_slashes_action: i32,
     #[prost(message, optional, tag = "15")]
     pub generate_request_id: Option<BoolValue>,
     /// 0 = SANITIZE, 1 = FORWARD_ONLY, 2 = APPEND_FORWARD, 3 = SANITIZE_SET, 4 = ALWAYS_FORWARD_ONLY
     #[prost(int32, tag = "16")]
+    #[wire(values(0..=4))]
     pub forward_client_cert_details: i32,
     #[prost(message, optional, tag = "17")]
     pub set_current_client_cert_details: Option<SetCurrentClientCertDetails>,
@@ -1313,10 +1507,25 @@ pub struct HttpConnectionManager {
     pub upgrade_configs: Vec<UpgradeConfig>,
     #[prost(oneof = "hcm::RouteSpecifier", tags = "3, 4")]
     pub route_specifier: Option<hcm::RouteSpecifier>,
+    /// まだ使わない。定義は、走査が中の欄を 1 つずつ名前で出すため（`headers_with_underscores_action` を含む）
+    #[prost(message, optional, tag = "35")]
+    pub common_http_protocol_options: Option<HcmHttpProtocolOptions>,
 }
 
+/// HCM の `common_http_protocol_options`。クラスタの側（[`CommonHttpProtocolOptions`]）と型を分ける: 同じ型にすると、
+/// クラスタで読む欄が、HCM でも読んでいるように見える。
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
+#[wire(warn(1, "idle_timeout"))]
+#[wire(warn(2, "max_headers_count"))]
+#[wire(warn(3, "max_connection_duration"))]
+#[wire(warn(4, "max_stream_duration"))]
+#[wire(warn(5, "headers_with_underscores_action"))]
+#[wire(warn(6, "max_requests_per_connection"))]
+pub struct HcmHttpProtocolOptions {}
+
 pub mod hcm {
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum RouteSpecifier {
         #[prost(message, tag = "3")]
         Rds(super::Rds),
@@ -1326,33 +1535,33 @@ pub mod hcm {
 }
 
 /// `envoy.type.v3.Percent`（0〜100 の double）
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct Percent {
     #[prost(double, tag = "1")]
     pub value: f64,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn, warn(3, "cert"), warn(6, "chain"))]
 pub struct SetCurrentClientCertDetails {
     #[prost(message, optional, tag = "1")]
     pub subject: Option<BoolValue>,
-    #[prost(bool, tag = "3")]
-    pub cert: bool,
-    #[prost(bool, tag = "6")]
-    pub chain: bool,
     #[prost(bool, tag = "4")]
     pub dns: bool,
     #[prost(bool, tag = "5")]
     pub uri: bool,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn, ignore(1, "config_source", "veil subscribes to routes over ADS"))]
 pub struct Rds {
     #[prost(string, tag = "2")]
     pub route_config_name: String,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct HttpFilter {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -1367,18 +1576,22 @@ pub struct HttpFilter {
     pub disabled: bool,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
+#[wire(ignore(
+    3,
+    "apply_default_config_without_warming",
+    "veil applies the default config until ECDS delivers"
+))]
+#[wire(ignore(4, "type_urls", "veil checks the type URL of what is delivered"))]
 pub struct ExtensionConfigSource {
     #[prost(message, optional, tag = "2")]
     pub default_config: Option<Any>,
-    #[prost(bool, tag = "3")]
-    pub apply_default_config_without_warming: bool,
-    #[prost(string, repeated, tag = "4")]
-    pub type_urls: Vec<String>,
 }
 
 /// ECDS のリソース（`envoy.config.core.v3.TypedExtensionConfig`）。
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct TypedExtensionConfig {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -1387,17 +1600,17 @@ pub struct TypedExtensionConfig {
 }
 
 /// `envoy.extensions.filters.http.wasm.v3.Wasm`
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct WasmFilter {
     #[prost(message, optional, tag = "1")]
     pub config: Option<WasmPluginConfig>,
 }
 
 /// `envoy.extensions.wasm.v3.PluginConfig`
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse, warn(1, "name"), deny(6, "capability_restriction_config"))]
 pub struct WasmPluginConfig {
-    #[prost(string, tag = "1")]
-    pub name: String,
     #[prost(string, tag = "2")]
     pub root_id: String,
     #[prost(message, optional, tag = "3")]
@@ -1409,42 +1622,46 @@ pub struct WasmPluginConfig {
     /// `envoy.extensions.wasm.v3.FailurePolicy`: 0 = UNSPECIFIED（`fail_open` に従う）, 1 = FAIL_RELOAD,
     /// 2 = FAIL_CLOSED, 3 = FAIL_OPEN
     #[prost(int32, tag = "7")]
+    #[wire(values(0..=3))]
     pub failure_policy: i32,
 }
 
 /// `envoy.extensions.wasm.v3.VmConfig`
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
+#[wire(ignore(1, "vm_id", "veil does not share a VM between plugins"))]
+#[wire(ignore(2, "runtime", "veil runs every module with its own engine"))]
+#[wire(warn(4, "configuration"))]
+#[wire(warn(7, "environment_variables"))]
 pub struct WasmVmConfig {
-    #[prost(string, tag = "1")]
-    pub vm_id: String,
-    #[prost(string, tag = "2")]
-    pub runtime: String,
     #[prost(message, optional, tag = "3")]
     pub code: Option<AsyncDataSource>,
-    #[prost(message, optional, tag = "4")]
-    pub configuration: Option<Any>,
 }
 
 /// `envoy.config.core.v3.AsyncDataSource`（`remote` は pilot-agent がローカルのファイルに書き換えるので読まない）
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct AsyncDataSource {
     #[prost(message, optional, tag = "1")]
     pub local: Option<DataSource>,
 }
 
 /// `google.protobuf.StringValue` / `BytesValue`（Wasm の `configuration`）
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct StringValue {
     #[prost(string, tag = "1")]
     pub value: String,
 }
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct BytesValue {
     #[prost(bytes = "vec", tag = "1")]
     pub value: Vec<u8>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct TcpProxy {
     #[prost(string, tag = "1")]
     pub stat_prefix: String,
@@ -1460,28 +1677,29 @@ pub struct TcpProxy {
 }
 
 pub mod tcp_proxy {
-    #[derive(Clone, PartialEq, prost::Message)]
+    #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+    #[wire(warn, warn(3, "headers_to_add"))]
     pub struct TunnelingConfig {
         #[prost(string, tag = "1")]
         pub hostname: String,
         #[prost(bool, tag = "2")]
         pub use_post: bool,
-        #[prost(message, repeated, tag = "3")]
-        pub headers_to_add: Vec<super::HeaderValueOption>,
     }
-    #[derive(Clone, PartialEq, prost::Message)]
+    #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+    #[wire(refuse)]
     pub struct WeightedCluster {
         #[prost(message, repeated, tag = "1")]
         pub clusters: Vec<ClusterWeight>,
     }
-    #[derive(Clone, PartialEq, prost::Message)]
+    #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+    #[wire(refuse)]
     pub struct ClusterWeight {
         #[prost(string, tag = "1")]
         pub name: String,
         #[prost(uint32, tag = "2")]
         pub weight: u32,
     }
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum ClusterSpecifier {
         #[prost(string, tag = "2")]
         Cluster(String),
@@ -1494,7 +1712,8 @@ pub mod tcp_proxy {
 // envoy.extensions.filters.http.fault.v3
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct HttpFault {
     #[prost(message, optional, tag = "1")]
     pub delay: Option<FaultDelay>,
@@ -1504,7 +1723,8 @@ pub struct HttpFault {
     pub headers: Vec<HeaderMatcher>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct FaultDelay {
     #[prost(message, optional, tag = "4")]
     pub percentage: Option<FractionalPercent>,
@@ -1512,7 +1732,8 @@ pub struct FaultDelay {
     pub fixed_delay: Option<Duration>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct FaultAbort {
     #[prost(message, optional, tag = "3")]
     pub percentage: Option<FractionalPercent>,
@@ -1526,7 +1747,8 @@ pub struct FaultAbort {
 // envoy.extensions.transport_sockets.tls.v3
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct DownstreamTlsContext {
     #[prost(message, optional, tag = "1")]
     pub common_tls_context: Option<CommonTlsContext>,
@@ -1534,7 +1756,8 @@ pub struct DownstreamTlsContext {
     pub require_client_certificate: Option<BoolValue>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct UpstreamTlsContext {
     #[prost(message, optional, tag = "1")]
     pub common_tls_context: Option<CommonTlsContext>,
@@ -1547,7 +1770,8 @@ pub struct UpstreamTlsContext {
 
 /// 検証の指定（`validation_context_type`）の種類を足した Envoy の版に上げるときは、`tls.proto` の oneof の番号と
 /// 下の `tags` を比べる。無い番号は prost が捨てるので、「指定が無い」= 検証なしに見える（B-1025）。
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse, warn(1, "tls_params"))]
 pub struct CommonTlsContext {
     #[prost(message, repeated, tag = "6")]
     pub tls_certificate_sds_secret_configs: Vec<SdsSecretConfig>,
@@ -1560,11 +1784,11 @@ pub struct CommonTlsContext {
     pub validation_context_type: Option<common_tls_context::ValidationContextType>,
     /// ハンドシェイクの処理を差し替える拡張。扱わないので、あれば拒否する（B-1025）
     #[prost(message, optional, tag = "13")]
-    pub custom_handshaker: Option<Empty>,
+    pub custom_handshaker: Option<Unparsed>,
 }
 
 pub mod common_tls_context {
-    #[derive(Clone, PartialEq, prost::Oneof)]
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
     pub enum ValidationContextType {
         #[prost(message, tag = "3")]
         ValidationContext(super::CertificateValidationContext),
@@ -1574,13 +1798,14 @@ pub mod common_tls_context {
         CombinedValidationContext(super::CombinedCertificateValidationContext),
         /// 証明書の提供者（10・12。廃止された形）。扱わないので拒否する（中身は見ない。B-1025）
         #[prost(message, tag = "10")]
-        ValidationContextCertificateProvider(super::Empty),
+        ValidationContextCertificateProvider(super::Unparsed),
         #[prost(message, tag = "12")]
-        ValidationContextCertificateProviderInstance(super::Empty),
+        ValidationContextCertificateProviderInstance(super::Unparsed),
     }
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct CombinedCertificateValidationContext {
     #[prost(message, optional, tag = "1")]
     pub default_validation_context: Option<CertificateValidationContext>,
@@ -1588,12 +1813,13 @@ pub struct CombinedCertificateValidationContext {
     pub validation_context_sds_secret_config: Option<SdsSecretConfig>,
     /// 証明書の提供者（廃止された形）。扱わないので、あれば拒否する（B-1025）
     #[prost(message, optional, tag = "3")]
-    pub validation_context_certificate_provider: Option<Empty>,
+    pub validation_context_certificate_provider: Option<Unparsed>,
     #[prost(message, optional, tag = "4")]
-    pub validation_context_certificate_provider_instance: Option<Empty>,
+    pub validation_context_certificate_provider_instance: Option<Unparsed>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct SdsSecretConfig {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -1603,7 +1829,15 @@ pub struct SdsSecretConfig {
 }
 
 /// `config.core.v3.ConfigSource` のうち `initial_fetch_timeout` だけ（取り方〈ADS・gRPC〉は読まない）。
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
+#[wire(ignore(
+    2,
+    "api_config_source",
+    "veil fetches secrets from the SDS socket or over ADS"
+))]
+#[wire(ignore(3, "ads", "veil fetches these secrets over its ADS stream"))]
+#[wire(ignore(6, "resource_api_version", "veil reads only v3"))]
 pub struct ConfigSource {
     /// 最初の取得を待つ上限。無ければ 15 秒、0 は上限なし（Envoy の文書）
     #[prost(message, optional, tag = "4")]
@@ -1612,7 +1846,8 @@ pub struct ConfigSource {
 
 /// 検証を緩める欄（`allow_expired_certificate` = 8・`trust_chain_verification` = 10）は読まない: 期限と連鎖を検査し
 /// 続けるだけで、緩くはならない（B-1025）。
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct CertificateValidationContext {
     #[prost(message, optional, tag = "1")]
     pub trusted_ca: Option<DataSource>,
@@ -1627,13 +1862,13 @@ pub struct CertificateValidationContext {
     /// 信頼アンカーの他の与え方（ディレクトリの監視・独自の検証器・証明書の提供者・システムのルート）。扱わないので、
     /// あれば拒否する（中身は見ないので空のメッセージとして読む。B-442）
     #[prost(message, optional, tag = "11")]
-    pub watched_directory: Option<Empty>,
+    pub watched_directory: Option<Unparsed>,
     #[prost(message, optional, tag = "12")]
-    pub custom_validator_config: Option<Empty>,
+    pub custom_validator_config: Option<Unparsed>,
     #[prost(message, optional, tag = "13")]
-    pub ca_certificate_provider_instance: Option<Empty>,
+    pub ca_certificate_provider_instance: Option<Unparsed>,
     #[prost(message, optional, tag = "17")]
-    pub system_root_certs: Option<Empty>,
+    pub system_root_certs: Option<Unparsed>,
     /// 失効リスト（PEM。F-377）。空の内容は失効リストなし。中身があれば、受けた証明書と上流の証明書の両方で
     /// 失効を検査する（B-323 までは検査せずに拒否していた）
     #[prost(message, optional, tag = "7")]
@@ -1650,7 +1885,8 @@ pub struct CertificateValidationContext {
     pub match_typed_subject_alt_names: Vec<SubjectAltNameMatcher>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct SubjectAltNameMatcher {
     /// 1 = EMAIL, 2 = DNS, 3 = URI, 4 = IP_ADDRESS, 5 = OTHER_NAME（照合できるのは 2 と 3 だけ）
     #[prost(int32, tag = "1")]
@@ -1659,7 +1895,8 @@ pub struct SubjectAltNameMatcher {
     pub matcher: Option<StringMatcher>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct Secret {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -1669,7 +1906,8 @@ pub struct Secret {
     pub validation_context: Option<CertificateValidationContext>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
 pub struct TlsCertificate {
     #[prost(message, optional, tag = "1")]
     pub certificate_chain: Option<DataSource>,
@@ -1707,8 +1945,9 @@ pub const T_FAULT: &str = "type.googleapis.com/envoy.extensions.filters.http.fau
 pub const T_TYPED_STRUCT_UDPA: &str = "type.googleapis.com/udpa.type.v1.TypedStruct";
 pub const T_TYPED_STRUCT_XDS: &str = "type.googleapis.com/xds.type.v3.TypedStruct";
 
-/// `Any` を指定の型としてデコードする（型が違えば `None`）。
-pub fn decode_any<M: prost::Message + Default>(any: &Any, type_url: &str) -> Option<M> {
+/// `Any` を指定の型としてデコードする（型が違えば `None`）。読まない欄の走査はしない: 管理 API の表示（受けた時に
+/// 走査済み）と試験だけが使う。制御プレーンから受けた物は `mesh::wire::decode_any` で読む（F-431）。
+pub fn decode_any_raw<M: prost::Message + Default>(any: &Any, type_url: &str) -> Option<M> {
     if any.type_url != type_url {
         return None;
     }
@@ -1718,7 +1957,8 @@ pub fn decode_any<M: prost::Message + Default>(any: &Any, type_url: &str) -> Opt
 /// WDS（Istio の workload discovery。`istio.workload.Workload` のうち送信元の特定に使う項目）。
 pub const TYPE_WORKLOAD: &str = "type.googleapis.com/istio.workload.Workload";
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct WdsWorkload {
     #[prost(string, tag = "1")]
     pub name: String,

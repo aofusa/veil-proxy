@@ -4,6 +4,7 @@
 //! どちらでも出す。書き出しは専用スレッド（有界のチャネル。溢れたら捨てる）で、データプレーンは
 //! 1 行の文字列を作って渡すだけ（stdout への書き込みで止まらない）。設定が無いときは何もしない。
 
+use super::wire::decode_any;
 use super::xds::proto::{self as p};
 use bytes::Bytes;
 use once_cell::sync::Lazy;
@@ -18,15 +19,17 @@ pub const T_STDOUT: &str =
 pub const T_STDERR: &str =
     "type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StderrAccessLog";
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
+#[wire(ignore(1, "name", "the extension is chosen by the type URL of typed_config"))]
+#[wire(warn(2, "filter"))]
 pub struct AccessLogProto {
-    #[prost(string, tag = "1")]
-    pub name: String,
     #[prost(message, optional, tag = "4")]
     pub typed_config: Option<p::Any>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct FileAccessLog {
     #[prost(string, tag = "1")]
     pub path: String,
@@ -38,13 +41,15 @@ pub struct FileAccessLog {
     pub log_format: Option<SubstitutionFormatString>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct StreamAccessLog {
     #[prost(message, optional, tag = "1")]
     pub log_format: Option<SubstitutionFormatString>,
 }
 
-#[derive(Clone, PartialEq, prost::Message)]
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(warn)]
 pub struct SubstitutionFormatString {
     #[prost(string, tag = "1")]
     pub text_format: String,
@@ -172,12 +177,12 @@ pub fn translate(list: &[AccessLogProto]) -> Vec<std::sync::Arc<AccessLogCfg>> {
     for a in list {
         let Some(any) = &a.typed_config else { continue };
         let (path, lf, legacy, legacy_json) = if any.type_url == T_FILE {
-            let Some(f) = p::decode_any::<FileAccessLog>(any, T_FILE) else {
+            let Ok(f) = decode_any::<FileAccessLog>(any, T_FILE) else {
                 continue;
             };
             (f.path, f.log_format, f.format, f.json_format)
         } else if any.type_url == T_STDOUT || any.type_url == T_STDERR {
-            let Some(f) = p::decode_any::<StreamAccessLog>(any, &any.type_url) else {
+            let Ok(f) = decode_any::<StreamAccessLog>(any, &any.type_url) else {
                 continue;
             };
             let path = if any.type_url == T_STDOUT {

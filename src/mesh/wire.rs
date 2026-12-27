@@ -14,6 +14,7 @@
 use super::xds::proto::Any;
 use ftlog::warn;
 use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 /// 断る欄の在る資源を [`decode_any`] が断るか。`false` の間は、断る欄も警告として集めるだけ（F-431 の U4 で消す）。
@@ -30,6 +31,9 @@ const MAX_KEY_BYTES: usize = 512;
 
 /// 誤りの文に書く、読まない欄の種類の数。
 const MAX_TOLD: usize = 8;
+
+/// 警告を出して覚える種類の数の上限（制御のスレッドごと）。超えた後は、新しい種類を出さない。
+const MAX_LOGGED: usize = 1024;
 
 /// 読まない欄を見つけた時の重さ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -663,15 +667,32 @@ where
 }
 
 /// `bytes` を `M` として復号し、読まない欄と一緒に返す。断る欄が在っても値を返す（どう扱うかを呼ぶ側が決める所 =
-/// 最上位の資源・RBAC・Linkerd の応答）。[`collect`] には入れない。
+/// 最上位の資源・RBAC・Linkerd の応答）。[`collect`] には入れない。歩けない列は `Err`（`ENFORCE` が `false` の間は
+/// 警告して、指摘なしで値を返す）。
 pub fn decode_lossy<M>(bytes: &[u8]) -> Result<(M, Unreads), String>
 where
     M: prost::Message + Default + WireKnown,
 {
     let spec = M::spec();
     let m = M::decode(bytes).map_err(|e| format!("cannot decode {}: {e}", spec.name))?;
-    let found = unread(spec, bytes).map_err(|e| format!("cannot check {}: {e}", spec.name))?;
+    let found = checked(spec.name, unread(spec, bytes), ENFORCE)?;
     Ok((m, found))
+}
+
+/// prost は読めたが走査が歩けなかった列（map の欄のワイヤの種類が違う物だけ）の扱い。
+fn checked(
+    name: &str,
+    walked: Result<Unreads, Unreadable>,
+    enforce: bool,
+) -> Result<Unreads, String> {
+    match walked {
+        Ok(found) => Ok(found),
+        Err(e) if enforce => Err(format!("cannot check {name}: {e}")),
+        Err(e) => {
+            warn!("[mesh] cannot check {name} for unsupported fields: {e}");
+            Ok(Unreads::default())
+        }
+    }
 }
 
 fn settle(name: &str, found: Unreads, enforce: bool) -> Result<(), String> {
@@ -684,9 +705,122 @@ fn settle(name: &str, found: Unreads, enforce: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// 応答 1 つ分の読まない欄を、種類（型と欄）ごとにまとめる。
+#[derive(Default)]
+pub struct Report {
+    /// 種類 → (最初の資源の名前, その欄の在る資源の数)
+    kinds: BTreeMap<String, (String, usize)>,
+    /// 数だけが残り、名前の分からない指摘
+    hidden: usize,
+}
+
+impl Report {
+    /// 資源 1 つの指摘の全部を足す（資源ごとに 1 回だけ呼ぶ）。名前が無ければ空。
+    pub fn add(&mut self, resource: &str, found: Unreads) {
+        self.hidden = self
+            .hidden
+            .saturating_add(found.more_refused)
+            .saturating_add(found.more_warned);
+        let kinds: HashSet<String> = found
+            .refused
+            .iter()
+            .chain(&found.warned)
+            .map(Unread::kind)
+            .collect();
+        for kind in kinds {
+            self.kinds
+                .entry(kind)
+                .and_modify(|(_, n)| *n = n.saturating_add(1))
+                .or_insert_with(|| (resource.to_string(), 1));
+        }
+    }
+
+    /// まだ出していない種類を、警告として書く。
+    pub fn emit(self, source: &str) {
+        let lines = TOLD.with(|t| t.borrow_mut().lines(source, self));
+        for line in lines {
+            warn!("{line}");
+        }
+    }
+}
+
+/// 試験: このスレッドが警告に出した種類を取り出して、忘れる。
+#[cfg(test)]
+pub(crate) fn take_told() -> std::collections::BTreeSet<String> {
+    TOLD.with(|t| {
+        std::mem::take(&mut *t.borrow_mut())
+            .seen
+            .into_iter()
+            .collect()
+    })
+}
+
+/// 欄でない読み飛ばし（型の違う `Any` など）の警告。同じ行は 2 度出さない。
+pub fn tell_once(line: String) {
+    if TOLD.with(|t| t.borrow_mut().once(&line)) {
+        warn!("{line}");
+    }
+}
+
+/// 出した種類。同じ種類は 2 度出さない。
+#[derive(Default)]
+pub struct Told {
+    seen: HashSet<String>,
+    hidden: bool,
+    full: bool,
+}
+
+impl Told {
+    /// まだ出していない `line` なら `true` を返し、覚える。
+    pub fn once(&mut self, line: &str) -> bool {
+        if self.seen.len() >= MAX_LOGGED || self.seen.contains(line) {
+            return false;
+        }
+        self.seen.insert(line.to_string())
+    }
+
+    /// `report` のうち、まだ出していない分の行。
+    pub fn lines(&mut self, source: &str, report: Report) -> Vec<String> {
+        let mut out = Vec::new();
+        for (kind, (resource, n)) in report.kinds {
+            if self.seen.contains(&kind) {
+                continue;
+            }
+            if self.seen.len() >= MAX_LOGGED {
+                if !self.full {
+                    self.full = true;
+                    out.push(format!(
+                        "{source} more than {MAX_LOGGED} kinds of unsupported fields; further ones are not logged"
+                    ));
+                }
+                break;
+            }
+            let mut line = format!("{source} ignoring unsupported field {kind}");
+            if !resource.is_empty() {
+                line.push_str(&format!(" in \"{}\"", crate::config::shown(&resource)));
+            }
+            if n > 1 {
+                line.push_str(&format!(" and {} more", n - 1));
+            }
+            out.push(line);
+            self.seen.insert(kind);
+        }
+        if report.hidden > 0 && !self.hidden {
+            self.hidden = true;
+            out.push(format!(
+                "{source} a resource has more unsupported fields than are listed ({} not named)",
+                report.hidden
+            ));
+        }
+        out
+    }
+}
+
 thread_local! {
     /// [`collect`] の間に見つかった、読まない欄（制御のスレッドだけ）
     static FOUND: RefCell<Option<Unreads>> = const { RefCell::new(None) };
+    /// このスレッドが警告に出した種類
+    static TOLD: RefCell<Told> = RefCell::new(Told::default());
 }
 
 /// 見つけた欄を、外側の [`collect`] へ渡す。外側が無ければ、黙って落とさずにその場で警告する。
@@ -701,8 +835,10 @@ pub fn note(found: Unreads) {
         }
         None => Some(found),
     });
-    for u in left.iter().flat_map(|l| l.refused.iter().chain(&l.warned)) {
-        warn!("[mesh] ignoring unsupported field {}", u);
+    if let Some(found) = left {
+        let mut report = Report::default();
+        report.add("", found);
+        report.emit("[mesh]");
     }
 }
 

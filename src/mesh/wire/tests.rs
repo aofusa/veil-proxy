@@ -690,3 +690,207 @@ fn wire_settle_refuses_when_enforced() {
     let (r, found) = collect(|| settle("Node", walk(&int(38, 1)), true));
     assert_eq!((r, found.warned.len()), (Ok(()), 1));
 }
+
+/// 制御プレーンから受ける型の表は、全部、prost が知っている番号・種類と同じ（F-431）
+#[test]
+fn wire_control_plane_tables_match_prost() {
+    use crate::mesh::xds::{proto as p, rbac as r};
+    use crate::mesh::{accesslog as a, jwt as j, tracing as t};
+    assert_matches_prost::<p::Any>(100);
+    assert_matches_prost::<p::Duration>(100);
+    assert_matches_prost::<p::UInt32Value>(100);
+    assert_matches_prost::<p::BoolValue>(100);
+    assert_matches_prost::<p::Struct>(100);
+    assert_matches_prost::<p::Value>(100);
+    assert_matches_prost::<p::ListValue>(100);
+    assert_matches_prost::<p::TypedStruct>(100);
+    assert_matches_prost::<p::DeltaDiscoveryResponse>(100);
+    assert_matches_prost::<p::Resource>(100);
+    assert_matches_prost::<p::DiscoveryResponse>(100);
+    assert_matches_prost::<p::Locality>(100);
+    assert_matches_prost::<p::Metadata>(100);
+    assert_matches_prost::<p::Address>(100);
+    assert_matches_prost::<p::EnvoyInternalAddress>(100);
+    assert_matches_prost::<p::SocketAddress>(100);
+    assert_matches_prost::<p::Pipe>(100);
+    assert_matches_prost::<p::TransportSocket>(100);
+    assert_matches_prost::<p::DataSource>(100);
+    assert_matches_prost::<p::HeaderValue>(100);
+    assert_matches_prost::<p::HeaderValueOption>(100);
+    assert_matches_prost::<p::CidrRange>(100);
+    assert_matches_prost::<p::BindConfig>(100);
+    assert_matches_prost::<p::FractionalPercent>(100);
+    assert_matches_prost::<p::RuntimeFractionalPercent>(100);
+    assert_matches_prost::<p::Listener>(100);
+    assert_matches_prost::<p::XdsMatcher>(100);
+    assert_matches_prost::<p::XdsOnMatch>(100);
+    assert_matches_prost::<p::XdsMatcherTree>(100);
+    assert_matches_prost::<p::XdsMatchMap>(100);
+    assert_matches_prost::<p::XdsIpMatcher>(100);
+    assert_matches_prost::<p::XdsIpRangeMatcher>(100);
+    assert_matches_prost::<p::InternalUpstreamTransport>(100);
+    assert_matches_prost::<p::OriginalDstLbConfig>(100);
+    assert_matches_prost::<p::FilterChain>(100);
+    assert_matches_prost::<p::FilterChainMatch>(100);
+    assert_matches_prost::<p::Filter>(100);
+    assert_matches_prost::<p::ListenerFilter>(100);
+    assert_matches_prost::<p::Cluster>(100);
+    assert_matches_prost::<p::EdsClusterConfig>(100);
+    assert_matches_prost::<p::TransportSocketMatch>(100);
+    assert_matches_prost::<p::CircuitBreakers>(100);
+    assert_matches_prost::<p::Thresholds>(100);
+    assert_matches_prost::<p::OutlierDetection>(100);
+    assert_matches_prost::<p::ClusterLoadAssignment>(100);
+    assert_matches_prost::<p::LocalityLbEndpoints>(100);
+    assert_matches_prost::<p::LbEndpoint>(100);
+    assert_matches_prost::<p::Endpoint>(100);
+    assert_matches_prost::<p::HttpProtocolOptions>(100);
+    assert_matches_prost::<p::ExplicitHttpConfig>(100);
+    assert_matches_prost::<p::UseDownstreamHttpConfig>(100);
+    assert_matches_prost::<p::AutoHttpConfig>(100);
+    assert_matches_prost::<p::Http2ProtocolOptions>(100);
+    assert_matches_prost::<p::UpstreamHttpProtocolOptions>(100);
+    assert_matches_prost::<p::CommonHttpProtocolOptions>(100);
+    assert_matches_prost::<p::Empty>(100);
+    assert_matches_prost::<p::Unparsed>(100);
+    assert_matches_prost::<p::RouteConfiguration>(100);
+    assert_matches_prost::<p::VirtualHost>(100);
+    assert_matches_prost::<p::Route>(100);
+    assert_matches_prost::<p::Decorator>(100);
+    assert_matches_prost::<p::RouteMatch>(100);
+    assert_matches_prost::<p::HeaderMatcher>(100);
+    assert_matches_prost::<p::QueryParameterMatcher>(100);
+    assert_matches_prost::<p::Int64Range>(100);
+    assert_matches_prost::<p::StringMatcher>(100);
+    assert_matches_prost::<p::RegexMatcher>(100);
+    assert_matches_prost::<p::RouteAction>(100);
+    assert_matches_prost::<p::RegexMatchAndSubstitute>(100);
+    assert_matches_prost::<p::WeightedCluster>(100);
+    assert_matches_prost::<p::ClusterWeight>(100);
+    assert_matches_prost::<p::RetryPolicy>(100);
+    assert_matches_prost::<p::RequestMirrorPolicy>(100);
+    assert_matches_prost::<p::HashPolicy>(100);
+    assert_matches_prost::<p::hash_policy::Header>(100);
+    assert_matches_prost::<p::hash_policy::Cookie>(100);
+    assert_matches_prost::<p::hash_policy::ConnectionProperties>(100);
+    assert_matches_prost::<p::hash_policy::QueryParameter>(100);
+    assert_matches_prost::<p::UpgradeConfig>(100);
+    assert_matches_prost::<p::ConnectConfig>(100);
+    assert_matches_prost::<p::CorsPolicy>(100);
+    assert_matches_prost::<p::RedirectAction>(100);
+    assert_matches_prost::<p::DirectResponseAction>(100);
+    assert_matches_prost::<p::HttpConnectionManager>(100);
+    assert_matches_prost::<p::HcmHttpProtocolOptions>(100);
+    assert_matches_prost::<p::Percent>(100);
+    assert_matches_prost::<p::SetCurrentClientCertDetails>(100);
+    assert_matches_prost::<p::Rds>(100);
+    assert_matches_prost::<p::HttpFilter>(100);
+    assert_matches_prost::<p::ExtensionConfigSource>(100);
+    assert_matches_prost::<p::TypedExtensionConfig>(100);
+    assert_matches_prost::<p::WasmFilter>(100);
+    assert_matches_prost::<p::WasmPluginConfig>(100);
+    assert_matches_prost::<p::WasmVmConfig>(100);
+    assert_matches_prost::<p::AsyncDataSource>(100);
+    assert_matches_prost::<p::StringValue>(100);
+    assert_matches_prost::<p::BytesValue>(100);
+    assert_matches_prost::<p::TcpProxy>(100);
+    assert_matches_prost::<p::tcp_proxy::TunnelingConfig>(100);
+    assert_matches_prost::<p::tcp_proxy::WeightedCluster>(100);
+    assert_matches_prost::<p::tcp_proxy::ClusterWeight>(100);
+    assert_matches_prost::<p::HttpFault>(100);
+    assert_matches_prost::<p::FaultDelay>(100);
+    assert_matches_prost::<p::FaultAbort>(100);
+    assert_matches_prost::<p::DownstreamTlsContext>(100);
+    assert_matches_prost::<p::UpstreamTlsContext>(100);
+    assert_matches_prost::<p::CommonTlsContext>(100);
+    assert_matches_prost::<p::CombinedCertificateValidationContext>(100);
+    assert_matches_prost::<p::SdsSecretConfig>(100);
+    assert_matches_prost::<p::ConfigSource>(100);
+    assert_matches_prost::<p::CertificateValidationContext>(100);
+    assert_matches_prost::<p::SubjectAltNameMatcher>(100);
+    assert_matches_prost::<p::Secret>(100);
+    assert_matches_prost::<p::TlsCertificate>(100);
+    assert_matches_prost::<p::WdsWorkload>(100);
+    assert_matches_prost::<r::RbacFilterHttp>(100);
+    assert_matches_prost::<r::RbacFilterNetwork>(100);
+    assert_matches_prost::<r::Rbac>(100);
+    assert_matches_prost::<r::Policy>(100);
+    assert_matches_prost::<r::Permission>(100);
+    assert_matches_prost::<r::permission::Set>(100);
+    assert_matches_prost::<r::Principal>(100);
+    assert_matches_prost::<r::principal::Set>(100);
+    assert_matches_prost::<r::principal::Authenticated>(100);
+    assert_matches_prost::<r::FilterStateMatcher>(100);
+    assert_matches_prost::<r::PathMatcher>(100);
+    assert_matches_prost::<r::Int32Range>(100);
+    assert_matches_prost::<r::MetadataMatcher>(100);
+    assert_matches_prost::<r::PathSegment>(100);
+    assert_matches_prost::<r::ValueMatcher>(100);
+    assert_matches_prost::<r::value_matcher::ListMatcher>(100);
+    assert_matches_prost::<r::value_matcher::OrMatcher>(100);
+    assert_matches_prost::<j::JwtAuthentication>(100);
+    assert_matches_prost::<j::JwtProviderProto>(100);
+    assert_matches_prost::<j::NormalizePayload>(100);
+    assert_matches_prost::<j::JwtHeader>(100);
+    assert_matches_prost::<j::JwtClaimToHeader>(100);
+    assert_matches_prost::<j::RequirementRule>(100);
+    assert_matches_prost::<j::JwtRequirement>(100);
+    assert_matches_prost::<j::jwt_requirement::ProviderWithAudiences>(100);
+    assert_matches_prost::<j::jwt_requirement::List>(100);
+    assert_matches_prost::<a::AccessLogProto>(100);
+    assert_matches_prost::<a::FileAccessLog>(100);
+    assert_matches_prost::<a::StreamAccessLog>(100);
+    assert_matches_prost::<a::SubstitutionFormatString>(100);
+    assert_matches_prost::<t::HcmTracingFull>(100);
+    assert_matches_prost::<t::TracingHttp>(100);
+    assert_matches_prost::<t::CustomTag>(100);
+    assert_matches_prost::<t::Literal>(100);
+    assert_matches_prost::<t::HeaderTag>(100);
+    assert_matches_prost::<t::ZipkinConfig>(100);
+    assert_matches_prost::<t::HttpService>(100);
+    assert_matches_prost::<t::HttpUri>(100);
+}
+
+/// 同じ種類は 1 度だけ出し、応答の中の資源はまとめる。上限を超えたら 1 行だけ出して止める（F-431）
+#[test]
+fn wire_report_groups_and_logs_each_kind_once() {
+    let walk = |b: &[u8]| unread(Node::spec(), b).unwrap();
+    let report = |resources: &[(&str, Vec<u8>)]| {
+        let mut r = Report::default();
+        for (name, b) in resources {
+            r.add(name, walk(b));
+        }
+        r
+    };
+    let mut told = Told::default();
+    let both = [
+        ("a\n", [int(38, 1), int(38, 1)].concat()),
+        ("b", int(38, 1)),
+        ("c", int(34, 1)),
+    ];
+    assert_eq!(
+        told.lines("[xds]", report(&both)),
+        [
+            "[xds] ignoring unsupported field Node.append_host (38) in \"a \" and 1 more",
+            "[xds] ignoring unsupported field Node.redirect_policy (34) in \"c\"",
+        ]
+    );
+    assert!(told.lines("[xds]", report(&both)).is_empty());
+    assert!(!told.once("Node.append_host (38)"));
+    assert!(told.once("another line"));
+    assert!(!told.once("another line"));
+
+    let mut r = Report::default();
+    for tag in 1000..1000 + MAX_LOGGED as u32 + 2 {
+        r.add("x", walk(&int(tag, 1)));
+    }
+    let lines = told.lines("[xds]", r);
+    // 3 種類は覚えている
+    assert_eq!(lines.len(), MAX_LOGGED - 3 + 1);
+    assert!(
+        lines.last().unwrap().contains("more than 1024 kinds"),
+        "{lines:?}"
+    );
+    assert!(told.lines("[xds]", report(&[("d", int(99, 1))])).is_empty());
+    assert!(!told.once("yet another line"));
+}

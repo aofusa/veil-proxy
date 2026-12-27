@@ -4,9 +4,10 @@
 //! （`is_optional`）なら無視して記録し、そうでなければそのリソースを拒否する（NACK。`error_detail` に型名）。
 //! 認可のフィルタ（RBAC 等）は黙って落とさない（ポリシーの抜けがセキュリティ事故になる。F-220）。
 
-use super::proto::{self as p, decode_any};
+use super::proto as p;
 use crate::mesh::model::*;
 use crate::mesh::state::Registry;
+use crate::mesh::wire::{self, decode_any};
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -184,7 +185,7 @@ fn struct_strings(s: &p::Struct) -> Vec<(String, String)> {
 pub fn ecds_filter(name: &str, any: &p::Any) -> R<HttpFilterCfg> {
     let ty = inner_type(any);
     if ty == p::T_WASM {
-        let w = decode_any::<p::WasmFilter>(any, p::T_WASM).ok_or("invalid Wasm filter")?;
+        let w = decode_any::<p::WasmFilter>(any, p::T_WASM).map_err(|_| "invalid Wasm filter")?;
         let pc = w.config.unwrap_or_default();
         let fail_open = envoy_fail_open(&pc);
         return match wasm_plugin(name, &pc) {
@@ -273,6 +274,7 @@ fn is_typed_struct(any: &p::Any) -> bool {
 /// TypedStruct の中身（JSON の文字列）。
 fn typed_struct_json(any: &p::Any) -> String {
     decode_any::<p::TypedStruct>(any, &any.type_url)
+        .ok()
         .and_then(|ts| ts.value)
         .map(|v| super::struct_to_json(&v).to_string())
         .unwrap_or_default()
@@ -281,7 +283,7 @@ fn typed_struct_json(any: &p::Any) -> String {
 /// Istio の拡張フィルタ（TypedStruct で包まれる）の実際の型 URL。
 fn inner_type(any: &p::Any) -> String {
     if any.type_url == p::T_TYPED_STRUCT_UDPA || any.type_url == p::T_TYPED_STRUCT_XDS {
-        if let Some(ts) = decode_any::<p::TypedStruct>(any, &any.type_url) {
+        if let Ok(ts) = decode_any::<p::TypedStruct>(any, &any.type_url) {
             return ts.type_url;
         }
     }
@@ -746,7 +748,7 @@ fn transport_socket_upstream(
     };
     if any.type_url == p::T_UPSTREAM_TLS {
         let ctx: p::UpstreamTlsContext =
-            decode_any(any, p::T_UPSTREAM_TLS).ok_or("invalid UpstreamTlsContext")?;
+            decode_any(any, p::T_UPSTREAM_TLS).map_err(|_| "invalid UpstreamTlsContext")?;
         return Ok(Some(upstream_tls(&ctx, auto_sni)?));
     }
     if any.type_url.ends_with("RawBuffer") {
@@ -754,8 +756,8 @@ fn transport_socket_upstream(
     }
     if any.type_url == p::T_INTERNAL_UPSTREAM {
         // 内部リスナーへの接続（ambient の waypoint）。中の transport socket を使う
-        let iu: p::InternalUpstreamTransport =
-            decode_any(any, p::T_INTERNAL_UPSTREAM).ok_or("invalid InternalUpstreamTransport")?;
+        let iu: p::InternalUpstreamTransport = decode_any(any, p::T_INTERNAL_UPSTREAM)
+            .map_err(|_| "invalid InternalUpstreamTransport")?;
         return match &iu.transport_socket {
             Some(ts) => transport_socket_upstream(ts, auto_sni),
             None => Err("InternalUpstreamTransport without transport_socket".into()),
@@ -907,7 +909,7 @@ fn chain_matcher(m: &p::XdsMatcher, chains: &[p::FilterChain]) -> R<ChainMatcher
                 .as_ref()
                 .ok_or("custom_match without config")?;
             let ipm: p::XdsIpMatcher = decode_any(any, p::T_IP_MATCHER)
-                .ok_or_else(|| format!("unsupported custom_match {}", any.type_url))?;
+                .map_err(|_| format!("unsupported custom_match {}", any.type_url))?;
             let mut v = Vec::new();
             for rm in &ipm.range_matchers {
                 let Some(o) = &rm.on_match else { continue };
@@ -938,7 +940,7 @@ fn on_match(o: &p::XdsOnMatch, chains: &[p::FilterChain]) -> R<ChainOnMatch> {
                 Some(any) if any.type_url.ends_with("google.protobuf.StringValue") => {
                     decode_any::<p::StringValue>(any, &any.type_url)
                         .map(|v| v.value)
-                        .unwrap_or_else(|| a.name.clone())
+                        .unwrap_or_else(|_| a.name.clone())
                 }
                 _ => a.name.clone(),
             };
@@ -992,8 +994,8 @@ fn filter_chain(fc: &p::FilterChain, reg: &mut Registry, direction: Direction) -
     let tls = match &fc.transport_socket {
         Some(ts) => match &ts.typed_config {
             Some(any) if any.type_url == p::T_DOWNSTREAM_TLS => {
-                let ctx: p::DownstreamTlsContext =
-                    decode_any(any, p::T_DOWNSTREAM_TLS).ok_or("invalid DownstreamTlsContext")?;
+                let ctx: p::DownstreamTlsContext = decode_any(any, p::T_DOWNSTREAM_TLS)
+                    .map_err(|_| "invalid DownstreamTlsContext")?;
                 Some(downstream_tls(&ctx)?)
             }
             Some(any) if any.type_url.ends_with("RawBuffer") => None,
@@ -1022,7 +1024,7 @@ fn filter_chain(fc: &p::FilterChain, reg: &mut Registry, direction: Direction) -
         if ty == p::T_HCM || f.name == "envoy.filters.network.http_connection_manager" {
             let any = f.typed_config.as_ref().ok_or("HCM without config")?;
             let hcm: p::HttpConnectionManager =
-                decode_any(any, p::T_HCM).ok_or("invalid HttpConnectionManager")?;
+                decode_any(any, p::T_HCM).map_err(|_| "invalid HttpConnectionManager")?;
             // HTTP の標準メトリクスは HCM の HTTP フィルタの `istio.stats`（無いリスナー＝管理用は数えない）
             if hcm.http_filters.iter().any(|hf| {
                 hf.name == "istio.stats"
@@ -1043,7 +1045,8 @@ fn filter_chain(fc: &p::FilterChain, reg: &mut Registry, direction: Direction) -
         }
         if ty == p::T_TCP_PROXY || f.name == "envoy.filters.network.tcp_proxy" {
             let any = f.typed_config.as_ref().ok_or("tcp_proxy without config")?;
-            let tp: p::TcpProxy = decode_any(any, p::T_TCP_PROXY).ok_or("invalid TcpProxy")?;
+            let tp: p::TcpProxy =
+                decode_any(any, p::T_TCP_PROXY).map_err(|_| "invalid TcpProxy")?;
             action = Some(ChainAction::Tcp(Arc::new(tcp_proxy(
                 &tp,
                 reg,
@@ -1151,7 +1154,9 @@ fn http_cm(
                 let fault = match f
                     .typed_config
                     .as_ref()
-                    .and_then(|a| decode_any::<p::HttpFault>(a, p::T_FAULT))
+                    .map(http_fault)
+                    .transpose()?
+                    .flatten()
                 {
                     Some(hf) => fault_cfg(&hf)?,
                     None => FaultCfg {
@@ -1387,9 +1392,28 @@ fn retry_policy(rp: &p::RetryPolicy) -> Arc<RetryPolicy> {
     Arc::new(r)
 }
 
+/// HTTPFault を読む。型の違う物は使わない（警告）。型が合って復号できない物は拒否する（捨てると、指定した fault が
+/// 黙って消える。F-431）
+fn http_fault(any: &p::Any) -> R<Option<p::HttpFault>> {
+    if any.type_url != p::T_FAULT {
+        ignored_type("envoy.filters.http.fault", any);
+        return Ok(None);
+    }
+    decode_any(any, p::T_FAULT)
+        .map(Some)
+        .map_err(|e| format!("envoy.filters.http.fault: {e}"))
+}
+
+fn ignored_type(filter: &str, any: &p::Any) {
+    wire::tell_once(format!(
+        "[mesh] ignoring {filter} of type \"{}\"",
+        crate::config::shown(&any.type_url)
+    ));
+}
+
 fn per_filter_fault(m: &HashMap<String, p::Any>) -> R<Option<Arc<FaultCfg>>> {
-    match m.get("envoy.filters.http.fault") {
-        Some(any) => match decode_any::<p::HttpFault>(any, p::T_FAULT) {
+    match m.get("envoy.filters.http.fault").map(http_fault) {
+        Some(f) => match f? {
             Some(f) => Ok(Some(Arc::new(fault_cfg(&f)?))),
             None => Ok(None),
         },
@@ -1401,11 +1425,17 @@ fn per_filter_cors(
     m: &HashMap<String, p::Any>,
     legacy: Option<&p::CorsPolicy>,
 ) -> R<Option<Arc<CorsCfg>>> {
+    const T_CORS: &str = "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy";
     let pol = match m.get("envoy.filters.http.cors") {
-        Some(any) => decode_any::<p::CorsPolicy>(
-            any,
-            "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy",
+        // 復号できない物は拒否する（捨てると、ルートの CORS の指定が黙って消える。F-431）
+        Some(any) if any.type_url == T_CORS => Some(
+            decode_any::<p::CorsPolicy>(any, T_CORS)
+                .map_err(|e| format!("envoy.filters.http.cors: {e}"))?,
         ),
+        Some(any) => {
+            ignored_type("envoy.filters.http.cors", any);
+            None
+        }
         None => legacy.cloned(),
     };
     let Some(c) = pol else { return Ok(None) };
@@ -1750,7 +1780,7 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
         .map(|any| {
             // 読めなければ拒否する（捨てると `auto_san_validation` も消える。B-1025）
             decode_any::<p::HttpProtocolOptions>(any, p::T_HTTP_PROTOCOL_OPTIONS)
-                .ok_or_else(|| format!("cluster {}: invalid HttpProtocolOptions", c.name))
+                .map_err(|_| format!("cluster {}: invalid HttpProtocolOptions", c.name))
         })
         .transpose()?;
     // B-375: Istio は DestinationRule の TLS（SIMPLE・MUTUAL）に `sni`・`subjectAltNames` を書かないとき、
@@ -2081,11 +2111,11 @@ mod tests {
                 ..Default::default()
             },
             p::CertificateValidationContext {
-                system_root_certs: Some(p::Empty {}),
+                system_root_certs: Some(p::Unparsed {}),
                 ..Default::default()
             },
             p::CertificateValidationContext {
-                ca_certificate_provider_instance: Some(p::Empty {}),
+                ca_certificate_provider_instance: Some(p::Unparsed {}),
                 ..Default::default()
             },
         ];
@@ -2417,7 +2447,6 @@ mod tests {
                 }
                 .encode_to_vec(),
             ))),
-            keep_matching: false,
         };
         let by_port = p::XdsMatcher {
             matcher_type: Some(p::xds_matcher::MatcherType::MatcherTree(
@@ -2442,9 +2471,7 @@ mod tests {
                 }],
                 on_match: Some(p::XdsOnMatch {
                     on_match: Some(p::xds_matcher::OnMatch::Matcher(Box::new(by_port))),
-                    keep_matching: false,
                 }),
-                exclusive: false,
             }],
         };
         let m = p::XdsMatcher {
@@ -2510,7 +2537,6 @@ mod tests {
                             address: Some(p::Address {
                                 address: Some(p::address::Address::SocketAddress(
                                     p::SocketAddress {
-                                        protocol: 0,
                                         address: format!(
                                             "10.{}.{}.{}",
                                             (svc / 250) % 250,
@@ -2521,14 +2547,12 @@ mod tests {
                                     },
                                 )),
                             }),
-                            hostname: String::new(),
                         }),
                         health_status: 1,
                         metadata: None,
                         load_balancing_weight: None,
                     })
                     .collect(),
-                load_balancing_weight: None,
                 priority: 0,
             }],
         };
@@ -3003,5 +3027,62 @@ mod tests {
         for (re, sub) in [("(o)ne", r"\2"), ("one", r"\x"), ("one", "\\"), ("(", "")] {
             assert!(regex_rewritten(re, sub, "/one").is_err(), "{re} -> {sub}");
         }
+    }
+
+    /// F-431: 復号できない HTTPFault・CORS の指定は拒否する（以前は「指定なし」になった）。型の違う `Any` は、今まで
+    /// どおり使わない
+    #[test]
+    fn undecodable_fault_and_cors_are_refused() {
+        use prost::Message;
+        const T_CORS: &str = "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy";
+        let any = |url: &str, value: &[u8]| p::Any {
+            type_url: url.into(),
+            value: value.to_vec(),
+        };
+        let per =
+            |key: &str, a: p::Any| -> HashMap<String, p::Any> { [(key.to_string(), a)].into() };
+        let fault = |a| per_filter_fault(&per("envoy.filters.http.fault", a));
+        let cors = |a| per_filter_cors(&per("envoy.filters.http.cors", a), None);
+        // 0x08 は、値の無い鍵（切れた列）
+        let e = fault(any(p::T_FAULT, &[0x08])).err().expect("refused");
+        assert!(e.contains("envoy.filters.http.fault"), "{e}");
+        let e = cors(any(T_CORS, &[0x08])).err().expect("refused");
+        assert!(e.contains("envoy.filters.http.cors"), "{e}");
+        assert!(fault(any("type.googleapis.com/x.Y", &[0x08]))
+            .unwrap()
+            .is_none());
+        assert!(cors(any("type.googleapis.com/x.Y", &[0x08]))
+            .unwrap()
+            .is_none());
+        assert!(fault(any(p::T_FAULT, &[])).unwrap().is_some());
+        assert!(cors(any(T_CORS, &[])).unwrap().is_some());
+
+        // HCM の HTTP フィルタの fault も同じ
+        let listener = |value: &[u8]| {
+            let hcm = p::HttpConnectionManager {
+                http_filters: vec![p::HttpFilter {
+                    name: "envoy.filters.http.fault".into(),
+                    typed_config: Some(any(p::T_FAULT, value)),
+                    ..Default::default()
+                }],
+                route_specifier: Some(p::hcm::RouteSpecifier::Rds(p::Rds {
+                    route_config_name: "80".into(),
+                })),
+                ..Default::default()
+            };
+            let fc = p::FilterChain {
+                name: "http".into(),
+                filters: vec![p::Filter {
+                    name: "envoy.filters.network.http_connection_manager".into(),
+                    typed_config: Some(any(p::T_HCM, &hcm.encode_to_vec())),
+                }],
+                ..Default::default()
+            };
+            let mut reg = Registry::default();
+            filter_chain(&fc, &mut reg, Direction::Inbound).map(|_| ())
+        };
+        listener(&[]).unwrap();
+        let e = listener(&[0x08]).unwrap_err();
+        assert!(e.contains("envoy.filters.http.fault"), "{e}");
     }
 }
