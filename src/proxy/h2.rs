@@ -5648,14 +5648,33 @@ async fn h2_send_file_chunks(
     };
     let mut plan = crate::static_response::plan(sreq, size, mime, Some(validators), compression);
     let whole = match plan {
-        // その場の圧縮（`MAX_STATIC_COMPRESS_SIZE` まで）は全体が要る。読む量の枠は圧縮し終えるまでだけ持つ
-        // （送る間は圧縮した本文だけを持つ）
-        Plan::Full { encoding: Some(_) } => cache::read_whole_file(file, size).await,
+        // その場の圧縮（`MAX_STATIC_COMPRESS_SIZE` まで）。送る間に持つのは圧縮した本文だけ
+        Plan::Full { encoding: Some(_) } => {
+            let resp = crate::static_response::compress_open_file(
+                file,
+                size,
+                mime,
+                validators,
+                &plan,
+                compression,
+                route.security,
+                static_ctx,
+            )
+            .await;
+            match resp {
+                Ok(Some((status, mut headers, body))) => {
+                    push_h2_static_server_headers(&mut headers, route.security);
+                    return route.emit_whole((status, headers, body)).await;
+                }
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
         Plan::Full { encoding: None } if !sreq.head => cache::read_midsize_file(file, size).await,
         _ => Ok(None),
     };
     match whole {
-        // 圧縮のための枠が尽きていれば、圧縮せずに塊で送る（B-1206。`Vary` は付けたまま）
+        // 圧縮した結果を持つ場所か、圧縮のために読む枠が尽きていれば、圧縮せずに塊で送る（B-903・B-1206。`Vary` は付けたまま）
         Ok(None) => {
             if let Plan::Full { encoding } = &mut plan {
                 *encoding = None;

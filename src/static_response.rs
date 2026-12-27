@@ -304,9 +304,9 @@ pub fn intern_mime(mime: &str) -> std::sync::Arc<str> {
 pub struct MemoryContent {
     pub body: Bytes,
     pub validators: Validators,
-    /// 圧縮した本体と、そのときのレベル（方式ごとに初回に作る）。HTTP/3 は別のレベルを設定でき、同じ内容を
-    /// HTTP/1.1・HTTP/2 と共有するので、レベルが違えばその要求だけ圧縮する（B-303）
-    compressed: [std::sync::OnceLock<(i32, Bytes)>; 4],
+    /// 圧縮した本体と、そのときのレベル（方式ごとに 2 つ。初回に作る）。同じ内容を使うレベルは、ルートのものと HTTP/3 の設定の
+    /// ものの 2 つまで（B-303。B-903: 以前は 1 つだけ持ち、違うレベルの要求は毎回圧縮して、送り終えるまで別の写しを持った）
+    compressed: [std::sync::OnceLock<(i32, Bytes)>; 8],
     /// 事前圧縮した兄弟（br・gzip・zstd の順。ロード時に読む。F-294）
     siblings: [Option<MemorySibling>; 3],
     /// 事前圧縮の兄弟を使うルート（`Vary` を常に付ける）
@@ -433,17 +433,19 @@ impl MemoryContent {
             AcceptedEncoding::Identity => return self.body.clone(),
         };
         let level = crate::cache::compressed::compression_level(encoding, compression);
-        let (cached_level, body) = self.compressed[slot].get_or_init(|| {
-            (
-                level,
-                Bytes::from(compress_body(&self.body, encoding, compression)),
-            )
-        });
-        if *cached_level == level {
-            body.clone()
-        } else {
-            Bytes::from(compress_body(&self.body, encoding, compression))
+        for slot in [slot, slot + 4] {
+            let (cached_level, body) = self.compressed[slot].get_or_init(|| {
+                (
+                    level,
+                    Bytes::from(compress_body(&self.body, encoding, compression)),
+                )
+            });
+            if *cached_level == level {
+                return body.clone();
+            }
         }
+        // 3 つ目のレベルは無い
+        Bytes::from(compress_body(&self.body, encoding, compression))
     }
 
     /// `plan` の本文（206 は切り出し、圧縮は圧縮した全体。304・416 は空）
@@ -940,7 +942,7 @@ pub struct StaticCtx<'a> {
 ///
 /// 圧縮した本体は `memory` があればそこに持たせ、`static_ctx`（静的配信のルートのハンドルとその下の名前・静的コンテンツキャッシュの設定・どの
 /// ファイルか・開く前に読んだ監視の世代。F-169・B-584）があれば `cache::compressed` でキャッシュする（設定が無効なら
-/// 毎回圧縮する）。`server`・`alt-svc` は呼び出し側が足す。
+/// 毎回圧縮する）。圧縮した結果を持つ場所が無ければ、`data` を圧縮せずに返す（B-903）。`server`・`alt-svc` は呼び出し側が足す。
 #[allow(clippy::too_many_arguments)]
 pub fn build_bytes_response(
     sreq: &StaticRequest<'_>,
@@ -971,7 +973,7 @@ pub fn build_bytes_response(
         _ => (data, validators, compression, memory, force_vary),
     };
     let size = data.len() as u64;
-    let plan = plan(sreq, size, mime, Some(validators), compression);
+    let mut plan = plan(sreq, size, mime, Some(validators), compression);
     let vary = force_vary || compression_applies(compression, mime, size);
     let body = match plan {
         Plan::Full {
@@ -982,7 +984,7 @@ pub fn build_bytes_response(
                 let level = crate::cache::compressed::compression_level(enc, compression);
                 let ident =
                     crate::cache::compressed::file_ident(size, validators.mtime_secs, ctx.id);
-                crate::cache::compressed::get_or_compress(
+                let compressed = crate::cache::compressed::get_or_compress(
                     ctx.at,
                     enc,
                     level,
@@ -990,7 +992,11 @@ pub fn build_bytes_response(
                     ctx.read,
                     ctx.cfg,
                     || compress_body(&data, enc, compression),
-                )
+                );
+                compressed.unwrap_or_else(|| {
+                    plan = Plan::Full { encoding: None };
+                    data
+                })
             }
             (None, None) => Bytes::from(compress_body(&data, enc, compression)),
         },
@@ -1010,6 +1016,71 @@ pub fn build_bytes_response(
         security,
     );
     (plan.status(), out, body)
+}
+
+/// 応答のステータス・ヘッダ・本文
+#[cfg(any(feature = "http2", feature = "http3"))]
+pub(crate) type WholeResponse = (u16, Vec<(Bytes, Bytes)>, Bytes);
+
+/// 開いただけのファイル（`size` バイト）を、`plan`（圧縮した全体の 200）の方式で圧縮した応答（ステータス・ヘッダ・本文。`server`・
+/// `alt-svc` は呼び出し側が足す）。`Ok(None)` は、結果を持つ場所か、読む量の枠が尽きている（呼び出し側は、圧縮せずに塊で送る）。
+///
+/// 圧縮結果のキャッシュに在れば読まない。無ければ、読む前に結果の場所を取る。読む量の枠は圧縮し終えるまでだけ持つ（B-903）
+#[cfg(any(feature = "http2", feature = "http3"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn compress_open_file(
+    file: &std::sync::Arc<std::fs::File>,
+    size: u64,
+    mime: &str,
+    validators: &Validators,
+    plan: &Plan,
+    compression: &CompressionConfig,
+    security: &crate::config::SecurityConfig,
+    ctx: Option<StaticCtx<'_>>,
+) -> std::io::Result<Option<WholeResponse>> {
+    use crate::cache::compressed::{compression_level, file_ident, Found, Wanted};
+    let (
+        Plan::Full {
+            encoding: Some(encoding),
+        },
+        Some(ctx),
+    ) = (*plan, ctx)
+    else {
+        return Ok(None);
+    };
+    let of = Wanted {
+        at: ctx.at,
+        encoding,
+        level: compression_level(encoding, compression),
+        ident: file_ident(size, validators.mtime_secs, ctx.id),
+        read: ctx.read,
+        cfg: ctx.cfg,
+    };
+    let body = match of.find() {
+        #[cfg(feature = "cache")]
+        Found::Stored(body) => Some(body),
+        Found::Make(place) => crate::cache::read_whole_file(file, size)
+            .await?
+            .and_then(|data| place.fill(&of, compress_body(&data, encoding, compression))),
+        Found::Full => None,
+    };
+    let Some(body) = body else {
+        return Ok(None);
+    };
+    let mut headers = Vec::with_capacity(12);
+    let len = body.len() as u64;
+    // 圧縮し得る応答なので `Vary` は必ず付く
+    push_bytes_headers(
+        &mut headers,
+        plan,
+        size,
+        len,
+        mime,
+        Some(validators),
+        true,
+        security,
+    );
+    Ok(Some((plan.status(), headers, body)))
 }
 
 /// `bytes <u64>-<u64>/<u64>` の最大の長さ（6 + 20 + 1 + 20 + 1 + 20 = 68）
@@ -1911,6 +1982,25 @@ mod tests {
         assert!(!nm.iter().any(|(n, _)| n == b"content-encoding"));
         let un = collect(Plan::Unsatisfiable);
         assert!(!un.iter().any(|(n, _)| n == b"content-encoding"));
+    }
+
+    /// B-903: 同じ内容を 2 つのレベル（ルートと HTTP/3）で使っても、結果は方式とレベルごとに 1 つ（以前は後のレベルの要求が
+    /// 毎回圧縮して、送り終えるまで別の写しを持った）
+    #[cfg(feature = "compression")]
+    #[test]
+    fn b903_memory_keeps_one_result_for_each_of_two_levels() {
+        let m = MemoryContent::new(b"body{color:red}".repeat(100), None, "text/css");
+        let at = |gzip_level| CompressionConfig {
+            gzip_level,
+            ..comp(true)
+        };
+        let get = |level| m.compressed(AcceptedEncoding::Gzip, &at(level));
+        let (one, nine) = (get(1), get(9));
+        assert_ne!(one.as_ptr(), nine.as_ptr());
+        for _ in 0..2 {
+            assert_eq!(get(1).as_ptr(), one.as_ptr());
+            assert_eq!(get(9).as_ptr(), nine.as_ptr());
+        }
     }
 
     #[test]

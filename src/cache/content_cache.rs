@@ -1307,6 +1307,7 @@ mod tests {
                     out.to_vec()
                 },
             )
+            .expect("there is room")
         };
         assert_eq!(compress(b"c1"), Bytes::from_static(b"c1"));
 
@@ -1619,7 +1620,7 @@ mod tests {
                 b"compressed-v1".to_vec()
             },
         );
-        assert_eq!(first, Bytes::from_static(b"compressed-v1"));
+        assert_eq!(first.as_deref(), Some(&b"compressed-v1"[..]));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
 
         // ヒット確認（再圧縮されない）。
@@ -1656,7 +1657,7 @@ mod tests {
                 b"compressed-v2".to_vec()
             },
         );
-        assert_eq!(second, Bytes::from_static(b"compressed-v2"));
+        assert_eq!(second.as_deref(), Some(&b"compressed-v2"[..]));
         assert_eq!(
             calls.load(Ordering::Relaxed),
             2,
@@ -1744,7 +1745,7 @@ mod tests {
                 b"compressed-v2".to_vec()
             },
         );
-        assert_eq!(second, Bytes::from_static(b"compressed-v2"));
+        assert_eq!(second.as_deref(), Some(&b"compressed-v2"[..]));
         assert_eq!(
             calls.load(Ordering::Relaxed),
             2,

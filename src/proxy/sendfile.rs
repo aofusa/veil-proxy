@@ -256,28 +256,23 @@ pub(super) async fn handle_sendfile(
         } if !sreq.head => {
             let content_cfg =
                 cache::effective_static_content_cache_config(static_file_cache_config);
-            let at = final_at;
-            match load_file_bytes::<true>(&file, at, version, &content_cfg).await {
-                WholeFile::Data(data) => {
-                    let level = cache::compressed::compression_level(enc, compression);
-                    let ident =
-                        cache::compressed::file_ident(file_size, validators.mtime_secs, version.id);
-                    Some(cache::compressed::get_or_compress(
-                        at,
-                        enc,
-                        level,
-                        ident,
-                        read,
-                        &content_cfg,
-                        || crate::static_response::compress_body(&data, enc, compression),
-                    ))
-                }
-                // 圧縮のために同時に読んでよい量が尽きている: 圧縮せずに送る（`Vary` は付けたまま。B-1198）
-                WholeFile::Stream => {
+            let of = cache::compressed::Wanted {
+                at: final_at,
+                encoding: enc,
+                level: cache::compressed::compression_level(enc, compression),
+                ident: cache::compressed::file_ident(file_size, validators.mtime_secs, version.id),
+                read,
+                cfg: &content_cfg,
+            };
+            match compress_file(&file, version, &of, compression).await {
+                Ok(Some(body)) => Some(body),
+                // 圧縮した結果を持つ場所か、圧縮のために同時に読んでよい量が尽きている: 圧縮せずに送る（`Vary` は付けたまま。
+                // B-903・B-1198）
+                Ok(None) => {
                     plan = crate::static_response::Plan::Full { encoding: None };
                     None
                 }
-                WholeFile::Failed => {
+                Err(()) => {
                     let err_buf = ERR_MSG_NOT_FOUND.to_vec();
                     let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
                     return Some((tls_stream, 404, 0, true));
@@ -634,7 +629,7 @@ pub(super) async fn handle_sendfile_userspace(
         // キャッシュはファイル全体を保持する（Range リクエストであっても部分内容だけを
         // 挿入すると、後続の別範囲・全体リクエストが正しく解決できなくなるため）。
         // 分け合えない（満杯など）なら読まずに、下の sendfile・バッファ 1 本ずつの道で送る（B-1198）
-        let cached = load_file_bytes::<false>(file, at, version, &content_cfg).await;
+        let cached = load_file_bytes(file, at, version, &content_cfg).await;
 
         if let WholeFile::Data(data) = cached {
             let start = transfer_offset as usize;
@@ -885,11 +880,10 @@ pub(super) enum WholeFile {
 /// 既に開いている fd を使う（名前で開き直さない。B-621: 開き直すと別のディレクトリのファイルを読み得る。open/close も増えない）。
 /// キャッシュのキーはルートのハンドルとその下の名前（`at`）。
 ///
-/// キャッシュと分け合えない（無効・大きすぎる・満杯）時は、`NEEDED` が偽（全体が無くても塊・`sendfile` で送れる呼び出し側）なら
-/// 読まずに `Stream`、真（その場の圧縮）なら読む量の枠を取って読み、尽きていれば `Stream`
+/// キャッシュと分け合えない（無効・大きすぎる・満杯）時は、読まずに `Stream`（呼び出し側は塊・`sendfile` で送る）
 // F-408・B-1198: 以前は `max_file_size_bytes` までを、入らない時も数えずに丸ごと読んだ（満杯のキャッシュでは、接続ごとに
 // ファイルの大きさのメモリを、相手が読み終えるまで持った）。当たる要求に費用を足さないよう、外れた後に見る
-pub(super) async fn load_file_bytes<const NEEDED: bool>(
+pub(super) async fn load_file_bytes(
     file: &crate::runtime::io::File,
     at: cache::At<'_>,
     version: cache::FileVersion,
@@ -901,6 +895,18 @@ pub(super) async fn load_file_bytes<const NEEDED: bool>(
             return WholeFile::Data(data);
         }
     }
+    read_file_bytes::<false>(file, at, version, content_cfg).await
+}
+
+/// キャッシュに当たらなかったファイルの全体を読む（[`load_file_bytes`]・[`compress_file`]）。キャッシュと分け合えない時は、`NEEDED` が
+/// 真（その場の圧縮）なら読む量の枠を取って読み、尽きていれば `Stream`
+async fn read_file_bytes<const NEEDED: bool>(
+    file: &crate::runtime::io::File,
+    at: cache::At<'_>,
+    version: cache::FileVersion,
+    content_cfg: &cache::StaticContentCacheConfig,
+) -> WholeFile {
+    let file_size = version.len;
     let admission = match cache::admit(at, content_cfg, version, NEEDED) {
         Ok(admission) => admission,
         // 有効期間に 1 回だけの道。塊を読む状態を、要求ごとのフューチャに載せない
@@ -927,6 +933,46 @@ pub(super) async fn load_file_bytes<const NEEDED: bool>(
         }
         _ => WholeFile::Failed,
     }
+}
+
+/// `file`（版は `version`）の全体を `of` の形に圧縮した本文。`Ok(None)` は、結果を持つ場所か、読む量の枠が尽きている（圧縮せずに
+/// 送る）。`Err` は読めなかった
+async fn compress_file(
+    file: &crate::runtime::io::File,
+    version: cache::FileVersion,
+    of: &cache::compressed::Wanted<'_>,
+    compression: &CompressionConfig,
+) -> Result<Option<bytes::Bytes>, ()> {
+    use cache::compressed::Found;
+    let compress =
+        |data: &[u8]| crate::static_response::compress_body(data, of.encoding, compression);
+    let cacheable = of.cfg.enabled && version.len <= of.cfg.max_file_size_bytes;
+    if cacheable {
+        if let Some(data) = cache::get_cached_content_cache(of.at, of.cfg, version).await {
+            return Ok(of.get_or(|| compress(&data)));
+        }
+    }
+    // B-903: 本体のキャッシュに入ることのない大きさなら、読む前に結果を引いて場所を取る。入る大きさは本体が先（期限の切れた本体を
+    // 読み直して比べ、違えば圧縮結果も捨てる。B-1220）
+    let place = if cacheable {
+        None
+    } else {
+        match of.find() {
+            #[cfg(feature = "cache")]
+            Found::Stored(body) => return Ok(Some(body)),
+            Found::Make(place) => Some(place),
+            Found::Full => return Ok(None),
+        }
+    };
+    let data = match read_file_bytes::<true>(file, of.at, version, of.cfg).await {
+        WholeFile::Data(data) => data,
+        WholeFile::Stream => return Ok(None),
+        WholeFile::Failed => return Err(()),
+    };
+    Ok(match place {
+        Some(place) => place.fill(of, compress(&data)),
+        None => of.get_or(|| compress(&data)),
+    })
 }
 
 /// `file` の先頭が `body` と同じ中身かを、バッファ 1 本ずつ読んで比べる（B-1220。短ければ違うとみなす）。`None` は読めない
