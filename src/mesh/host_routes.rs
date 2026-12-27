@@ -159,7 +159,7 @@ impl HostRoutes {
     }
 
     /// 条件が指す組の総数（大きさの確かめ）
-    #[cfg(test)]
+    #[cfg(all(test, feature = "mesh-linkerd"))]
     pub(crate) fn entries(&self) -> usize {
         let named = self.exact.iter().chain(&self.suffix);
         named.map(|(_, ids)| ids.len()).sum::<usize>() + self.any.len()

@@ -192,9 +192,13 @@ where
             },
         )
         .await;
-        // B-746: フィルタが `upgrade` を消したアップグレードの要求は、普通の要求として上流へ渡す（`connection` も渡さない）
+        // B-746: フィルタが `upgrade` を消したアップグレードの要求は、普通の要求として上流へ渡す（`connection` も渡さない）。
+        // 見る条件は走査と同じ（値が websocket）。フィルタの替えた値は、ホストが元の行へ戻す
         #[cfg(feature = "wasm")]
-        let upgrade = upgrade && headers.iter().any(|(k, _)| k.as_ref() == b"upgrade");
+        let upgrade = upgrade
+            && headers
+                .iter()
+                .any(|(k, v)| k.as_ref() == b"upgrade" && v.eq_ignore_ascii_case(b"websocket"));
         let view = ReqView {
             method: &method,
             path: &path,
@@ -282,7 +286,8 @@ where
                 // B-1193: 通すかは、ルートの `upgrade_configs` の websocket の指定、無ければ HCM の値。通さない要求は
                 // `upgrade` を渡さない普通の要求にする（`upstream_request_headers` の `keep_upgrade`）
                 let upgrade = upgrade && f.action.websocket.unwrap_or(ctx.hcm.websocket);
-                let origin = view.header("origin");
+                // `origin` を引くのは、応答のヘッダに使う CORS の指定が在る時だけ（B-1223）
+                let origin = f.cors.as_ref().and_then(|_| view.header("origin"));
                 let r = forward(
                     &mut io,
                     &mut acc,
@@ -924,17 +929,19 @@ thread_local! {
     pub(super) static TEST_FAIL_SEND: Cell<bool> = const { Cell::new(false) };
 }
 
-/// 上流の 1xx が、ヘッダの大きさの上限を超えて続いた（502。B-877）。
+/// 上流の 1xx の扱いの誤り（502。やり直さず、上流の接続を捨てる）: ヘッダの大きさの上限を超えて続いたか、
+/// 通していないアップグレードの 101 が返った。
+// B-877・B-1216
 #[derive(Debug)]
-struct InterimFlood;
+struct BadInterim(&'static str);
 
-impl std::fmt::Display for InterimFlood {
+impl std::fmt::Display for BadInterim {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("too many interim responses from the upstream")
+        f.write_str(self.0)
     }
 }
 
-impl std::error::Error for InterimFlood {}
+impl std::error::Error for BadInterim {}
 
 /// 上流の応答のヘッダ。
 struct RespHead {
@@ -944,7 +951,15 @@ struct RespHead {
     upstream_keep_alive: bool,
 }
 
-async fn read_resp_head(up: &mut UpIo, buf: &mut BytesMut, head_req: bool) -> io::Result<RespHead> {
+/// `upgrade` は、この要求のアップグレードを通したか。通していない要求の 101 は、中継せずに誤りにする（中継すると、
+/// 以後のバイトがルートの選択・認可を通らずに上流へ届く）
+// B-1216
+async fn read_resp_head(
+    up: &mut UpIo,
+    buf: &mut BytesMut,
+    head_req: bool,
+    upgrade: bool,
+) -> io::Result<RespHead> {
     let mut interim_bytes = 0;
     loop {
         if let Some(i) = memchr::memmem::find(buf, b"\r\n\r\n") {
@@ -956,13 +971,22 @@ async fn read_resp_head(up: &mut UpIo, buf: &mut BytesMut, head_req: bool) -> io
                 _ => return Err(io::Error::other("bad upstream response")),
             }
             let status = resp.code.unwrap_or(502);
-            if (100..200).contains(&status) && status != 101 {
-                // 1xx は捨てて次を待つ。終わらない 1xx は、合計がヘッダの大きさの上限を超えたら打ち切る（B-877）
-                interim_bytes += head.len();
-                if interim_bytes > MAX_HEAD_BYTES {
-                    return Err(io::Error::other(InterimFlood));
+            if (100..200).contains(&status) {
+                if status != 101 {
+                    // 1xx は捨てて次を待つ。終わらない 1xx は、合計がヘッダの大きさの上限を超えたら打ち切る（B-877）
+                    interim_bytes += head.len();
+                    if interim_bytes > MAX_HEAD_BYTES {
+                        return Err(io::Error::other(BadInterim(
+                            "too many interim responses from the upstream",
+                        )));
+                    }
+                    continue;
                 }
-                continue;
+                if !upgrade {
+                    return Err(io::Error::other(BadInterim(
+                        "the upstream switched protocols without an accepted upgrade request",
+                    )));
+                }
             }
             let http10 = resp.version == Some(0);
             let mut headers = Vec::with_capacity(resp.headers.len() + 4);
@@ -1145,7 +1169,7 @@ where
     let replayable = body_len.is_some();
     let new_path = l7::rewritten_path(f, path);
     let up_path: &[u8] = new_path.as_deref().unwrap_or(path);
-    let host_rw: Option<&Bytes> = f.host_rewrite.as_ref();
+    let host_rw: Option<&Bytes> = f.host_rewrite();
     let mut tried: Vec<std::net::SocketAddr> = Vec::new();
     // 本文が全部手元に在れば（本文の無い要求も）、この後にクライアントを待つことは無い
     let mut limits = f
@@ -1224,8 +1248,21 @@ where
                 head_req,
             };
             match forward_to_h2(
-                io, acc, ctx, f, &picked, method, up_path, authority, headers, framing, keep_alive,
-                is_grpc, out, origin, again,
+                io,
+                acc,
+                ctx,
+                f,
+                &picked,
+                method,
+                up_path,
+                host_rw.unwrap_or(authority),
+                headers,
+                framing,
+                keep_alive,
+                is_grpc,
+                out,
+                origin,
+                again,
             )
             .await
             {
@@ -1381,7 +1418,7 @@ where
         let head_res = match wait {
             Some((w, over)) => match crate::runtime::timeout(
                 w,
-                read_resp_head(&mut up, &mut rbuf, method.as_ref() == b"HEAD"),
+                read_resp_head(&mut up, &mut rbuf, method.as_ref() == b"HEAD", upgrade),
             )
             .await
             {
@@ -1395,7 +1432,7 @@ where
                     Err(io::Error::new(io::ErrorKind::TimedOut, "upstream timeout"))
                 }
             },
-            None => read_resp_head(&mut up, &mut rbuf, method.as_ref() == b"HEAD").await,
+            None => read_resp_head(&mut up, &mut rbuf, method.as_ref() == b"HEAD", upgrade).await,
         };
         let rh = match head_res {
             Ok(h) => h,
@@ -1403,9 +1440,10 @@ where
                 picked.end(false, true);
                 tried.push(picked.addr);
                 let timed_out = e.kind() == io::ErrorKind::TimedOut;
-                // 1xx の洪水は、切れた接続ではなく上流の誤った応答なので、やり直さず 502（HTTP/2 の下流と同じ。B-877）
-                let flood = e.get_ref().is_some_and(|c| c.is::<InterimFlood>());
-                let can_retry = !flood
+                // 1xx の洪水・求めていない 101 は、切れた接続ではなく上流の誤った応答なので、やり直さず 502（HTTP/2 の下流と
+                // 同じ。B-877・B-1216）
+                let bad_interim = e.get_ref().is_some_and(|c| c.is::<BadInterim>());
+                let can_retry = !bad_interim
                     && replayable
                     && attempt < max_attempts + (reused && !timed_out) as u32
                     && (reused
@@ -1415,7 +1453,7 @@ where
                 if can_retry {
                     continue;
                 }
-                let (status, flag) = if flood {
+                let (status, flag) = if bad_interim {
                     (502, ResponseFlag::None)
                 } else if timed_out {
                     (504, ResponseFlag::UpstreamTimeout)
@@ -1646,7 +1684,7 @@ async fn forward_to_h2<S>(
     picked: &upstream::Picked,
     method: &Bytes,
     path: &[u8],
-    authority: &Bytes,
+    host: &Bytes,
     headers: &[(Bytes, Bytes)],
     framing: Framing,
     keep_alive: bool,
@@ -1674,7 +1712,6 @@ where
             Bytes::from_static(b"HTTP/1.1"),
         ));
     }
-    let host = f.host_rewrite.as_ref().unwrap_or(authority);
     let started = Instant::now();
     picked.begin();
     let mux = match upstream::h2_mux(picked).await {

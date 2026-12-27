@@ -52,6 +52,8 @@ pub(crate) struct Opts {
     pub(crate) proto: UpstreamProto,
     /// 上流を TLS にする（`None` は平文）
     pub(crate) tls: Option<Arc<UpstreamTls>>,
+    /// クラスタの `auto_sni`（要求の Host を TLS の名前にする）
+    pub(crate) auto_sni: bool,
     /// 外れ値検出（`consecutive_5xx`・`consecutive_gateway`。0 は使わない）
     pub(crate) consecutive_5xx: u32,
     pub(crate) consecutive_gateway: u32,
@@ -71,6 +73,7 @@ impl Default for Opts {
             mirror: None,
             proto: UpstreamProto::Http1,
             tls: None,
+            auto_sni: false,
             consecutive_5xx: 5,
             consecutive_gateway: 0,
             abort: None,
@@ -91,7 +94,7 @@ pub(crate) fn mesh(o: Opts) -> Mesh {
         bind: None,
         tls_matches: Vec::new(),
         tls_default: o.tls,
-        auto_sni: false,
+        auto_sni: o.auto_sni,
         proto: o.proto,
         idle_timeout: Duration::from_secs(60),
         max_requests_per_conn: 0,

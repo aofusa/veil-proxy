@@ -781,7 +781,13 @@ pub fn authenticate(
     header: &dyn Fn(&str) -> Option<Bytes>,
 ) -> Result<JwtOutcome, (u16, &'static str)> {
     let mut out = JwtOutcome::default();
-    if cfg.bypass_cors_preflight && method == b"OPTIONS" && header("origin").is_some() {
+    // 飛ばすのは CORS の preflight だけ（`l7::decide` と同じ条件。`origin` だけの `OPTIONS` は普通の要求として検証する。
+    // B-1222）
+    if cfg.bypass_cors_preflight
+        && method == b"OPTIONS"
+        && header("origin").is_some()
+        && header("access-control-request-method").is_some()
+    {
         return Ok(out);
     }
     let (p, q) = match memchr::memchr(b'?', path) {
@@ -1257,7 +1263,7 @@ mod tests {
             // 規則に当たらないパス
             ("GET", "/other", None, &nothing),
             ("GET", "/other", Some(&good), &nothing),
-            // 検証を飛ばす CORS のプリフライト（`origin` の在る OPTIONS）
+            // 検証を飛ばす CORS のプリフライト（`origin` と `access-control-request-method` の在る OPTIONS）
             ("OPTIONS", "/api", None, &nothing),
         ];
         let names = forged_names();
@@ -1274,6 +1280,7 @@ mod tests {
                 headers.push(("x-sub".into(), "forged2".into()));
                 if method == "OPTIONS" {
                     headers.push(("origin".into(), "https://example.com".into()));
+                    headers.push(("access-control-request-method".into(), "GET".into()));
                 }
                 if let Some(t) = token {
                     headers.push(("authorization".into(), format!("Bearer {t}")));
@@ -1294,6 +1301,39 @@ mod tests {
         }
         // 全部の組を見てから落とす（どの道で届いたかを 1 回で読む）
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// B-1222: JWT の検証を飛ばすのは CORS の preflight（`OPTIONS` + `origin` + `access-control-request-method`）だけ。
+    /// `origin` だけの `OPTIONS` は普通の要求として検証し、`forward: false` のトークンは上流へ渡さない
+    #[test]
+    fn b1222_only_a_cors_preflight_skips_the_jwt_check() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        let (good, jwks) = es256_token(CLAIMS);
+        let (unknown_key, _) = es256_token(CLAIMS);
+        let run = |protocols, preflight: bool, token: &str| {
+            let mut headers = vec![("origin".to_string(), "https://example.com".to_string())];
+            if preflight {
+                headers.push(("access-control-request-method".into(), "GET".into()));
+            }
+            headers.push(("authorization".into(), format!("Bearer {token}")));
+            let filters = vec![crate::mesh::model::HttpFilterCfg::Jwt(Arc::new(
+                output_filter(&jwks),
+            ))];
+            exchange(filters, protocols, "OPTIONS", "/api", headers)
+        };
+        for protocols in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(run(protocols, false, &unknown_key).0, 401, "{protocols:?}");
+            let (status, seen, mirrored) = run(protocols, false, &good);
+            assert_eq!(status, 200, "{protocols:?}");
+            for seen in [seen, mirrored] {
+                assert!(picked(&seen, &["authorization"]).is_empty(), "{seen:?}");
+            }
+            assert_eq!(run(protocols, true, &unknown_key).0, 200, "{protocols:?}");
+        }
     }
 
     /// B-1020: JWT のフィルタの後ろの認可（ヘッダの条件）も、クライアントの偽の値でなく検証した値を見る

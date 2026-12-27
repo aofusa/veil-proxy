@@ -280,8 +280,6 @@ pub struct Forward {
     pub cluster: Arc<ClusterSlot>,
     /// 重み付きの分割で選んだ側のヘッダ操作
     pub weighted: Option<usize>,
-    /// 上流へ送る Host の書き換え。ルートの指定、無ければ選んだ重みつきの宛先の指定（[`decide`] が決める）
-    pub host_rewrite: Option<Bytes>,
     pub hash: Option<u64>,
     /// フォルト注入の遅延
     pub delay: Option<Duration>,
@@ -296,6 +294,22 @@ pub struct Forward {
 }
 
 impl Forward {
+    /// 上流へ送る Host の書き換え。ルートの指定、無ければ選んだ重みつきの宛先の指定。
+    // B-1187: ルートと宛先の両方が指定したら、ルートが勝つ。istiod は宛先が 1 つのルートでは、ルートの `rewrite.authority` が
+    // 無いときだけ宛先の authority を送る（route.go `processDestination`）。宛先の数で同じ VirtualService の意味を変えない。
+    // 値は `action` が生かすので、借りて返す（要求ごとの複製をしない）
+    pub fn host_rewrite(&self) -> Option<&Bytes> {
+        self.action
+            .host_rewrite
+            .as_ref()
+            .or_else(|| match (self.weighted, &self.action.target) {
+                (Some(i), ClusterTarget::Weighted { clusters, .. }) => {
+                    clusters[i].host_rewrite.as_ref()
+                }
+                _ => None,
+            })
+    }
+
     pub fn route(&self) -> &MeshRoute {
         &self.table.vhosts[self.vh].routes[self.route]
     }
@@ -1035,8 +1049,8 @@ pub fn decide(
         RouteAction::NonForwarding => Decision::Local(LocalReply::new(200, ResponseFlag::None)),
         RouteAction::Redirect(r) => Decision::Local(redirect(r, req, &route.path)),
         RouteAction::Forward(fa) => {
-            let (cluster, weighted, dest_host) = match &fa.target {
-                ClusterTarget::Single(c) => (c.clone(), None, None),
+            let (cluster, weighted) = match &fa.target {
+                ClusterTarget::Single(c) => (c.clone(), None),
                 ClusterTarget::Weighted { clusters, total } => {
                     if clusters.is_empty() {
                         return Decision::Local(LocalReply::new(
@@ -1053,12 +1067,11 @@ pub fn decide(
                         }
                         r -= c.weight;
                     }
-                    let dest = &clusters[idx];
-                    (dest.cluster.clone(), Some(idx), dest.host_rewrite.as_ref())
+                    (clusters[idx].cluster.clone(), Some(idx))
                 }
                 ClusterTarget::WithFailures { targets, total } => {
                     match pick_failable(targets, *total, is_grpc) {
-                        Ok(c) => (c, None, None),
+                        Ok(c) => (c, None),
                         Err(lr) => return Decision::Local(lr),
                     }
                 }
@@ -1076,7 +1089,7 @@ pub fn decide(
                         .ok()
                         .and_then(|r| r.clusters.get(&name).cloned());
                     match slot {
-                        Some(s) => (s, None, None),
+                        Some(s) => (s, None),
                         None => {
                             return Decision::Local(LocalReply::new(
                                 fa.cluster_not_found,
@@ -1102,10 +1115,6 @@ pub fn decide(
                 action: fa.clone(),
                 cluster,
                 weighted,
-                // B-1187: ルートと宛先の両方が指定したら、ルートが勝つ。istiod は宛先が 1 つのルートでは、ルートの
-                // `rewrite.authority` が無いときだけ宛先の authority を送る（route.go `processDestination`）。宛先の数で
-                // 同じ VirtualService の意味を変えない
-                host_rewrite: fa.host_rewrite.as_ref().or(dest_host).cloned(),
                 hash,
                 delay,
                 cors,

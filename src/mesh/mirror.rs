@@ -211,7 +211,6 @@ mod tests {
             action,
             cluster,
             weighted: None,
-            host_rewrite: None,
             hash: None,
             delay: None,
             cors: None,

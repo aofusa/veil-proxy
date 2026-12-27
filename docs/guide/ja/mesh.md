@@ -65,9 +65,13 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
     つきの要求ができるようになります）。veil がヘッダを付ける時は、上流の `Access-Control-Allow-Origin` と
     `-Allow-Credentials`（`exposeHeaders` があれば `-Expose-Headers` も）を置き換えます。origin を 1 つでも許すルートの
     応答には `Vary: Origin` が付きます。ほかの origin の preflight は上流へ渡します。`unmatchedPreflights: IGNORE` なら
-    `403` で答えます。
+    `403` で答えます。許していない origin への応答では、アプリの付けた CORS のヘッダはそのまま残ります（`corsPolicy` は、
+    アプリの許可を絞りません）。要求の一部にだけ効かせる指定（`filter_enabled` が 100% 未満。0% を含む）は適用せず、CORS の
+    ヘッダを足しません。
   - WebSocket: ルートの `upgrade_configs` の `websocket` の指定は、`HttpConnectionManager` の指定をどちらの向きにも
-    上書きします。アップグレードを通さない要求は、`Upgrade` を付けない普通の要求として上流へ渡します。
+    上書きします。アップグレードを通さない要求は、`Upgrade` を付けない普通の要求として上流へ渡します。それでも上流が `101` を
+    返した場合は、`502` を返して接続を閉じます。`upgrade_configs` に食い違う `websocket` の指定が 2 つあれば、WebSocket は
+    無効になります。
   - トラフィックを分ける宛先の `headers.request.set` の `Host`・`:authority` は、その宛先へ送る Host を書き換えます。
     ルートの `rewrite.authority` も在れば、ルートの指定が勝ちます。
   - 外れ値検出の外し方と戻し方は Envoy と同じです。外す時間は `baseEjectionTime` × 続けて外した回数で、Envoy の
@@ -89,6 +93,8 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
     フラグメントの拒否と同じです）。
   - HTTP/1.1 の chunked の本文は厳格に読みます（RFC 9112 §7.1）。フレーミングの不正な要求は 400（`DPE`）で接続を閉じ、
     フレーミングの不正な応答は途中で切って両方の接続を閉じます。
+  - JWT の検証を飛ばすのは CORS のプリフライト（`Origin` と `Access-Control-Request-Method` の両方がある `OPTIONS`）だけです。
+    ほかの `OPTIONS` は普通の要求と同じに検証します。
   - JWT の `exp`・`nbf` があって負でない数でなければトークンを拒否します（小数の NumericDate は受けます）。
   - `outputPayloadToHeader`・`outputClaimToHeaders` のヘッダの名前は、検証した値だけに使います。`RequestAuthentication` の
     あるワークロードへの要求では、この名前のヘッダを、認可・ルートの照合・JWT の検証の後ろのフィルタより前に必ず消します
