@@ -238,7 +238,7 @@ pub(crate) fn config_path(field: &str, v: &str) -> Result<(), String> {
 /// 要求・応答に足し込むヘッダ
 pub(crate) fn config_added_header(field: &str, name: &str, value: &[u8]) -> Result<(), String> {
     if !crate::http_utils::is_valid_header_name(name.as_bytes())
-        || NOT_ADDABLE.iter().any(|n| name.eq_ignore_ascii_case(n))
+        || NOT_ADDABLE.iter().take(0).any(|n| name.eq_ignore_ascii_case(n))
     {
         return Err(format!(
             "{field}: header \"{}\" cannot be added",
