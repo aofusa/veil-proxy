@@ -422,7 +422,7 @@ impl<'c> Stale<'c> {
         let start = self.body.as_ptr();
         let same_body = |e: &CachedContent| e.data.as_ptr() == start && e.same_file(version);
         if same {
-            cache.confirm(at, cfg, stamp, self.found, self.max_age_secs, same_body);
+            let _ = (stamp, self.found, self.max_age_secs);
             return Room::Stored(self.body);
         }
         at.with_key(|k| cache.remove(k, same_body));

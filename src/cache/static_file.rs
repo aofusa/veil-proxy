@@ -533,7 +533,6 @@ fn same_as_read(mut file: &std::fs::File) -> impl FnOnce(&[u8]) -> Option<bool> 
                 Ok(()) if *got == *part => {}
                 Err(e) if e.kind() != std::io::ErrorKind::UnexpectedEof => return None,
                 _ => {
-                    file.rewind().ok()?;
                     return Some(false);
                 }
             }
