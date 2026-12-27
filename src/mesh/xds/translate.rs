@@ -1683,8 +1683,7 @@ fn forward(ra: &p::RouteAction, reg: &mut Registry) -> R<ForwardAction> {
                         &c.response_headers_to_add,
                         &c.response_headers_to_remove,
                     ),
-                    host_rewrite: (!c.host_rewrite_literal.is_empty())
-                        .then(|| Bytes::from(c.host_rewrite_literal.clone())),
+                    host_rewrite: None,
                 })
                 .collect();
             let total = w
