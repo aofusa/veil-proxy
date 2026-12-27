@@ -1,6 +1,6 @@
 # F-431: メッシュ: 知っている型の中の読まない欄を黙って捨てない仕組み
 
-**状態: 未着手（2026-12-24 起票）**。優先度 P1（安全性・仕組み）。
+**状態: 設計済み（2026-12-27。実装は未着手）**。優先度 P1（安全性・仕組み）。
 
 - 場所・領域: メッシュ
 
@@ -14,3 +14,9 @@
 
 - Linkerd の outbound の backendRef の `RequestHeaderModifier`・`ResponseHeaderModifier`・`RequestRedirect`（HTTP）と `RequestHeaderModifier`（gRPC）・GRPCRoute の規則の `RequestHeaderModifier`（outbound・inbound）・inbound の HTTP の種類の読めないフィルタを黙って無視する。
 - 知らない一致の条件（ヘッダの `value` が無い・読めないメソッド・種類の無いパス）は、条件を落として広く一致する（`route_match`・`grpc_match`）。
+
+## 設計（2026-12-27）
+
+- 見つけ方 = derive マクロの表 + ワイヤの走査 1 回。欄ごとに 断る・警告・無視（理由必須）。
+- 単位 U1〜U5 を v0.12.0。
+- U4 の前提 = B-1111・`headers_with_underscores_action` の 1 欄・Gateway と waypoint の控え。
