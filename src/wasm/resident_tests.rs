@@ -2621,8 +2621,8 @@ fn b1170r2_the_mark_is_lost() {
         );
         let forced = |m: &str| m.replacen(alloc, &slow_alloc, 1);
         for (what, module, rounds) in [
-            ("old, natural", old.clone(), 6_000),
-            ("cas, natural", cas.clone(), 6_000),
+            ("old, natural", old.clone(), 20_000),
+            ("cas, natural", cas.clone(), 20_000),
             ("old, yield in the allocator", forced(&old), 1),
             ("cas, yield in the allocator", forced(&cas), 1),
         ] {
@@ -2645,8 +2645,14 @@ fn b1170r2_the_mark_is_lost() {
                 let (mut lost, mut recreated, mut busy_503, mut in_cleanup, mut other) =
                     (0, 0, 0, 0, 0);
                 let mut left = Vec::new();
-                for _ in 0..rounds {
+                for round in 0..rounds {
                     mark(NAME, false);
+                    // エポックの刻みの中の、要求を始める位置をずらす
+                    let start =
+                        std::time::Instant::now() + Duration::from_micros(round * 37 % 10_007);
+                    while std::time::Instant::now() < start {
+                        std::hint::spin_loop();
+                    }
                     let r = Request::new(&engine, NAME);
                     abandon(async move { r.request(17).await }, 1).await;
                     let was_busy = is_busy(NAME);
@@ -2682,7 +2688,7 @@ fn b1170r2_the_mark_is_lost() {
                     }
                     before.created = c.0;
                 }
-                left.truncate(8);
+                left.truncate(6);
                 format!("mark erased {lost}/{rounds}: recreated {recreated}, 503 {busy_503}; dropped before the context {in_cleanup}; other {other}; {left:?}")
             });
             report.push(format!("interpreter {interpreter}: {what}: {line}"));
