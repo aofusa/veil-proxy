@@ -1026,19 +1026,9 @@ fn filter_chain_or_closed(
     let built = reg.attempt(|reg| {
         crate::mesh::envoy::sds::tentative(|| filter_chain(fc, reg, direction, internal))
     });
-    Ok(built.unwrap_or_else(|e| {
-        note_closed(format!(
-            "{what} \"{}\": {e}; connections that match it are closed",
-            fc.name
-        ));
-        FilterChain {
-            name: fc.name.clone(),
-            m,
-            tls: None,
-            action: ChainAction::Close,
-            stats: false,
-        }
-    }))
+    // 変異: 鎖の失敗を受け口の失敗に戻す
+    let _ = (what, m);
+    built
 }
 
 /// 働きを変える欄の無いフィルタを読み飛ばした事の警告（同じ文は 1 回だけ）
