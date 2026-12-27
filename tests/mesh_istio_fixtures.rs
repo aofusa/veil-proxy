@@ -98,8 +98,26 @@ fn apply(version: &str, app: &str) -> Applied {
                         None => a.errors.push(format!("endpoints {}: cannot decode", name)),
                     }
                 }
-                // ECDS 等（この設定では来ない。来ても変換の対象外）
-                _ => {}
+                p::TYPE_ECDS => {
+                    let tc = decode_any::<p::TypedExtensionConfig>(any, p::TYPE_ECDS);
+                    match tc.and_then(|tc| tc.typed_config.map(|c| (tc.name, c))) {
+                        Some((n, c)) => {
+                            if let Err(e) = translate::ecds_filter(&n, &c) {
+                                a.errors.push(format!("ecds {}: {}", name, e));
+                            }
+                        }
+                        None => a.errors.push(format!("ecds {}: cannot decode", name)),
+                    }
+                }
+                p::TYPE_WORKLOAD => {
+                    if decode_any::<p::WdsWorkload>(any, p::TYPE_WORKLOAD).is_none() {
+                        a.errors.push(format!("workload {}: cannot decode", name));
+                    }
+                }
+                other => a.errors.push(format!(
+                    "{}: a resource type nothing reads: {}",
+                    name, other
+                )),
             }
         }
         for name in &resp.removed_resources {
@@ -720,5 +738,98 @@ mod agent_secrets {
         );
         connect_in().2.unwrap();
         connect_out().2.unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 場面ごとの控え（Gateway・waypoint・WasmPlugin など）と、Linkerd の控え
+// ---------------------------------------------------------------------------
+
+/// 場面と応答の数。控えが在る事はここで固定する（`src/mesh/` の単体の試験は、無ければ飛ばす）
+const SCENES: [(&str, usize); 6] = [
+    ("sidecar-client", 9),
+    ("sidecar-server", 9),
+    ("wasm-server", 10),
+    ("gapi-gateway", 16),
+    ("ingress-gateway", 13),
+    ("waypoint", 10),
+];
+
+#[test]
+fn istio_scene_fixtures_translate() {
+    for v in VERSIONS {
+        for (scene, responses) in SCENES {
+            let a = apply(v, scene);
+            assert_eq!(a.responses, responses, "{v} {scene}");
+            // Wasm のモジュールは istio-agent が Pod の中に置くファイルで、ここには無い（下の試験が差し替えて読む）
+            if scene == "wasm-server" {
+                let head = "ecds extensions.istio.io/trafficextension/\
+                            xds-policy.basic-auth~istio-translated-wasmplugin: ";
+                assert!(
+                    a.errors.len() == 1 && a.errors[0].starts_with(head),
+                    "{v} {scene}: {:#?}",
+                    a.errors
+                );
+            } else {
+                assert!(a.errors.is_empty(), "{v} {scene}: NACK: {:#?}", a.errors);
+            }
+        }
+    }
+}
+
+/// WasmPlugin の ECDS の設定は、モジュールのファイルを在る物に差し替えれば、そのまま読み込める
+#[cfg(feature = "wasm")]
+#[test]
+fn istio_wasm_plugin_ecds_loads_with_a_module() {
+    use veil::mesh::xds::proto::data_source::Specifier;
+    let module =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/wasm/header_filter.wasm");
+    for v in VERSIONS {
+        let mut seen = 0;
+        for f in std::fs::read_dir(dir(v, "wasm-server")).unwrap() {
+            let raw = std::fs::read(f.unwrap().path()).unwrap();
+            let resp = p::DeltaDiscoveryResponse::decode(&raw[..]).unwrap();
+            if resp.type_url != p::TYPE_ECDS {
+                continue;
+            }
+            for r in &resp.resources {
+                let any = r.resource.as_ref().unwrap();
+                let tc = decode_any::<p::TypedExtensionConfig>(any, p::TYPE_ECDS).unwrap();
+                let inner = tc.typed_config.unwrap();
+                let mut w = decode_any::<p::WasmFilter>(&inner, p::T_WASM).unwrap();
+                let local = w
+                    .config
+                    .as_mut()
+                    .and_then(|c| c.vm_config.as_mut())
+                    .and_then(|vm| vm.code.as_mut())
+                    .and_then(|c| c.local.as_mut())
+                    .expect("a local module file");
+                local.specifier = Some(Specifier::Filename(module.to_str().unwrap().to_string()));
+                let changed = p::Any {
+                    type_url: p::T_WASM.into(),
+                    value: w.encode_to_vec(),
+                };
+                let filter = translate::ecds_filter(&tc.name, &changed)
+                    .unwrap_or_else(|e| panic!("{v}: {e}"));
+                assert!(matches!(filter, HttpFilterCfg::Wasm(_)), "{v}: {filter:?}");
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 1, "{v}: ECDS resources");
+    }
+}
+
+#[test]
+fn linkerd_fixtures_are_present() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/linkerd/edge-26.10.1");
+    for (app, responses) in [("client", 14), ("client2", 4), ("whoami", 2), ("fortio", 4)] {
+        let n = std::fs::read_dir(root.join(app))
+            .unwrap_or_else(|e| panic!("{app}: {e}"))
+            .filter(|f| {
+                let p = f.as_ref().unwrap().path();
+                p.extension().is_some_and(|x| x == "pb")
+            })
+            .count();
+        assert_eq!(n, responses, "{app}");
     }
 }
