@@ -1050,6 +1050,11 @@ fn filter_chain(
         if is_passive_network_filter(&f.name, &ty) {
             continue;
         }
+        // B-1238: 相手の観測のラベル（baggage）を渡すだけのフィルタ。クラスタの側の `UpstreamConfig` と組で読み飛ばす
+        if ty == p::T_PEER_METADATA_NETWORK {
+            wire::warn_value::<p::FilterChain>(3);
+            continue;
+        }
         if ty == p::T_HCM || f.name == "envoy.filters.network.http_connection_manager" {
             let any = f.typed_config.as_ref().ok_or("HCM without config")?;
             let hcm: p::HttpConnectionManager =
@@ -3616,6 +3621,65 @@ mod tests {
         }
     }
 
+    /// B-1238: waypoint の `peer_metadata` のネットワークフィルタ（`TypedStruct` で包む形も）は、警告して読み飛ばし、
+    /// 後ろの `tcp_proxy` は当たる。似た名前の型と、ほかのフィルタは今までどおり断る
+    #[test]
+    fn b1238_peer_metadata_network_filter_is_skipped_with_a_warning() {
+        use prost::Message;
+        let any = |url: &str, value: Vec<u8>| p::Any {
+            type_url: url.into(),
+            value,
+        };
+        let tcp = p::Filter {
+            name: "envoy.filters.network.tcp_proxy".into(),
+            typed_config: Some(any(
+                p::T_TCP_PROXY,
+                p::TcpProxy {
+                    cluster_specifier: Some(p::tcp_proxy::ClusterSpecifier::Cluster("c".into())),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            )),
+        };
+        let chain = |typed_config: p::Any| {
+            let fc = p::FilterChain {
+                filters: vec![
+                    p::Filter {
+                        name: "peer_metadata".into(),
+                        typed_config: Some(typed_config),
+                    },
+                    tcp.clone(),
+                ],
+                ..Default::default()
+            };
+            wire::collect(|| filter_chain(&fc, &mut Registry::default(), Direction::Outbound, true))
+        };
+        let direct = |url: &str| any(url, Vec::new());
+        let wrapped = |url: &str| any(p::T_TYPED_STRUCT_UDPA, f(1, url));
+        for config in [
+            direct(p::T_PEER_METADATA_NETWORK),
+            wrapped(p::T_PEER_METADATA_NETWORK),
+        ] {
+            let (got, found) = chain(config);
+            let got = got.expect("accepted");
+            assert!(
+                matches!(got.action, ChainAction::Tcp(_)),
+                "{:?}",
+                got.action
+            );
+            assert_eq!(kinds(&found.refused), Vec::<String>::new());
+            assert_eq!(kinds(&found.warned), ["FilterChain.filters (3)"]);
+        }
+        for url in [
+            format!("{}X", p::T_PEER_METADATA_NETWORK),
+            p::T_PEER_METADATA_NETWORK.replace("peer_metadata", "peer_metadata_v2"),
+        ] {
+            let (got, _) = chain(direct(&url));
+            let e = got.err().expect("rejected");
+            assert!(e.contains("unsupported network filter"), "{e}");
+        }
+    }
+
     /// B-1187: `WeightedCluster.ClusterWeight.host_rewrite_literal` は 11。読み、読まない欄に数えない。空は指定なし
     #[test]
     fn b1187_weighted_cluster_host_rewrite_literal_is_read() {
@@ -3827,6 +3891,12 @@ mod tests {
         assert!(table.vhosts[0].request_ops.is_empty(), "{reason}");
         assert!(table.vhosts[0].response_ops.is_empty(), "{reason}");
         assert!(matches!(r.path, PathMatch::Any), "{reason}");
+        // 仮想ホストの CORS を引き継がず、どの origin も許さない自分の指定を持つ
+        let cors = r
+            .cors
+            .as_ref()
+            .unwrap_or_else(|| panic!("{reason}: the closed route inherits CORS"));
+        assert!(!cors.allows(b"https://a.example"), "{reason}");
         Err(reason)
     }
 

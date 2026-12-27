@@ -369,10 +369,11 @@ pub(crate) fn config_path(field: &str, v: &str) -> Result<(), String> {
 }
 
 /// 要求・応答に足し込むヘッダ。`:` で始まる名前は名前の形の検査で、`Host` は行き先の身元なので断る。プロキシが自分で決める
-/// ヘッダ（[`is_proxy_set_header`]）は、呼ぶ前に外す
+/// ヘッダ（[`is_proxy_set_header`]）も断る（呼び手は、その操作だけを落とすために呼ぶ前に外す。外し忘れた呼び手を通さない）
 pub(crate) fn config_added_header(field: &str, name: &str, value: &[u8]) -> Result<(), String> {
     if !crate::http_utils::is_valid_header_name(name.as_bytes())
         || name.eq_ignore_ascii_case("host")
+        || is_proxy_set_header(name)
     {
         return Err(format!(
             "{field}: header \"{}\" cannot be added",
@@ -492,6 +493,18 @@ pub fn local_sends_body(status: u16, body_len: usize, head_req: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-1218: プロキシが決めるヘッダは、呼び手が外し忘れても足し込めない
+    #[test]
+    fn b1218_added_header_refuses_the_proxy_set_names() {
+        for name in PROXY_SET {
+            for name in [name.to_string(), name.to_ascii_uppercase()] {
+                let e = config_added_header("f", &name, b"v").unwrap_err();
+                assert!(e.contains("cannot be added"), "{e}");
+            }
+        }
+        assert_eq!(config_added_header("f", "x-a", b"v"), Ok(()));
+    }
 
     #[test]
     fn base64_roundtrip() {

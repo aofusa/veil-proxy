@@ -234,12 +234,21 @@ pub(super) async fn accept_tls(
     initial: Vec<u8>,
     peer: SocketAddr,
 ) -> Option<(DownStream, Option<String>)> {
+    accept_tls_with(server_config(), stream, initial, peer).await
+}
+
+async fn accept_tls_with(
+    config: Arc<rustls::ServerConfig>,
+    stream: TcpStream,
+    initial: Vec<u8>,
+    peer: SocketAddr,
+) -> Option<(DownStream, Option<String>)> {
     let accept = async {
         #[cfg(veil_ktls)]
         {
             crate::ktls_rustls::accept_with_peer_cert(
                 stream,
-                server_config(),
+                config,
                 false,
                 true,
                 false,
@@ -249,7 +258,7 @@ pub(super) async fn accept_tls(
         }
         #[cfg(not(veil_ktls))]
         {
-            crate::simple_tls::accept_with_peer_cert(stream, server_config(), Some(initial)).await
+            crate::simple_tls::accept_with_peer_cert(stream, config, Some(initial)).await
         }
     };
     let (ds, cert) = match crate::runtime::timeout(ACCEPT_TIMEOUT, accept).await {
@@ -260,6 +269,11 @@ pub(super) async fn accept_tls(
         }
         Err(_) => return None,
     };
+    // B-1244: 相手の SAN は、身元にする・ヘッダとラベルに書く前にここで 1 回調べる
+    if let Err(e) = crate::mesh::identity::check_peer_names(cert.as_deref()) {
+        ftlog::debug!("[linkerd] TLS from {} failed: {}", peer, e);
+        return None;
+    }
     let client_id = cert.as_deref().and_then(|c| {
         crate::mesh::identity::parse_sans(c)
             .into_iter()
@@ -470,6 +484,63 @@ mod tests {
         assert_eq!(transport_target_port(&ports, 8080), Some(8080));
         for bad in [4143, 4140, 4191, 4190, 0, -1, 65536 + 4143, i32::MAX] {
             assert_eq!(transport_target_port(&ports, bad), None, "{bad}");
+        }
+    }
+
+    /// B-1244: Linkerd の受け口も、使えない字面の SAN の証明書の接続を閉じ、相手の ID を返さない
+    #[test]
+    // 理由付き allow: 試験のクライアントを同期の I/O の別スレッドで作る（データプレーンの外）
+    #[allow(clippy::disallowed_methods)]
+    fn b1244_linkerd_accept_refuses_delimiters_in_san() {
+        use crate::mesh::identity::{self, test_pki};
+        use std::io::{Read as _, Write as _};
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        let ca = test_pki::root("b1244-lk-ca");
+        let srv = test_pki::leaf(&ca, 1, "srv.test", "spiffe://cluster.local/ns/demo/sa/srv");
+        identity::set_cert_der("b1244-lk-cert", vec![srv.der.clone()], srv.key()).unwrap();
+        identity::set_roots_pem("b1244-lk-roots", ca.pem.as_bytes()).unwrap();
+        let server = identity::server_config(
+            "b1244-lk-cert",
+            Some("b1244-lk-roots"),
+            Vec::new(),
+            false,
+            &[],
+        )
+        .unwrap();
+        // (クライアント証明書の DNS の SAN, 受け付けた相手の ID〈断るなら `None`〉)
+        for (dns, want) in [
+            ("c.test", Some(Some("c.test".to_string()))),
+            ("c.test\r\nl5d-client-id: forged", None),
+        ] {
+            let client = test_pki::leaf(&ca, 2, dns, "spiffe://cluster.local/ns/demo/sa/c");
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = l.local_addr().unwrap();
+            let config = test_pki::stock_client(&ca, Some(&client), &[]);
+            let requester = std::thread::spawn(move || {
+                let s = std::net::TcpStream::connect(addr).unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+                let name = rustls::pki_types::ServerName::try_from("srv.test").unwrap();
+                let conn = rustls::ClientConnection::new(config, name).unwrap();
+                let mut t = rustls::StreamOwned::new(conn, s);
+                // ハンドシェイクを終え、受け口が閉じる（断る時）か、受け付ける（通す時）まで待つ
+                let _ = t.write_all(b"x");
+                let mut rest = Vec::new();
+                let _ = t.read_to_end(&mut rest);
+            });
+            let (stream, peer) = l.accept().unwrap();
+            let server = server.clone();
+            let got = crate::runtime::block_on(async move {
+                let stream = crate::mesh::testing::rt(stream);
+                accept_tls_with(server, stream, Vec::new(), peer)
+                    .await
+                    .map(|(_, id)| id)
+            });
+            requester.join().unwrap();
+            assert_eq!(got, want, "{dns:?}");
         }
     }
 

@@ -324,8 +324,7 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
     空白・制御文字・`#` を含められません。
   - ヘッダの足し込み（`add`・`set`。要求と応答の両方）の名前は、ヘッダ名として正しいことが必要です。`:` で始まる名前と
     `Host` は受け付けません。ホストを変えるには `rewrite.authority` を使います。
-- プロキシが自分で決めるヘッダへの指定は、その操作 1 つだけを無視して、ほかの設定は当て、ログに警告を出します
-  （Istio では設定を受け付けます）:
+- プロキシが自分で決めるヘッダへの指定は、その操作 1 つだけを無視して、ほかの設定は当て、ログに警告を出します:
   - `Content-Length`・`Transfer-Encoding`・`Connection`・`Keep-Alive`・`Proxy-Connection`・`TE`・`Trailer`・`Upgrade` の
     足し込み・上書き
   - `Content-Length`・`Transfer-Encoding` の削除（ほかの削除は当てます）
@@ -336,9 +335,10 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
     閉じます。
   - 一致の条件の失敗と、ルートの表（`RouteConfiguration`）自体の値の失敗（EnvoyFilter でだけ書けます）は、ルートの表の
     全体を拒否（NACK）し、前の表のまま動きます。veil の版を上げた直後や再起動の直後は前の設定が無いので、そのポートの
-    全部のホストが 404 になります。
+    全部のホストが 404 になります。ルートの表がリスナの中に在る構成（waypoint）では、代わりにリスナを拒否します。版を上げた
+    直後や再起動の直後は前のリスナが無いので、その waypoint を通る全部の通信が失敗します（503）。
   - リスナ自体の値の失敗（`server_name`、Zipkin のコレクタ、HBONE のトンネルのホスト名）は、リスナを拒否（NACK）します。
-  - Linkerd では前のポリシーのまま動きます（前の物が無ければ接続を断ります）。
+- Linkerd では、検査に通らない設定が届いても前のポリシーのまま動きます（前の物が無ければ接続を断ります）。
 - veil が読めない・検査しない検証の設定は拒否（NACK）し、前の設定のまま動きます（検証なしの接続にはしません）:
   - 信頼アンカーの与え方: インラインでない `trusted_ca`（ファイル・環境変数。SDS の秘密は可）、`system_root_certs`、
     `ca_certificate_provider_instance`、`watched_directory`、証明書の提供者（`validation_context_certificate_provider`・
@@ -355,6 +355,11 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
 - 下流の TLS コンテキストに SAN の条件があるときは、`require_client_certificate` がなくてもクライアント証明書は必須です
   （Gateway の `OPTIONAL_MUTUAL` に `subjectAltNames` を書いた場合も同じです。任意のままにするには `subjectAltNames` を外し、
   名前は AuthorizationPolicy で絞ってください）。
+- クライアント証明書の URI・DNS の SAN に、制御文字・空白・`"`・`,`・`;`・`\`・`=`・ASCII でないバイトが在ると、接続を閉じます。
+  この名前は相手の身元として使い、`x-forwarded-client-cert` と `l5d-client-id` に書くためです。SPIFFE の ID と DNS 名に
+  これらの文字は現れません。
+- Istio の `AMBIENT_ENABLE_BAGGAGE`（waypoint）: veil は `peer_metadata` のネットワークフィルタと上流のフィルタを受け付けますが
+  実行しないので、相手の `baggage` のラベルは記録しません（警告をログに出します）。
 - 検証を緩める設定（`allow_expired_certificate`、`trust_chain_verification: ACCEPT_UNTRUSTED`）は効きません。期限の切れた
   証明書と、信頼しない証明書は断ります。
 - 受けた `x-forwarded-client-cert` ヘッダは、相手が TLS でクライアント証明書を出したときだけ残します（`ALWAYS_FORWARD_ONLY` は

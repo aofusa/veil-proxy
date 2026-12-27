@@ -18,7 +18,7 @@ use crate::mesh::wire::{self, Report, Unreads, WireKnown};
 use bytes::{BufMut, Bytes, BytesMut};
 use ftlog::{debug, info, warn};
 use prost::Message;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -44,6 +44,8 @@ pub struct RawResources {
     pub endpoints: HashMap<String, (String, p::ClusterLoadAssignment)>,
     /// ECDS（HTTP フィルタの設定。Istio の WasmPlugin）
     pub ecds: HashMap<String, (String, p::TypedExtensionConfig)>,
+    /// インラインのルートを閉じて当てたリスナー。張り直しで版を伝えない（出し直させて NACK を返す。B-1218）
+    pub closed_listeners: HashSet<String>,
     /// 最後の NACK の理由（型 → 理由）
     pub last_nack: HashMap<String, String>,
 }
@@ -111,6 +113,31 @@ async fn run(cfg: AdsConfig) {
     }
 }
 
+/// 張り直しで伝える既知の版（資源の名前 → 版）。ルートを閉じて当てたリスナーは版を空にする（サーバは名前を知るので、
+/// 消えた時は削除が届き、残っていれば出し直す）
+fn initial_versions(raw: &RawResources, ty: &str) -> HashMap<String, String> {
+    match ty {
+        p::TYPE_CLUSTER => raw
+            .clusters
+            .iter()
+            .map(|(k, v)| (k.clone(), v.0.clone()))
+            .collect(),
+        p::TYPE_LISTENER => raw
+            .listeners
+            .iter()
+            .map(|(k, v)| {
+                let version = if raw.closed_listeners.contains(k) {
+                    String::new()
+                } else {
+                    v.0.clone()
+                };
+                (k.clone(), version)
+            })
+            .collect(),
+        _ => HashMap::new(),
+    }
+}
+
 async fn session(
     cfg: &AdsConfig,
     subs: &mut Subs,
@@ -146,20 +173,7 @@ async fn session(
         if first {
             return HashMap::new();
         }
-        let raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
-        match ty {
-            p::TYPE_CLUSTER => raw
-                .clusters
-                .iter()
-                .map(|(k, v)| (k.clone(), v.0.clone()))
-                .collect(),
-            p::TYPE_LISTENER => raw
-                .listeners
-                .iter()
-                .map(|(k, v)| (k.clone(), v.0.clone()))
-                .collect(),
-            _ => HashMap::new(),
-        }
+        initial_versions(&RAW.lock().unwrap_or_else(|e| e.into_inner()), ty)
     };
     if cfg.workload_discovery {
         send(
@@ -553,6 +567,9 @@ fn apply_listeners(
                 // インラインのルートの閉じた分。受け口は当てた上で、NACK の理由にする
                 if let Some(c) = notes.closed_summary() {
                     errors.push(format!("listener {name}: {c}"));
+                    raw.closed_listeners.insert(name.clone());
+                } else {
+                    raw.closed_listeners.remove(&name);
                 }
                 sds::set_refs(sds::RefOwner::Listener(name.clone()), refs);
                 subs.listeners.insert(name.clone(), Arc::new(ml));
@@ -565,6 +582,7 @@ fn apply_listeners(
         sds::remove_refs(&sds::RefOwner::Listener(name.clone()));
         subs.listeners.remove(name);
         raw.listeners.remove(name);
+        raw.closed_listeners.remove(name);
     }
     // 表を作り直す
     let mut table = ListenerTable {
@@ -1407,56 +1425,66 @@ mod tests {
     #[test]
     #[serial_test::serial(trust_gen)]
     fn b1218_inline_route_of_a_listener_is_closed_alone() {
-        let hcm = p::HttpConnectionManager {
-            route_specifier: Some(p::hcm::RouteSpecifier::RouteConfig(p::RouteConfiguration {
-                name: "inline".into(),
-                virtual_hosts: vec![b1218_vhost(
-                    "svc",
-                    "*",
-                    vec![
-                        b1218_route("bad", "/bad", Some(b1218_add("x-a", "\n")), "bad"),
-                        b1218_route("good", "/", None, "good"),
-                    ],
-                )],
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-        let l = p::Listener {
-            name: "b1218-inline".into(),
-            address: Some(p::Address {
-                address: Some(p::address::Address::SocketAddress(p::SocketAddress {
-                    address: "192.0.2.1".into(),
-                    port_value: 80,
+        let lds = |version: &str, value: &str| {
+            let hcm = p::HttpConnectionManager {
+                route_specifier: Some(p::hcm::RouteSpecifier::RouteConfig(p::RouteConfiguration {
+                    name: "inline".into(),
+                    virtual_hosts: vec![b1218_vhost(
+                        "svc",
+                        "*",
+                        vec![
+                            b1218_route("bad", "/bad", Some(b1218_add("x-a", value)), "bad"),
+                            b1218_route("good", "/", None, "good"),
+                        ],
+                    )],
+                    ..Default::default()
                 })),
-            }),
-            filter_chains: vec![p::FilterChain {
-                name: "c".into(),
-                filters: vec![p::Filter {
-                    name: "envoy.filters.network.http_connection_manager".into(),
-                    typed_config: Some(p::Any {
-                        type_url: p::T_HCM.into(),
-                        value: hcm.encode_to_vec(),
-                    }),
+                ..Default::default()
+            };
+            let l = p::Listener {
+                name: "b1218-inline".into(),
+                address: Some(p::Address {
+                    address: Some(p::address::Address::SocketAddress(p::SocketAddress {
+                        address: "192.0.2.1".into(),
+                        port_value: 80,
+                    })),
+                }),
+                filter_chains: vec![p::FilterChain {
+                    name: "c".into(),
+                    filters: vec![p::Filter {
+                        name: "envoy.filters.network.http_connection_manager".into(),
+                        typed_config: Some(p::Any {
+                            type_url: p::T_HCM.into(),
+                            value: hcm.encode_to_vec(),
+                        }),
+                    }],
+                    ..Default::default()
                 }],
                 ..Default::default()
-            }],
-            ..Default::default()
+            };
+            p::DeltaDiscoveryResponse {
+                resources: vec![p::Resource {
+                    name: "b1218-inline".into(),
+                    version: version.into(),
+                    resource: Some(p::Any {
+                        type_url: p::TYPE_LISTENER.into(),
+                        value: l.encode_to_vec(),
+                    }),
+                }],
+                type_url: p::TYPE_LISTENER.into(),
+                ..Default::default()
+            }
         };
-        let resp = p::DeltaDiscoveryResponse {
-            resources: vec![p::Resource {
-                name: "b1218-inline".into(),
-                version: "1".into(),
-                resource: Some(p::Any {
-                    type_url: p::TYPE_LISTENER.into(),
-                    value: l.encode_to_vec(),
-                }),
-            }],
-            type_url: p::TYPE_LISTENER.into(),
-            ..Default::default()
+        // 張り直しで伝える版
+        let known = || {
+            initial_versions(
+                &RAW.lock().unwrap_or_else(|e| e.into_inner()),
+                p::TYPE_LISTENER,
+            )
+            .remove("b1218-inline")
         };
         let mut subs = Subs::default();
-        let out = handle(resp, &mut subs);
+        let out = handle(lds("1", "\n"), &mut subs);
         let nack = out[0].error_detail.as_ref().expect("NACK").message.clone();
         assert!(
             nack.contains("listener b1218-inline: ") && nack.contains("route bad[0]: "),
@@ -1478,6 +1506,28 @@ mod tests {
             routes[1].action,
             crate::mesh::model::RouteAction::Direct { status: 200, .. }
         ));
+        // 閉じた分の在る受け口は版を空で伝える（出し直させる）。直った版は版を伝え、消えれば名前も伝えない
+        assert_eq!(known(), Some(String::new()));
+        let out = handle(lds("2", "v"), &mut subs);
+        assert!(out[0].error_detail.is_none(), "{:?}", out[0].error_detail);
+        assert_eq!(known(), Some("2".to_string()));
+        let out = handle(lds("3", "\n"), &mut subs);
+        assert!(out[0].error_detail.is_some());
+        assert_eq!(known(), Some(String::new()));
+        handle(
+            p::DeltaDiscoveryResponse {
+                removed_resources: vec!["b1218-inline".into()],
+                type_url: p::TYPE_LISTENER.into(),
+                ..Default::default()
+            },
+            &mut subs,
+        );
+        assert_eq!(known(), None);
+        assert!(!RAW
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .closed_listeners
+            .contains("b1218-inline"));
     }
 
     /// 受け入れたクラスタ・受け口の SDS の参照だけを準備の判定へ渡し（拒否した版は前の参照のまま）、消えた資源の
