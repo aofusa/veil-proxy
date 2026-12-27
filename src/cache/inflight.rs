@@ -271,7 +271,7 @@ pub(crate) fn admit(
     #[cfg(not(feature = "cache"))]
     let _ = (at, cfg);
     if !needed {
-        return Admission::Stream;
+        return Admission::Read(Hold::Counted(None));
     }
     if version.len <= WHOLE_READ_MAX {
         return Admission::Read(Hold::Counted(None));

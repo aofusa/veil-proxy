@@ -87,6 +87,7 @@ fn plan_body(
     match content_cache::room(at, &content.cfg, content.stamp, version, true) {
         Room::Stored(data) => BodyPlan::Stored(data),
         Room::Reserved(place) => BodyPlan::Read(Hold::Cache(place, content.stamp)),
+        Room::Full if content.cfg.admits(version.len) => BodyPlan::Read(Hold::Counted(None)),
         Room::Full => match read_mode(version.len, budget) {
             ReadMode::Whole(reserved) => BodyPlan::Read(Hold::Counted(reserved)),
             ReadMode::Open => BodyPlan::Open,
@@ -496,7 +497,8 @@ fn read_into_bytes(file: &std::fs::File, len: u64) -> Option<Bytes> {
     }
     // `len` で 1 回だけ確保し、リサイズの繰り返しを避ける。
     let mut buf: Vec<u8> = Vec::with_capacity(usize::try_from(len).ok()?);
-    file.take(len).read_to_end(&mut buf).ok()?;
+    let mut file = file;
+    file.read_to_end(&mut buf).ok()?;
     // Vec<u8> -> Bytes はムーブ（memcpy 無し）。
     Some(Bytes::from(buf))
 }

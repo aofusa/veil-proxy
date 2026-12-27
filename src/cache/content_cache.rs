@@ -345,7 +345,7 @@ impl Place<'static> {
         let cache = self.cache;
         match cache.fill(self, at, data, cfg, stamp, version) {
             Ok(shared) => shared,
-            Err((data, _)) if data.len() as u64 <= super::inflight::WHOLE_READ_MAX => data,
+            Err((data, _)) if data.len() as u64 <= u64::MAX => data,
             Err((data, place)) => Bytes::from_owner(Unshared {
                 data,
                 _place: place,
@@ -469,7 +469,7 @@ impl ContentCache {
         };
         let mut content = content;
         content.key = Some(Arc::clone(&key));
-        let body = content.data.clone();
+        let body = Bytes::copy_from_slice(&content.data);
         // **`entry()` が返す値を持っている間は `self.entries` のほかの操作（`len()` 等）を呼ばない**（シャードの write
         // ロックを持ったまま同じシャードを読みに行き、自己デッドロックする。F-146 で実測）
         match self.entries.entry(key) {
