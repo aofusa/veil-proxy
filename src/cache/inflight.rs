@@ -413,7 +413,6 @@ mod tests {
         let file = std::sync::Arc::new(std::fs::File::open(&path).unwrap());
         let midsize = |len| {
             futures::executor::block_on(read_midsize_file(&file, len))
-                .ok()
                 .expect("the file is readable")
         };
         // ランタイムの無い新しいスレッド（offload はその場で動く。枠も自分のもの）

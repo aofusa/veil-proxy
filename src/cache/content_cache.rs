@@ -418,22 +418,34 @@ impl ContentCache {
     /// 1 件と `len` バイトの場所を取る（上限を超えるなら取らない）
     // 空きの無い時に共有の行へ書かないよう、足してから戻すのでなく比べてから足す
     fn take(&self, len: u64, cfg: &StaticContentCacheConfig) -> Option<Place<'_>> {
-        let relaxed = Ordering::Relaxed;
-        self.count
-            .fetch_update(relaxed, relaxed, |n| (n < cfg.max_entries).then_some(n + 1))
-            .ok()?;
-        let fits = |total: u64| {
-            total
+        const RELAXED: Ordering = Ordering::Relaxed;
+        // `fetch_update` は新しい版の Rust で名前が変わった（古い名前は非推奨、新しい名前は MSRV に無い）ので使わない
+        let mut n = self.count.load(RELAXED);
+        loop {
+            if n >= cfg.max_entries {
+                return None;
+            }
+            match self.count.compare_exchange_weak(n, n + 1, RELAXED, RELAXED) {
+                Ok(_) => break,
+                Err(now) => n = now,
+            }
+        }
+        let mut total = self.total_bytes.load(RELAXED);
+        loop {
+            let sum = total
                 .checked_add(len)
-                .filter(|sum| *sum <= cfg.max_total_bytes)
-        };
-        if self
-            .total_bytes
-            .fetch_update(relaxed, relaxed, fits)
-            .is_err()
-        {
-            self.count.fetch_sub(1, relaxed);
-            return None;
+                .filter(|sum| *sum <= cfg.max_total_bytes);
+            let Some(sum) = sum else {
+                self.count.fetch_sub(1, RELAXED);
+                return None;
+            };
+            match self
+                .total_bytes
+                .compare_exchange_weak(total, sum, RELAXED, RELAXED)
+            {
+                Ok(_) => break,
+                Err(now) => total = now,
+            }
         }
         Some(Place { cache: self, len })
     }
