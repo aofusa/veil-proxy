@@ -4,7 +4,8 @@
 //! 各ワーカースレッドが専用のモジュールキャッシュを持つことで、
 //! Arc デリファレンス・HashMap ルックアップのオーバーヘッドを削減する。
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use wasmtime::Store;
 
@@ -16,7 +17,9 @@ use super::instance_pool::RequestSessions;
 use super::metering::{Limits, Window};
 use super::registry::{LoadedModule, ModuleRegistry};
 use super::resident::{Lease, NoInstance, PooledInstance, QueueWait, Start};
-use super::resident_set::{EngineResidents, InstanceQuota, ResidentSet};
+use super::resident_set::{
+    ConfigurationUse, EngineResidents, InstanceQuota, PoolFootprint, ResidentSet, LIVE_POOLS,
+};
 use super::types::{FilterAction, LocalResponse, WasmConfig};
 use crate::wasm_plugin_config::ModuleRef;
 
@@ -39,9 +42,139 @@ fn resolve_effective_modules<'a>(
     })
 }
 
-/// 起動の検査の失敗のエラー
-fn startup_error(module: &LoadedModule, e: &anyhow::Error) -> anyhow::Error {
-    anyhow::anyhow!("wasm module '{}' failed to start: {:#}", module.name, e)
+/// 起動とリロードの検査の数と時間（検査するものが無ければ出さない）
+fn log_check(checked: usize, started: std::time::Instant) {
+    if checked > 0 {
+        ftlog::info!(
+            "WASM startup check: {} module configuration(s) checked in {} ms",
+            checked,
+            started.elapsed().as_millis()
+        );
+    }
+}
+
+/// 起動の検査の失敗のエラー。`place` は設定を上書きしている所（[`ConfigurationUse::override_place`]）
+fn startup_error(module: &LoadedModule, place: &str, e: &anyhow::Error) -> anyhow::Error {
+    anyhow::anyhow!(
+        "wasm module '{}' failed to start{place}: {:#}",
+        module.name,
+        e
+    )
+}
+
+/// 起動時のコールバックの間に、root の context（プラグイン）が後のコールバックを頼んだか
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RootRequests {
+    /// `proxy_set_tick_period_milliseconds`
+    tick: bool,
+    /// `proxy_http_call`
+    http_call: bool,
+    /// `proxy_register_shared_queue`
+    queue: bool,
+}
+
+impl RootRequests {
+    fn add(&mut self, other: Self) {
+        self.tick |= other.tick;
+        self.http_call |= other.http_call;
+        self.queue |= other.queue;
+    }
+
+    /// 同じ警告をプロセスで繰り返さないための判定（F-425）。`reported` は、モジュール名ごとの、前に見た時の中身と使う機能。
+    /// 出す組を返すのは、中身か機能の組が前と違うときだけ。`full`: そのモジュールの設定の全部を見た検査（何も頼んで
+    /// いなければ忘れるので、直した後にまた頼めば出る）。足した設定だけの検査は、前の組に足して比べる
+    fn unreported(
+        self,
+        reported: &mut BTreeMap<String, (u128, RootRequests)>,
+        module: &str,
+        content: u128,
+        full: bool,
+    ) -> Option<Self> {
+        let before = reported
+            .get(module)
+            .filter(|(c, _)| *c == content)
+            .map(|(_, asked)| *asked);
+        let mut now = self;
+        if let Some(before) = before.filter(|_| !full) {
+            now.add(before);
+        }
+        if now == Self::default() {
+            if full {
+                reported.remove(module);
+            }
+            return None;
+        }
+        reported.insert(module.to_string(), (content, now));
+        (before != Some(now)).then_some(now)
+    }
+
+    /// 使い回さないモジュールへの警告（何も頼んでいないか、前に同じ警告を出していれば `None`）。使い回すモジュールには出さない
+    fn warning(self, module: &LoadedModule, full: bool) -> Option<String> {
+        static REPORTED: Mutex<BTreeMap<String, (u128, RootRequests)>> =
+            Mutex::new(BTreeMap::new());
+        // 読み込みのときだけ通る。毒されていても、表はそのまま使える（間引きの記録だけ）
+        let mut reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+        if module.instance_reuse {
+            reported.remove(&*module.name);
+            return None;
+        }
+        let now = self.unreported(&mut reported, &module.name, module.content, full)?;
+        drop(reported);
+        let asked: Vec<_> = [
+            (now.tick, "sets a tick period (proxy_on_tick)"),
+            (
+                now.http_call,
+                "makes HTTP calls (proxy_on_http_call_response)",
+            ),
+            (now.queue, "registers a shared queue (proxy_on_queue_ready)"),
+        ]
+        .into_iter()
+        .filter_map(|(asked, what)| asked.then_some(what))
+        .collect();
+        (!asked.is_empty()).then(|| {
+            format!(
+                "[wasm:{}] the module {} while it starts, but these callbacks do not reach the plugin \
+                 (root) context that asked for them: this module runs each callback in a new instance",
+                module.name,
+                asked.join(", ")
+            )
+        })
+    }
+}
+
+#[cfg(test)]
+mod root_requests_tests {
+    use super::*;
+
+    /// 同じ中身・同じ機能の警告はプロセスで 1 回。中身か機能の組が替わったとき、直した後にまた頼んだときは、もう 1 回出す
+    #[test]
+    fn f425_an_unreachable_callback_is_reported_again_only_when_it_changes() {
+        let none = RootRequests::default();
+        let tick = RootRequests { tick: true, ..none };
+        let queue = RootRequests {
+            queue: true,
+            ..none
+        };
+        let both = RootRequests {
+            queue: true,
+            ..tick
+        };
+        let mut seen = BTreeMap::new();
+        let mut note =
+            |asked: RootRequests, content, full| asked.unreported(&mut seen, "m", content, full);
+        assert_eq!(note(none, 1, true), None);
+        assert_eq!(note(tick, 1, true), Some(tick));
+        assert_eq!(note(tick, 1, true), None);
+        assert_eq!(note(tick, 2, true), Some(tick), "the module changed");
+        assert_eq!(note(both, 2, true), Some(both), "it asks for more");
+        assert_eq!(note(tick, 2, true), Some(tick), "it asks for less");
+        assert_eq!(note(none, 2, true), None);
+        assert_eq!(note(tick, 2, true), Some(tick), "it asks again");
+        // 足した設定だけの検査は、前の組に足す（頼んでいなくても忘れない）
+        assert_eq!(note(none, 2, false), None);
+        assert_eq!(note(tick, 2, false), None);
+        assert_eq!(note(queue, 2, false), Some(both));
+    }
 }
 
 /// 起動の失敗のうち、プラグインが設定を見た後の段（`proxy_on_vm_start`・`proxy_on_configure` のトラップと false）の印。
@@ -226,6 +359,10 @@ const HTTP_CONTEXT_ID: i32 = 2;
 /// インスタンス枠が尽きたときに待つ上限（1+2+…+64 ≒ 127ms。B-299）
 const INSTANTIATE_RETRY_MAX_MS: u64 = 64;
 
+/// 起動の検査で、インスタンスの枠が空くのを待つ回数と間隔（合わせて約 1 秒。エンジンを引き継ぐリロードだけ）
+const CHECK_SLOT_TRIES: u32 = 20;
+const CHECK_SLOT_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
 // 起動時のコールバック（`_start` → root コンテキスト → `on_vm_start` → `on_configure`）の実時間の締切は約 60 秒
 // （`metering::Window::Lifecycle`）。起動時の検査（[`FilterEngine::validate`]）と、新しいインスタンスを作るとき
 // （[`FilterEngine::new_configured_instance`]）の両方で使う。1 回のコールバックの締切（約 1 秒）と違い、インスタンスごとに
@@ -258,8 +395,9 @@ pub struct FilterEngine {
     /// 作った元の `[wasm]` とモジュール・`data_files` のファイルの印（B-404。実行可能なメモリを作れないリロードで、
     /// このエンジンを使い続けてよいかを判断する）
     source: super::source::WasmSource,
-    /// 起動の検査で失敗したが、方針が `fail_open` なので拒否しなかったモジュールの文（`super::init` が入れる）
-    pub(super) skipped_at_startup: Vec<String>,
+    /// 読み込みの警告の 1 行ずつ（起動の検査で失敗したが方針が `fail_open` なので拒否しなかったモジュール・届かない
+    /// コールバック・枠）。`super::init` が入れ、`veil -t` が出す
+    pub(super) startup_warnings: Vec<String>,
 }
 
 impl FilterEngine {
@@ -286,7 +424,7 @@ impl FilterEngine {
             limits,
             ticker,
             source,
-            skipped_at_startup: Vec::new(),
+            startup_warnings: Vec::new(),
         })
     }
 
@@ -294,6 +432,11 @@ impl FilterEngine {
     /// その理由（B-404）。設定のリロードのときだけ呼ぶ（ファイルの `stat` を伴う）
     pub fn source_change(&self, config: &WasmConfig) -> Option<String> {
         self.source.change(&super::source::WasmSource::of(config))
+    }
+
+    /// このエンジンのプールを、生きているエンジンの数えに入れる（B-1107。エンジンが落ちると外れる）
+    pub(super) fn count_pool(&self, pool: PoolFootprint) {
+        LIVE_POOLS.add(self.registry.engine(), pool);
     }
 
     /// 使い回すインスタンスの組と、インスタンスの枠（F-425）
@@ -675,9 +818,9 @@ impl FilterEngine {
     /// fail open のフィルタは、呼び出し元が外す）。設定ファイルの起動・リロードは [`Self::validate_by_failure_policy`]。
     pub fn validate(&self) -> anyhow::Result<()> {
         for module in self.registry.modules() {
-            self.check_startup(module)
-                .and_then(|lifecycle| lifecycle)
-                .map_err(|e| startup_error(module, &e))?;
+            self.check_startup(module, &module.configuration)
+                .and_then(|(lifecycle, _)| lifecycle)
+                .map_err(|e| startup_error(module, "", &e))?;
         }
         Ok(())
     }
@@ -687,42 +830,146 @@ impl FilterEngine {
     /// false）は、方針が `fail_open` のモジュールでは設定を拒否せず、1 回だけ `error!` を出して続ける（要求の段は、起動に
     /// 失敗したモジュールを方針どおりに飛ばす。検査で拒否すると、前は起動していた構成が起動しなくなる）。それより前の
     /// 失敗（インスタンスを作れない・`_start`・`_initialize`・`proxy_on_context_create` のトラップ）は、モジュールが
-    /// 壊れているので、方針に関係なく拒否する。戻り値は、拒否しなかった失敗の 1 行ずつの文（`veil -t` が出す）
+    /// 壊れているので、方針に関係なく拒否する。戻り値は、拒否しなかった失敗と警告の 1 行ずつの文（`veil -t` が出す）。
+    ///
+    /// B-986: 設定（ルート・L4 のリスナー）に現れる、モジュールの設定の中身ごとに 1 回ずつ走らせる（どこも使わないモジュールと、
+    /// 一覧の無いエンジンは、モジュールの基本の設定で）
     pub fn validate_by_failure_policy(&self) -> anyhow::Result<Vec<String>> {
-        let mut skipped = Vec::new();
+        let set = self.residents().set();
+        let mut warnings = Vec::new();
+        let (started, mut checked) = (std::time::Instant::now(), 0);
         for module in self.registry.modules() {
-            match self.check_startup(module) {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) if e.is::<ConfigStage>() && !module.failure_policy.rejects() => {
+            let base = [ConfigurationUse {
+                configuration: Arc::clone(&module.configuration),
+                place: Arc::from(""),
+            }];
+            let uses: &[ConfigurationUse] = match set.as_ref().map(|s| s.uses(&module.name)) {
+                Some(uses) if !uses.is_empty() => uses,
+                _ => &base,
+            };
+            checked += self.check_uses(module, uses.iter(), true, &mut warnings)?;
+        }
+        log_check(checked, started);
+        Ok(warnings)
+    }
+
+    /// エンジンを引き継ぐリロードの検査: 次の設定（`next`）に、今の設定に無かったモジュールの設定が在れば、それだけを
+    /// [`Self::validate_by_failure_policy`] と同じ決まりで見る（B-986）
+    pub(crate) fn validate_new_configurations(&self, next: &ResidentSet) -> anyhow::Result<()> {
+        let current = self.residents().set();
+        let (started, mut checked) = (std::time::Instant::now(), 0);
+        for module in self.registry.modules() {
+            let known: HashSet<&[u8]> = current
+                .iter()
+                .flat_map(|s| s.uses(&module.name))
+                .map(|u| &*u.configuration)
+                .collect();
+            let new = next
+                .uses(&module.name)
+                .iter()
+                .filter(|u| !known.contains(&*u.configuration));
+            checked += self.check_uses(module, new, false, &mut Vec::new())?;
+        }
+        log_check(checked, started);
+        Ok(())
+    }
+
+    /// `module` の設定の 1 つずつで起動の検査をして、検査した数を返す。拒否しなかった失敗と警告の文を `warnings` に足す。
+    /// root の context が、届かないコールバックを頼んでいたら警告する（`full` は [`RootRequests::unreported`]）
+    fn check_uses<'a>(
+        &self,
+        module: &LoadedModule,
+        uses: impl Iterator<Item = &'a ConfigurationUse>,
+        full: bool,
+        warnings: &mut Vec<String>,
+    ) -> anyhow::Result<usize> {
+        let mut root = RootRequests::default();
+        let mut checked = 0;
+        for used in uses {
+            checked += 1;
+            let place = used.override_place(&module.configuration);
+            match self.check_startup(module, &used.configuration) {
+                Ok((Ok(()), asked)) => root.add(asked),
+                Ok((Err(e), _)) if e.is::<ConfigStage>() && !module.failure_policy.rejects() => {
                     let message = format!(
-                        "[wasm:{}] startup check failed (failure_policy={}); the configuration is used \
-                         anyway, and requests skip this module while it fails to start: {:#}",
+                        "[wasm:{}] startup check failed{place} (failure_policy={}); the configuration is \
+                         used anyway, and requests skip this module while it fails to start: {:#}",
                         module.name,
                         module.failure_policy.as_str(),
                         e
                     );
                     ftlog::error!("{}", message);
                     // トラップの文は複数行になるので 1 行にする
-                    skipped.push(message.split_whitespace().collect::<Vec<_>>().join(" "));
+                    warnings.push(message.split_whitespace().collect::<Vec<_>>().join(" "));
                 }
-                Ok(Err(e)) | Err(e) => return Err(startup_error(module, &e)),
+                Ok((Err(e), _)) | Err(e) => return Err(startup_error(module, &place, &e)),
             }
         }
-        Ok(skipped)
+        // 検査するものが無ければ、前の記録を変えない
+        if checked > 0 {
+            if let Some(warning) = root.warning(module, full) {
+                ftlog::warn!("{}", warning);
+                warnings.push(warning);
+            }
+        }
+        Ok(checked)
     }
 
-    /// 起動の検査で失敗したが拒否しなかったモジュール（[`Self::validate_by_failure_policy`] の戻り値）
-    pub(crate) fn skipped_at_startup(&self) -> &[String] {
-        &self.skipped_at_startup
+    /// 読み込みの警告（[`Self::validate_by_failure_policy`] の戻り値と、枠の警告）
+    pub(crate) fn startup_warnings(&self) -> &[String] {
+        &self.startup_warnings
     }
 
-    /// 1 つのモジュールの起動の検査。外側の失敗はインスタンスを作れないこと、内側の失敗は起動時のコールバックの失敗
-    fn check_startup(&self, module: &LoadedModule) -> anyhow::Result<anyhow::Result<()>> {
-        let mut store = self.validation_store(module)?;
+    /// 1 つのモジュールの、設定 `configuration` での起動の検査。外側の失敗はインスタンスを作れないこと、内側の失敗は起動時の
+    /// コールバックの失敗
+    fn check_startup(
+        &self,
+        module: &LoadedModule,
+        configuration: &Arc<[u8]>,
+    ) -> anyhow::Result<(anyhow::Result<()>, RootRequests)> {
+        let mut store = self.validation_store(module, configuration)?;
+        super::host::take_registered_queue();
+        // エンジンを引き継ぐリロードでは、要求が枠を全部使っていることがある（作ったばかりのエンジンでは起こらない）: 枠と
+        // プールを合わせて約 1 秒まで待つ
+        let mut tries = 0;
+        // 使い回さないインスタンスの枠を使う: 使い回すインスタンスのために足した枠を減らさない（F-425）。設定の値が 0 なら
+        // 使い回さないインスタンスの枠はそもそも無いので、足した枠で検査する（使い回すモジュールだけの構成）
+        if let Some(quota) = self.residents().quota.as_ref().filter(|q| q.limit() > 0) {
+            let permit = loop {
+                match quota.take() {
+                    Some(permit) => break permit,
+                    None if tries < CHECK_SLOT_TRIES => {
+                        tries += 1;
+                        crate::runtime::cap_safe_sleep(CHECK_SLOT_WAIT);
+                    }
+                    None => return Err(quota.exhausted()),
+                }
+            };
+            store.data_mut().permit = Some(permit);
+        }
         // 起動・リロードのスレッドで 1 回だけ（ワーカーのランタイムの外）
         futures::executor::block_on(async {
-            let instance = module.instance_pre.instantiate_async(&mut store).await?;
-            Ok(run_lifecycle(&mut store, instance, &module.configuration).await)
+            let instance = loop {
+                match module.instance_pre.instantiate_async(&mut store).await {
+                    Ok(instance) => break instance,
+                    Err(e)
+                        if tries < CHECK_SLOT_TRIES
+                            && e.is::<wasmtime::PoolConcurrencyLimitError>() =>
+                    {
+                        tries += 1;
+                        crate::runtime::cap_safe_sleep(CHECK_SLOT_WAIT);
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            let lifecycle = run_lifecycle(&mut store, instance, configuration).await;
+            let ctx = &store.data().http_ctx;
+            let asked = RootRequests {
+                tick: ctx.tick_period_ms != 0,
+                http_call: ctx.discarded_http_calls != 0,
+                queue: super::host::take_registered_queue(),
+            };
+            Ok((lifecycle, asked))
         })
     }
 
@@ -731,10 +978,14 @@ impl FilterEngine {
     /// キャッシュから読んだモジュールの機械語は mmap なので、最初の実行はページフォールトでディスクを待つ。
     /// ページキャッシュが冷えていて遅いディスクが混んでいると、ゲストが何も悪くなくても 1 秒の締切に届いて
     /// `interrupt` でトラップし、正しい設定なのにサーバが起動しない（リロードなら拒否される）。
-    fn validation_store(&self, module: &LoadedModule) -> anyhow::Result<Store<HostState>> {
+    fn validation_store(
+        &self,
+        module: &LoadedModule,
+        configuration: &Arc<[u8]>,
+    ) -> anyhow::Result<Store<HostState>> {
         // B-974: 設定の中身とモジュール名も見せる（以前は `on_configure` に長さだけを渡し、読むと空だった。設定を断る
         // フィルタを通し、空の設定を断るフィルタを正しい設定でも拒否した）
-        let mut http_ctx = Self::plugin_ctx(module, &module.configuration);
+        let mut http_ctx = Self::plugin_ctx(module, configuration);
         // 検査の間の外への呼び出しは送らない（このインスタンスはすぐ捨てる。Envoy の検査と同じ。B-966）
         http_ctx.discard_calls = true;
         let mut store = self.new_store(HostState::new(http_ctx));
@@ -790,6 +1041,23 @@ impl FilterEngine {
         let store = rig.new_store(HostState::new(http_ctx));
         let quota = self.residents().quota.as_ref();
         rig.configured_instance(store, &module.instance_pre, configuration, quota)
+    }
+
+    /// このワーカーの、使い回すモジュール `module` の `configuration` のインスタンスを、要求を待たずに作っておく（在れば何も
+    /// しない。[`super::keeper`]）
+    pub(super) async fn start_resident(
+        &self,
+        module: &str,
+        configuration: &Arc<[u8]>,
+    ) -> anyhow::Result<()> {
+        let Some(module) = self.registry.loaded_module(module) else {
+            return Ok(());
+        };
+        module
+            .pool
+            .resident(configuration)
+            .prepare(|| self.resident_start(module, configuration))
+            .await
     }
 
     /// 使い回すインスタンスを作るフューチャ（何も借りない。作っている途中で要求が落ちても、ほかの要求かワーカーのタスクが
@@ -3934,14 +4202,7 @@ impl Rig<'_> {
                             .await;
                         backoff_ms *= 2;
                     }
-                    None => {
-                        let e = anyhow::anyhow!(
-                            "all {} instances are in use ([wasm.defaults.pooling] total_memories, \
-                             total_tables)",
-                            quota.limit()
-                        );
-                        return Err(e.context(FailKind("instantiate")));
-                    }
+                    None => return Err(quota.exhausted().context(FailKind("instantiate"))),
                 }
             };
             store.data_mut().permit = Some(permit);
@@ -4253,7 +4514,9 @@ mod exec_smoke_tests {
         let module = engine
             .get_module("header_filter")
             .expect("module must be loaded");
-        let mut store = engine.validation_store(&module).expect("store");
+        let mut store = engine
+            .validation_store(&module, &module.configuration)
+            .expect("store");
         for _ in 0..Window::Callback.fuel_ticks() * 2 {
             engine.registry.engine().increment_epoch();
         }
@@ -4688,6 +4951,7 @@ mod exec_smoke_tests {
                 capabilities: ModuleCapabilities {
                     allow_send_local_response: true,
                     allow_http_calls: true,
+                    allow_shared_data: true,
                     ..Default::default()
                 },
                 instance_reuse: reuse,
@@ -5248,7 +5512,9 @@ mod exec_smoke_tests {
         for (conf, accepted) in [("yes", true), ("no", false), ("", false)] {
             let engine = wat_engine("b974", conf, false, wat.to_string());
             let module = engine.get_module("b974").unwrap();
-            let store = engine.validation_store(&module).unwrap();
+            let store = engine
+                .validation_store(&module, &module.configuration)
+                .unwrap();
             assert_eq!(&*store.data().http_ctx.plugin_name, "b974");
             match engine.validate() {
                 Ok(()) => assert!(accepted, "{conf:?} must be rejected"),
@@ -5258,6 +5524,59 @@ mod exec_smoke_tests {
                         format!("{e:#}").contains("proxy_on_configure returned false"),
                         "{e:#}"
                     );
+                }
+            }
+        }
+    }
+
+    /// 起動の間に root のコンテキストが周期・HTTP の呼び出し・キューを頼む、使い回さないモジュールに警告する（頼んだものだけを
+    /// 1 つの文に）。使い回すモジュールには出さない
+    #[test]
+    fn f425_unreachable_root_callbacks_are_reported() {
+        let calls = [
+            (
+                "proxy_on_tick",
+                "(if (call $tick (i32.const 1000)) (then unreachable))",
+            ),
+            (
+                "proxy_on_http_call_response",
+                "(if (call $http_call (i32.const 32) (i32.const 1) (i32.const 0) (i32.const 0) \
+                 (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1000) \
+                 (i32.const 128)) (then unreachable))",
+            ),
+            (
+                "proxy_on_queue_ready",
+                "(if (call $queue (i32.const 32) (i32.const 1) (i32.const 128)) (then unreachable))",
+            ),
+        ];
+        for asked in 0..8usize {
+            let wanted = |i: usize| asked & (1 << i) != 0;
+            let body: String = (0..3).filter(|i| wanted(*i)).map(|i| calls[i].1).collect();
+            for reuse in [false, true] {
+                let wat = format!(
+                    r#"(module
+  (import "env" "proxy_set_tick_period_milliseconds" (func $tick (param i32) (result i32)))
+  (import "env" "proxy_http_call"
+    (func $http_call (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_register_shared_queue" (func $queue (param i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 32) "u")
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32)
+    {body}
+    (i32.const 1)))"#
+                );
+                let engine = wat_engine("f425-root", "", reuse, wat);
+                let module = engine.get_module("f425-root").unwrap();
+                let (lifecycle, root) = engine
+                    .check_startup(&module, &module.configuration)
+                    .unwrap();
+                lifecycle.unwrap();
+                let warning = root.warning(&module, true);
+                assert_eq!(warning.is_some(), asked != 0 && !reuse, "{asked} {reuse}");
+                for (i, (callback, _)) in calls.iter().enumerate() {
+                    let named = warning.as_ref().is_some_and(|w| w.contains(callback));
+                    assert_eq!(named, wanted(i) && !reuse, "{asked} {reuse} {warning:?}");
                 }
             }
         }

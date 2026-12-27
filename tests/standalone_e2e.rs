@@ -176,6 +176,9 @@ mod b950_http_call_tests;
 #[cfg(feature = "wasm")]
 #[path = "standalone/f425_resident_tests.rs"]
 mod f425_resident_tests;
+#[cfg(feature = "wasm")]
+#[path = "standalone/f425_startup_tests.rs"]
+mod f425_startup_tests;
 
 // B-966: root のコンテキストが出す呼び出しと、root へ届くコールバック（フィルタを rustup の wasm32 のターゲットで組み立てる）
 #[cfg(all(feature = "wasm", target_os = "linux"))]

@@ -822,6 +822,8 @@ pub fn spawn_health_check_thread() {
                 .map(|hc| hc.interval_secs)
                 .min()
                 .unwrap_or(10);
+            // 待つ間は設定を持たない（持つと、リロードで替わった Wasm のエンジンが間隔の間落ちない。B-1107）
+            drop(config);
 
             // 500ms間隔でシャットダウンフラグをチェック
             let sleep_iterations = (min_interval * 2) as usize; // 500ms × 2 = 1秒

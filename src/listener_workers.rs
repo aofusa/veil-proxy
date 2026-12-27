@@ -313,6 +313,7 @@ pub(crate) fn spawn_tcp_listener(
     match acceptor {
         Some(acceptor) => spawn_workers(
             &label,
+            None,
             workers,
             source,
             env,
@@ -327,6 +328,7 @@ pub(crate) fn spawn_tcp_listener(
             #[cfg(feature = "http2")]
             spawn_workers(
                 &label,
+                Some(id),
                 workers,
                 source,
                 env,
@@ -347,8 +349,10 @@ pub(crate) fn spawn_tcp_listener(
 
 /// `workers` 本のワーカーを起動する。`serve` は受理した 1 接続を処理する Future を作る
 /// （リスナーの種類ごとに単相化されるので、TLS と平文の経路はそれぞれ今までと同じ型の Future になる）。
+/// `cleartext` は平文のリスナーの id（TLS なら `None`）。
 fn spawn_workers<S, Fut>(
     label: &Arc<str>,
+    cleartext: Option<usize>,
     workers: usize,
     source: WorkerListenerSource,
     env: &WorkerEnv,
@@ -406,6 +410,7 @@ fn spawn_workers<S, Fut>(
                 // F-267: ライブラリの `App::on_worker_start`（登録が無ければ空の確認だけ）
                 #[cfg(feature = "handler")]
                 crate::api::app::run_worker_start(&label, thread_id);
+                crate::upstream::keep_worker_instances(cleartext);
 
                 // F-46: 接続ハンドラの型付きタスクプール（spawn ごとの Box 確保を排除）
                 let conn_pool = crate::runtime::TaskPool::new();
@@ -445,6 +450,7 @@ fn spawn_workers<S, Fut>(
                             crate::alloc_tune::idle_tick();
                             // F-321: リロードの後の古いルートの値を手放す
                             crate::upstream::release_stale_worker_routes();
+                            crate::upstream::keep_worker_instances(cleartext);
                             continue;
                         }
                     };

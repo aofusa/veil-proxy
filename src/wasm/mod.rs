@@ -27,6 +27,7 @@ pub mod integration;
 // OpenBSD は wasmtime 既定のファイバスタック（MAP_STACK なし）で SIGSEGV するため、
 // MAP_STACK 付きでスタックを確保する StackCreator を差し込む（B-52）。
 mod instance_pool;
+mod keeper;
 mod metering;
 #[cfg(target_os = "openbsd")]
 mod openbsd_stack;
@@ -74,6 +75,7 @@ pub use integration::{
     resume_after_http_call, worker_engine, PendingHttpCallInfo, RequestStr, TickConfig,
     WasmHttpCallResult, WorkerEngine,
 };
+pub use keeper::keep_residents;
 pub use persistent_context::{
     cleanup_old_contexts,
     context_exists,
@@ -100,7 +102,9 @@ pub use queue_notify::{
 pub use registry::{uses_pulley, ModuleRegistry};
 // 使い回すインスタンスの組の一覧（設定の読み込みが作る。F-425）
 pub(crate) use resident::release_unused;
-pub(crate) use resident_set::{ResidentSet, ResidentSetBuilder};
+pub(crate) use resident_set::{
+    read_map_count_limit, PoolLoad, ResidentSet, ResidentSetBuilder, WorkerThreads,
+};
 pub use tick_manager::{
     get_min_tick_period, get_tick_stats, process_ticks, register_tick, TickStats,
 };
@@ -113,15 +117,38 @@ pub fn init(config: &WasmConfig) -> anyhow::Result<FilterEngine> {
     init_engine(config, || FilterEngine::new(config))
 }
 
-/// 設定の読み込みの [`init`]: ルートが使う、使い回すモジュールの組と、要求の段を走らせるスレッドの数の分の枠を足す（F-425）
+/// 設定ファイルのルートから作って、まだ落ちていないエンジンのプールの合計（B-1107）
+pub(crate) fn live_pools() -> resident_set::PoolFootprint {
+    resident_set::LIVE_POOLS.total()
+}
+
+/// 設定の読み込みの [`init`]: ルートが使う、使い回すモジュールの組と、要求の段を走らせるスレッドの数の分の枠を足す（F-425）。
+/// 枠が番地の空間と写像の数に収まるかは、作る前に `load` に応じて検査する（B-1107）
 pub(crate) fn init_for_routes(
     config: &WasmConfig,
     residents: std::sync::Arc<ResidentSet>,
-    threads: usize,
+    threads: WorkerThreads,
+    load: PoolLoad,
 ) -> anyhow::Result<FilterEngine> {
-    init_engine(config, || {
-        FilterEngine::with_residents(config, Some(residents), threads)
-    })
+    let extra = residents.reserve(threads.requests);
+    let pool = resident_set::PoolFootprint::new(
+        &config.defaults.pooling,
+        extra,
+        residents.len().saturating_mul(threads.instances),
+        uses_pulley(config),
+    );
+    let limits = resident_set::SpaceLimits::current();
+    let warnings = resident_set::check_pool_space(pool, load, limits, threads.requests)
+        .map_err(anyhow::Error::msg)?;
+    let mut engine = init_engine(config, || {
+        FilterEngine::with_residents(config, Some(residents), threads.requests)
+    })?;
+    engine.count_pool(pool);
+    for warning in warnings {
+        ftlog::warn!("{}", warning);
+        engine.startup_warnings.push(warning);
+    }
+    Ok(engine)
 }
 
 fn init_engine(
@@ -134,7 +161,7 @@ fn init_engine(
     http_executor::set_max_response_bytes(config.http_call_max_response_bytes);
     shared_data::set_max_keys(config.shared_data_max_keys);
     let mut engine = build()?;
-    engine.skipped_at_startup = engine.validate_by_failure_policy()?;
+    engine.startup_warnings = engine.validate_by_failure_policy()?;
     Ok(engine)
 }
 

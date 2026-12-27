@@ -508,6 +508,8 @@ pub async fn run_http3_server_async(
     // ループ外で 1 度だけ確保し、毎イテレーション clear して使い回す。
     let mut send_targets: Vec<ConnKey> = Vec::new();
 
+    crate::upstream::keep_worker_instances(None);
+
     // メインループ: パケット受信とディスパッチ
     loop {
         // シャットダウンチェック（F-187: 停止中もメインループを回し続ける。以前は受信も送信も
@@ -670,6 +672,7 @@ pub async fn run_http3_server_async(
                     crate::alloc_tune::idle_tick();
                     // F-321: リロードの後の古いルートの値を手放す
                     crate::upstream::release_stale_worker_routes();
+                    crate::upstream::keep_worker_instances(None);
                 }
                 if let MsOutcome::Batch(result) = outcome {
                     match result {
@@ -764,6 +767,7 @@ pub async fn run_http3_server_async(
                     crate::alloc_tune::idle_tick();
                     // F-321: リロードの後の古いルートの値を手放す
                     crate::upstream::release_stale_worker_routes();
+                    crate::upstream::keep_worker_instances(None);
                     None
                 }
             };

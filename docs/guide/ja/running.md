@@ -296,7 +296,8 @@ SIGHUP のリロードはルート・アップストリーム・セキュリテ�
 - `[server] listen`・`listen_cleartext`・`threads`
 - `[server] http2_enabled`（TLS の ALPN は起動時に作ります。h2 を選んだ接続は HTTP/2 のまま処理されます）
 - `[http3] enabled`・`listen`
-- `[[l4]]` のリスナー（`name`・`listen`・`protocol`）
+- `[[l4]]` のリスナー（`name`・`listen`・`protocol`、`wasm_modules`・`module_configuration`。モジュールの `configuration` の
+  変更を含む。リロードでの検査は [WASM 拡張](wasm.md#失敗の扱い) を参照）
 - `[[listener]]`（追加・削除、`name`・`listen`・`tls`・`http2`・`http3`・`http3_listen`・`threads`・`unix_socket_permissions`）。
   平文の方針（`allow_http`・`allow_h2c`・`secure_redirect`・`redirect_to`）は `listen_cleartext` の `[server]` のキーと同じく
   リロードで **反映されます**。ただしリスナーの列そのものが変わったリロードでは、再起動まで起動時の方針のままです。

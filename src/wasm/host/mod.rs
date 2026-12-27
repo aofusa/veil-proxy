@@ -30,6 +30,7 @@ mod wasi;
 use wasmtime::Linker;
 
 use super::context::HostState;
+pub(super) use shared_queue::take_registered_queue;
 
 /// Add all Proxy-Wasm host functions to the linker
 pub fn add_host_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {

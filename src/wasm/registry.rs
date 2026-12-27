@@ -26,6 +26,8 @@ pub struct LoadedModule {
     pub capabilities: Arc<ModuleCapabilities>,
     /// Plugin configuration
     pub configuration: Arc<[u8]>,
+    /// モジュールのファイルの中身の印（xxh3-128。読み込みの警告の間引きが、中身の替わりを見分ける）
+    pub(crate) content: u128,
     /// Proxy-Wasm の root_id（`plugin_root_id`）。未設定（と空の文字列）は `None` で、プロパティは空の文字列になる
     /// （Envoy の既定。B-1008）。空を `Some` にしないのは、context ごとの `Arc` の複製（全ワーカー共有の参照カウントへの
     /// 書き込み）を避けるため
@@ -48,8 +50,7 @@ fn root_id_value(root_id: &str) -> Option<Arc<str>> {
 }
 
 /// wasmtime のプールの、インスタンスとファイバーのスタックの数の既定（64 ビット。`InstanceLimits::default`）
-#[cfg(not(target_os = "openbsd"))]
-const DEFAULT_TOTAL_INSTANCES: u32 = 1_000;
+pub(super) const DEFAULT_TOTAL_INSTANCES: u32 = 1_000;
 
 /// ゲストの呼び出し 1 回が使えるスタック（wasmtime の既定と同じ）
 const MAX_WASM_STACK: usize = 512 * 1024;
@@ -63,6 +64,9 @@ const MAX_WASM_STACK: usize = 512 * 1024;
 /// 収まる大きさにした（足りないと、入れ子のゲストがスタックの上限の検査より先にファイバーのガードページに届く）。
 /// 大きさと下の検査はそのまま残す（上限の検査を受けないホストのフレームの余裕になる）。
 const ASYNC_STACK_SIZE: usize = 2 * 1024 * 1024;
+
+/// プールのスタック 1 つの番地の広さ（守りのページを足す。ページの大きさは OS で違うので、一番小さい 4 KiB で数える）
+pub(super) const STACK_SLOT_SIZE: usize = ASYNC_STACK_SIZE + 4096;
 const _: () = assert!(ASYNC_STACK_SIZE >= 2 * MAX_WASM_STACK + 512 * 1024);
 
 /// `config` のエンジンが Pulley インタープリタで動くか（ネイティブのコードを作らない）。
@@ -331,9 +335,13 @@ impl ModuleRegistry {
 
         // Load module: 明示的 .cwasm はそのまま deserialize、.wasm は AOT サイドカー
         // キャッシュ（<path>.cwasm）経由でロードする（無ければコンパイルして生成、F-36）。
-        let module = if config.path.ends_with(".cwasm") {
+        let (module, content) = if config.path.ends_with(".cwasm") {
+            // 理由付き allow: モジュールのロードは設定適用時（起動/リロード）のコールドパス
+            #[allow(clippy::disallowed_methods)]
+            let bytes = std::fs::read(path)?;
             // SAFETY: 信頼できる事前生成 AOT モジュールの明示指定。
-            unsafe { Module::deserialize_file(&self.engine, &config.path)? }
+            let module = unsafe { Module::deserialize_file(&self.engine, &config.path)? };
+            (module, xxhash_rust::xxh3::xxh3_128(&bytes))
         } else {
             let suffix = if self.pulley {
                 ".pulley.cwasm"
@@ -382,6 +390,7 @@ impl ModuleRegistry {
             instance_pre,
             capabilities: Arc::new(config.capabilities.clone()),
             configuration,
+            content,
             root_id: config.root_id.as_deref().and_then(root_id_value),
             instance_reuse: config.instance_reuse,
             pool: super::resident::ResidentPool::new(
@@ -435,10 +444,11 @@ impl ModuleRegistry {
         engine: &Engine,
         wasm_path: &Path,
         suffix: &str,
-    ) -> anyhow::Result<Module> {
+    ) -> anyhow::Result<(Module, u128)> {
         let wasm = std::fs::read(wasm_path)
             .map_err(|e| anyhow::anyhow!("failed to read {}: {}", wasm_path.display(), e))?;
         let cache_path = aot_cache_path(wasm_path, &wasm, suffix);
+        let content = xxhash_rust::xxh3::xxh3_128(&wasm);
 
         if cache_path.exists() {
             // SAFETY: 自前生成の AOT キャッシュのみ deserialize。版不一致/破損は Err となり
@@ -446,7 +456,7 @@ impl ModuleRegistry {
             match unsafe { Module::deserialize_file(engine, &cache_path) } {
                 Ok(module) => {
                     ftlog::debug!("WASM AOT cache hit: {}", cache_path.display());
-                    return Ok(module);
+                    return Ok((module, content));
                 }
                 Err(e) => {
                     ftlog::debug!("WASM AOT cache invalid ({e}); recompiling");
@@ -489,7 +499,7 @@ impl ModuleRegistry {
             Err(e) => ftlog::debug!("WASM serialize failed ({e}); AOT cache skipped"),
         }
 
-        Ok(module)
+        Ok((module, content))
     }
 
     /// Get a loaded module by name
@@ -649,7 +659,11 @@ mod tests {
                     .unwrap();
             }
         };
-        let load = || ModuleRegistry::load_or_compile_with_cache(&engine, &path, ".cwasm").unwrap();
+        let load = || {
+            ModuleRegistry::load_or_compile_with_cache(&engine, &path, ".cwasm")
+                .unwrap()
+                .0
+        };
         let caches = || {
             let mut v: Vec<String> = std::fs::read_dir(&dir)
                 .unwrap()

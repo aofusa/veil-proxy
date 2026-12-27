@@ -44,6 +44,7 @@ use super::resident_set::EngineResidents;
 use super::runner::{Guest, Job, Runner};
 use super::types::PendingHttpCall;
 use super::wait_list::WaitList;
+use crate::system::CatchUnwindFuture;
 
 /// 新しいインスタンスの最初の http context の ID（1 は root）
 const FIRST_CONTEXT_ID: i32 = 2;
@@ -371,8 +372,8 @@ impl Future for WaitStart {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let attempt = Rc::clone(&self.attempt);
         if attempt.result.borrow().is_none() {
-            // 進めている間は取り出しておく。進めている途中で panic したら、フューチャも結果も無くなる（次に見た人が
-            // 失敗にする）
+            // 進めている間は取り出しておく。進めている途中で panic したら、フューチャも結果も無くなる（[`Drop`] が失敗に
+            // する）
             let start = attempt.start.borrow_mut().take();
             let done = match start {
                 Some(mut start) => match start.as_mut().poll(cx) {
@@ -387,9 +388,11 @@ impl Future for WaitStart {
                         return Poll::Pending;
                     }
                 },
-                None => Err(anyhow::anyhow!("the instance start was interrupted")),
+                None => Err(interrupted()),
             };
-            let r = self.resident.started(&attempt, done);
+            // 待っている要求がいない（表・この人が試みを持ち、もう 1 つは上の写し）
+            let unwanted = self.settled && Rc::strong_count(&attempt) <= 3;
+            let r = self.resident.started(&attempt, done, unwanted);
             *attempt.result.borrow_mut() = Some(r);
             if let Some(seat) = self.seat.take() {
                 attempt.waiters.leave(seat);
@@ -412,12 +415,12 @@ impl Drop for WaitStart {
         if let Some(seat) = self.seat {
             attempt.waiters.leave(seat);
         }
-        if self.settled {
+        // B-1180: ワーカーのタスク（`settled`）の panic でも、待っている要求を起こす
+        if std::thread::panicking() {
+            self.resident.interrupted(attempt);
             return;
         }
-        if std::thread::panicking() {
-            // 作るフューチャは失われた: ほかに待っている人が、次に見たときに失敗にする
-            attempt.waiters.wake_all();
+        if self.settled {
             return;
         }
         if attempt.result.borrow().is_some() {
@@ -443,11 +446,16 @@ impl Drop for WaitStart {
                 settled: true,
             };
             // スレッドの終わりの破棄の中では、ドライバが残っていても渡せないことがある（B-1152。作りかけは捨てる）
-            crate::runtime::spawn_or_drop(async move {
+            // panic は、ワーカーのスレッドまで届かせない（B-1180）
+            crate::runtime::spawn_or_drop(CatchUnwindFuture::new(async move {
                 let _ = rest.await;
-            });
+            }));
         }
     }
+}
+
+fn interrupted() -> anyhow::Error {
+    anyhow::anyhow!("the instance start was interrupted")
 }
 
 /// (ワーカー, モジュール, 設定) に 1 つ。インスタンスを作り直しても同じものが残る
@@ -508,6 +516,15 @@ impl Resident {
         self: &Rc<Self>,
         start: impl FnOnce() -> Start,
     ) -> anyhow::Result<Rc<InstanceSlot>> {
+        self.live_for(false, start).await
+    }
+
+    /// `task`: 要求でなく、ワーカーのタスクが待つ（[`WaitStart::settled`]）
+    async fn live_for(
+        self: &Rc<Self>,
+        task: bool,
+        start: impl FnOnce() -> Start,
+    ) -> anyhow::Result<Rc<InstanceSlot>> {
         let building = match &*self.state.borrow() {
             State::Live(slot) if !slot.is_dead() => return Ok(Rc::clone(slot)),
             State::Building(attempt) => Some(Rc::clone(attempt)),
@@ -535,10 +552,19 @@ impl Resident {
             resident: Rc::clone(self),
             attempt,
             seat: None,
-            settled: false,
+            settled: task,
         };
         // 失敗は待っていた全員で共有するので、文と種類だけを写して返す
         wait.await.map_err(|e| super::engine::shared_error(&e))
+    }
+
+    /// 要求を待たずに作っておく（今のインスタンスが在るか、作っている途中なら、それを使う）。ワーカーのタスクから呼ぶ: 途中で
+    /// 要求が来たら、その要求も同じ 1 回を待って進める
+    pub(crate) async fn prepare(
+        self: &Rc<Self>,
+        start: impl FnOnce() -> Start,
+    ) -> anyhow::Result<()> {
+        self.live_for(true, start).await.map(drop)
     }
 
     /// インスタンスを作っている間に待つ人の列の様子（試験用）
@@ -556,11 +582,12 @@ impl Resident {
         drop(old);
     }
 
-    /// 作り終えた・作れなかった
+    /// 作り終えた・作れなかった。`unwanted`: 使う要求が待っていない（ワーカーのタスクが回した）
     fn started(
         self: &Rc<Self>,
         attempt: &Rc<Attempt>,
         r: anyhow::Result<PooledInstance>,
+        unwanted: bool,
     ) -> Result<Rc<InstanceSlot>, Rc<anyhow::Error>> {
         let current = matches!(&*self.state.borrow(), State::Building(a) if Rc::ptr_eq(a, attempt));
         match r {
@@ -568,7 +595,11 @@ impl Resident {
                 let slot =
                     InstanceSlot::empty(Arc::clone(&self.configuration), self.reload.clone());
                 slot.release(inst);
-                if current && self.leaving.get() {
+                if current && self.leaving.get() && unwanted {
+                    // 作っている間に、どのルートも使わなくなった: このまま無くなる。交代したものに数えると、処理中の
+                    // 要求が使っている前のインスタンスを、誰も使わないもののために捨てる
+                    self.set_state(State::Empty);
+                } else if current && self.leaving.get() {
                     self.hand_over(&slot);
                     self.note_retired(&slot);
                 } else if current {
@@ -583,6 +614,16 @@ impl Resident {
                 Err(Rc::new(e))
             }
         }
+    }
+
+    /// `attempt` を待つ人が panic で落ちた。作るフューチャを失っていたら（それを進めている間の panic）、この試みを失敗にする:
+    /// 待っている全員が失敗を受け取り、次に使う要求が作り直す。残っていれば、待っている人が続ける
+    fn interrupted(self: &Rc<Self>, attempt: &Rc<Attempt>) {
+        if attempt.result.borrow().is_none() && attempt.start.borrow().is_none() {
+            let r = self.started(attempt, Err(interrupted()), false);
+            *attempt.result.borrow_mut() = Some(r);
+        }
+        attempt.waiters.wake_all();
     }
 
     /// [`Self::checkout`] の普通の道: 今のインスタンスが空いていて、すぐに新しい context を作れるなら借りる。先にすることが
@@ -708,8 +749,12 @@ impl Resident {
 
     /// `slot` を、交代したインスタンスとして数える。スレッドごとに、1 つの組に 1 つまで・エンジンで合わせて枠を足した組の数
     /// まで（枠の計算の前提。[`super::resident_set`]）。超えたら古い方から捨て、そこに context を持つ要求の以後の段を呼ばない
-    /// （組が替わるリロードと、context の ID の使い切りだけ。作り直しの世代を追うときは [`Self::can_retire`] で待つ）
+    /// （組が替わるリロードと、context の ID の使い切りだけ。作り直しの世代を追うときは [`Self::can_retire`] で待つ）。
+    /// リロードで替わったエンジンでは数えない（枠を使う新しいものが無い）
     fn note_retired(&self, slot: &Rc<InstanceSlot>) {
+        if self.engine.is_retired() {
+            return;
+        }
         let over = RETIRED.with(|l| {
             let mut l = l.borrow_mut();
             l.retain(|r| r.slot().is_some_and(|s| !Rc::ptr_eq(&s, slot)));
@@ -788,8 +833,8 @@ thread_local! {
     static RETIRED: RefCell<Vec<Retired>> = const { RefCell::new(Vec::new()) };
 }
 
-/// 今の設定のどのルートも使わない組のインスタンスを手放す（エンジンを引き継ぐリロードの後）。使っている要求があれば、その要求が
-/// 終わったときに落ちる。組の一覧が替わっていなければ何もしない。
+/// 今の設定のどのルートも使わない組のインスタンスを手放す（リロードの後。替わったエンジンのものは全部）。使っている要求があれば、
+/// その要求が終わったときに落ちる。組の一覧が替わっていなければ何もしない。
 ///
 /// 要求ごとには呼ばない: ワーカーのルートの表が新しい設定のものに替わったとき・ワーカーのアイドル点・新しい組のインスタンスを
 /// 作る前（古いものが枠に残ったまま作らない）
@@ -797,9 +842,12 @@ pub(crate) fn release_unused() {
     let unused = LOCAL
         .try_with(|l| {
             let mut unused = Vec::new();
-            for e in l.borrow_mut().iter_mut() {
+            let mut l = l.borrow_mut();
+            for e in l.iter_mut() {
                 e.take_unused(&mut unused);
             }
+            // 捨てられたモジュールの、もう何も持たない項目（インスタンスは持っていないので、借りたまま落としてよい）
+            l.retain(|e| !e.residents.is_empty() || e.alive.strong_count() > 0);
             unused
         })
         .unwrap_or_default();
@@ -1076,7 +1124,8 @@ impl Drop for Running {
         if std::thread::panicking() || !crate::runtime::has_driver() {
             return;
         }
-        crate::runtime::spawn_or_drop(job.finish());
+        // panic したら、枠を捨てる（トラップと同じ。[`SlotGuard`]）。ワーカーのスレッドまでは届かせない（B-1180）
+        crate::runtime::spawn_or_drop(CatchUnwindFuture::new(job.finish()));
     }
 }
 
