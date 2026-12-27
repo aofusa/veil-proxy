@@ -61,7 +61,7 @@ pub(super) fn h2_open(
     conn_window: u32,
 ) -> H2<Box<dyn Io>> {
     let port = if tls { ports.tls } else { ports.clear };
-    let sock: TcpStream = connect_local(port, Duration::from_secs(5)).unwrap();
+    let mut sock: TcpStream = connect_local(port, Duration::from_secs(5)).unwrap();
     sock.set_read_timeout(Some(Duration::from_millis(100)))
         .unwrap();
     sock.set_write_timeout(Some(Duration::from_secs(10)))
@@ -69,7 +69,17 @@ pub(super) fn h2_open(
     sock.set_nodelay(true).unwrap();
     let io: Box<dyn Io> = if tls {
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
-        let conn = rustls::ClientConnection::new(Arc::new(tls_client_config(b"h2")), name).unwrap();
+        let mut conn =
+            rustls::ClientConnection::new(Arc::new(tls_client_config(b"h2")), name).unwrap();
+        // B-1248: 握手は先に終える。上の 100 ms の読みの期限のまま最初の `send` に握手を進めさせると、サーバの返事が
+        // 100 ms より遅いだけで `WouldBlock` になって落ちる
+        sock.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        while conn.is_handshaking() {
+            conn.complete_io(&mut sock).unwrap();
+        }
+        sock.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
         Box::new(rustls::StreamOwned::new(conn, sock))
     } else {
         Box::new(sock)

@@ -1686,6 +1686,8 @@
 | B-1244 | P3（安全性） | 完了（2026-12-27。相手の URI・DNS の SAN に使えない文字が在る接続は、受け付けの時に閉じる。試験 `b1244_*`） | [bugs/B-1244-mesh-peer-san-unchecked.md](bugs/B-1244-mesh-peer-san-unchecked.md) | メッシュ: 相手の証明書の SAN を文字を見ずにヘッダへ書く |
 | B-1245 | P3（バグ・**次の版**） | 次の版（2026-12-27 起票。指摘の側は入れた） | [bugs/B-1245-mesh-destination-rule-tunnel-ignored-on-tcp-listener.md](bugs/B-1245-mesh-destination-rule-tunnel-ignored-on-tcp-listener.md) | メッシュ: DestinationRule の `tunnel` が普通の TCP のリスナで効かない |
 | B-1246 | P4（安全性） | 未着手（2026-12-27 起票。B-1111 と一緒に直す） | [bugs/B-1246-mesh-upstream-cert-mismatch-log-unescaped-san.md](bugs/B-1246-mesh-upstream-cert-mismatch-log-unescaped-san.md) | メッシュ: 上流の証明書の名前の不一致の誤りの文をそのままログに書く |
+| B-1247 | P3（試験） | 完了（2026-12-27。最初のファイルを書いてから 3 秒たって温める） | [bugs/B-1247-f272-unwatched-route-warmed-before-file-settles.md](bugs/B-1247-f272-unwatched-route-warmed-before-file-settles.md) | 試験: 遅い機械で `f272_` の監視しないルートの断言が落ちる（B-1220 の 2 秒の確かめ直しと前提がずれた） |
+| B-1248 | P3（試験・道具） | 完了（2026-12-27。TLS の握手を先に終えてから読みの期限を 100 ms にする） | [bugs/B-1248-h2-raw-client-handshake-under-short-read-timeout.md](bugs/B-1248-h2-raw-client-handshake-under-short-read-timeout.md) | 試験の道具: HTTP/2 の生のクライアントが、負荷の下で TLS の握手中に `WouldBlock` で落ちる |
 
 ---
 

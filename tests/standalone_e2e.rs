@@ -3970,6 +3970,7 @@ fn f272_static_cache_follows_disk_changes() {
         std::fs::create_dir_all(d).unwrap();
         std::fs::write(d.join("a.txt"), "AAAA").unwrap();
     }
+    let written = std::time::Instant::now();
     let port = free_port();
     let tls_port = free_port();
     let config = format!(
@@ -4098,6 +4099,12 @@ watch = false
         std::fs::write(&tmp, body).unwrap();
         std::fs::rename(&tmp, root.join(name)).unwrap();
     };
+
+    // B-1220（B-1247）: 変わって 2 秒（`RECENT_SECS`）たたないファイルの本体は、2 秒で確かめ直す。版の時刻は更新時刻と
+    // ctime の新しい方で、ctime は過去へ動かせないので、温める前に書いてから 3 秒（2 秒 + 余裕）待つしか無い。待たないと、
+    // 期限切れの後にどのプロトコルが先に聞くかで結果が変わる: HTTP/1.1（Linux）は開いた fd と比べて古い本体を保ち、
+    // HTTP/2・HTTP/3 は名前で開き直して新しい中身を返す
+    std::thread::sleep(Duration::from_secs(3).saturating_sub(written.elapsed()));
 
     // キャッシュを温める（各プロトコルで 2 回）
     for (_, get) in &protocols {
