@@ -93,7 +93,6 @@ fn listener_socket(
             address: Some(p::address::Address::SocketAddress(p::SocketAddress {
                 address: "127.0.0.1".into(),
                 port_value: 15006,
-                ..Default::default()
             })),
         }),
         filter_chains: vec![p::FilterChain {

@@ -3044,9 +3044,9 @@ mod tests {
         let fault = |a| per_filter_fault(&per("envoy.filters.http.fault", a));
         let cors = |a| per_filter_cors(&per("envoy.filters.http.cors", a), None);
         // 0x08 は、値の無い鍵（切れた列）
-        let e = fault(any(p::T_FAULT, &[0x08])).err().expect("refused");
+        let e = fault(any(p::T_FAULT, &[0x08])).expect_err("refused");
         assert!(e.contains("envoy.filters.http.fault"), "{e}");
-        let e = cors(any(T_CORS, &[0x08])).err().expect("refused");
+        let e = cors(any(T_CORS, &[0x08])).expect_err("refused");
         assert!(e.contains("envoy.filters.http.cors"), "{e}");
         assert!(fault(any("type.googleapis.com/x.Y", &[0x08]))
             .unwrap()

@@ -873,7 +873,6 @@ mod tests {
                     type_url: p::TYPE_CLUSTER.into(),
                     value: c.encode_to_vec(),
                 }),
-                ..Default::default()
             }],
             type_url: p::TYPE_CLUSTER.into(),
             nonce: "n".into(),
@@ -1061,7 +1060,6 @@ mod tests {
                         type_url: p::TYPE_ROUTE.into(),
                         value: rc.encode_to_vec(),
                     }),
-                    ..Default::default()
                 }],
                 type_url: p::TYPE_ROUTE.into(),
                 ..Default::default()
@@ -1138,7 +1136,6 @@ mod tests {
                         type_url: p::TYPE_CLUSTER.into(),
                         value: c.encode_to_vec(),
                     }),
-                    ..Default::default()
                 }],
                 type_url: p::TYPE_CLUSTER.into(),
                 nonce: "n".into(),
@@ -1235,6 +1232,7 @@ mod tests {
     /// 一致する（宣言の無い欄は番号で出るので、一覧に合わない）。中の `Any` は、読むか、飛ばす理由が書いてある
     #[test]
     #[serial_test::serial(trust_gen)]
+    #[allow(clippy::disallowed_methods)] // 控えを読むだけの試験の同期 FS（データプレーンではない）
     fn f431_fixtures_ack_and_warn_only_declared_fields() {
         const URL: &[u8] = b"type.googleapis.com/";
         let dir =
