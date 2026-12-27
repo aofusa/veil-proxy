@@ -632,8 +632,10 @@ pub(crate) mod chunk_reads {
 
     /// 在る間、このスレッドの読み（塊の offload の読みと `File::read_exact_at`）は、読む前に 1 回だけ譲る。ランタイムの無い
     /// 試験が、2 本の読みの手前で交互に進められる
+    #[cfg(all(feature = "compression", feature = "cache"))]
     pub(crate) struct Pausing(());
 
+    #[cfg(all(feature = "compression", feature = "cache"))]
     impl Pausing {
         pub(crate) fn start() -> Self {
             PAUSING.with(|p| p.set(true));
@@ -641,6 +643,7 @@ pub(crate) mod chunk_reads {
         }
     }
 
+    #[cfg(all(feature = "compression", feature = "cache"))]
     impl Drop for Pausing {
         fn drop(&mut self) {
             PAUSING.with(|p| p.set(false));
