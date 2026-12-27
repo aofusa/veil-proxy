@@ -344,8 +344,16 @@ or deleted and created again, is therefore read and compressed again, even when 
 time as the old one (`cp -p`, `tar -x` of a reproducible build) and the file system gave it the old inode number (ext4
 does). Windows compares the creation time in place of the inode and change time, but NTFS gives a file created or
 renamed under a name removed less than 15 seconds earlier the creation time of the removed file, so there a file
-replaced with the same size and modification time is told apart only by the route's `watch`, or once
-`valid_duration_secs` runs out. HTTP/1.1 uses the same cache. Proxied responses are never cached this way.
+replaced with the same size and modification time is noticed only when veil reads the file again (see below).
+HTTP/1.1 uses the same cache. Proxied responses are never cached this way.
+
+When `valid_duration_secs` runs out, or `watch` reports a change under the route, the next request reads the file
+again and compares it with the cached body: the body stays when the content is the same, and is replaced together with
+its compressed results when it is not, even if the size and the times of the file did not change. A file that changed
+less than 2 seconds ago is checked again after 2 seconds, however long `valid_duration_secs` is. So when a request
+reads a file while it is being overwritten in place, the half-written body is served from this cache for about
+2 seconds, and a result compressed from it at most `valid_duration_secs` longer. Replacing a file with `mv` avoids
+serving half-written content at all.
 
 Every static cache entry (open file, body, compressed result, which precompressed siblings exist) belongs to the
 directory it was opened through. Two routes whose directories overlap (`/` → `/var/www` and `/app/` →
@@ -353,7 +361,10 @@ directory it was opened through. Two routes whose directories overlap (`/` → `
 a directory opened after a link switch or a reload starts with no entries.
 
 The limits (`[static_file_cache]` `max_entries` and `max_total_bytes`, `open_file_cache_max_entries` and the route
-settings) hold for the whole process and are not exceeded when many workers fill a cache at the same time. A route's
+settings) hold for the whole process and are not exceeded when many workers fill a cache at the same time. A body
+that left the cache counts toward `max_total_bytes` until the last response sending it is done, so clients that do not
+read their responses cannot make replaced bodies pile up beyond the limit; until there is room again, files that do not
+fit are sent as if the cache were off. A route's
 `[route.open_file_cache] max_entries` above `open_file_cache_max_entries` counts as `open_file_cache_max_entries`, for
 the record of precompressed siblings too. Each worker
 keeps its own index of the entries it has used, so a hit takes no lock. The index holds references, not copies: the
