@@ -997,7 +997,7 @@ impl HttpContext {
                 }
             }
             HttpCalls::Root(instance) => {
-                let sent = super::root::send(instance, &self.plugin_name, call);
+                let sent = super::root::send(instance, &self.plugin_name, call, true);
                 self.discarded_http_calls += usize::from(sent);
                 return sent;
             }
@@ -1075,8 +1075,9 @@ impl HttpContext {
                 }
             }
             HttpCalls::Instance(instance) | HttpCalls::Root(instance) => {
+                let by_root = matches!(self.http_calls, HttpCalls::Root(_));
                 for call in calls {
-                    let _ = super::root::send(instance, &self.plugin_name, call);
+                    let _ = super::root::send(instance, &self.plugin_name, call, by_root);
                 }
             }
         }

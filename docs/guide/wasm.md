@@ -615,18 +615,25 @@ requests, and what they store in the root context or in global variables is ther
 - **The period** starts when `on_tick` returns, so ticks never overlap, and a tick can come later than the period on a busy
   worker. `set_tick_period` takes effect right away when the period changes, also from a request callback; `0` stops the
   ticks. Setting the same period again does not postpone the next tick. A new instance starts with no period: the filter sets
-  it again in `on_vm_start` or `on_configure`, as it did the first time.
+  it again in `on_vm_start` or `on_configure`, as it did the first time. The next tick never comes sooner than the time the
+  last one ran: an `on_tick` that runs longer than its period runs about half of the time, not all of it.
 - **They share the instance with the requests.** A root callback holds the instance while it runs, like a request callback,
-  with the same CPU and time limits, and requests wait for it. The instance is free while a call waits for its response.
+  with the same CPU and time limits, and requests wait for it. Root callbacks take turns: when many responses arrive at once,
+  a request waits for at most one of them. The instance is free while a call waits for its response.
 - **Calls** go to the upstreams that calls of a request can reach. In a root callback, `proxy_http_call` returns
   `InternalFailure` when too many calls of that instance wait
-  ([External Service Integration](#external-service-integration-http-calls)). `max_http_calls` limits each callback.
+  ([External Service Integration](#external-service-integration-http-calls)). `max_http_calls` limits each callback. Calls that
+  requests leave behind cannot use up all the room: root callbacks can always have 64 calls (1 MiB together) waiting, and these
+  are sent first.
+- **Response bodies** that these calls receive, and that wait for the instance, take at most 64 MiB together in each instance.
+  A call that would exceed this fails with the same `504` response as one over `http_call_max_response_bytes`. A single body
+  can be larger, up to `http_call_max_response_bytes`, when no other body is held.
 - **A failure** (a trap, a limit) discards the instance, as in a request: requests in progress in it are handled as
   `instance_lost`. It counts in `veil_wasm_failures_total` with the phase `tick` or `http_call_response` and the action
   `continued`. A module with a tick period gets a new instance without waiting for a request, any other module with the
-  next request. While `on_tick` keeps failing, the next one
-  comes after the period or after a delay that grows from 10 ms to 1 second, whichever is longer. The response to a call
-  whose instance is gone is dropped.
+  next request. While root callbacks (`on_tick` or the responses) keep failing, a delay that grows from 10 ms to 1 second
+  comes before that new instance and before the next tick; it starts over when an instance has run for 10 seconds before it
+  fails. A request does not wait for the delay. The response to a call whose instance is gone is dropped.
 - **After a reload** that no longer uses the module or its configuration, the old instance gets no more ticks; the new one
   sets its own period.
 - **Requests that end while they wait** for a call: the filter gets a `504` response with `x-wasm-error: http_call_failed` for

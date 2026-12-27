@@ -10,14 +10,18 @@
 //! - 呼び出しの token は、出したインスタンスのもの。応答が来たときにそのインスタンスが無ければ、応答は捨てる（作り直した
 //!   インスタンスの SDK は、知らない token でトラップする）。まだ始めていない呼び出しは、インスタンスが無くなっても送る
 //!   （出したゲストには OK を返してある。B-959）。
+//! - root のコールバックは、組ごとに 1 つずつ（頼んだ順に）インスタンスの列へ並ぶ（[`Root::turn`]）。応答が一斉に来ても、要求が
+//!   待つのは root のコールバック 1 つ分まで。
+//! - 上限（組ごと）: 待つ呼び出しの数と大きさ（[`Root::push`]）・溜めている応答の本文（[`MAX_HELD_BODIES`]）・tick が使う時間と、
+//!   落ちるコールバックの作り直しの間（[`Root::rest`]）。
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
-use std::pin::pin;
+use std::pin::{pin, Pin};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::task::{Poll, Waker};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use super::context::HttpCalls;
@@ -30,12 +34,26 @@ use super::persistent_context::{
 };
 use super::resident::{InstanceSlot, Lease, NoInstance, PooledInstance, QueueWait, Resident};
 use super::types::{HttpCallResponse, PendingHttpCall};
+use super::wait_list::WaitList;
 use crate::runtime::time::sleep;
 use crate::system::CatchUnwindFuture;
 
 /// 1 つの [`Root`] が同時に送る呼び出しの数（超えた分は列で待つ。列の上限は、tick のスレッドの登録と同じ
 /// [`MAX_GLOBAL_PENDING_CALLS`]・[`MAX_GLOBAL_PENDING_BYTES`]）
 const MAX_SENDING: usize = 256;
+
+/// root のコールバック（起動を含む）が出した呼び出しは、列が一杯でも、この数まで受ける（大きさは合わせて [`ROOT_BYTES`] まで）。
+/// 待っている分は、要求が残した呼び出しより先に送る。クライアントが要求で列を埋めて、鍵やトークンの更新を止められない
+const ROOT_CALLS: usize = 64;
+const ROOT_BYTES: usize = 1024 * 1024;
+
+/// 1 つの [`Root`] が、受けている途中と、root へ届けるのを待っている間に溜める応答の本文の合計（送る側の
+/// [`MAX_GLOBAL_PENDING_BYTES`] と同じ）。ほかに溜めている本文が無ければ、1 件は 1 件の上限（`http_call_max_response_bytes`）まで
+/// 通す。超えた呼び出しは、1 件の上限を超えたときと同じ失敗の応答（504）になる
+pub(super) const MAX_HELD_BODIES: usize = 64 * 1024 * 1024;
+
+/// 作ってからこの時間落ちなかったインスタンスが落ちたら、続けて落ちた数を数え直す
+const HEALTHY: Duration = Duration::from_secs(10);
 
 /// 失敗した呼び出しの応答は、送り始めてからこの時間より前には届けない。すぐに失敗する呼び出し（上流が無い・接続を断られた）の
 /// 応答で同じ呼び出しを出し直すフィルタが、ワーカーを使い切らない
@@ -96,8 +114,9 @@ pub(super) fn set_tick_period(instance: u32, period_ms: u32) {
     }
 }
 
-/// 誰も待たない `http_call` を送る（応答は、出したインスタンスの root へ届く）。上限を超えたら、捨てて数えて偽
-pub(super) fn send(instance: u32, module: &str, call: PendingHttpCall) -> bool {
+/// 誰も待たない `http_call` を送る（応答は、出したインスタンスの root へ届く）。上限を超えたら、捨てて数えて偽。`by_root` は
+/// root のコールバックが出したもの（[`ROOT_CALLS`]）
+pub(super) fn send(instance: u32, module: &str, call: PendingHttpCall, by_root: bool) -> bool {
     let slot = find(instance).filter(|_| crate::runtime::has_driver());
     let Some((slot, root)) = slot.as_ref().and_then(|s| Some((s, s.root()?))) else {
         // ランタイムの無いスレッドでは送れない（単体試験・スレッドの終わり）
@@ -109,6 +128,7 @@ pub(super) fn send(instance: u32, module: &str, call: PendingHttpCall) -> bool {
         call: Some(call),
         slot: Rc::downgrade(slot),
         bytes,
+        by_root,
     });
     if !accepted {
         note_dropped_call(module);
@@ -128,6 +148,7 @@ pub(super) fn cancel(slot: &Rc<InstanceSlot>, token: u32) {
             call: None,
             slot: Rc::downgrade(slot),
             bytes: 0,
+            by_root: false,
         });
     }
 }
@@ -140,12 +161,18 @@ struct Work {
     /// 出したインスタンス
     slot: Weak<InstanceSlot>,
     bytes: usize,
+    /// root のコールバックが出した
+    by_root: bool,
 }
 
 struct Calls {
+    /// root のコールバックが出したもの（先に送る）
+    by_root: VecDeque<Work>,
     waiting: VecDeque<Work>,
     /// 待っている呼び出しと、送っている呼び出しの大きさの合計
     bytes: usize,
+    /// そのうち、root のコールバックが出したものの分
+    root_bytes: usize,
     /// 列を空にするタスクの数（[`MAX_SENDING`] まで）
     tasks: usize,
 }
@@ -166,6 +193,25 @@ pub(super) struct Root {
     waker: RefCell<Option<Waker>>,
     /// 周期のタスクが続けて起動に失敗した数
     failed_starts: Cell<u32>,
+    /// root のコールバック（tick・応答）が続けて落ちた数。成功では戻さない（1 回おきに落ちる tick・起動の後の応答で必ず落ちる
+    /// フィルタが、作り直しを回し続けない）。戻すのは [`HEALTHY`]。周期のタスクでなくここに持つ: 周期を応答で置く
+    /// フィルタでは、作り直すたびにタスクが替わる
+    failures: Cell<u32>,
+    /// 今のインスタンスができた時刻
+    started: Cell<Option<Instant>>,
+    /// 次の tick と、周期のタスクの作り直しは、この時刻より前には行わない（[`Self::rest_for`]）
+    not_before: Cell<Option<Instant>>,
+    /// root のコールバックの順番（[`Self::turn`]）を持っている人がいる
+    in_turn: Cell<bool>,
+    turns: WaitList,
+    /// 溜めている応答の本文の合計（[`HeldBody`]）
+    held: Cell<usize>,
+    /// 試験用: `held` の最大
+    #[cfg(test)]
+    most_held: Cell<usize>,
+    /// 試験用: tick ごとの (始まり, 走った時間, 終わり)
+    #[cfg(test)]
+    ticks: RefCell<Vec<(Instant, Duration, Instant)>>,
     /// どのルートも使わなくなった
     closed: Cell<bool>,
     calls: RefCell<Calls>,
@@ -183,10 +229,22 @@ impl Root {
             changed: Cell::new(false),
             waker: RefCell::new(None),
             failed_starts: Cell::new(0),
+            failures: Cell::new(0),
+            started: Cell::new(None),
+            not_before: Cell::new(None),
+            in_turn: Cell::new(false),
+            turns: WaitList::new(),
+            held: Cell::new(0),
+            #[cfg(test)]
+            most_held: Cell::new(0),
+            #[cfg(test)]
+            ticks: RefCell::new(Vec::new()),
             closed: Cell::new(false),
             calls: RefCell::new(Calls {
+                by_root: VecDeque::new(),
                 waiting: VecDeque::new(),
                 bytes: 0,
+                root_bytes: 0,
                 tasks: 0,
             }),
         })
@@ -197,6 +255,7 @@ impl Root {
     pub(super) fn follow(self: &Rc<Self>, instance: u32, period_ms: u32) {
         self.instance.set(instance);
         self.failed_starts.set(0);
+        self.started.set(Some(Instant::now()));
         if self.ticking.get() && !self.closed.get() {
             self.period.set(period_ms);
             self.wake();
@@ -261,19 +320,57 @@ impl Root {
         elapsed
     }
 
+    /// 次の tick と作り直しまで、あと待つ時間
+    fn rest(&self) -> Duration {
+        self.not_before.get().map_or(Duration::ZERO, |t| {
+            t.saturating_duration_since(Instant::now())
+        })
+    }
+
+    /// 今から `time` の間、次の tick と周期のタスクの作り直しを行わない（もっと長く休むことになっていれば、そのまま）
+    fn rest_for(&self, time: Duration) {
+        let until = Instant::now() + time;
+        let later = self.not_before.get().map_or(until, |t| t.max(until));
+        self.not_before.set(Some(later));
+    }
+
+    /// root のコールバックの順番を待つ（先着順）。返るもの（落とすと次の人へ回る）を持つ間だけ、インスタンスの列に並ぶ
+    fn turn(&self) -> WaitTurn<'_> {
+        WaitTurn {
+            root: self,
+            seat: None,
+        }
+    }
+
+    /// 順番の先頭の人を起こす（列に残す。その人が進むときに抜ける）
+    fn wake_next_turn(&self) {
+        let next = self.turns.front();
+        if let Some((_, waker)) = next {
+            waker.wake();
+        }
+    }
+
     /// 列に積み、手の空いたタスクが無ければ起こす。上限を超えるなら、積まずに偽
     fn push(self: &Rc<Self>, work: Work) -> bool {
         let mut calls = self.calls.borrow_mut();
         let bytes = calls.bytes.saturating_add(work.bytes);
         // 1 件だけで上限を超える呼び出しは、ほかに無いときに受ける（tick のスレッドの登録と同じ。B-971）
-        if calls.waiting.len() >= MAX_GLOBAL_PENDING_CALLS
-            || (work.bytes > 0 && bytes > MAX_GLOBAL_PENDING_BYTES && calls.bytes > 0)
-        {
+        let full = calls.by_root.len() + calls.waiting.len() >= MAX_GLOBAL_PENDING_CALLS
+            || (work.bytes > 0 && bytes > MAX_GLOBAL_PENDING_BYTES && calls.bytes > 0);
+        let kept = work.by_root
+            && calls.by_root.len() < ROOT_CALLS
+            && calls.root_bytes.saturating_add(work.bytes) <= ROOT_BYTES;
+        if full && !kept {
             drop(calls);
             return false;
         }
         calls.bytes = bytes;
-        calls.waiting.push_back(work);
+        if work.by_root {
+            calls.root_bytes += work.bytes;
+            calls.by_root.push_back(work);
+        } else {
+            calls.waiting.push_back(work);
+        }
         let start = calls.tasks < MAX_SENDING;
         calls.tasks += usize::from(start);
         drop(calls);
@@ -293,7 +390,26 @@ impl Root {
     /// 送り始めていない呼び出しの数（試験用）
     #[cfg(test)]
     pub(super) fn waiting(&self) -> usize {
-        self.calls.borrow().waiting.len()
+        let calls = self.calls.borrow();
+        calls.by_root.len() + calls.waiting.len()
+    }
+
+    /// 溜めている応答の本文の (今の合計, 今までの最大)（試験用）
+    #[cfg(test)]
+    pub(super) fn held(&self) -> (usize, usize) {
+        (self.held.get(), self.most_held.get())
+    }
+
+    /// 順番を待っている root のコールバックの数（試験用）
+    #[cfg(test)]
+    pub(super) fn queued_turns(&self) -> usize {
+        self.turns.stats().queued
+    }
+
+    /// tick ごとの (始まり, 走った時間, 終わり)（試験用）
+    #[cfg(test)]
+    pub(super) fn ticks(&self) -> Vec<(Instant, Duration, Instant)> {
+        self.ticks.borrow().clone()
     }
 
     /// 呼び出しを送っているタスクの数（試験用）
@@ -304,7 +420,18 @@ impl Root {
 
     /// 次の仕事を取り出す
     fn next(&self) -> Option<Work> {
-        self.calls.borrow_mut().waiting.pop_front()
+        let mut calls = self.calls.borrow_mut();
+        let first = calls.by_root.pop_front();
+        first.or_else(|| calls.waiting.pop_front())
+    }
+
+    /// 送り終えた呼び出しの大きさを、数えから引く
+    fn sent(&self, bytes: usize, by_root: bool) {
+        let mut calls = self.calls.borrow_mut();
+        calls.bytes -= bytes;
+        if by_root {
+            calls.root_bytes -= bytes;
+        }
     }
 
     /// 借りているインスタンスの root のコールバックを 1 つ呼び、返す（失敗したら、数えて捨てる）。要求のコールバックと同じ
@@ -362,9 +489,14 @@ impl Root {
     }
 
     /// root のコールバックの失敗: 数えて記録し、インスタンスを捨てる。`failure_policy` を当てる要求は無い。そのインスタンスに
-    /// context を持つ処理中の要求は、要求のコールバックの失敗と同じに `instance_lost` になる
+    /// context を持つ処理中の要求は、要求のコールバックの失敗と同じに `instance_lost` になる。続けて落ちるほど、次の tick と
+    /// 要求を待たない作り直しまでの間を延ばす
     fn fail(&self, lease: Lease, phase: &'static str, e: &anyhow::Error) -> bool {
         lease.fail();
+        let healthy = self.started.get().is_some_and(|t| t.elapsed() >= HEALTHY);
+        let before = if healthy { 0 } else { self.failures.get() };
+        self.failures.set(before.saturating_add(1));
+        self.rest_for(after_failures(self.failures.get()));
         let reason = failure_reason(e);
         crate::metrics::inc_wasm_failure(&self.module, phase, reason, "continued");
         crate::logging::log_throttled!(
@@ -376,6 +508,99 @@ impl Root {
             e
         );
         false
+    }
+}
+
+/// [`Root::turn`]
+struct WaitTurn<'a> {
+    root: &'a Root,
+    /// 列の席（並んでから、順番が来るか落ちるまで）
+    seat: Option<usize>,
+}
+
+impl<'a> Future for WaitTurn<'a> {
+    type Output = Turn<'a>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Turn<'a>> {
+        let root = self.root;
+        // 列の先頭の人だけが進む（並んでいない人は、誰も並んでいないとき）
+        let first = root.turns.front().map(|(seat, _)| seat) == self.seat;
+        if first && !root.in_turn.replace(true) {
+            if let Some(seat) = self.seat.take() {
+                root.turns.leave(seat);
+            }
+            return Poll::Ready(Turn(root));
+        }
+        match self.seat {
+            Some(seat) => root.turns.refresh(seat, cx.waker()),
+            None => self.seat = Some(root.turns.join(cx.waker())),
+        }
+        Poll::Pending
+    }
+}
+
+/// 待っている途中で落ちた（実行器の終わり）: 起こされた後かもしれないので、次の人を起こす
+impl Drop for WaitTurn<'_> {
+    fn drop(&mut self) {
+        if let Some(seat) = self.seat.take() {
+            self.root.turns.leave(seat);
+            if !self.root.in_turn.get() {
+                self.root.wake_next_turn();
+            }
+        }
+    }
+}
+
+/// root のコールバックの順番
+struct Turn<'a>(&'a Root);
+
+impl Drop for Turn<'_> {
+    fn drop(&mut self) {
+        self.0.in_turn.set(false);
+        self.0.wake_next_turn();
+    }
+}
+
+/// root の呼び出し 1 件の、溜めている応答の本文の数え（落ちたら返す）
+pub(super) struct HeldBody {
+    root: Rc<Root>,
+    bytes: Cell<usize>,
+}
+
+impl HeldBody {
+    pub(super) fn new(root: Rc<Root>) -> Self {
+        Self {
+            root,
+            bytes: Cell::new(0),
+        }
+    }
+
+    /// 本文の確保を `bytes` まで伸ばす（数える）。合計の上限（[`MAX_HELD_BODIES`]）を超えるなら、数えずに偽
+    pub(super) fn grow(&self, bytes: usize) -> bool {
+        let others = self.root.held.get() - self.bytes.get();
+        let total = others.saturating_add(bytes);
+        if others > 0 && total > MAX_HELD_BODIES {
+            return false;
+        }
+        self.bytes.set(bytes);
+        self.root.held.set(total);
+        #[cfg(test)]
+        self.root
+            .most_held
+            .set(self.root.most_held.get().max(total));
+        true
+    }
+
+    /// 溜めていた本文を捨てた
+    pub(super) fn release(&self) {
+        let held = &self.root.held;
+        held.set(held.get() - self.bytes.replace(0));
+    }
+}
+
+impl Drop for HeldBody {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -399,9 +624,9 @@ fn delay(failures: u32, first: Duration, max: Duration) -> Duration {
     }
 }
 
-/// 成功を挟まずに続けて落ちた `proxy_on_tick` の、次の回までの間（周期の方が長ければ周期）。短い周期で毎回落ちるモジュールが、
-/// ワーカーごとに作り直しを回し続けない
-pub(super) fn after_failed_ticks(failures: u32) -> Duration {
+/// 続けて落ちた root のコールバックの後の、次の tick と作り直しまでの間（周期の方が長ければ、次の tick は周期）。短い周期で
+/// 落ちるモジュールが、ワーカーごとに作り直しを回し続けない
+pub(super) fn after_failures(failures: u32) -> Duration {
     delay(failures, Duration::from_millis(10), Duration::from_secs(1))
 }
 
@@ -417,22 +642,27 @@ fn release_replaced() {
     super::resident::release_unused();
 }
 
-/// 周期ごとに `proxy_on_tick` を呼ぶ。終わってから次の周期を数えるので、重ならない
+/// 周期ごとに `proxy_on_tick` を呼ぶ。終わってから次の周期を数えるので、重ならない。次の回までの間は、前の回に走った時間より
+/// 短くしない（重い tick を短い周期で回しても、1 つの組がワーカーを使うのは半分まで）
 async fn tick(ticking: Ticking) {
     let root = &ticking.0;
-    // 成功を挟まずに続けて落ちた数
-    let mut failures = 0;
+    // 前の回が落ちた: 周期を待たずに作り直す
+    let mut rebuild = false;
     loop {
         let period = Duration::from_millis(u64::from(root.period.get()));
-        if period.is_zero() {
+        if root.closed.get() || (period.is_zero() && !rebuild) {
             return;
         }
-        let wait = period
-            .max(after_failed_ticks(failures))
-            .max(after_failed_starts(root.failed_starts.get()));
+        let wait = if rebuild {
+            root.rest()
+        } else {
+            let starts = after_failed_starts(root.failed_starts.get());
+            period.max(root.rest()).max(starts)
+        };
         if !root.nap(wait).await {
             continue;
         }
+        let turn = root.turn().await;
         release_replaced();
         let Some(resident) = root.resident.upgrade() else {
             return;
@@ -442,10 +672,18 @@ async fn tick(ticking: Ticking) {
         }
         let Some(slot) = resident.live_slot() else {
             // 作っている途中なら、次の周期に見る。落ちた・まだ無いなら、要求を待たずに作り直す（最初の tick は、新しい root が
-            // 置いた周期の後）
-            restart(root, &resident).await;
+            // 置いた周期の後）。待っている間に応答のコールバックが落ちていたら、その間が過ぎてから
+            drop(turn);
+            rebuild = !root.rest().is_zero();
+            if !rebuild {
+                restart(root, &resident).await;
+            }
             continue;
         };
+        // 作り直しを待っている間に要求が作った・待っている間に周期が変わった: 数え直す
+        if std::mem::take(&mut rebuild) || root.changed.get() {
+            continue;
+        }
         // 塞がったままなら、この回は飛ばす
         let Ok(inst) = slot.lend(&mut QueueWait::new()).await else {
             continue;
@@ -455,12 +693,17 @@ async fn tick(ticking: Ticking) {
             slot.release(inst);
             return;
         }
-        if root.call(slot, inst, None).await {
-            failures = 0;
-        } else {
-            failures = failures.saturating_add(1);
-            restart(root, &resident).await;
-        }
+        #[cfg(test)]
+        let started = Instant::now();
+        // 前に終わった要求の context の `proxy_on_delete`（[`MAX_DELETES_PER_USE`] 件まで）も、この回の時間に数える
+        let mut used = Duration::ZERO;
+        let done = metering::timed(&mut used, root.call(slot, inst, None)).await;
+        #[cfg(test)]
+        root.ticks
+            .borrow_mut()
+            .push((started, used, Instant::now()));
+        root.rest_for(used);
+        rebuild = !done;
     }
 }
 
@@ -494,10 +737,10 @@ impl Drop for Sending {
 async fn send_waiting(sending: Sending) {
     let root = &sending.0;
     while let Some(work) = root.next() {
-        let bytes = work.bytes;
+        let (bytes, by_root) = (work.bytes, work.by_root);
         // 1 件の panic で、残りの呼び出しを失わない
         CatchUnwindFuture::new(finish(Rc::clone(root), work)).await;
-        root.calls.borrow_mut().bytes -= bytes;
+        root.sent(bytes, by_root);
         // すぐに終わる呼び出しが続いても、ほかのタスクを待たせない
         crate::runtime::yield_now().await;
     }
@@ -508,10 +751,13 @@ async fn finish(root: Rc<Root>, work: Work) {
     let Work {
         token, call, slot, ..
     } = work;
+    // 応答を渡し終えるか捨てるまで（インスタンスを待つ間も）数える
+    let held = HeldBody::new(Rc::clone(&root));
     let response = match call {
         Some(call) => {
             let started = Instant::now();
-            let response = FilterEngine::execute_http_call_inline(&root.module, call).await;
+            let response =
+                FilterEngine::execute_http_call_inline(&root.module, call, Some(&held)).await;
             if response.headers.iter().any(|(k, _)| k == b"x-wasm-error") {
                 let left = MIN_FAILED_CALL.saturating_sub(started.elapsed());
                 if !left.is_zero() {
@@ -527,6 +773,8 @@ async fn finish(root: Rc<Root>, work: Work) {
             trailers: Vec::new(),
         },
     };
+    // 並び直す間も、順番は持ったまま（応答は、来た順に届ける）
+    let _turn = root.turn().await;
     loop {
         release_replaced();
         let Some(slot) = slot.upgrade() else { return };

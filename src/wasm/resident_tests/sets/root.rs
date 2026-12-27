@@ -1,8 +1,10 @@
 //! 使い回すインスタンスの root が後で受けるコールバック（`super::super::super::root`）: 周期の `proxy_on_tick`（B-967）と、
 //! 待たない `proxy_http_call` の応答（B-966）
 
-use super::super::super::root::after_failed_ticks;
+use super::super::super::metering::Limits;
+use super::super::super::root::{after_failures, HeldBody, Root, MAX_HELD_BODIES};
 use super::*;
+use std::io::{Read, Write};
 use std::rc::Weak;
 
 /// root と要求の数えを持つモジュール。root のコールバックは、ID が 1 でなければトラップする。
@@ -29,6 +31,7 @@ fn module(p: Parts) -> String {
   (import "env" "proxy_http_call"
     (func $http_call (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
   (import "env" "proxy_set_tick_period_milliseconds" (func $set_period (param i32) (result i32)))
+  (import "env" "proxy_get_current_time_nanoseconds" (func $now (param i32) (result i32)))
   (memory (export "memory") 1)
   (data (i32.const 32) "no-such-upstream")
   (global $conf (mut i32) (i32.const 0))
@@ -40,9 +43,20 @@ fn module(p: Parts) -> String {
   (global $status (mut i32) (i32.const 0))
   (global $seen (mut i32) (i32.const 0))
   (func $period (param i32) (if (call $set_period (local.get 0)) (then unreachable)))
+  (func $spin (param $n i32)
+    (loop $l
+      (local.set $n (i32.sub (local.get $n) (i32.const 1)))
+      (br_if $l (local.get $n))))
+  ;; 実時間で `$ms` の間回る
+  (func $burn (param $ms i64) (local $until i64)
+    (drop (call $now (i32.const 136)))
+    (local.set $until (i64.add (i64.load (i32.const 136)) (i64.mul (local.get $ms) (i64.const 1000000))))
+    (loop $l
+      (drop (call $now (i32.const 136)))
+      (br_if $l (i64.lt_u (i64.load (i32.const 136)) (local.get $until)))))
   (func $send
     (global.set $status (call $http_call (i32.const 32) (i32.const 16) (i32.const 0) (i32.const 0)
-      (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 1000) (i32.const 128)))
+      (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 60000) (i32.const 128)))
     (if (i32.eqz (global.get $status))
       (then (global.set $sent (i32.add (global.get $sent) (i32.const 1))))))
   (func $root (param i32) (if (i32.ne (local.get 0) (i32.const 1)) (then unreachable)))
@@ -57,7 +71,7 @@ fn module(p: Parts) -> String {
     (global.set $ticks (i32.add (global.get $ticks) (i32.const 1)))
     (global.set $seen (global.get $requests))
     {tick})
-  (func (export "proxy_on_http_call_response") (param $c i32) (param i32 i32 i32 i32)
+  (func (export "proxy_on_http_call_response") (param $c i32) (param i32 i32) (param $body i32) (param i32)
     (call $root (local.get $c))
     (global.set $responses (i32.add (global.get $responses) (i32.const 1)))
     (global.set $seen (global.get $deleted))
@@ -157,13 +171,22 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 
 /// `parts` のモジュール 1 つ（`name`）のエンジン。`cpu_ms` は 1 回のコールバックの CPU の上限
 fn start(name: &'static str, parts: Parts, cpu_ms: u64) -> (Arc<FilterEngine>, ModuleRef) {
+    start_metered(name, parts, cpu_ms, Metering::Fuel)
+}
+
+fn start_metered(
+    name: &'static str,
+    parts: Parts,
+    cpu_ms: u64,
+    metering: Metering,
+) -> (Arc<FilterEngine>, ModuleRef) {
     let engine = with_module(&module(parts), |path| {
         let defaults = WasmDefaults {
             max_execution_time_ms: cpu_ms,
             yield_interval_us: 1,
             ..Default::default()
         };
-        let mut config = wasm_config(path, &[name], true, CLOSED, defaults, Metering::Fuel);
+        let mut config = wasm_config(path, &[name], true, CLOSED, defaults, metering);
         config.modules[0].capabilities.max_http_calls = usize::MAX;
         Arc::new(FilterEngine::new(&config).expect("engine"))
     });
@@ -176,8 +199,68 @@ async fn send_headers(engine: &Arc<FilterEngine>, module: &ModuleRef, n: usize) 
     r.log().await;
 }
 
-fn root_of(engine: &FilterEngine, name: &str) -> Rc<super::super::super::root::Root> {
+fn root_of(engine: &FilterEngine, name: &str) -> Rc<Root> {
     engine.get_module(name).unwrap().pool.root().unwrap()
+}
+
+/// 落ちるまで、このスレッドの `http_call` の宛先になる上流。接続ごとに、要求の見出しを読んでから `body` バイトの本文を返して閉じる
+struct Upstream(std::net::SocketAddr, Arc<std::sync::atomic::AtomicBool>);
+
+impl Upstream {
+    fn start(body: usize) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::clone(&done);
+        let mut response =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {body}\r\n\r\n").into_bytes();
+        response.resize(response.len() + body, b'x');
+        let response: Arc<[u8]> = response.into();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let (Ok(mut stream), response) = (stream, Arc::clone(&response)) else {
+                    continue;
+                };
+                std::thread::spawn(move || {
+                    let (mut request, mut buf) = (Vec::new(), [0u8; 1024]);
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match stream.read(&mut buf) {
+                            Ok(n) if n > 0 => request.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    let _ = stream.write_all(&response);
+                });
+            }
+        });
+        UPSTREAM.with(|u| u.set(Some(addr)));
+        Self(addr, done)
+    }
+}
+
+impl Drop for Upstream {
+    fn drop(&mut self) {
+        UPSTREAM.with(|u| u.set(None));
+        self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+        // 理由付き allow: 受けるスレッドを終わらせる（試験の後片付け。データプレーンの外）
+        #[allow(clippy::disallowed_methods)]
+        let _ = std::net::TcpStream::connect(self.0);
+    }
+}
+
+/// `name` のインスタンスを借りたままにする（空いていること）。返すまで、要求も root のコールバックも列で待つ
+fn hold(engine: &FilterEngine, name: &str) -> (Rc<InstanceSlot>, PooledInstance) {
+    let module = engine.get_module(name).unwrap();
+    let slot = module
+        .pool
+        .resident(&module.configuration)
+        .live_slot()
+        .unwrap();
+    let inst = slot.take_free().expect("a free instance");
+    (slot, inst)
 }
 
 /// 周期の tick は、要求と同じインスタンスの root で、要求が書いた状態を見て走る。周期は要求の段からも替えられ、0 で止まり、
@@ -344,8 +427,8 @@ fn b966_a_call_repeated_after_a_failure_waits() {
     });
 }
 
-/// 待つ呼び出しは 4,096 件まで（同時に送っている 256 件のほかに）: root のコールバックでは断り（INTERNAL_FAILURE）、要求の段が
-/// 残したものは捨てる
+/// 待つ呼び出しは 4,096 件まで（同時に送っている 256 件のほかに。root のコールバックが出したものは、要求が残したもので一杯でも
+/// 64 件まで）: root のコールバックでは断り（INTERNAL_FAILURE）、要求の段が残したものは捨てる
 #[test]
 fn b966_root_calls_are_bounded() {
     if !runtime_available() {
@@ -382,11 +465,248 @@ fn b966_root_calls_are_bounded() {
     });
 }
 
+/// 要求の段が残した呼び出しが列を埋めていても、tick の呼び出しは受ける（要求で鍵やトークンの更新を止められない）。その数も
+/// 決まっている
+#[test]
+fn f425_calls_left_by_requests_do_not_refuse_root_calls() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        HOLD_HTTP_CALLS.with(|h| h.set(true));
+        let parts = Parts {
+            // 断られるまで出す
+            tick: "(call $period (i32.const 0)) (global.set $sent (i32.const 0))
+              (loop $next (call $send) (br_if $next (i32.and (i32.eqz (global.get $status))
+                (i32.lt_u (global.get $sent) (i32.const 10000)))))",
+            headers: "(if (i32.eq (local.get $n) (i32.const 3)) (then (loop $next (call $send)
+                (br_if $next (i32.rem_u (global.get $sent) (i32.const 1000))))))
+              (if (i32.eq (local.get $n) (i32.const 6)) (then (call $period (i32.const 1))))",
+            ..Default::default()
+        };
+        const NAME: &str = "f425-reserved";
+        let (engine, m) = start(NAME, parts, 100);
+        for _ in 0..6 {
+            send_headers(&engine, &m, 3).await;
+        }
+        let root = root_of(&engine, NAME);
+        // 256 件を送り始めて空いた分も、要求が埋める
+        turns(5).await;
+        send_headers(&engine, &m, 3).await;
+        assert_eq!((root.waiting(), root.sending()), (4096, 256));
+        send_headers(&engine, &m, 6).await;
+        until("the only tick", || !root.is_ticking()).await;
+        let s = look(&engine, &m).await;
+        assert_eq!((s.ticks, s.sent, s.status), (1, 64, 10), "{s:?}");
+        assert_eq!(root.waiting(), 4096 + 64);
+        HOLD_HTTP_CALLS.with(|h| h.set(false));
+    });
+}
+
+/// 受けている途中と、root へ届けるのを待っている応答の本文は、合わせて 64 MiB まで。溢れた呼び出しは失敗の応答になり、届け終えれば
+/// 数えは 0 に戻る
+#[test]
+fn f425_the_bodies_that_wait_for_the_root_are_bounded() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    const MIB: usize = 1024 * 1024;
+    crate::runtime::block_on(async {
+        let _upstream = Upstream::start(MIB);
+        HOLD_HTTP_CALLS.with(|h| h.set(true));
+        let parts = Parts {
+            // 本文が 1 MiB でない応答の数を `requests` に数える
+            response: "(if (i32.ne (local.get $body) (i32.const 1048576))
+              (then (global.set $requests (i32.add (global.get $requests) (i32.const 1)))))",
+            headers:
+                "(global.set $requests (i32.const 0))
+              (loop $next (call $send) (br_if $next (i32.lt_u (global.get $sent) (i32.const 100))))",
+            ..Default::default()
+        };
+        const NAME: &str = "f425-bodies";
+        let (engine, m) = start(NAME, parts, 100);
+        send_headers(&engine, &m, 2).await;
+        let root = root_of(&engine, NAME);
+        // 届けられない間に、全部の呼び出しを終わらせる
+        let (slot, inst) = hold(&engine, NAME);
+        HOLD_HTTP_CALLS.with(|h| h.set(false));
+        let queued = || slot.queue().queued + root.queued_turns();
+        until("the exchanges end", || queued() == 100).await;
+        let (held, most) = root.held();
+        assert!(most <= MAX_HELD_BODIES, "{most}");
+        // 長さの分かっている応答の確保は、ちょうどその長さ
+        assert_eq!(held % MIB, 0, "{held}");
+        assert!(held >= MIB, "{held}");
+        slot.release(inst);
+        drop(slot);
+        let s = look_until(&engine, &m, "the responses", |s| s.responses == 100).await;
+        assert_eq!(s.requests as usize, 100 - held / MIB, "{s:?}");
+        assert!(s.requests >= 36, "{s:?}");
+        until("the calls end", || root.sending() == 0).await;
+        assert_eq!(root.held().0, 0);
+        assert_eq!(s.configured, 1);
+    });
+}
+
+/// 合計の上限は、ほかに溜めている本文が在るときだけ当てる（1 件は 1 件の上限まで通す）。数えは、捨てれば戻る
+#[test]
+fn f425_one_body_passes_when_no_other_waits() {
+    let limits = Limits::new(&WasmConfig::default());
+    let root = Root::new(Arc::from("f425-one-body"), limits, Weak::new());
+    let body = || HeldBody::new(Rc::clone(&root));
+    let (large, small) = (body(), body());
+    assert!(large.grow(1) && large.grow(MAX_HELD_BODIES + 1));
+    assert!(!small.grow(1));
+    assert_eq!(root.held().0, MAX_HELD_BODIES + 1);
+    drop(large);
+    assert!(small.grow(1));
+    let next = body();
+    assert!(!next.grow(MAX_HELD_BODIES) && next.grow(MAX_HELD_BODIES - 1));
+    next.release();
+    assert_eq!(root.held().0, 1);
+    drop((next, small));
+    assert_eq!(root.held().0, 0);
+}
+
+/// 応答が溜まった所へ来た要求が待つ root のコールバックは 1 つまで
+#[test]
+fn f425_a_request_waits_for_one_root_callback() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        let parts = Parts {
+            headers: "(if (i32.eq (local.get $n) (i32.const 3)) (then
+              (loop $next (call $send) (br_if $next (i32.lt_u (global.get $sent) (i32.const 256))))))",
+            ..Default::default()
+        };
+        const NAME: &str = "f425-turns";
+        let (engine, m) = start(NAME, parts, 100);
+        HOLD_HTTP_CALLS.with(|h| h.set(true));
+        send_headers(&engine, &m, 3).await;
+        let root = root_of(&engine, NAME);
+        let (slot, inst) = hold(&engine, NAME);
+        HOLD_HTTP_CALLS.with(|h| h.set(false));
+        let queued = || slot.queue().queued + root.queued_turns();
+        until("256 responses", || queued() == 256).await;
+        let mut request = Box::pin(look(&engine, &m));
+        advance(&mut request, 1).await;
+        slot.release(inst);
+        drop(slot);
+        let s = request.await;
+        assert!(s.responses <= 1, "{s:?}");
+        look_until(&engine, &m, "all the responses", |s| s.responses == 256).await;
+    });
+}
+
+/// 上限の 6 割を使う tick は、要求を挟まずに続けて成功し（毎回、上限を入れ直す）、次の回までの間は、使った時間より短くならない
+#[test]
+fn f425_heavy_ticks_leave_as_much_time_as_they_use() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        for (name, metering, tick, cpu_ms) in [
+            (
+                "f425-heavy",
+                Metering::Clock,
+                "(call $burn (i64.const 60))",
+                100,
+            ),
+            (
+                "f425-fuel",
+                Metering::Fuel,
+                "(call $spin (i32.const 100000))",
+                1,
+            ),
+        ] {
+            let parts = Parts {
+                configure: EVERY_MS,
+                tick,
+                ..Default::default()
+            };
+            let (engine, m) = start_metered(name, parts, cpu_ms, metering);
+            send_headers(&engine, &m, 2).await;
+            let root = root_of(&engine, name);
+            until("six ticks", || root.ticks().len() >= 6).await;
+            let ticks = root.ticks();
+            for pair in ticks.windows(2) {
+                let ((_, used, end), (next, ..)) = (pair[0], pair[1]);
+                assert!(used > Duration::ZERO, "{name}");
+                assert!(next.duration_since(end) >= used, "{name}: {ticks:?}");
+            }
+            let s = look(&engine, &m).await;
+            assert_eq!(s.configured, 1, "{name}: {s:?}");
+            assert!(s.ticks >= 6, "{name}: {s:?}");
+        }
+    });
+}
+
+/// 落ちる root のコールバックは、作り直しの間を延ばす: 応答で必ず落ちる（周期は在る）・周期を応答で置く・1 回おきに落ちる
+#[cfg(feature = "metrics")]
+#[test]
+fn f425_failing_root_callbacks_slow_the_restarts_down() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        let _upstream = Upstream::start(2);
+        for (name, phase, parts) in [
+            (
+                "f425-response-traps",
+                "http_call_response",
+                Parts {
+                    configure: "(call $send) (call $period (i32.const 1))",
+                    response: "unreachable",
+                    ..Default::default()
+                },
+            ),
+            (
+                "f425-response-period",
+                "tick",
+                Parts {
+                    configure: "(call $send)",
+                    response: EVERY_MS,
+                    tick: "unreachable",
+                    ..Default::default()
+                },
+            ),
+            (
+                "f425-every-other",
+                "tick",
+                Parts {
+                    configure: EVERY_MS,
+                    tick: "(if (i32.eq (global.get $ticks) (i32.const 2)) (then unreachable))",
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let (engine, m) = start(name, parts, 100);
+            let since = std::time::Instant::now();
+            send_headers(&engine, &m, 2).await;
+            // 要求は初めの 1 つだけ: 7 回落ちるまでに、6 回作り直している
+            until(name, || {
+                failures_with(name, phase, "trap", "continued") >= 7.0
+            })
+            .await;
+            // 10 + 20 + … + 320 ms
+            let elapsed = since.elapsed();
+            assert!(elapsed >= Duration::from_millis(630), "{name}: {elapsed:?}");
+            assert_eq!(engine.pool_generation(name), 0);
+        }
+    });
+}
+
 #[test]
 fn b967_failing_ticks_wait_longer_each_time() {
-    let waits: Vec<_> = (0..9).map(|n| after_failed_ticks(n).as_millis()).collect();
+    let waits: Vec<_> = (0..9).map(|n| after_failures(n).as_millis()).collect();
     assert_eq!(waits, [0, 10, 20, 40, 80, 160, 320, 640, 1000]);
-    assert_eq!(after_failed_ticks(u32::MAX), Duration::from_secs(1));
+    assert_eq!(after_failures(u32::MAX), Duration::from_secs(1));
 }
 
 /// 落ち続ける tick は、要求が来なくてもインスタンスを作り直して、間を延ばしながら続く。その間も要求は通る

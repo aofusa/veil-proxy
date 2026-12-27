@@ -1857,7 +1857,7 @@ impl FilterEngine {
                     }
                 };
                 let token = call.token;
-                let response = Self::execute_http_call_inline(&module.name, call).await;
+                let response = Self::execute_http_call_inline(&module.name, call, None).await;
 
                 // B-56: 外部 I/O を待っていた間にエポックが進んで（B-173 以降は時間で）締切が過ぎていると、
                 // resume 直後にトラップする。再開直前に猶予を与え直す（`Parked::resume`）。
@@ -1908,10 +1908,12 @@ impl FilterEngine {
     }
 
     /// F-62: 上流を解決し、HTTP コールをワーカーのランタイムの上で実行する（B-950）。
-    /// エラー時は tick スレッド経路と同一規約のエラー応答（502/503/504）を返す。
+    /// エラー時は tick スレッド経路と同一規約のエラー応答（502/503/504）を返す。`held` は、応答の本文を数える先
+    /// （root の呼び出しだけ。[`super::root`]）
     pub(super) async fn execute_http_call_inline(
         module_name: &str,
         call: super::types::PendingHttpCall,
+        held: Option<&super::root::HeldBody>,
     ) -> super::types::HttpCallResponse {
         use super::types::HttpCallResponse;
 
@@ -1928,6 +1930,9 @@ impl FilterEngine {
                 let server = group.select("0.0.0.0")?;
                 Some((server.target.clone(), group.tls_profile()))
             });
+
+        #[cfg(test)]
+        let resolved = super::resident_tests::upstream().or(resolved);
 
         let Some((target, tls)) = resolved else {
             crate::logging::log_throttled!(
@@ -1959,6 +1964,7 @@ impl FilterEngine {
             call,
             target,
             tls,
+            held,
         ))
         .await
     }

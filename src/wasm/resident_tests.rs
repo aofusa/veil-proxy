@@ -27,6 +27,8 @@ thread_local! {
     static POOL_EXHAUSTED: Cell<usize> = const { Cell::new(0) };
     /// インスタンスの列で待つ時間の上限（`None` は製品の値）
     static QUEUE_WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
+    /// `http_call` の宛先（在れば、設定の上流の代わりに使う）
+    static UPSTREAM: Cell<Option<std::net::SocketAddr>> = const { Cell::new(None) };
     /// メトリクスのホスト関数（定義・加算）が、次から panic する回数
     static METRIC_PANICS: Cell<usize> = const { Cell::new(0) };
 }
@@ -89,6 +91,13 @@ pub(super) async fn http_call_gate() {
     while HOLD_HTTP_CALLS.with(Cell::get) {
         yield_now().await;
     }
+}
+
+/// [`UPSTREAM`] が在れば、その宛先
+pub(super) fn upstream() -> Option<(crate::config::ProxyTarget, crate::upstream_tls::TlsProfile)> {
+    let addr = UPSTREAM.with(Cell::get)?;
+    let target = crate::config::ProxyTarget::parse(&format!("http://{addr}"))?;
+    Some((target, crate::upstream_tls::TlsProfile::Verify))
 }
 
 /// 要求ヘッダの数で振る舞いを変えるモジュール。context ごとに「作った」「要求の段を見た」を覚え、作っていない context の

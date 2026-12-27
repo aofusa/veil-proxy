@@ -665,9 +665,10 @@ impl Resident {
                 // B-966: 起動の間に出した呼び出しも、これからの要求が待たずに残す呼び出しも、このインスタンスの root のもの。
                 // B-967: 起動の間に置いた周期
                 let ctx = &mut inst.guest.store.data_mut().http_ctx;
-                ctx.http_calls = HttpCalls::Instance(id);
+                ctx.http_calls = HttpCalls::Root(id);
                 let period = ctx.tick_period_ms;
                 ctx.recycle();
+                ctx.leave_root_callback();
                 slot.release(inst);
                 if current && self.leaving.get() && unwanted {
                     // 作っている間に、どのルートも使わなくなった: このまま無くなる。交代したものに数えると、処理中の
