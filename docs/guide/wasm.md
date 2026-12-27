@@ -531,8 +531,9 @@ Reuse keeps state; it does not add callbacks. With or without `instance_reuse`, 
 (periodic work) or `proxy_on_queue_ready` (shared-queue notifications), and the response to an HTTP or gRPC call that a
 filter makes while an instance starts (`proxy_on_vm_start`, `proxy_on_configure`) does not reach the instance that made
 the call. A filter that depends on any of these does not work. For a module without `instance_reuse`, veil logs a warning
-at startup and on reload when the module sets a tick period, makes HTTP calls or registers a shared queue while it
-starts. Filters that the mesh control plane configures
+at startup or on reload when the module sets a tick period, makes HTTP calls or registers a shared queue while it
+starts, and `veil -t` prints it on standard error. A reload repeats the warning only when the module file or what the
+module asks for has changed since the last one. Filters that the mesh control plane configures
 (WasmPlugin) cannot turn `instance_reuse` on.
 
 Each worker keeps one instance per module and per distinct `module_configuration`, and it holds the HTTP contexts of all
@@ -601,7 +602,8 @@ The order and the arguments of the callbacks are the same either way, and `on_lo
 veil reserves the slots for reused instances when it starts, in addition to `total_memories` and `total_tables`
 ([Pooling Allocator Settings](#pooling-allocator-settings)): two per worker thread for each module and
 `module_configuration` that the routes use (one in use, and one that was replaced and still serves the requests that
-started in it). Every listener (TLS, cleartext, HTTP/3) has its own workers, `threads` each. When the routes use a module
+started in it). Every listener (TLS, cleartext, HTTP/3) has its own workers, `threads` each; the slots also count the
+workers of a cleartext listener that only redirects to HTTPS, although they create no instances. When the routes use a module
 with `instance_reuse`, `total_memories` and `total_tables` then limit only the instances of the other modules, and the
 smaller of the two applies.
 
@@ -610,11 +612,23 @@ The linear memory of all instances is therefore at most `max_memory_size` × (`t
 that the routes use. For example, with 4 TLS workers, 4 HTTP/3 workers and one `instance_reuse` module that has two
 configurations, veil adds 2 × 2 × 8 = 32 slots.
 
-Each slot reserves about 4 GiB of address space (not memory), and a reload that loads the modules again holds the old and
-the new ones at the same time. On 64-bit Linux, keep `total_memories` + 2 × *configurations* × *worker threads* below about
-16,000. When the slots, counted twice for a reload, cannot fit in the address space, veil rejects the configuration at
-startup, on reload and in `veil -t`. On OpenBSD veil does not use the pooling allocator: no slots are
-reserved and these limits do not apply.
+Each slot reserves about 4 GiB of address space (not memory), and a reload that loads the modules again holds the slots of
+the running modules and of the new ones at the same time. When routes use a module with `instance_reuse`, veil checks
+before it loads the modules that the slots fit:
+
+- If they cannot fit even once, veil rejects the configuration (at startup, on reload and in `veil -t`).
+- If they fit once but not twice, veil starts and logs a warning (`veil -t` prints it on standard error). A reload that
+  loads the modules again is then rejected, the previous configuration stays in effect, and a restart applies the change.
+- A reload is checked with the slots of the running modules plus those of the new ones, so a reload from a large
+  configuration to a small one can go through.
+
+On Linux veil also counts memory mappings against `vm.max_map_count`, which it reads once at startup: two for each slot
+(at least 1,000 slots) and two more for each reused instance (*configurations* × *worker threads*). With the kernel
+default of 65530 and `total_memories = 128`, reloads are rejected above about 5,400 *configurations* × *worker threads*, and
+startup above about 10,800. With a high enough `vm.max_map_count` (some distributions set 1048576), the 64-bit address
+space sets the limits on x86-64: about 8,000 and 16,000. To get below a limit, use fewer configurations of
+`instance_reuse` modules, fewer worker threads or a smaller `total_memories`. On OpenBSD veil does not use the pooling
+allocator: no slots are reserved and these limits do not apply.
 
 #### When an Instance Fails
 
@@ -764,9 +778,15 @@ closed.
 At startup and on reload veil runs each module's `_start` (or `_initialize`), `proxy_on_context_create` for the root
 context, `proxy_on_vm_start` and `proxy_on_configure` once for each distinct configuration that the module has in the
 routes and `[[l4]]` listeners (`configuration` from `[[wasm.modules]]`, merged with their `module_configuration`). A module
-that none of them uses is checked with its `configuration`. A reload that keeps the running modules, described below,
-checks only the configurations that it adds. While `total_memories` instances are in use by requests, that check waits
-about one second for a free one, and then the reload is rejected.
+that none of them uses is checked with its `configuration`; a `configuration` that every route and listener overrides is
+not checked by itself. A reload that keeps the running modules, described below, checks only the configurations that it
+adds. While `total_memories` instances are in use by requests, that check waits about one second for a free one, and then
+the reload is rejected. veil logs how many configurations it checked and how long the check took.
+
+A reload does not change the `[[l4]]` listeners, so its check uses the `[[l4]]` configurations of the running listeners,
+not the ones in the file (startup and `veil -t` use the file). If new modules reject a running configuration, the reload
+follows the rules below; to apply a change to `[[l4]]`, restart veil. A reload that removes or disables a module that a
+running `[[l4]]` listener uses is rejected, because its connections would pass without the filter.
 
 - A module that cannot be instantiated, or that traps in `_start`, `_initialize` or `proxy_on_context_create`
   (including exceeding its CPU limit), is broken: the configuration is rejected under every `failure_policy`.
@@ -781,15 +801,18 @@ The error names the route or listener whose `module_configuration` the module re
 or gRPC calls the module makes in it.
 
 A reload loads the modules again from the new `[wasm]` section, so modules (and `data_files`) that the reload adds or
-changes take effect from the next request; requests already in progress finish with the previous modules. Routes
+changes take effect from the next request; requests already in progress finish with the previous modules. Every such
+reload also runs `proxy_on_vm_start` and `proxy_on_configure` again on every worker for each configuration of an
+`instance_reuse` module, which costs CPU and memory (the previous instances stay until their requests end). Routes
 and `[[l4]]` listeners may list only modules defined in an enabled `[wasm]` section; any other name rejects the
 configuration. On FreeBSD in capability mode veil cannot open `.wasm` files after startup, so it rejects a reload
 that changes `[wasm]` (restart to apply such changes).
 
 On Linux with `[security] seccomp_mode = "filter"` or `"strict"`, veil cannot create executable memory after startup,
 so a reload cannot compile modules to native code. If the reloaded `[wasm]` section and the module and `data_files`
-files are unchanged, the reload keeps the running modules (it does not run `_start` or `proxy_on_configure` again)
-and applies the rest of the configuration. A reload that changes `[wasm]` or one of those files is rejected and the
+files are unchanged, the reload keeps the running modules and applies the rest of the configuration. veil then runs
+`_start`, `proxy_on_configure` and the other startup callbacks only for the configurations that the reload adds (in the
+check above, and when the workers create their instances); instances of unchanged configurations stay. A reload that changes `[wasm]` or one of those files is rejected and the
 previous configuration stays in effect; restart veil to apply it. With `interpreter = true` the modules need no
 executable memory, so such a reload works as usual. With `seccomp_mode = "log"` veil makes the same decision but lets
 a reload that has to compile modules through and logs a warning, so the kernel log shows only the compilations that

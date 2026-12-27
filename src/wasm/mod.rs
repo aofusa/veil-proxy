@@ -102,7 +102,9 @@ pub use queue_notify::{
 pub use registry::{uses_pulley, ModuleRegistry};
 // 使い回すインスタンスの組の一覧（設定の読み込みが作る。F-425）
 pub(crate) use resident::release_unused;
-pub(crate) use resident_set::{ResidentSet, ResidentSetBuilder};
+pub(crate) use resident_set::{
+    read_map_count_limit, PoolLoad, ResidentSet, ResidentSetBuilder, WorkerThreads,
+};
 pub use tick_manager::{
     get_min_tick_period, get_tick_stats, process_ticks, register_tick, TickStats,
 };
@@ -116,24 +118,32 @@ pub fn init(config: &WasmConfig) -> anyhow::Result<FilterEngine> {
 }
 
 /// 設定の読み込みの [`init`]: ルートが使う、使い回すモジュールの組と、要求の段を走らせるスレッドの数の分の枠を足す（F-425）。
-/// 同じ大きさのエンジンが `engines` 個、番地の空間に収まらなければ断る（B-1107）
+/// 枠が番地の空間と写像の数に収まるかは、作る前に `load` に応じて検査する（B-1107）
 pub(crate) fn init_for_routes(
     config: &WasmConfig,
     residents: std::sync::Arc<ResidentSet>,
-    threads: usize,
-    engines: u32,
+    threads: WorkerThreads,
+    load: PoolLoad,
 ) -> anyhow::Result<FilterEngine> {
-    if let Some(why) = resident_set::address_space_error(
+    let extra = residents.reserve(threads.requests);
+    let pool = resident_set::PoolFootprint::new(
         &config.defaults.pooling,
-        residents.reserve(threads),
+        extra,
+        residents.len().saturating_mul(threads.instances),
         uses_pulley(config),
-        engines,
-    ) {
-        anyhow::bail!(why);
+    );
+    let limits = resident_set::SpaceLimits::current();
+    let warning =
+        resident_set::check_pool_space(pool, extra, load, limits).map_err(anyhow::Error::msg)?;
+    let mut engine = init_engine(config, || {
+        FilterEngine::with_residents(config, Some(residents), threads.requests)
+    })?;
+    engine.pool = pool;
+    if let Some(warning) = warning {
+        ftlog::warn!("{}", warning);
+        engine.startup_warnings.push(warning);
     }
-    init_engine(config, || {
-        FilterEngine::with_residents(config, Some(residents), threads)
-    })
+    Ok(engine)
 }
 
 fn init_engine(
@@ -146,7 +156,7 @@ fn init_engine(
     http_executor::set_max_response_bytes(config.http_call_max_response_bytes);
     shared_data::set_max_keys(config.shared_data_max_keys);
     let mut engine = build()?;
-    engine.skipped_at_startup = engine.validate_by_failure_policy()?;
+    engine.startup_warnings = engine.validate_by_failure_policy()?;
     Ok(engine)
 }
 

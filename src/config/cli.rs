@@ -231,6 +231,9 @@ pub fn test_config_for_startup(path: &Path) -> io::Result<()> {
     #[cfg(all(target_os = "linux", feature = "vds"))]
     let _served = super::ServedFileLoad::begin();
     let mut config = check_config_file(path)?;
+    // 起動と同じ枠の検査（B-1107）のための値
+    #[cfg(feature = "wasm")]
+    crate::wasm::read_map_count_limit();
     // 起動と同じ Landlock の許可の警告（F-344 の秘密鍵・F-345 の制御プレーンの名前解決のファイル。誤りにはしない）
     #[cfg(target_os = "linux")]
     if config.security.enable_landlock {
@@ -261,11 +264,14 @@ pub fn test_config_for_startup(path: &Path) -> io::Result<()> {
     if let Some(engine) = super::loaded::build_wasm_engine(
         config.wasm.as_ref(),
         resolved.residents,
-        super::loaded::request_threads(&config, &normalize_listeners(&config)?),
-        super::loaded::engines_during_reload(&config),
+        super::loaded::worker_threads(&config, &normalize_listeners(&config)?),
+        crate::wasm::PoolLoad::Start {
+            engines: super::loaded::engines_during_reload(&config),
+        },
     )? {
-        // B-974: 拒否しなかった失敗（`fail_open`）の `error!` は、`-t` ではロガーの前なので出ない。標準エラーへ出す
-        for message in engine.skipped_at_startup() {
+        // B-974: 拒否しなかった失敗（`fail_open`）の `error!` と読み込みの警告は、`-t` ではロガーの前なので出ない。
+        // 標準エラーへ出す
+        for message in engine.startup_warnings() {
             eprintln!("veil: warning: {message}");
         }
     }

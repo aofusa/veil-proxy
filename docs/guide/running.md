@@ -304,7 +304,8 @@ Changing any of the following in the file and reloading does **not** take effect
 - `[server] listen`, `listen_cleartext`, `threads`
 - `[server] http2_enabled` (the TLS ALPN list is built at startup; connections that negotiated h2 keep using HTTP/2)
 - `[http3] enabled`, `listen`
-- the `[[l4]]` listeners (`name`, `listen`, `protocol`)
+- the `[[l4]]` listeners (`name`, `listen`, `protocol`, and their `wasm_modules` and `module_configuration`, including the
+  module's own `configuration`; see [WASM extensions](wasm.md#failure-handling) for how a reload checks them)
 - the `[[listener]]` entries (adding or removing one, `name`, `listen`, `tls`, `http2`, `http3`, `http3_listen`,
   `threads`, `unix_socket_permissions`). Their plaintext policy (`allow_http`, `allow_h2c`, `secure_redirect`,
   `redirect_to`) **is** applied by reload, like the `[server]` keys of `listen_cleartext`; when the listener set

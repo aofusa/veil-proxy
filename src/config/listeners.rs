@@ -87,10 +87,23 @@ impl ListenerSpec {
     /// 要求の段を走らせるスレッドの数（TCP・UDS のワーカーと、HTTP/3 のワーカー）
     #[cfg(feature = "wasm")]
     pub(super) fn request_threads(listeners: &[Self], default: usize) -> usize {
+        listeners.iter().map(|l| l.stage_threads(default)).sum()
+    }
+
+    /// [`Self::request_threads`] のうち、使い回すインスタンスを先に作るスレッドの数。受けた要求を全部 https へ返す平文の
+    /// リスナーのワーカーは作らない（`upstream::keep_worker_instances`）
+    #[cfg(feature = "wasm")]
+    pub(super) fn instance_threads(listeners: &[Self], default: usize) -> usize {
         listeners
             .iter()
-            .map(|l| l.worker_count(default) * (1 + usize::from(l.http3.is_some())))
+            .filter(|l| l.tls || !l.cleartext.secure_redirect)
+            .map(|l| l.stage_threads(default))
             .sum()
+    }
+
+    /// このリスナーの、要求の段を走らせるスレッドの数
+    fn stage_threads(&self, default: usize) -> usize {
+        self.worker_count(default) * (1 + usize::from(self.http3.is_some()))
     }
 
     /// 起動時のログの 1 行（`listener "https" 0.0.0.0:8443 tls alpn=h2,http/1.1 http3=0.0.0.0:8443 workers=N`）
@@ -597,6 +610,19 @@ tls = true
 http3 = true
 threads = 4
 "#;
+
+    /// 使い回すインスタンスを先に作るスレッドは、受けた要求を全部 https へ返す平文のリスナー（`plain`）を数えない
+    #[cfg(all(feature = "wasm", feature = "http2"))]
+    #[test]
+    fn b1107_redirecting_listeners_start_no_instances() {
+        let text = format!("{}{}", ARENA, TLS).replace(
+            "name = \"plain\"",
+            "name = \"plain\"\nsecure_redirect = true",
+        );
+        let s = specs(&text).unwrap();
+        let all = ListenerSpec::request_threads(&s, 8);
+        assert_eq!(ListenerSpec::instance_threads(&s, 8), all - 8);
+    }
 
     // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
     #[cfg(feature = "http2")]

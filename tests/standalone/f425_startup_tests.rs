@@ -1,6 +1,6 @@
 //! F-425: `instance_reuse = true` のモジュールは、起動とリロードの後、要求を待たずに各ワーカーでインスタンスを作る。起動の検査は
-//! ルートの `module_configuration` も見る（B-986）。使い回さないモジュールの root への届かないコールバックは警告する。リロードで
-//! 番地の空間に収まらなくなる枠は断る（B-1107）。
+//! ルートの `module_configuration` も見る（B-986）。使い回さないモジュールの root への届かないコールバックは警告する。新旧の
+//! エンジンが収まらない枠は、起動で警告してリロードを断る（B-1107）。リロードの検査は、動いている `[[l4]]` の設定を見る。
 //!
 //! `on_configure` の回数は、モジュールが出す info のログの行 `conf=[<設定>]` で数える（要求では数えられない）。ログは遅れて
 //! 書かれるので、足りるまで待つ。
@@ -110,9 +110,31 @@ impl Site {
     /// 設定を書き換えて SIGHUP を送る（終わりは待たない）
     #[cfg(unix)]
     fn reload(&self, base: &str, extra: &str, routes: &[(&str, &str, &str)]) {
-        let c = config(self.dir.path(), self.ports, base, extra, routes);
+        self.reload_as(base, extra, routes, |c| c);
+    }
+
+    /// [`Self::reload`] で、設定の全文を `edit` で直す
+    #[cfg(unix)]
+    fn reload_as(
+        &self,
+        base: &str,
+        extra: &str,
+        routes: &[(&str, &str, &str)],
+        edit: impl FnOnce(String) -> String,
+    ) {
+        let c = edit(config(self.dir.path(), self.ports, base, extra, routes));
         std::fs::write(self.dir.path().join("config.toml"), c).unwrap();
         self.veil.sighup();
+    }
+
+    /// 次のリロードが終わるまで待つ（`reload` を呼ぶ前に数える）
+    #[cfg(unix)]
+    fn reloaded(&self, reload: impl FnOnce(&Self)) {
+        const DONE: &str = "Configuration reloaded successfully";
+        let before = self.lines(DONE);
+        reload(self);
+        wait_until(WASM_STARTUP, || self.lines(DONE) > before);
+        assert!(self.lines(DONE) > before, "{}", self.veil.log());
     }
 
     fn lines(&self, what: &str) -> usize {
@@ -286,18 +308,7 @@ fn b986_a_rejected_route_configuration_is_refused() {
     assert!(log.contains(WHY), "{log}");
     let test = |config: String| {
         std::fs::write(&path, config).unwrap();
-        let out = Command::new(veil_bin())
-            .arg("-t")
-            .arg("-c")
-            .arg(&path)
-            .output()
-            .unwrap();
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        (out.status.success(), text)
+        veil_test(&path)
     };
     let (ok, text) = test(config(dir.path(), Ports::alloc(), "a", "", &bad));
     assert!(!ok && text.contains(WHY), "{text}");
@@ -308,19 +319,27 @@ fn b986_a_rejected_route_configuration_is_refused() {
         ok && text.contains("startup check failed with the module_configuration of route[1]"),
         "{text}"
     );
-    // B-1107: リロードで番地の空間に収まらない枠
+    // B-1107: エンジン 1 つ分も収まらない枠は断り、2 つ分だけ収まらない枠は通して警告する
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    for (slots, fits) in [(20_000, false), (8, true)] {
-        let c = config(dir.path(), Ports::alloc(), "a", "", &bad[..1]).replace(
-            "[wasm]\nenabled = true\n",
-            &format!(
-                "[wasm]\nenabled = true\n[wasm.defaults.pooling]\ntotal_memories = {slots}\n\
-                 total_tables = {slots}\n"
-            ),
-        );
-        let (ok, text) = test(c);
+    for (slots, fits, warned) in [
+        (40_000, false, false),
+        (17_000, true, true),
+        (8, true, false),
+    ] {
+        let c = config(dir.path(), Ports::alloc(), "a", "", &bad[..1]);
+        let (ok, text) = test(with_slots(c, slots));
         assert_eq!(ok, fits, "{text}");
-        assert_eq!(text.contains("lower total_memories"), !fits, "{text}");
+        let warning = "veil: warning: ";
+        assert_eq!(
+            text.contains(warning) && text.contains("veil will refuse such a reload"),
+            warned,
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("lower total_memories"),
+            !fits || warned,
+            "{text}"
+        );
     }
 
     #[cfg(unix)]
@@ -333,10 +352,10 @@ fn b986_a_rejected_route_configuration_is_refused() {
     }
 }
 
-/// 使い回さないモジュールが起動の間に周期を頼むと、起動とリロードのたびに 1 行の警告が出る（ルートごとの設定が 2 つ頼んでも 1 行）。
-/// 使い回すモジュールには出ない
+/// 使い回さないモジュールが起動の間に周期を頼むと、警告が 1 行出る（ルートごとの設定が 2 つ頼んでも 1 行。`veil -t` にも出る）。
+/// 同じ中身のリロードは繰り返さず、頼まなくなった後にまた頼めば、もう 1 回出す。使い回すモジュールには出ない
 #[test]
-fn f425_an_unreachable_tick_is_reported_once_per_load() {
+fn f425_an_unreachable_tick_is_reported_once_per_process() {
     const WARNING: &str = "sets a tick period (proxy_on_tick)";
     let routes = [("a", "m", "t"), ("b", "n", "t1"), ("c", "n", "t2")];
     let s = Site::start("t", "", &routes);
@@ -344,10 +363,160 @@ fn f425_an_unreachable_tick_is_reported_once_per_load() {
     s.wait("conf=[t]", 1 + WORKERS);
     s.wait(WARNING, 1);
     s.wait("[wasm:n] the module sets a tick period", 1);
+    let (ok, text) = veil_test(&s.dir.path().join("config.toml"));
+    assert!(
+        ok && text.contains("veil: warning: [wasm:n] the module sets a tick period"),
+        "{text}"
+    );
+    assert_eq!(text.matches(WARNING).count(), 1, "{text}");
     #[cfg(unix)]
     {
-        s.reload("t", "", &routes);
-        s.wait("conf=[t]", 2 * (1 + WORKERS));
+        s.reloaded(|s| s.reload("t", "", &routes));
+        s.wait("conf=[t1]", 2);
+        s.wait(WARNING, 1);
+        s.reloaded(|s| s.reload("t", "", &[("a", "m", "t"), ("b", "n", "u")]));
+        s.wait("conf=[u]", 1);
+        s.wait(WARNING, 1);
+        s.reloaded(|s| s.reload("t", "", &routes));
+        s.wait("conf=[t1]", 3);
         s.wait(WARNING, 2);
     }
+}
+
+/// `veil -t` の結果（成功と、標準出力・標準エラー）
+fn veil_test(path: &Path) -> (bool, String) {
+    let out = Command::new(veil_bin())
+        .arg("-t")
+        .arg("-c")
+        .arg(path)
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.success(), text)
+}
+
+/// 使い回さないインスタンスの枠を `slots` にする
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn with_slots(config: String, slots: u32) -> String {
+    config.replace(
+        "[wasm]\nenabled = true\n",
+        &format!(
+            "[wasm]\nenabled = true\n[wasm.defaults.pooling]\ntotal_memories = {slots}\n\
+             total_tables = {slots}\n"
+        ),
+    )
+}
+
+/// B-1107: エンジン 1 つ分が収まる構成は、起動して警告する。作り直すリロードは作る前に断る（前の設定のまま）。小さい構成へ
+/// 直すリロードは通る
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn b1107_a_large_pool_starts_and_refuses_only_the_rebuild() {
+    let routes = [("a", "m", "a")];
+    let more = [("a", "m", "a"), ("c", "m", "c")];
+    let s = Site::start_as("a", "", &routes, |c| with_slots(c, 17_000));
+    s.wait("a reload that rebuilds the WASM engine holds", 1);
+    s.wait("conf=[a]", 1 + WORKERS);
+    s.reload_as("a", "", &more, |c| with_slots(c, 17_000));
+    s.wait("Keeping previous configuration", 1);
+    s.wait("instances of the running WASM engine", 1);
+    s.wait("conf=[c]", 0);
+    assert_eq!(s.body(Proto::H1, "a"), "1");
+    s.reloaded(|s| s.reload_as("a", "", &more, |c| with_slots(c, 8)));
+    s.wait("conf=[c]", 1 + WORKERS);
+}
+
+/// ポート `port` で待ち受ける `[[l4]]` のリスナー `db`（モジュール `n` を、設定の上書き `over` で通す）を足す
+#[cfg(all(unix, feature = "l4-proxy"))]
+fn with_l4(config: String, port: u16, over: &str) -> String {
+    format!(
+        "{config}\n[[l4]]\nname = \"db\"\nlisten = \"127.0.0.1:{port}\"\nwasm_modules = [\"n\"]\n\
+         module_configuration = {{ n = \"{over}\" }}\n[[l4.upstreams]]\naddr = \"127.0.0.1:1\"\n"
+    )
+}
+
+/// ファイルの `[[l4]]` はリロードで使われないので、モジュールが断る値に変えてもリロードは通り、再起動が要ると警告する
+/// （B-1182）。起動と `veil -t` はファイルの物を見る
+#[cfg(all(unix, feature = "l4-proxy"))]
+#[test]
+fn b1182_a_changed_l4_filter_configuration_is_warned_and_not_checked_by_a_reload() {
+    let port = free_port();
+    let s = Site::start_as("a", "", &[("a", "m", "a")], |c| with_l4(c, port, "l"));
+    s.wait("conf=[l]", 1);
+    s.reloaded(|s| {
+        s.reload_as("a", "", &[("a", "m", "a"), ("c", "m", "c")], |c| {
+            with_l4(c, port, "x-secret")
+        })
+    });
+    s.wait("conf=[c]", 1 + WORKERS);
+    s.wait("Listener settings changed (l4)", 1);
+    // 検査したのは、動いている設定
+    s.wait("conf=[l]", 2);
+    assert!(!s.veil.log().contains("secret"), "{}", s.veil.log());
+    let (ok, text) = veil_test(&s.dir.path().join("config.toml"));
+    assert!(
+        !ok && text.contains("the module_configuration of the [[l4]] listener \"db\""),
+        "{text}"
+    );
+}
+
+/// リロードは、動いている `[[l4]]` の設定を新しいモジュールで検査する（ファイルの `[[l4]]` が新しい版に合わせてあっても）。
+/// 断られれば前の設定のまま。`fail_open` は使う。動いているリスナーのモジュールを消すリロードも断る
+#[cfg(all(unix, feature = "l4-proxy"))]
+#[test]
+fn f425_a_reload_checks_the_running_l4_listeners() {
+    const ACCEPTS: &str = "(i32.ne (i32.load8_u (i32.const 1024)) (i32.const 120))";
+    // 新しい版は `l` で始まる設定も断る
+    let newer = MODULE.replace(
+        ACCEPTS,
+        &format!("(i32.and {ACCEPTS} (i32.ne (i32.load8_u (i32.const 1024)) (i32.const 108)))"),
+    );
+    assert_ne!(newer, MODULE);
+    const RUNNING: &str = "the module_configuration of the running [[l4]] listener \"db\"";
+    let routes = [("a", "m", "a")];
+    for open in [false, true] {
+        let port = free_port();
+        // モジュール `n` の失敗の方針
+        let policy = move |c: String| {
+            let (head, n) = c.split_once("name = \"n\"").expect("the module n");
+            let n = if open {
+                n.replacen("fail_closed", "fail_open", 1)
+            } else {
+                n.to_string()
+            };
+            format!("{head}name = \"n\"{n}")
+        };
+        let s = Site::start_as("a", "", &routes, |c| with_l4(policy(c), port, "l"));
+        s.wait("conf=[l]", 1);
+        std::fs::write(s.dir.path().join("m.wat"), &newer).unwrap();
+        let reload = |s: &Site| {
+            s.reload_as("a", "", &routes, |c| with_l4(policy(c), port, "b"));
+        };
+        if open {
+            s.reloaded(reload);
+            s.wait(&format!("startup check failed with {RUNNING}"), 1);
+        } else {
+            reload(&s);
+            s.wait("Keeping previous configuration", 1);
+            s.wait(RUNNING, 1);
+            assert_eq!(s.body(Proto::H1, "a"), "1");
+        }
+    }
+
+    // `n` を消すと、動いているリスナーの接続がフィルタを通らなくなる
+    let port = free_port();
+    let s = Site::start_as("a", "", &routes, |c| with_l4(c, port, "l"));
+    s.wait("conf=[l]", 1);
+    s.reload_as("a", "", &routes, |c| {
+        c.replace("name = \"n\"", "name = \"o\"")
+    });
+    s.wait("Keeping previous configuration", 1);
+    s.wait(
+        "uses the wasm module 'n', which the new [wasm] section does not define",
+        1,
+    );
 }

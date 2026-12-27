@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use super::types::{PoolingConfig, WasmConfig};
 
@@ -229,42 +229,210 @@ const ADDRESS_BITS: Option<u32> = if cfg!(target_os = "openbsd") {
     None
 };
 
-/// 枠を足したエンジン `engines` 個（リロードの間は新旧の 2 つ）が、番地の空間に収まらなければその理由（B-1107）。
-///
-/// 起動はできてもリロードのたびに失敗する構成を、読み込みで断る。要る広さは少なめに数える（ページへの丸め・表・ほかの
-/// 割り当てを数えない）ので、動く構成は断らない。`extra`（使い回すインスタンスの分）が 0 なら見ない
-pub(crate) fn address_space_error(
-    pooling: &PoolingConfig,
-    extra: usize,
-    pulley: bool,
-    engines: u32,
-) -> Option<String> {
-    if extra == 0 {
-        return None;
+/// プールのスタック 1 本が作る写像（VMA）の数: 守りのページと本体（wasmtime の `unix_stack_pool.rs` が、エンジンを作るときに
+/// 1 本ずつ守りのページを `mprotect` する）
+const VMAS_PER_STACK: u64 = 2;
+
+/// 生きているインスタンス 1 つが足す写像の数の下限: メモリの枠の予約（アクセス不可）の中に、使う分の区画が 1 つできて、
+/// 予約が前後に割れる。表のプールは全体が読み書き可能で、割れない
+const VMAS_PER_RESIDENT: u64 = 2;
+
+/// プール以外の写像（実行ファイル・スレッドのスタックと守り・アロケータの区画）のために、`vm.max_map_count` から引く数。
+/// 動いている veil は確かにこれ以上を使うので、見積もりは多すぎない
+const OTHER_MAPPINGS: u64 = 128;
+
+/// `vm.max_map_count`。起動の時に 1 回だけ読む（[`read_map_count_limit`]）。読んでいなければ、この検査はしない
+static MAP_COUNT_LIMIT: OnceLock<Option<u64>> = OnceLock::new();
+
+/// `vm.max_map_count` を読んで持っておく。起動（と `veil -t`）の設定の読み込みの中で、サンドボックスを掛ける前に呼ぶ
+/// （リロードでは読まない）。Linux 以外は何もしない
+pub(crate) fn read_map_count_limit() {
+    if cfg!(target_os = "linux") {
+        MAP_COUNT_LIMIT.get_or_init(|| {
+            // 理由付き allow: 起動の時の 1 回だけ（ワーカーを起こす前。データプレーン非経由）
+            #[allow(clippy::disallowed_methods)]
+            let text = std::fs::read_to_string("/proc/sys/vm/max_map_count");
+            parse_map_count(text)
+        });
     }
-    let limit = 1u128 << ADDRESS_BITS?;
-    let slots = u128::from(pooling.total_memories) + extra as u128;
-    let guard = if pulley { 0 } else { MEMORY_GUARD };
-    let memory = MEMORY_RESERVATION.max(pooling.max_memory_size as u128) + guard;
-    let stack = super::registry::STACK_SLOT_SIZE as u128;
-    let stacks = slots.max(u128::from(super::registry::DEFAULT_TOTAL_INSTANCES));
-    let needed = u128::from(engines) * (slots * memory + stacks * stack);
-    (needed > limit).then(|| {
-        let twice = if engines > 1 {
-            " (a reload holds the old and the new instances at the same time)"
+}
+
+/// `/proc/sys/vm/max_map_count` の読みの結果（読めない・数でないなら `None`）
+pub(crate) fn parse_map_count(read: std::io::Result<String>) -> Option<u64> {
+    read.ok()?.trim().parse().ok()
+}
+
+/// 要求の段を走らせるワーカーのスレッドの数
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WorkerThreads {
+    /// 全部（枠を足す数）
+    pub(crate) requests: usize,
+    /// そのうち、使い回すインスタンスを先に作る数（受けた要求を全部 https へ返す平文のリスナーは作らない）
+    pub(crate) instances: usize,
+}
+
+/// 1 つのエンジンのプールが使う番地の広さと写像の数。どちらも少なめに数える（ページへの丸め・表・ほかの割り当てを数え
+/// ない）ので、動く構成は断らない
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PoolFootprint {
+    /// インスタンスの枠の数（`total_memories` + 使い回すインスタンスの分）
+    pub(crate) slots: u64,
+    /// 番地の広さ（バイト）
+    pub(crate) address: u128,
+    /// 写像の数
+    pub(crate) mappings: u64,
+}
+
+impl PoolFootprint {
+    /// `extra`: 使い回すインスタンスのために足す枠。`residents`: 起動の後、全ワーカーで生きている使い回すインスタンスの数。
+    /// OpenBSD はプールを使わないので 0
+    pub(crate) fn new(
+        pooling: &PoolingConfig,
+        extra: usize,
+        residents: usize,
+        pulley: bool,
+    ) -> Self {
+        if cfg!(target_os = "openbsd") {
+            return Self::default();
+        }
+        let slots = u64::from(pooling.total_memories).saturating_add(extra as u64);
+        let stacks = slots.max(u64::from(super::registry::DEFAULT_TOTAL_INSTANCES));
+        let guard = if pulley { 0 } else { MEMORY_GUARD };
+        let memory = MEMORY_RESERVATION.max(pooling.max_memory_size as u128) + guard;
+        let stack = super::registry::STACK_SLOT_SIZE as u128;
+        Self {
+            slots,
+            address: u128::from(slots)
+                .saturating_mul(memory)
+                .saturating_add(u128::from(stacks).saturating_mul(stack)),
+            mappings: stacks
+                .saturating_mul(VMAS_PER_STACK)
+                .saturating_add((residents as u64).saturating_mul(VMAS_PER_RESIDENT)),
+        }
+    }
+
+    /// 2 つのエンジンが並ぶとき
+    fn plus(self, other: Self) -> Self {
+        Self {
+            slots: self.slots.saturating_add(other.slots),
+            address: self.address.saturating_add(other.address),
+            mappings: self.mappings.saturating_add(other.mappings),
+        }
+    }
+}
+
+/// プールが収まるべき上限
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpaceLimits {
+    /// 番地の空間（分からないアーキテクチャと OpenBSD は `None`）
+    pub(crate) address: Option<u128>,
+    /// `vm.max_map_count`（Linux で、起動の時に読めたときだけ）
+    pub(crate) map_count: Option<u64>,
+}
+
+impl SpaceLimits {
+    pub(crate) fn current() -> Self {
+        Self {
+            address: ADDRESS_BITS.map(|bits| 1u128 << bits),
+            map_count: MAP_COUNT_LIMIT.get().copied().flatten(),
+        }
+    }
+
+    /// `need` が収まらなければ、足りないものと、写像の数が足りないか
+    fn shortage(&self, need: PoolFootprint) -> Option<(String, bool)> {
+        let address = self.address.filter(|limit| need.address > *limit);
+        let mappings = self
+            .map_count
+            .filter(|limit| need.mappings > limit.saturating_sub(OTHER_MAPPINGS));
+        let what: Vec<String> = [
+            address.map(|limit| {
+                format!(
+                    "about {} TiB of address space (a process can use at most {} TiB)",
+                    need.address.div_ceil(1 << 40),
+                    limit >> 40
+                )
+            }),
+            mappings.map(|limit| {
+                format!(
+                    "at least {} memory mappings (vm.max_map_count is {limit}, and the rest of the \
+                     process needs some of them)",
+                    need.mappings
+                )
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!what.is_empty()).then(|| (what.join(" and "), mappings.is_some()))
+    }
+}
+
+/// どの読み込みでエンジンを作るか
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PoolLoad {
+    /// 起動と `veil -t`。`engines` はリロードの間に並ぶエンジンの数（エンジンを引き継ぐ構成は 1）
+    Start { engines: u32 },
+    /// エンジンを作り直すリロード。`running` は動いているエンジンの枠
+    Rebuild { running: PoolFootprint },
+}
+
+/// エンジンを作る前の、プールの検査（B-1107）。`Err` は作らない。`Ok(Some(_))` は作るが、その文を警告する。使い回す
+/// インスタンスの枠を足さない構成（`extra` が 0）は見ない
+///
+/// - 1 つ分が収まらなければ断る。
+/// - 起動: 1 つ分が収まれば断らない。作り直すリロードの間の 2 つ分が収まらなければ警告する。
+/// - リロード: 動いているエンジンと新しいエンジンが収まらなければ、作る前に断る。
+pub(crate) fn check_pool_space(
+    new: PoolFootprint,
+    extra: usize,
+    load: PoolLoad,
+    limits: SpaceLimits,
+) -> Result<Option<String>, String> {
+    if extra == 0 {
+        return Ok(None);
+    }
+    let head = format!(
+        "{} WASM instances ({} from [wasm.defaults.pooling] total_memories and {extra} for \
+         instance_reuse modules: 2 per configuration and worker thread)",
+        new.slots,
+        new.slots.saturating_sub(extra as u64)
+    );
+    let advice = |mappings: bool| {
+        let raise = if mappings {
+            ", or raise vm.max_map_count"
         } else {
             ""
         };
         format!(
-            "{slots} WASM instances ({} from [wasm.defaults.pooling] total_memories and {extra} for \
-             instance_reuse modules: 2 per configuration and worker thread) need about {} TiB of \
-             address space{twice}, and a process can use at most {} TiB; lower total_memories, the \
-             number of worker threads or the number of module_configuration values",
-            pooling.total_memories,
-            needed.div_ceil(1 << 40),
-            limit >> 40
+            "lower total_memories, the number of worker threads or the number of \
+             module_configuration values of instance_reuse modules{raise}"
         )
-    })
+    };
+    if let Some((what, mappings)) = limits.shortage(new) {
+        return Err(format!("{head} need {what}; {}", advice(mappings)));
+    }
+    match load {
+        PoolLoad::Start { engines } if engines > 1 => {
+            Ok(limits.shortage(new.plus(new)).map(|(what, mappings)| {
+                format!(
+                    "{head} fit once, but a reload that rebuilds the WASM engine holds the old and \
+                     the new instances at the same time, which needs {what}: veil will refuse such a \
+                     reload, so restart it to apply a change. To make reloads possible, {}",
+                    advice(mappings)
+                )
+            }))
+        }
+        PoolLoad::Start { .. } => Ok(None),
+        PoolLoad::Rebuild { running } => match limits.shortage(running.plus(new)) {
+            Some((what, mappings)) => Err(format!(
+                "a reload holds the {} instances of the running WASM engine and {head} at the same \
+                 time, which needs {what}; restart veil to apply this change, or {}",
+                running.slots,
+                advice(mappings)
+            )),
+            None => Ok(None),
+        },
+    }
 }
 
 /// 使い回さないインスタンス（既定のモジュール・L4・要求の外のコールバック）の数の上限。枠を足したエンジンに 1 つ（全ワーカーで合わせて

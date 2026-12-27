@@ -4,8 +4,8 @@
 //! 各ワーカースレッドが専用のモジュールキャッシュを持つことで、
 //! Arc デリファレンス・HashMap ルックアップのオーバーヘッドを削減する。
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 use wasmtime::Store;
 
@@ -17,7 +17,9 @@ use super::instance_pool::RequestSessions;
 use super::metering::{Limits, Window};
 use super::registry::{LoadedModule, ModuleRegistry};
 use super::resident::{Lease, NoInstance, PooledInstance, QueueWait, Start};
-use super::resident_set::{ConfigurationUse, EngineResidents, InstanceQuota, ResidentSet};
+use super::resident_set::{
+    ConfigurationUse, EngineResidents, InstanceQuota, PoolFootprint, ResidentSet,
+};
 use super::types::{FilterAction, LocalResponse, WasmConfig};
 use crate::wasm_plugin_config::ModuleRef;
 
@@ -40,6 +42,17 @@ fn resolve_effective_modules<'a>(
     })
 }
 
+/// 起動とリロードの検査の数と時間（検査するものが無ければ出さない）
+fn log_check(checked: usize, started: std::time::Instant) {
+    if checked > 0 {
+        ftlog::info!(
+            "WASM startup check: {} module configuration(s) checked in {} ms",
+            checked,
+            started.elapsed().as_millis()
+        );
+    }
+}
+
 /// 起動の検査の失敗のエラー。`place` は設定を上書きしている所（[`ConfigurationUse::override_place`]）
 fn startup_error(module: &LoadedModule, place: &str, e: &anyhow::Error) -> anyhow::Error {
     anyhow::anyhow!(
@@ -50,7 +63,7 @@ fn startup_error(module: &LoadedModule, place: &str, e: &anyhow::Error) -> anyho
 }
 
 /// 起動時のコールバックの間に、root の context（プラグイン）が後のコールバックを頼んだか
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct RootRequests {
     /// `proxy_set_tick_period_milliseconds`
     tick: bool,
@@ -67,21 +80,53 @@ impl RootRequests {
         self.queue |= other.queue;
     }
 
-    /// 使い回さないモジュールへの警告（何も頼んでいなければ `None`）。使い回すモジュールには出さない
-    fn warning(self, module: &LoadedModule) -> Option<String> {
-        if module.instance_reuse {
+    /// 同じ警告をプロセスで繰り返さないための判定（F-425）。`reported` は、モジュール名ごとの、前に見た時の中身と使う機能。
+    /// 出す組を返すのは、中身か機能の組が前と違うときだけ。`full`: そのモジュールの設定の全部を見た検査（何も頼んで
+    /// いなければ忘れるので、直した後にまた頼めば出る）。足した設定だけの検査は、前の組に足して比べる
+    fn unreported(
+        self,
+        reported: &mut BTreeMap<String, (u128, RootRequests)>,
+        module: &str,
+        content: u128,
+        full: bool,
+    ) -> Option<Self> {
+        let before = reported
+            .get(module)
+            .filter(|(c, _)| *c == content)
+            .map(|(_, asked)| *asked);
+        let mut now = self;
+        if let Some(before) = before.filter(|_| !full) {
+            now.add(before);
+        }
+        if now == Self::default() {
+            if full {
+                reported.remove(module);
+            }
             return None;
         }
+        reported.insert(module.to_string(), (content, now));
+        (before != Some(now)).then_some(now)
+    }
+
+    /// 使い回さないモジュールへの警告（何も頼んでいないか、前に同じ警告を出していれば `None`）。使い回すモジュールには出さない
+    fn warning(self, module: &LoadedModule, full: bool) -> Option<String> {
+        static REPORTED: Mutex<BTreeMap<String, (u128, RootRequests)>> =
+            Mutex::new(BTreeMap::new());
+        // 読み込みのときだけ通る。毒されていても、表はそのまま使える（間引きの記録だけ）
+        let mut reported = REPORTED.lock().unwrap_or_else(|e| e.into_inner());
+        if module.instance_reuse {
+            reported.remove(&*module.name);
+            return None;
+        }
+        let now = self.unreported(&mut reported, &module.name, module.content, full)?;
+        drop(reported);
         let asked: Vec<_> = [
-            (self.tick, "sets a tick period (proxy_on_tick)"),
+            (now.tick, "sets a tick period (proxy_on_tick)"),
             (
-                self.http_call,
+                now.http_call,
                 "makes HTTP calls (proxy_on_http_call_response)",
             ),
-            (
-                self.queue,
-                "registers a shared queue (proxy_on_queue_ready)",
-            ),
+            (now.queue, "registers a shared queue (proxy_on_queue_ready)"),
         ]
         .into_iter()
         .filter_map(|(asked, what)| asked.then_some(what))
@@ -94,6 +139,41 @@ impl RootRequests {
                 asked.join(", ")
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod root_requests_tests {
+    use super::*;
+
+    /// 同じ中身・同じ機能の警告はプロセスで 1 回。中身か機能の組が替わったとき、直した後にまた頼んだときは、もう 1 回出す
+    #[test]
+    fn f425_an_unreachable_callback_is_reported_again_only_when_it_changes() {
+        let none = RootRequests::default();
+        let tick = RootRequests { tick: true, ..none };
+        let queue = RootRequests {
+            queue: true,
+            ..none
+        };
+        let both = RootRequests {
+            queue: true,
+            ..tick
+        };
+        let mut seen = BTreeMap::new();
+        let mut note =
+            |asked: RootRequests, content, full| asked.unreported(&mut seen, "m", content, full);
+        assert_eq!(note(none, 1, true), None);
+        assert_eq!(note(tick, 1, true), Some(tick));
+        assert_eq!(note(tick, 1, true), None);
+        assert_eq!(note(tick, 2, true), Some(tick), "the module changed");
+        assert_eq!(note(both, 2, true), Some(both), "it asks for more");
+        assert_eq!(note(tick, 2, true), Some(tick), "it asks for less");
+        assert_eq!(note(none, 2, true), None);
+        assert_eq!(note(tick, 2, true), Some(tick), "it asks again");
+        // 足した設定だけの検査は、前の組に足す（頼んでいなくても忘れない）
+        assert_eq!(note(none, 2, false), None);
+        assert_eq!(note(tick, 2, false), None);
+        assert_eq!(note(queue, 2, false), Some(both));
     }
 }
 
@@ -315,8 +395,11 @@ pub struct FilterEngine {
     /// 作った元の `[wasm]` とモジュール・`data_files` のファイルの印（B-404。実行可能なメモリを作れないリロードで、
     /// このエンジンを使い続けてよいかを判断する）
     source: super::source::WasmSource,
-    /// 起動の検査で失敗したが、方針が `fail_open` なので拒否しなかったモジュールの文（`super::init` が入れる）
-    pub(super) skipped_at_startup: Vec<String>,
+    /// 読み込みの警告の 1 行ずつ（起動の検査で失敗したが方針が `fail_open` なので拒否しなかったモジュール・届かない
+    /// コールバック・枠）。`super::init` が入れ、`veil -t` が出す
+    pub(super) startup_warnings: Vec<String>,
+    /// 作った時のプールの大きさ（次のリロードが、並ぶ分を数える。B-1107）
+    pub(super) pool: PoolFootprint,
 }
 
 impl FilterEngine {
@@ -343,7 +426,8 @@ impl FilterEngine {
             limits,
             ticker,
             source,
-            skipped_at_startup: Vec::new(),
+            startup_warnings: Vec::new(),
+            pool: PoolFootprint::default(),
         })
     }
 
@@ -351,6 +435,11 @@ impl FilterEngine {
     /// その理由（B-404）。設定のリロードのときだけ呼ぶ（ファイルの `stat` を伴う）
     pub fn source_change(&self, config: &WasmConfig) -> Option<String> {
         self.source.change(&super::source::WasmSource::of(config))
+    }
+
+    /// 作った時のプールの大きさ
+    pub(crate) fn pool_footprint(&self) -> PoolFootprint {
+        self.pool
     }
 
     /// 使い回すインスタンスの組と、インスタンスの枠（F-425）
@@ -744,13 +833,14 @@ impl FilterEngine {
     /// false）は、方針が `fail_open` のモジュールでは設定を拒否せず、1 回だけ `error!` を出して続ける（要求の段は、起動に
     /// 失敗したモジュールを方針どおりに飛ばす。検査で拒否すると、前は起動していた構成が起動しなくなる）。それより前の
     /// 失敗（インスタンスを作れない・`_start`・`_initialize`・`proxy_on_context_create` のトラップ）は、モジュールが
-    /// 壊れているので、方針に関係なく拒否する。戻り値は、拒否しなかった失敗の 1 行ずつの文（`veil -t` が出す）。
+    /// 壊れているので、方針に関係なく拒否する。戻り値は、拒否しなかった失敗と警告の 1 行ずつの文（`veil -t` が出す）。
     ///
     /// B-986: 設定（ルート・L4 のリスナー）に現れる、モジュールの設定の中身ごとに 1 回ずつ走らせる（どこも使わないモジュールと、
     /// 一覧の無いエンジンは、モジュールの基本の設定で）
     pub fn validate_by_failure_policy(&self) -> anyhow::Result<Vec<String>> {
         let set = self.residents().set();
-        let mut skipped = Vec::new();
+        let mut warnings = Vec::new();
+        let (started, mut checked) = (std::time::Instant::now(), 0);
         for module in self.registry.modules() {
             let base = [ConfigurationUse {
                 configuration: Arc::clone(&module.configuration),
@@ -760,15 +850,17 @@ impl FilterEngine {
                 Some(uses) if !uses.is_empty() => uses,
                 _ => &base,
             };
-            self.check_uses(module, uses.iter(), &mut skipped)?;
+            checked += self.check_uses(module, uses.iter(), true, &mut warnings)?;
         }
-        Ok(skipped)
+        log_check(checked, started);
+        Ok(warnings)
     }
 
     /// エンジンを引き継ぐリロードの検査: 次の設定（`next`）に、今の設定に無かったモジュールの設定が在れば、それだけを
     /// [`Self::validate_by_failure_policy`] と同じ決まりで見る（B-986）
     pub(crate) fn validate_new_configurations(&self, next: &ResidentSet) -> anyhow::Result<()> {
         let current = self.residents().set();
+        let (started, mut checked) = (std::time::Instant::now(), 0);
         for module in self.registry.modules() {
             let known: HashSet<&[u8]> = current
                 .iter()
@@ -779,21 +871,25 @@ impl FilterEngine {
                 .uses(&module.name)
                 .iter()
                 .filter(|u| !known.contains(&*u.configuration));
-            self.check_uses(module, new, &mut Vec::new())?;
+            checked += self.check_uses(module, new, false, &mut Vec::new())?;
         }
+        log_check(checked, started);
         Ok(())
     }
 
-    /// `module` の設定の 1 つずつで起動の検査をする。拒否しなかった失敗の文を `skipped` に足す。root の context が、届かない
-    /// コールバックを頼んでいたら、モジュールごとに 1 回警告する
+    /// `module` の設定の 1 つずつで起動の検査をして、検査した数を返す。拒否しなかった失敗と警告の文を `warnings` に足す。
+    /// root の context が、届かないコールバックを頼んでいたら警告する（`full` は [`RootRequests::unreported`]）
     fn check_uses<'a>(
         &self,
         module: &LoadedModule,
         uses: impl Iterator<Item = &'a ConfigurationUse>,
-        skipped: &mut Vec<String>,
-    ) -> anyhow::Result<()> {
+        full: bool,
+        warnings: &mut Vec<String>,
+    ) -> anyhow::Result<usize> {
         let mut root = RootRequests::default();
+        let mut checked = 0;
         for used in uses {
+            checked += 1;
             let place = used.override_place(&module.configuration);
             match self.check_startup(module, &used.configuration) {
                 Ok((Ok(()), asked)) => root.add(asked),
@@ -807,20 +903,24 @@ impl FilterEngine {
                     );
                     ftlog::error!("{}", message);
                     // トラップの文は複数行になるので 1 行にする
-                    skipped.push(message.split_whitespace().collect::<Vec<_>>().join(" "));
+                    warnings.push(message.split_whitespace().collect::<Vec<_>>().join(" "));
                 }
                 Ok((Err(e), _)) | Err(e) => return Err(startup_error(module, &place, &e)),
             }
         }
-        if let Some(warning) = root.warning(module) {
-            ftlog::warn!("{}", warning);
+        // 検査するものが無ければ、前の記録を変えない
+        if checked > 0 {
+            if let Some(warning) = root.warning(module, full) {
+                ftlog::warn!("{}", warning);
+                warnings.push(warning);
+            }
         }
-        Ok(())
+        Ok(checked)
     }
 
-    /// 起動の検査で失敗したが拒否しなかったモジュール（[`Self::validate_by_failure_policy`] の戻り値）
-    pub(crate) fn skipped_at_startup(&self) -> &[String] {
-        &self.skipped_at_startup
+    /// 読み込みの警告（[`Self::validate_by_failure_policy`] の戻り値と、枠の警告）
+    pub(crate) fn startup_warnings(&self) -> &[String] {
+        &self.startup_warnings
     }
 
     /// 1 つのモジュールの、設定 `configuration` での起動の検査。外側の失敗はインスタンスを作れないこと、内側の失敗は起動時の
