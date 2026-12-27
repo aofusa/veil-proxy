@@ -982,7 +982,7 @@ async fn read_resp_head(
                     }
                     continue;
                 }
-                if !upgrade {
+                if !upgrade && status == 0 {
                     return Err(io::Error::other(BadInterim(
                         "the upstream switched protocols without an accepted upgrade request",
                     )));
