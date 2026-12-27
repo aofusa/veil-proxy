@@ -379,7 +379,7 @@ fn handle(resp: p::DeltaDiscoveryResponse, subs: &mut Subs) -> Vec<p::DeltaDisco
     } else {
         // 理由には制御プレーンの名前が入る。ログの行を増やさせない
         let msg =
-            crate::config::bounded_line(&errors.join("; "), crate::config::MAX_LOAD_ERROR_BYTES);
+            errors.join("; ");
         warn!("[xds] NACK {}: {}", ty, msg);
         RAW.lock()
             .unwrap_or_else(|e| e.into_inner())

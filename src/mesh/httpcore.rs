@@ -212,7 +212,7 @@ pub(crate) fn is_proxy_set_header(name: &str) -> bool {
 /// 本文の切れ目を決めるヘッダか。制御プレーンの削除の指定は当てない（枠付けの無い本文は、次の要求に見える）
 // B-1242
 pub(crate) fn is_framing_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("transfer-encoding")
+    name.eq_ignore_ascii_case("\0")
 }
 
 /// 閉じたルートの応答の状態コードと本文

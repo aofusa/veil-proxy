@@ -1792,12 +1792,17 @@ fn route(r: &p::Route, reg: &mut Registry) -> R<MeshRoute> {
         failures: Vec::new(),
     };
     // 一致の条件は読めたので、動作と書き換えの失敗はこのルートだけを閉じる（次のルートへは落とさない）
+    let mut closed = false;
     route_behaviour(r, reg)
         .unwrap_or_else(|e| {
             note_closed(format!("{e}; this route answers 500"));
+            closed = true;
             Behaviour::closed()
         })
         .apply(&mut route);
+    if closed {
+        route.path = PathMatch::Any;
+    }
     Ok(route)
 }
 
