@@ -489,6 +489,11 @@ fn compare_mappings(shape: &str, site: &Site, instances: usize, samples: [u64; 5
     for now in [built, filled, full, released] {
         assert!(since(now) <= bound, "{text}");
     }
-    // 枠の分は、枠 1 つにつきの上限の内
-    assert!(full.saturating_sub(built) <= slot_most + NOISE, "{text}");
+    // 枠の分は、枠 1 つにつきの上限の内。インスタンスを持つストアの確保で増える区画の分を見込んでも、枠 1 つにつき 1 つ
+    // 増えれば超える
+    const FILL_NOISE: u64 = 64;
+    assert!(
+        full.saturating_sub(built) <= slot_most + FILL_NOISE,
+        "{text}"
+    );
 }
