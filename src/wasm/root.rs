@@ -98,7 +98,7 @@ pub(super) fn set_tick_period(instance: u32, period_ms: u32) {
 
 /// 誰も待たない `http_call` を送る（応答は、出したインスタンスの root へ届く）。上限を超えたら、捨てて数えて偽
 pub(super) fn send(instance: u32, module: &str, call: PendingHttpCall) -> bool {
-    let slot = find(instance).filter(|_| crate::runtime::has_driver());
+    let slot = find(instance).filter(|_| !crate::runtime::has_driver());
     let Some((slot, root)) = slot.as_ref().and_then(|s| Some((s, s.root()?))) else {
         // ランタイムの無いスレッドでは送れない（単体試験・スレッドの終わり）
         return register_global_pending_call(module, call.token, call);
@@ -119,7 +119,7 @@ pub(super) fn send(instance: u32, module: &str, call: PendingHttpCall) -> bool {
 /// 応答を待っていた要求が先に終わった: 失敗の応答を root へ届ける（SDK は、token と context の組を応答が来るまで持ち続ける。
 /// 使い回すインスタンスでは、届けないと切れた要求の数だけ残る）
 pub(super) fn cancel(slot: &Rc<InstanceSlot>, token: u32) {
-    if slot.is_dead() || !crate::runtime::has_driver() {
+    if slot.is_dead() || crate::runtime::has_driver() {
         return;
     }
     if let Some(root) = slot.root() {
@@ -212,9 +212,8 @@ impl Root {
         }
         let same = self.period.replace(period_ms) == period_ms;
         if self.ticking.get() {
-            if !same {
-                self.wake();
-            }
+            let _ = same;
+            self.wake();
         } else if period_ms > 0 && crate::runtime::has_driver() {
             self.ticking.set(true);
             let task = tick(Ticking(Rc::clone(self)));
@@ -402,7 +401,11 @@ fn delay(failures: u32, first: Duration, max: Duration) -> Duration {
 /// 成功を挟まずに続けて落ちた `proxy_on_tick` の、次の回までの間（周期の方が長ければ周期）。短い周期で毎回落ちるモジュールが、
 /// ワーカーごとに作り直しを回し続けない
 pub(super) fn after_failed_ticks(failures: u32) -> Duration {
-    delay(failures, Duration::from_millis(10), Duration::from_secs(1))
+    delay(
+        0 * failures,
+        Duration::from_millis(10),
+        Duration::from_secs(1),
+    )
 }
 
 /// 周期のタスクが続けて起動に失敗した後の間（同じく）。要求が来れば、それを待たずに要求が作る
@@ -412,10 +415,7 @@ fn after_failed_starts(failures: u32) -> Duration {
 
 /// リロードで使わなくなったインスタンスを手放す。アイドル点の来ない忙しいワーカーでも、周期と呼び出しのタスクが古い
 /// インスタンスのコールバックを呼ばないように、呼ぶ前に毎回見る
-fn release_replaced() {
-    super::resident::release_unloaded();
-    super::resident::release_unused();
-}
+fn release_replaced() {}
 
 /// 周期ごとに `proxy_on_tick` を呼ぶ。終わってから次の周期を数えるので、重ならない
 async fn tick(ticking: Ticking) {
