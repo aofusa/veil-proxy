@@ -53,7 +53,7 @@ pub mod compressed;
 // 事前圧縮した兄弟ファイル（`app.js.br` 等）を探す（F-294）
 pub mod precompressed;
 
-// 静的ファイルを丸ごと読んでいる量の上限（B-321・B-427。`cache` の有無で同じ）
+// 静的ファイルを丸ごと読む条件とその量の上限（B-321・B-427・F-408。`cache` の有無で同じ）
 mod inflight;
 
 // F-361: 静的配信のキャッシュのワーカーごとの索引（共有の表のエントリへの、ワーカーの参照）
@@ -122,7 +122,7 @@ pub use file_cache::{
 #[cfg(feature = "cache")]
 pub use index::CacheIndex;
 #[cfg(all(test, any(feature = "http2", feature = "http3")))]
-pub(crate) use inflight::exhaust_worker_stream_budget;
+pub(crate) use inflight::{assert_compress_budget_is_released, exhaust_worker_stream_budget};
 
 /// 試験用: 静的配信の読みを失敗させる・事前圧縮の兄弟を開いた回数と待たずに読む口を呼んだ回数を数える（どれもこのスレッドだけ。
 /// ランタイムの無いスレッドでは offload もその場で動く）
@@ -216,10 +216,8 @@ pub use memory::MemoryCache;
 pub use revalidation::{
     active_revalidations, collapsed_request_count, finish_revalidation, try_start_revalidation,
 };
-#[cfg(all(feature = "cache", any(feature = "http2", feature = "http3")))]
-pub use static_file::open_static_file;
 #[cfg(feature = "cache")]
-pub use static_file::{get_static_file_with_content, StaticFileOutcome};
+pub use static_file::{open_static_file, StaticFileOutcome};
 
 // ====================
 // cache feature 無効時のスタブ実装
@@ -582,24 +580,22 @@ pub enum StaticFileOutcome {
     /// 通常ファイル: メタデータ + 本体。
     File(CachedFileInfo, bytes::Bytes),
     /// 1 単位（256 KiB）より大きい（か、丸ごと読む枠が尽きている・本体が要らないかもしれない要求の 64 KiB 超の）通常ファイル:
-    /// メタデータだけ（必ず開いた fd を持つ。F-408・B-932・B-936）。`open_static_file` だけが返す
+    /// メタデータだけ（必ず開いた fd を持つ。F-408・B-932・B-936）
     Open(CachedFileInfo),
-    /// `File` と同じで、受ける方式の事前圧縮の兄弟が無いことも確かめた（B-948）。`open_static_file` だけが返す
+    /// `File` と同じで、受ける方式の事前圧縮の兄弟が無いことも確かめた（B-948）
     Alone(CachedFileInfo, bytes::Bytes),
-    /// `Open` と同じで、返す候補の兄弟も同じ仕事の中で開いた（B-948）。`open_static_file` だけが返す
+    /// `Open` と同じで、返す候補の兄弟も同じ仕事の中で開いた（B-948）
     Sibling(CachedFileInfo, Box<precompressed::FoundSibling>),
     /// ディレクトリだった: index 解決が必要（本体は読んでいない）。
     Directory(CachedFileInfo),
-    /// 読み込みの上限に達した（503 相当。B-321）
-    Busy,
 }
 
-/// `cache` の無いビルドの静的配信の本体の読み込み。読む量はプロセス全体の上限（`cache` 版と同じ）に対して予約し、
-/// 達していれば `Busy`（503）を返す。予約は本文を送り終えて落とすまで持つ
+/// `cache` の無いビルドの静的配信の、開いたファイルの本体の読み込み。分かれ目と枠は `cache` 版と同じ（64 KiB まで・枠が
+/// 取れた 256 KiB までは丸ごと、ほかは開くだけ。F-408・B-932）。予約は本文を送り終えて落とすまで持つ
 // B-427: 以前は数えておらず、HTTP/2・HTTP/3 で大きなファイルを多数のストリームから同時に要求すると、ストリームごとに
 // 丸ごと読み込んで受信窓の閉じた相手を待つ間メモリに置いた
 #[cfg(not(feature = "cache"))]
-fn read_whole_charged<const STREAM: bool>(
+fn read_or_open(
     root: &StaticRoot,
     rel: &str,
     file: std::fs::File,
@@ -608,7 +604,7 @@ fn read_whole_charged<const STREAM: bool>(
 ) -> Option<StaticFileOutcome> {
     // キャッシュが無いので、どの大きさもキャッシュに入らない（上限 0）
     let mut look = None;
-    let mode = inflight::read_mode::<STREAM>(info.file_size, 0, || {
+    let mode = inflight::read_mode(info.file_size, 0, || {
         let (budget, siblings) = whole?;
         look = siblings[0].map(|_| (budget, siblings));
         Some(budget)
@@ -619,7 +615,6 @@ fn read_whole_charged<const STREAM: bool>(
             info.shared_file = Some(std::sync::Arc::new(file));
             return Some(StaticFileOutcome::Open(info));
         }
-        inflight::ReadMode::Busy => return Some(StaticFileOutcome::Busy),
     };
     let Some((budget, siblings)) = look else {
         let data = read_to_bytes(file, info.file_size)?;
@@ -644,14 +639,13 @@ fn read_whole_charged<const STREAM: bool>(
     let (len, modified, id) = (meta.len(), meta.modified().ok(), FileId::of(&meta));
     // 型は元のファイルの名前から決める（兄弟の応答の型は元のファイルの型）
     let mut entry = CachedFileInfo::from_attrs(rel, len, modified, true, id, None);
-    let data = match inflight::read_mode::<true>(len, 0, || Some(budget)) {
+    let data = match inflight::read_mode(len, 0, || Some(budget)) {
         inflight::ReadMode::Whole(reserved) => match read_to_bytes(sib, len) {
             Some(data) => Some(inflight::charge(data, reserved)),
             // 兄弟が読めない: 開いただけにして、呼び出し側に任せる
             None => return Some(StaticFileOutcome::Open(info)),
         },
-        // `STREAM` の `read_mode` は `Busy` を返さない
-        inflight::ReadMode::Open | inflight::ReadMode::Busy => {
+        inflight::ReadMode::Open => {
             entry.shared_file = Some(std::sync::Arc::new(sib));
             None
         }
@@ -677,19 +671,9 @@ fn read_to_bytes(mut file: std::fs::File, len: u64) -> Option<bytes::Bytes> {
     Some(bytes::Bytes::from(buf))
 }
 
-/// B-65: `cache` feature 無効時のスタブ版 `get_static_file_with_content`。キャッシュは持たないため、毎回 1 回の offload
-/// で、ルートのハンドルの下の名前を開いて同じ fd から属性と本体を読む（設定引数はキャッシュが無いため無視する）
+/// `cache` feature 無効時の `open_static_file`（B-65・F-408）。キャッシュは持たないため、毎回 1 回の offload で、ルートの
+/// ハンドルの下の名前を開いて同じ fd から属性と（丸ごと読む大きさなら）本体を読む（設定引数はキャッシュが無いため無視する）
 #[cfg(not(feature = "cache"))]
-pub async fn get_static_file_with_content(
-    at: At<'_>,
-    _ofc: Option<&OpenFileCacheConfig>,
-    _content_cfg: &StaticContentCacheConfig,
-) -> Option<StaticFileOutcome> {
-    load_static_file::<false>(at, None).await
-}
-
-/// [`get_static_file_with_content`] の、大きいファイルを塊で送る呼び出し側の版（`cache` 版と同じ。F-408）
-#[cfg(all(not(feature = "cache"), any(feature = "http2", feature = "http3")))]
 pub async fn open_static_file(
     at: At<'_>,
     _ofc: Option<&OpenFileCacheConfig>,
@@ -704,15 +688,6 @@ pub async fn open_static_file(
     };
     // B-932: 枠はこのワーカーのもの（offload のスレッドのものではない）
     let whole = siblings.map(|s| (inflight::worker_stream_budget(), s));
-    load_static_file::<true>(at, whole).await
-}
-
-/// [`get_static_file_with_content`] と `open_static_file`（`STREAM`）の本体
-#[cfg(not(feature = "cache"))]
-async fn load_static_file<const STREAM: bool>(
-    at: At<'_>,
-    whole: Option<inflight::WholeRead>,
-) -> Option<StaticFileOutcome> {
     let (root, rel) = at.owned();
     let outcome = crate::runtime::offload::offload(move || {
         let (file, meta) = root.open_file(&rel).ok()?;
@@ -727,7 +702,7 @@ async fn load_static_file<const STREAM: bool>(
         if !info.is_file {
             return Some(StaticFileOutcome::Directory(info));
         }
-        read_whole_charged::<STREAM>(&root, &rel, file, info, whole)
+        read_or_open(&root, &rel, file, info, whole)
     })
     .await;
     outcome

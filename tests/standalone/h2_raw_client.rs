@@ -98,11 +98,17 @@ impl<S: Read + Write> H2<S> {
     }
 
     pub(super) fn get(&mut self, stream: u32, path: &str) {
+        self.get_with(stream, path, b"");
+    }
+
+    /// `extra` は、後ろに足す HPACK の表現
+    pub(super) fn get_with(&mut self, stream: u32, path: &str, extra: &[u8]) {
         // HPACK: `:method: GET`・`:scheme`・`:path`・`:authority: localhost`
         let scheme = if self.tls { 0x87 } else { 0x86 };
         let mut block = vec![0x82, scheme, 0x04, path.len() as u8];
         block.extend_from_slice(path.as_bytes());
         block.extend_from_slice(b"\x01\x09localhost");
+        block.extend_from_slice(extra);
         let mut out = Vec::new();
         frame(&mut out, 1, 0x5, stream, &block);
         self.send(&out);

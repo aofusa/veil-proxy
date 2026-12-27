@@ -257,7 +257,7 @@ pub(super) async fn handle_sendfile(
             let content_cfg =
                 cache::effective_static_content_cache_config(static_file_cache_config);
             let at = final_at;
-            match load_file_bytes(&file, at, version, &content_cfg).await {
+            match load_file_bytes::<true>(&file, at, version, &content_cfg).await {
                 Some(data) => {
                     let level = cache::compressed::compression_level(enc, compression);
                     let ident =
@@ -628,7 +628,7 @@ pub(super) async fn handle_sendfile_userspace(
     if content_cfg.enabled && file_size <= content_cfg.max_file_size_bytes {
         // キャッシュはファイル全体を保持する（Range リクエストであっても部分内容だけを
         // 挿入すると、後続の別範囲・全体リクエストが正しく解決できなくなるため）。
-        let cached = load_file_bytes(file, at, version, &content_cfg).await;
+        let cached = load_file_bytes::<false>(file, at, version, &content_cfg).await;
 
         if let Some(data) = cached {
             let start = transfer_offset as usize;
@@ -869,7 +869,12 @@ async fn sendfile_body(
 ///
 /// 既に開いている fd を使う（名前で開き直さない。B-621: 開き直すと別のディレクトリのファイルを読み得る。open/close も増えない）。
 /// キャッシュのキーはルートのハンドルとその下の名前（`at`）。
-pub(super) async fn load_file_bytes(
+///
+/// `NEEDED` が偽（全体が無くても塊・`sendfile` で送れる呼び出し側）なら、キャッシュの合計の上限に入ることのない大きさは
+/// 読まずに `None`
+// F-408: `max_file_size_bytes` だけを大きくした設定で、1 つの要求がファイルの大きさのメモリを確保した（要求ごとに読んで
+// 捨てる）。当たる要求に費用を足さないよう、外れた後に見る
+pub(super) async fn load_file_bytes<const NEEDED: bool>(
     file: &crate::runtime::io::File,
     at: cache::At<'_>,
     version: cache::FileVersion,
@@ -880,6 +885,9 @@ pub(super) async fn load_file_bytes(
     if cacheable {
         if let Some(data) = cache::get_cached_content_cache(at, content_cfg, version).await {
             return Some(data);
+        }
+        if !NEEDED && (file_size > content_cfg.max_total_bytes || content_cfg.max_entries == 0) {
+            return None;
         }
     }
     // `Vec::with_capacity` はゼロ初期化を伴わず、`read_exact_at` が生ポインタへ直接書き込む（`IoBufMut` 実装参照）。

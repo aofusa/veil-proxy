@@ -612,7 +612,6 @@ mod imp {
 
     /// 渡した方式の兄弟が全部「無い」と表で分かっているか（引くだけで探さない。有効期間・監視の世代・元のファイルの同一性は
     /// ふつうの引きと同じに確かめる。B-948）
-    #[cfg(any(feature = "http2", feature = "http3"))]
     pub(crate) fn known_absent<L: LocalAccess>(
         l: L,
         original: At<'_>,
@@ -1425,10 +1424,8 @@ mod imp {
     }
 }
 
-#[cfg(all(feature = "cache", any(feature = "http2", feature = "http3")))]
-pub(crate) use imp::known_absent;
 #[cfg(feature = "cache")]
-pub(crate) use imp::{clear, sweep_ids, LocalTable};
+pub(crate) use imp::{clear, known_absent, sweep_ids, LocalTable};
 
 /// [`select_to_stream`] が選んだ兄弟
 #[cfg(any(feature = "http2", feature = "http3"))]

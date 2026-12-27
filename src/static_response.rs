@@ -569,7 +569,6 @@ fn sibling_need(
 }
 
 /// 静的ファイルの全体を、開くのと同じ仕事の中で読んでおくか（[`StaticRequest::body_need`]）
-#[cfg(any(feature = "http2", feature = "http3"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BodyNeed {
     /// 要らないかもしれない（HEAD・範囲つき・条件つき）

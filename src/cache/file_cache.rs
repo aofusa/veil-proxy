@@ -950,7 +950,7 @@ impl OpenFileCache {
 
     /// 設定を考慮したヒット判定のみ（フェッチしない・syscall/offload 一切なし、B-65）。
     ///
-    /// `cache::get_static_file_with_content`（メタデータ+本体の複合取得 API）が、
+    /// `cache::open_static_file`（メタデータ+本体の複合取得 API）が、
     /// 「両方のキャッシュがヒットする場合は offload を 1 回も呼ばない」という条件を
     /// 満たすために使う。ミス時はここでは何もフェッチせず `None` を返すだけ
     /// （フェッチは呼び出し元が別途 offload 経由で行う）。

@@ -1,17 +1,18 @@
-//! 静的ファイルを丸ごと読んでいる量の上限（B-321）。`cache` feature の有無で同じ上限を使う（B-427: 以前は `cache` の
-//! 無いビルドの静的配信が数えておらず、HTTP/2・HTTP/3 のストリームごとに大きなファイルを丸ごと読み込めた）
+//! HTTP/2・HTTP/3 の静的配信が、本体のキャッシュに入らないファイルを丸ごと読む条件と、その量の上限（B-321・F-408）。
+//! `cache` feature の有無で同じものを使う（B-427）。
+//!
+//! 丸ごと読むのは、64 KiB（[`WHOLE_READ_MAX`]）以下、ワーカーの枠（[`StreamBudget`]）が取れた 256 KiB（[`STREAM_WHOLE_MAX`]）以下、
+//! その場で圧縮するファイル（[`read_whole_file`]。8 MiB 以下）だけ。ほかは開くだけにして塊で送る
 
 use bytes::Bytes;
-#[cfg(any(feature = "http2", feature = "http3"))]
 use std::cell::Cell;
-#[cfg(any(feature = "http2", feature = "http3"))]
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-/// 丸ごと読んでいる量（`Busy` の判定）
-static UNCACHED_INFLIGHT: AtomicU64 = AtomicU64::new(0);
-/// その上限。1 つも読んでいなければ上限を超える大きさのファイルも 1 つは読む
-const UNCACHED_INFLIGHT_MAX: u64 = 256 * 1024 * 1024;
+/// その場の圧縮のために丸ごと読んでいる量（[`read_whole_file`]。圧縮し終えるまで）
+#[cfg(any(feature = "http2", feature = "http3"))]
+static COMPRESS_INFLIGHT: AtomicU64 = AtomicU64::new(0);
+/// その上限（プロセス全体）。ワーカーの枠（[`StreamBudget`]）の合計も、下限に当たらなければこの大きさ
+const WHOLE_INFLIGHT_MAX: u64 = 256 * 1024 * 1024;
 
 /// 塊で送る配信（F-408）でも、この大きさまでは丸ごと読む（塊 1 つと同じ大きさなので、枠に数えない）
 pub(crate) const WHOLE_READ_MAX: u64 = crate::pool::BUF_SIZE as u64;
@@ -22,8 +23,8 @@ pub(crate) const STREAM_WHOLE_MAX: u64 = 256 * 1024;
 
 /// 塊で送る配信が丸ごと読んでいる量の、ワーカーごとの枠（B-932）。
 ///
-/// 塊で送らない配信の枠（[`UNCACHED_INFLIGHT`]）とは別の数えなので、読まない HTTP/2・HTTP/3 のクライアントがこの枠を抱えても、
-/// ほかの配信は `Busy`（503）にならない。尽きた時は塊で送る。中身は（数え, 上限）
+/// 本文を送り終えるまで持つので、読まないクライアントが抱え得る。尽きた時は塊で送る（断らない）。その場の圧縮の枠とは別の数え。
+/// 中身は（数え, 上限）
 pub(super) type StreamBudget = (&'static AtomicU64, u64);
 
 /// 塊で送る配信が、枠の要る大きさのファイルを、開くのと同じ仕事で丸ごと読む条件（B-936・B-948）: 枠と、読む前にこの順で開いて
@@ -33,7 +34,6 @@ pub(super) type WholeRead = (StreamBudget, super::precompressed::Encodings);
 /// このワーカーの枠。offload のスレッドで予約する時は、渡す前にワーカーの上で取る。
 ///
 /// 数えが原子的なのは、予約が本文（`Send`）の寿命に付くため。書くのはふだんこのワーカーだけ
-#[cfg(any(feature = "http2", feature = "http3"))]
 #[inline]
 pub(super) fn worker_stream_budget() -> StreamBudget {
     /// 隣の行と混ざらない 1 ワーカーの数え
@@ -70,17 +70,30 @@ pub(crate) fn worker_stream_held() -> u64 {
     worker_stream_budget().0.load(Ordering::Relaxed)
 }
 
+/// 試験用: その場の圧縮のための枠が空になるのを待つ。並んで走るほかの試験の読みは、圧縮し終えれば抜ける。まだ受け取って
+/// いない応答の本文が枠を持っていれば、空にならずに落ちる
+#[cfg(all(test, any(feature = "http2", feature = "http3")))]
+pub(crate) fn assert_compress_budget_is_released() {
+    let since = std::time::Instant::now();
+    while COMPRESS_INFLIGHT.load(Ordering::Relaxed) != 0 {
+        assert!(
+            since.elapsed() < std::time::Duration::from_secs(20),
+            "a response that is not delivered yet holds the budget of on-the-fly compression"
+        );
+        std::thread::yield_now();
+    }
+}
+
 /// `workers` 本で分ける時の 1 ワーカーの上限
 #[cfg(any(feature = "http2", feature = "http3"))]
 fn stream_share(workers: usize) -> u64 {
     /// ワーカーが多くても、256 KiB の応答を 64 本は丸ごと持てる
     const MIN: u64 = 16 * 1024 * 1024;
-    (UNCACHED_INFLIGHT_MAX / (workers as u64).max(1)).max(MIN)
+    (WHOLE_INFLIGHT_MAX / (workers as u64).max(1)).max(MIN)
 }
 
 /// 1 ワーカーの枠の上限（書くのは起動の時だけ）
-#[cfg(any(feature = "http2", feature = "http3"))]
-static STREAM_WHOLE_PER_WORKER: AtomicU64 = AtomicU64::new(UNCACHED_INFLIGHT_MAX);
+static STREAM_WHOLE_PER_WORKER: AtomicU64 = AtomicU64::new(WHOLE_INFLIGHT_MAX);
 
 /// 静的配信を塊で送るワーカーを `n` 本足し、枠を全部の本数で分け直す。起動のスレッドが、どのリスナーのワーカーも起こす前に、
 /// 全リスナーの合計で 1 度呼ぶ（リスナーごとに足すと、先に起きたワーカーが大きい取り分を見る。B-936）
@@ -97,42 +110,31 @@ pub(super) enum ReadMode {
     Whole(Option<UncachedRead>),
     /// 読まずに、開いた fd を返す（呼び出し側が塊で読んで送る）
     Open,
-    /// 上限に達した
-    Busy,
 }
 
 /// `len` バイトのファイルの読み方を決める。`cache_limit` 以下（本体のキャッシュに入る）なら数えずに丸ごと読む。
 ///
-/// `STREAM`（呼び出し側が塊で送れる）なら `Busy` にしない: 塊 1 つまでは丸ごと、[`STREAM_WHOLE_MAX`] までは `budget` の枠が
-/// 取れれば丸ごと、ほかは `Open`。`budget` を呼ぶのは、その枠が要る大きさの時だけ（`None` は、本体が要らないかもしれない
-/// 要求。枠を使わずに `Open`。B-936）
-// B-893: 枠は本文を送り終えるまで持つので、少しずつ読むクライアント 1 つがほかの全部の配信を 503 にできた
+/// 入らなければ、塊 1 つまでは丸ごと、[`STREAM_WHOLE_MAX`] までは `budget` の枠が取れれば丸ごと、ほかは `Open`。`budget` を
+/// 呼ぶのは、その枠が要る大きさの時だけ（`None` は、本体が要らないかもしれない要求。枠を使わずに `Open`。B-936）
+// B-893: 以前はどの大きさも丸ごと読み、枠を本文を送り終えるまで持ったので、少しずつ読むクライアント 1 つがほかの全部の配信を
+// 503 にできた
 #[inline]
-pub(super) fn read_mode<const STREAM: bool>(
+pub(super) fn read_mode(
     len: u64,
     cache_limit: u64,
     budget: impl FnOnce() -> Option<StreamBudget>,
 ) -> ReadMode {
-    if len <= cache_limit {
+    if len <= cache_limit || len <= WHOLE_READ_MAX {
         return ReadMode::Whole(None);
     }
-    if STREAM {
-        if len <= WHOLE_READ_MAX {
-            return ReadMode::Whole(None);
+    if len <= STREAM_WHOLE_MAX {
+        let reserved =
+            budget().and_then(|(counter, max)| UncachedRead::reserve_in(counter, max, len));
+        if reserved.is_some() {
+            return ReadMode::Whole(reserved);
         }
-        if len <= STREAM_WHOLE_MAX {
-            let reserved =
-                budget().and_then(|(counter, max)| UncachedRead::reserve_in(counter, max, len));
-            if reserved.is_some() {
-                return ReadMode::Whole(reserved);
-            }
-        }
-        return ReadMode::Open;
     }
-    match reserve_whole(len) {
-        Some(r) => ReadMode::Whole(Some(r)),
-        None => ReadMode::Busy,
-    }
+    ReadMode::Open
 }
 
 /// 読む量を予約する。返した値を落とすと戻す
@@ -142,10 +144,11 @@ pub(super) struct UncachedRead {
 }
 
 impl UncachedRead {
+    /// `max` を超えるなら `None`（1 つも読んでいなくても、上限より大きいファイルは読まない）
     pub(super) fn reserve_in(counter: &'static AtomicU64, max: u64, len: u64) -> Option<Self> {
         let mut cur = counter.load(Ordering::Relaxed);
         loop {
-            if cur != 0 && cur.saturating_add(len) > max {
+            if cur.saturating_add(len) > max {
                 return None;
             }
             match counter.compare_exchange_weak(
@@ -165,11 +168,6 @@ impl Drop for UncachedRead {
     fn drop(&mut self) {
         self.counter.fetch_sub(self.len, Ordering::Relaxed);
     }
-}
-
-/// プロセス全体の上限に対して `len` バイトを予約する。`None` は上限に達した
-fn reserve_whole(len: u64) -> Option<UncachedRead> {
-    UncachedRead::reserve_in(&UNCACHED_INFLIGHT, UNCACHED_INFLIGHT_MAX, len)
 }
 
 /// 予約を本文の寿命（送り終えて落とすまで）に結び付ける
@@ -194,14 +192,15 @@ pub(super) fn charge(data: Bytes, reserved: Option<UncachedRead>) -> Bytes {
 /// [`read_whole_file`] が本体を返せなかった理由
 #[cfg(any(feature = "http2", feature = "http3"))]
 pub enum WholeReadError {
-    /// 丸ごと読む量の上限に達した（503 相当）
+    /// その場の圧縮のために読む量の上限に達した（503 相当）
     Busy,
     /// 読めない・開いた時の長さより短くなっていた
     Failed,
 }
 
-/// 塊で送る配信のうち、その場で圧縮するファイル（全体が要る）を丸ごと読む（F-408）。読む量は上限に対して予約し、
-/// 予約は返した本文を落とすまで（圧縮し終えるまで）持つ
+/// 塊で送る配信のうち、その場で圧縮するファイル（全体が要る。`MAX_STATIC_COMPRESS_SIZE` = 8 MiB まで）を丸ごと読む（F-408）。
+/// 読む量は上限に対して予約し、予約は返した本文を落とすまで持つ。呼び出し側は圧縮し終えたらすぐ落とす（圧縮した本文を送る間は
+/// 持たないので、読まないクライアントは握れない）
 // B-936: [`STREAM_WHOLE_MAX`] までは先にワーカーの枠から取る（開く時に丸ごと読んでいた大きさなので、プロセス全体の枠が
 // 尽きているだけで 503 にしない）
 #[cfg(any(feature = "http2", feature = "http3"))]
@@ -210,7 +209,7 @@ pub async fn read_whole_file(
     len: u64,
 ) -> Result<Bytes, WholeReadError> {
     let reserved = reserve_midsize(len)
-        .or_else(|| reserve_whole(len))
+        .or_else(|| UncachedRead::reserve_in(&COMPRESS_INFLIGHT, WHOLE_INFLIGHT_MAX, len))
         .ok_or(WholeReadError::Busy)?;
     read_reserved(file, len, reserved).await
 }
@@ -257,60 +256,52 @@ async fn read_reserved(
 mod tests {
     use super::*;
 
-    /// F-408: 本体のキャッシュに入る大きさは数えない（B-321）。塊で送れる呼び出し側は、塊 1 つまでは枠を使わず、1 単位
-    /// （[`STREAM_WHOLE_MAX`]）を超えれば開くだけ。どちらでもワーカーの枠を引かない
+    /// F-408: 本体のキャッシュに入る大きさ（B-321）と塊 1 つまでは枠を使わずに丸ごと読み、1 単位（[`STREAM_WHOLE_MAX`]）を超えれば
+    /// 開くだけ。どちらでもワーカーの枠を引かない
     #[test]
     fn f408_read_mode_boundaries() {
         let unused = || -> Option<StreamBudget> { panic!("the worker's budget is not needed") };
         let whole = |m: ReadMode| matches!(m, ReadMode::Whole(None));
         let open = |m: ReadMode| matches!(m, ReadMode::Open);
         let big = STREAM_WHOLE_MAX;
-        assert!(whole(read_mode::<false>(100, 100, unused)));
-        assert!(whole(read_mode::<true>(100, 100, unused)));
-        assert!(whole(read_mode::<true>(big, big, unused)));
-        assert!(whole(read_mode::<true>(big + 1, big + 1, unused)));
-        assert!(open(read_mode::<true>(big + 1, big, unused)));
-        assert!(whole(read_mode::<true>(WHOLE_READ_MAX, 0, unused)));
-        // 塊で送らない側は、どの大きさもワーカーの枠を使わない
-        for len in [101, WHOLE_READ_MAX + 1, big] {
-            assert!(matches!(
-                read_mode::<false>(len, 100, unused),
-                ReadMode::Whole(Some(_))
-            ));
-        }
+        assert!(whole(read_mode(100, 100, unused)));
+        assert!(whole(read_mode(big, big, unused)));
+        assert!(whole(read_mode(big + 1, big + 1, unused)));
+        assert!(open(read_mode(big + 1, big, unused)));
+        assert!(whole(read_mode(WHOLE_READ_MAX, 0, unused)));
+        assert!(open(read_mode(u64::MAX, 100, unused)));
     }
 
-    /// B-932: 塊 1 つを超えて 1 単位までは、枠が取れれば丸ごと。尽きたら `Busy` でなく `Open` で、予約を落とすと戻る
+    /// B-932: 塊 1 つを超えて 1 単位までは、枠が取れれば丸ごと。尽きたら `Open` で、予約を落とすと戻る
     #[test]
     fn b932_midsize_reads_take_the_worker_budget_and_fall_back_to_open() {
         static C: AtomicU64 = AtomicU64::new(0);
         let len = WHOLE_READ_MAX + 1;
         let budget = || Some((&C, 2 * len));
-        let first = read_mode::<true>(len, 0, budget);
+        let first = read_mode(len, 0, budget);
         assert!(matches!(first, ReadMode::Whole(Some(_))));
-        let second = read_mode::<true>(len, len - 1, budget);
+        let second = read_mode(len, len - 1, budget);
         assert!(matches!(second, ReadMode::Whole(Some(_))));
         assert_eq!(C.load(Ordering::Relaxed), 2 * len);
-        assert!(matches!(read_mode::<true>(len, 0, budget), ReadMode::Open));
+        assert!(matches!(read_mode(len, 0, budget), ReadMode::Open));
         // 数えない大きさは、枠が尽きていても丸ごと
         assert!(matches!(
-            read_mode::<true>(WHOLE_READ_MAX, 0, budget),
+            read_mode(WHOLE_READ_MAX, 0, budget),
             ReadMode::Whole(None)
         ));
-        assert!(matches!(
-            read_mode::<true>(len, len, budget),
-            ReadMode::Whole(None)
-        ));
+        assert!(matches!(read_mode(len, len, budget), ReadMode::Whole(None)));
         drop(first);
         assert_eq!(C.load(Ordering::Relaxed), len);
         assert!(matches!(
-            read_mode::<true>(len, 0, budget),
+            read_mode(len, 0, budget),
             ReadMode::Whole(Some(_))
         ));
         drop(second);
         assert_eq!(C.load(Ordering::Relaxed), 0);
-        let at_max = read_mode::<true>(STREAM_WHOLE_MAX, 0, budget);
-        assert!(matches!(at_max, ReadMode::Whole(Some(_))));
+        let at_max = |max| read_mode(STREAM_WHOLE_MAX, 0, || Some((&C, max)));
+        assert!(matches!(at_max(STREAM_WHOLE_MAX), ReadMode::Whole(Some(_))));
+        // 1 つも読んでいなくても、枠より大きければ読まない
+        assert!(matches!(at_max(STREAM_WHOLE_MAX - 1), ReadMode::Open));
     }
 
     /// B-932: 枠はスレッドごとに同じ数えを返し、別のスレッドとは分かれる。本数で分けた上限には下限がある
@@ -327,7 +318,7 @@ mod tests {
         assert_eq!(stream_share(100), 16 * MIB);
     }
 
-    /// B-936: 開くだけにしたファイルを丸ごと読むのは 1 単位まで。読んだ量はこのワーカーの枠に数え、枠が尽きていれば `Busy` でなく
+    /// B-936: 開くだけにしたファイルを丸ごと読むのは 1 単位まで。読んだ量はこのワーカーの枠に数え、枠が尽きていれば
     /// `None`（塊で送る）。全体が要る圧縮は、その時プロセス全体の枠へ回る
     #[cfg(any(feature = "http2", feature = "http3"))]
     #[test]
@@ -366,11 +357,13 @@ mod tests {
         });
     }
 
-    /// B-321: 読み込みは上限まで。予約は本文を落とすと戻る
+    /// B-321・F-408: 読み込みは上限まで（1 つも読んでいなくても、上限より大きいファイルは読まない）。予約は本文を落とすと戻る
     #[test]
     fn uncached_read_budget() {
         static C: AtomicU64 = AtomicU64::new(0);
-        let first = UncachedRead::reserve_in(&C, 100, 101).expect("one read is always allowed");
+        assert!(UncachedRead::reserve_in(&C, 100, 101).is_none());
+        assert_eq!(C.load(Ordering::Relaxed), 0);
+        let first = UncachedRead::reserve_in(&C, 100, 100).expect("fits");
         let data = charge(Bytes::from_static(b"x"), Some(first));
         assert!(UncachedRead::reserve_in(&C, 100, 1).is_none());
         let copy = data.clone();

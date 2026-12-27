@@ -49,7 +49,7 @@ The following table lists default values for major configuration options:
 | `[static_file_cache]` | `enabled` | `false` | Enable static content cache (used by HTTP/2, HTTP/3, HTTP/1.1 with userspace TLS, and plaintext HTTP/1.1 except on FreeBSD) |
 | `[static_file_cache]` | `valid_duration_secs` | `60` | Cache validity (seconds) |
 | `[static_file_cache]` | `max_entries` | `1024` | Max cache entries |
-| `[static_file_cache]` | `max_file_size_bytes` | `1048576` | Max file size to cache (bytes) |
+| `[static_file_cache]` | `max_file_size_bytes` | `1048576` | Max file size to cache (bytes). A file larger than `max_total_bytes` is never cached |
 | `[static_file_cache]` | `max_total_bytes` | `67108864` | Max total cached bytes |
 | `[static_file_cache]` | `revalidate_mtime` | `false` | Re-stat mtime on hit (true reintroduces a syscall on the hot path) |
 | `[static_file_cache]` | `watch` | `false` | Follow disk changes by change notification (one atomic load on a hit; default for routes) |
@@ -301,9 +301,9 @@ enabled = true
 valid_duration_secs = 300
 max_file_size_bytes = 2097152  # 2 MiB
 watch = true
-# HTTP/2 and HTTP/3 read a static file whole. Files larger than max_file_size_bytes (or every file when the cache is
-# off or the build has no `cache` feature) are read only while less than 256 MiB of such reads are in flight across the process (one read of any size is
-# always allowed); beyond that the request gets 503.
+# HTTP/2 and HTTP/3 send a file that this cache cannot hold (larger than max_file_size_bytes or max_total_bytes, or any
+# file when the cache is off or the build has no `cache` feature) in pieces: veil reads only what the client is ready to
+# receive, so a large or slow download does not keep the file in memory. Files up to 256 KiB may be read in one go.
 
 # Directory serving (without trailing slash - same behavior, no redirect)
 [[route]]
