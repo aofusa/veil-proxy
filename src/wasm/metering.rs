@@ -700,7 +700,6 @@ where
 #[cold]
 #[inline(never)]
 fn guest_yielded(cx: &Context<'_>) {
-    crate::runtime::executor::reap_for_guest_yield();
     cx.waker().wake_by_ref();
 }
 
