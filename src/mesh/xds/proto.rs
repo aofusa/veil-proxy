@@ -720,7 +720,6 @@ pub struct ListenerFilter {
 #[wire(warn(56, "round_robin_lb_config"))]
 #[wire(ignore(58, "dns_jitter", "veil does its own DNS resolution"))]
 #[wire(warn(30, "upstream_connection_options"))]
-#[wire(warn(38, "cluster_type"))]
 #[wire(warn(52, "maglev_lb_config"))]
 #[wire(deny(59, "transport_socket_matcher"))]
 pub struct Cluster {
@@ -759,6 +758,20 @@ pub struct Cluster {
     /// 上流のネットワークフィルタ。veil が自分でする istio の metadata exchange のほかは、指摘する（`translate::cluster`）
     #[prost(message, repeated, tag = "40")]
     pub filters: Vec<UpstreamFilter>,
+    /// 拡張のクラスタの種類。在れば `type` は送られない（`translate::cluster`）
+    #[prost(message, optional, tag = "38")]
+    pub cluster_type: Option<CustomClusterType>,
+}
+
+/// `envoy.config.cluster.v3.Cluster.CustomClusterType`
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(
+    warn,
+    ignore(2, "typed_config", "veil does not run extension clusters")
+)]
+pub struct CustomClusterType {
+    #[prost(string, tag = "1")]
+    pub name: String,
 }
 
 /// `envoy.config.cluster.v3.Filter`。受け口の [`Filter`] とは番号が違う（`typed_config` はこちらが 2、受け口は 4）
@@ -1008,6 +1021,20 @@ pub struct CommonHttpProtocolOptions {
     pub idle_timeout: Option<Duration>,
     #[prost(message, optional, tag = "6")]
     pub max_requests_per_connection: Option<UInt32Value>,
+}
+
+/// `envoy.extensions.filters.network.mongo_proxy.v3.MongoProxy`。読むのは、要求の扱いを変える欄だけ
+/// （`translate::observing_mongo_proxy`）
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
+#[wire(ignore(1, "stat_prefix", "a name for statistics only"))]
+#[wire(ignore(2, "access_log", "the path of an observability log"))]
+#[wire(ignore(5, "commands", "names for statistics only"))]
+pub struct MongoProxy {
+    #[prost(message, optional, tag = "3")]
+    pub delay: Option<Unparsed>,
+    #[prost(bool, tag = "4")]
+    pub emit_dynamic_metadata: bool,
 }
 
 /// 中身の無いメッセージ（`google.protobuf.Empty` と同じ形。存在だけを見る）。
@@ -2268,6 +2295,13 @@ pub const T_PEER_METADATA_UPSTREAM: &str =
 /// 通す・断るを決めない
 pub const T_PEER_METADATA_NETWORK: &str =
     "type.googleapis.com/envoy.extensions.network_filters.peer_metadata.Config";
+// B-1254: 働きを変える欄が無ければ読み飛ばすフィルタの型
+pub const T_MONGO_PROXY: &str =
+    "type.googleapis.com/envoy.extensions.filters.network.mongo_proxy.v3.MongoProxy";
+pub const T_GRPC_WEB: &str =
+    "type.googleapis.com/envoy.extensions.filters.http.grpc_web.v3.GrpcWeb";
+pub const T_DFP_HTTP: &str =
+    "type.googleapis.com/envoy.extensions.filters.http.dynamic_forward_proxy.v3.FilterConfig";
 pub const T_HTTP_PROTOCOL_OPTIONS: &str =
     "type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions";
 pub const T_INTERNAL_UPSTREAM: &str =

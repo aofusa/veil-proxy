@@ -736,6 +736,8 @@ fn wire_control_plane_tables_match_prost() {
     assert_matches_prost::<p::ListenerFilter>(100);
     assert_matches_prost::<p::Cluster>(100);
     assert_matches_prost::<p::UpstreamFilter>(100);
+    assert_matches_prost::<p::CustomClusterType>(100);
+    assert_matches_prost::<p::MongoProxy>(100);
     assert_matches_prost::<p::EdsClusterConfig>(100);
     assert_matches_prost::<p::TransportSocketMatch>(100);
     assert_matches_prost::<p::CircuitBreakers>(100);
@@ -953,7 +955,6 @@ fn f431_u3b_declared_numbers_have_the_decided_severity() {
         &[(59, "transport_socket_matcher")],
         &[
             (30, "upstream_connection_options"),
-            (38, "cluster_type"),
             (52, "maglev_lb_config"),
         ],
         &[],

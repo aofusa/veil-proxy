@@ -5,6 +5,7 @@ use super::proto as p;
 use super::translate;
 use crate::mesh::identity::test_pki::*;
 use crate::mesh::identity::{set_cert_der, set_roots_pem};
+use crate::mesh::model::ChainAction;
 use prost::Message as _;
 
 const URI: &str = "spiffe://cluster.local/ns/demo/sa/srv";
@@ -101,8 +102,19 @@ fn listener_socket(
         }],
         ..Default::default()
     };
-    translate::listener(&l, &mut crate::mesh::state::Registry::default())
-        .map(|l| l.chains[0].tls.clone())
+    // 読めない鎖は閉じて当て、理由を NACK に足す（B-1253）。ここでは拒否として返す
+    let (l, notes) = crate::mesh::httpcore::collect_notes(|| {
+        translate::listener(&l, &mut crate::mesh::state::Registry::default())
+    });
+    let l = l?;
+    match notes.closed_summary() {
+        Some(e) => {
+            assert!(matches!(l.chains[0].action, ChainAction::Close));
+            assert!(l.chains[0].tls.is_none());
+            Err(e)
+        }
+        None => Ok(l.chains[0].tls.clone()),
+    }
 }
 
 /// 送り側の設定で、`srv` を出すサーバと握手する。
