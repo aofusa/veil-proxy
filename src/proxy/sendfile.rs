@@ -242,7 +242,7 @@ pub(super) async fn handle_sendfile(
     };
 
     // 返す応答を決める（HTTP/2・HTTP/3 と同じ関数。B-266・B-269・F-286・F-287）
-    let plan =
+    let mut plan =
         crate::static_response::plan(sreq, file_size, mime_type, Some(validators), compression);
     let response_status = plan.status();
     let vary = force_vary
@@ -258,7 +258,7 @@ pub(super) async fn handle_sendfile(
                 cache::effective_static_content_cache_config(static_file_cache_config);
             let at = final_at;
             match load_file_bytes::<true>(&file, at, version, &content_cfg).await {
-                Some(data) => {
+                WholeFile::Data(data) => {
                     let level = cache::compressed::compression_level(enc, compression);
                     let ident =
                         cache::compressed::file_ident(file_size, validators.mtime_secs, version.id);
@@ -272,7 +272,12 @@ pub(super) async fn handle_sendfile(
                         || crate::static_response::compress_body(&data, enc, compression),
                     ))
                 }
-                None => {
+                // 圧縮のために同時に読んでよい量が尽きている: 圧縮せずに送る（`Vary` は付けたまま。B-1198）
+                WholeFile::Stream => {
+                    plan = crate::static_response::Plan::Full { encoding: None };
+                    None
+                }
+                WholeFile::Failed => {
                     let err_buf = ERR_MSG_NOT_FOUND.to_vec();
                     let _ = timeout(WRITE_TIMEOUT, tls_stream.write_all(err_buf)).await;
                     return Some((tls_stream, 404, 0, true));
@@ -628,9 +633,10 @@ pub(super) async fn handle_sendfile_userspace(
     if content_cfg.enabled && file_size <= content_cfg.max_file_size_bytes {
         // キャッシュはファイル全体を保持する（Range リクエストであっても部分内容だけを
         // 挿入すると、後続の別範囲・全体リクエストが正しく解決できなくなるため）。
+        // 分け合えない（満杯など）なら読まずに、下の sendfile・バッファ 1 本ずつの道で送る（B-1198）
         let cached = load_file_bytes::<false>(file, at, version, &content_cfg).await;
 
-        if let Some(data) = cached {
+        if let WholeFile::Data(data) = cached {
             let start = transfer_offset as usize;
             let end = start.saturating_add(transfer_length as usize);
             if end <= data.len() {
@@ -861,8 +867,17 @@ async fn sendfile_body(
     BodySend::Sent(sent)
 }
 
-/// ファイル全体を `Bytes` で得る（静的コンテンツキャッシュが有効ならキャッシュから、無ければ開いている fd から 1 回の
-/// `read_exact_at` で読み、キャッシュに入れる）。読めなければ `None`。
+/// [`load_file_bytes`] の結果
+pub(super) enum WholeFile {
+    Data(bytes::Bytes),
+    /// 丸ごと読まない（呼び出し側が、ファイルから少しずつ送る）
+    Stream,
+    /// 読めなかった
+    Failed,
+}
+
+/// ファイル全体を `Bytes` で得る（静的コンテンツキャッシュに当たればそれを、入るなら開いている fd から 1 回の `read_exact_at` で
+/// 読んで入れ、応答と分け合う）。
 ///
 /// `version` は応答のヘッダを作った open_file_cache のエントリの版で、`file` はそのエントリの fd（B-349）。キャッシュの
 /// 本体は同じ版のときだけ使い、読んだ本体はその版として入れる（違う版の本体を古い大きさで切って返さない）。
@@ -870,39 +885,37 @@ async fn sendfile_body(
 /// 既に開いている fd を使う（名前で開き直さない。B-621: 開き直すと別のディレクトリのファイルを読み得る。open/close も増えない）。
 /// キャッシュのキーはルートのハンドルとその下の名前（`at`）。
 ///
-/// `NEEDED` が偽（全体が無くても塊・`sendfile` で送れる呼び出し側）なら、キャッシュの合計の上限に入ることのない大きさは
-/// 読まずに `None`
-// F-408: `max_file_size_bytes` だけを大きくした設定で、1 つの要求がファイルの大きさのメモリを確保した（要求ごとに読んで
-// 捨てる）。当たる要求に費用を足さないよう、外れた後に見る
+/// キャッシュと分け合えない（無効・大きすぎる・満杯）時は、`NEEDED` が偽（全体が無くても塊・`sendfile` で送れる呼び出し側）なら
+/// 読まずに `Stream`、真（その場の圧縮）なら読む量の枠を取って読み、尽きていれば `Stream`
+// F-408・B-1198: 以前は `max_file_size_bytes` までを、入らない時も数えずに丸ごと読んだ（満杯のキャッシュでは、接続ごとに
+// ファイルの大きさのメモリを、相手が読み終えるまで持った）。当たる要求に費用を足さないよう、外れた後に見る
 pub(super) async fn load_file_bytes<const NEEDED: bool>(
     file: &crate::runtime::io::File,
     at: cache::At<'_>,
     version: cache::FileVersion,
     content_cfg: &cache::StaticContentCacheConfig,
-) -> Option<bytes::Bytes> {
+) -> WholeFile {
     let file_size = version.len;
-    let cacheable = content_cfg.enabled && file_size <= content_cfg.max_file_size_bytes;
-    if cacheable {
+    if content_cfg.enabled && file_size <= content_cfg.max_file_size_bytes {
         if let Some(data) = cache::get_cached_content_cache(at, content_cfg, version).await {
-            return Some(data);
-        }
-        if !NEEDED && (file_size > content_cfg.max_total_bytes || content_cfg.max_entries == 0) {
-            return None;
+            return WholeFile::Data(data);
         }
     }
+    let hold = match cache::admit(at, content_cfg, version, NEEDED) {
+        #[cfg(feature = "cache")]
+        cache::Admission::Stored(data) => return WholeFile::Data(data),
+        cache::Admission::Read(hold) => hold,
+        cache::Admission::Stream => return WholeFile::Stream,
+    };
     // `Vec::with_capacity` はゼロ初期化を伴わず、`read_exact_at` が生ポインタへ直接書き込む（`IoBufMut` 実装参照）。
     let read_buf: Vec<u8> = Vec::with_capacity(file_size as usize);
     let (res, returned_buf) = file.read_exact_at(read_buf, 0).await;
     match res {
+        // Vec<u8> -> Bytes はヒープ確保をそのまま引き継ぐだけで memcpy を伴わない
         Ok(n) if n as u64 == file_size => {
-            // Vec<u8> -> Bytes はヒープ確保をそのまま引き継ぐだけで memcpy を伴わない
-            let data = bytes::Bytes::from(returned_buf);
-            if cacheable {
-                cache::insert_content_cache_bytes(at, data.clone(), content_cfg, version);
-            }
-            Some(data)
+            WholeFile::Data(hold.finish(at, returned_buf.into(), content_cfg, version))
         }
-        _ => None,
+        _ => WholeFile::Failed,
     }
 }
 

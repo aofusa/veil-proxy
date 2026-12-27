@@ -140,9 +140,10 @@ Regardless of these settings, veil never compresses:
 - Responses whose `Content-Length` is above 64 MiB. They are streamed uncompressed.
 - Static files (`type = "File"`) larger than 8 MiB. They are sent uncompressed, since compressing reads the whole file for every request (HTTP/1.1 sends them with `sendfile`; HTTP/2 and HTTP/3 send them in pieces).
 
-On HTTP/2 and HTTP/3, at most 256 MiB of static files are read for compression at the same time across the process; a
-request beyond that gets 503. Files up to 64 KiB and files served from the static content cache do not count. A file
-counts only until it is compressed, so a client that reads the response slowly does not use up this limit.
+At most 256 MiB of static files are read for compression at the same time across the process; beyond that, a file is
+sent uncompressed. Files up to 64 KiB and files served from the static content cache do not count, and files up to
+256 KiB have a separate limit of their own first. A file counts only until it is compressed, so a client that reads the
+response slowly does not use up this limit.
 
 To compress, veil collects the whole upstream body first, up to 64 MiB. If a response of unknown length or a chunked response goes past that, veil stops and returns 502.
 
