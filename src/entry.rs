@@ -664,7 +664,7 @@ pub fn run_server(opts: ServerOptions) -> bool {
         #[cfg(feature = "http3")]
         http3_config: loaded_config.http3_config.clone(),
         #[cfg(feature = "wasm")]
-        wasm_filter_engine: loaded_config.wasm_filter_engine.take(),
+        wasm_filter_engine: loaded_config.wasm_filter_engine.clone(),
         performance: loaded_config.performance.clone(),
         #[cfg(feature = "l4-proxy")]
         l4_listeners: Arc::new(loaded_config.l4_listeners.clone()),
