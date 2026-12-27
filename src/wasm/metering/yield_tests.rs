@@ -115,6 +115,9 @@ impl Guest {
     ) -> Option<anyhow::Result<()>> {
         arm(&mut self.store, &self.limits, self.window).expect("arm");
         let stop_after = self.stop_after;
+        // probe (B-1265): 2 回目の区間の前に試験のスレッドが 150 ms 止まり、その区間の間はエポックも 150 ms 進まない
+        let ticker = self.store.data().meter.ticker.clone();
+        let mut segments = 0u32;
         let mut call = pin!(exports::call(
             &mut self.store,
             self.instance,
@@ -123,6 +126,20 @@ impl Guest {
             i32::from(spin),
         ));
         poll_fn(|cx| {
+            segments += 1;
+            if segments == 2 {
+                #[allow(clippy::disallowed_methods)]
+                std::thread::sleep(Duration::from_millis(150));
+                if let Some(t) = &ticker {
+                    t.hold();
+                    let t = std::sync::Arc::clone(t);
+                    std::thread::spawn(move || {
+                        #[allow(clippy::disallowed_methods)]
+                        std::thread::sleep(Duration::from_millis(150));
+                        t.held.store(false, std::sync::atomic::Ordering::Release);
+                    });
+                }
+            }
             before_segment();
             if yields.get() >= stop_after {
                 return Poll::Ready(None);
