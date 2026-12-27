@@ -1055,6 +1055,7 @@ fn f431_u3b_declared_numbers_have_the_decided_severity() {
             (31, "scoped_routes"),
             (39, "strip_matching_host_port"),
             (42, "strip_any_host_port"),
+            (43, "path_normalization_options"),
             (46, "original_ip_detection_extensions"),
             (47, "strip_trailing_host_dot"),
             (50, "typed_header_validation_config"),
@@ -1074,7 +1075,6 @@ fn f431_u3b_declared_numbers_have_the_decided_severity() {
             (37, "always_set_request_id_in_response"),
             (38, "local_reply_config"),
             (40, "stream_error_on_invalid_http_message"),
-            (43, "path_normalization_options"),
             (44, "http3_protocol_options"),
             (48, "scheme_header_transformation"),
             (49, "proxy_status_config"),
@@ -1097,7 +1097,7 @@ fn f431_u3b_declared_numbers_have_the_decided_severity() {
     );
     declared::<p::HttpProtocolOptions>(&[(6, "http_filters")], &[], &[]);
     declared::<p::Listener>(
-        &[],
+        &[(36, "fcds_config")],
         &[
             (5, "per_connection_buffer_limit_bytes"),
             (6, "metadata"),
@@ -1119,7 +1119,6 @@ fn f431_u3b_declared_numbers_have_the_decided_severity() {
             (31, "ignore_global_conn_limit"),
             (33, "additional_addresses"),
             (35, "bypass_overload_manager"),
-            (36, "fcds_config"),
             (37, "tcp_keepalive"),
             (38, "per_connection_buffer_high_watermark_timeout"),
         ],

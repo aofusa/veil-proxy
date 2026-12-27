@@ -3418,7 +3418,6 @@ mod tests {
 
     /// 受けた生のバイト列を記録する HTTP/1.1 の上流（接続を 1 本受ける）。要求の本文の終わりは印 [`END`] で見分け（枠付けが
     /// 壊れていても読める）、1 つ読むごとに 200（本文 `hello`）を返す
-    #[cfg(feature = "wasm")]
     fn raw_upstream() -> (
         std::net::SocketAddr,
         std::sync::Arc<std::sync::Mutex<Vec<String>>>,
@@ -3453,11 +3452,9 @@ mod tests {
     }
 
     /// [`raw_upstream`] が要求の終わりと見る印
-    #[cfg(feature = "wasm")]
     const END: &[u8] = b"~end~";
 
     /// 印まで（チャンクの大きさの行〈`c`〉があれば終わりのチャンクまで）届いたか
-    #[cfg(feature = "wasm")]
     fn whole(buf: &[u8]) -> bool {
         let has = |p: &[u8]| memchr::memmem::find(buf, p).is_some();
         has(END) && (!has(b"\r\nc\r\n") || has(b"~end~\r\n0\r\n\r\n"))
@@ -3511,6 +3508,93 @@ mod tests {
                         "request {i}: {raw:?}"
                     );
                 }
+            }
+        }
+    }
+
+    /// B-1242: 制御プレーンの「ヘッダの削除」の `content-length`・`transfer-encoding` は当たらない（以前は上流へ長さの無い
+    /// 本文を送り、残りが次の要求に見えた。応答も長さ無しで返した）。上流が受ける枠付けはクライアントの本文のもの
+    #[test]
+    fn b1242_control_plane_cannot_remove_the_framing_headers() {
+        use crate::mesh::xds::{proto as p, translate};
+        if crate::mesh::route_condition_tests::no_runtime() {
+            return;
+        }
+        const LEN: &[u8] = b"POST /l HTTP/1.1\r\nhost: a\r\ncontent-length: 12\r\n\r\nhello, ~end~";
+        const CHUNKED: &[u8] =
+            b"POST /c HTTP/1.1\r\nhost: a\r\ntransfer-encoding: chunked\r\n\r\nc\r\nhello, ~end~\r\n0\r\n\r\n";
+        let remove = || {
+            vec![
+                "Content-Length".to_string(),
+                "transfer-encoding".to_string(),
+            ]
+        };
+        let rc = p::RouteConfiguration {
+            request_headers_to_remove: remove(),
+            response_headers_to_remove: remove(),
+            virtual_hosts: vec![p::VirtualHost {
+                domains: vec!["*".into()],
+                request_headers_to_remove: remove(),
+                response_headers_to_remove: remove(),
+                routes: vec![p::Route {
+                    r#match: Some(p::RouteMatch {
+                        path_specifier: Some(p::route_match::PathSpecifier::Prefix("/".into())),
+                        ..Default::default()
+                    }),
+                    action: Some(p::route::Action::NonForwardingAction(p::Empty {})),
+                    request_headers_to_remove: remove(),
+                    response_headers_to_remove: remove(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        for (req, chunked) in [(LEN, false), (CHUNKED, true)] {
+            let mut t = translate::route_table(&rc, &mut Default::default()).unwrap();
+            let (addr, seen) = raw_upstream();
+            let mut m = testing::mesh(Opts {
+                upstream: Some(addr),
+                ..Opts::default()
+            });
+            // 変換した削除の指定を、試験の受け口の表（上流へ転送するルート）に載せる
+            {
+                let ctx = Arc::get_mut(&mut m.ctx).unwrap();
+                let hcm = Arc::get_mut(&mut ctx.hcm).unwrap();
+                let crate::mesh::model::RouteRef::Inline(table) = &mut hcm.routes else {
+                    unreachable!()
+                };
+                let table = Arc::get_mut(table).unwrap();
+                table.request_ops = std::mem::take(&mut t.request_ops);
+                table.response_ops = std::mem::take(&mut t.response_ops);
+                let (vh, from) = (&mut table.vhosts[0], &mut t.vhosts[0]);
+                vh.request_ops = std::mem::take(&mut from.request_ops);
+                vh.response_ops = std::mem::take(&mut from.response_ops);
+                vh.routes[0].request_ops = std::mem::take(&mut from.routes[0].request_ops);
+                vh.routes[0].response_ops = std::mem::take(&mut from.routes[0].response_ops);
+            }
+            let m = crate::runtime::block_on(async move {
+                for r in h1_exchange(&m.ctx, &[req, req]).await {
+                    assert_eq!((r.status, &r.body[..]), (200, &b"hello"[..]));
+                    assert_eq!(values(&r.headers, "content-length"), [b"5"]);
+                }
+                m
+            });
+            drop(m);
+            let seen = std::mem::take(&mut *seen.lock().unwrap());
+            assert_eq!(seen.len(), 2, "{seen:?}");
+            for (i, raw) in seen.iter().enumerate() {
+                let head = raw.split("\r\n\r\n").next().unwrap();
+                let count = |l: &str| head.split("\r\n").filter(|h| *h == l).count();
+                let want = if chunked { (0, 1) } else { (1, 0) };
+                assert_eq!(
+                    (
+                        count("content-length: 12"),
+                        count("transfer-encoding: chunked")
+                    ),
+                    want,
+                    "request {i}: {raw:?}"
+                );
             }
         }
     }

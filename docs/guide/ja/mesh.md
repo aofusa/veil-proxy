@@ -315,17 +315,30 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
   メタデータの値の `null_match`・`double_match`・中身の無い規則／主体／JWT の要件の並び・
   JWT の規則のパスのほかの条件。
 - `require_tls: EXTERNAL_ONLY`（EnvoyFilter でだけ書けます）は拒否（NACK）します。
-- 制御プレーンから来て、要求・応答に書く文字列は、設定を受け取った時に検査します。通らない設定は当てません。Istio では
-  拒否（NACK）して前の設定のまま動き、Linkerd では前のポリシーのまま動きます（前の物が無ければ接続を断ります）。
+- 制御プレーンから来て、要求・応答に書く文字列は、設定を受け取った時に検査します。
   - ヘッダの値（ヘッダの足し込み、CORS の `allowMethods`・`allowHeaders`・`exposeHeaders`・`maxAge`、リダイレクトの
     方式、HCM の `server_name`）は、CR・LF・NUL を含められません。
   - ホスト（`rewrite.authority`、リダイレクトのホスト、Zipkin のコレクタのホスト、HBONE のトンネルのホスト名）は、
     空白・制御文字を含められません。
   - パス（`rewrite.uri`、`uriRegexRewrite` の置き換えの文字列、リダイレクトのパス、Zipkin のコレクタのパス）は、
     空白・制御文字・`#` を含められません。
-  - ヘッダの足し込み（`add`・`set`。要求と応答の両方）は、`:` で始まる名前と、`Host`・`Content-Length`・
-    `Transfer-Encoding`・`Connection`・`Upgrade`・`Keep-Alive`・`Proxy-Connection`・`TE`・`Trailer` を受け付けません。
-    ホストを変えるには `rewrite.authority` を使います。ヘッダを消す指定には制限がありません。
+  - ヘッダの足し込み（`add`・`set`。要求と応答の両方）の名前は、ヘッダ名として正しいことが必要です。`:` で始まる名前と
+    `Host` は受け付けません。ホストを変えるには `rewrite.authority` を使います。
+- プロキシが自分で決めるヘッダへの指定は、その操作 1 つだけを無視して、ほかの設定は当て、ログに警告を出します
+  （Istio では設定を受け付けます）:
+  - `Content-Length`・`Transfer-Encoding`・`Connection`・`Keep-Alive`・`Proxy-Connection`・`TE`・`Trailer`・`Upgrade` の
+    足し込み・上書き
+  - `Content-Length`・`Transfer-Encoding` の削除（ほかの削除は当てます）
+- 検査に通らない設定は、Istio では次のように扱います。
+  - ルートの動作の失敗（ヘッダの足し込み、`rewrite`、リダイレクト、ホストの書き換え、CORS の値、直接の応答の状態コード）は、
+    そのルートだけを閉じます。一致する要求は 500 で答え、上流へは送らず、後ろのルートへも落としません。ルートの表の
+    ほかは当て、仮想ホストとルートの名前を付けて NACK を返します。仮想ホストの値の失敗は、その仮想ホストの全部のルートを
+    閉じます。
+  - 一致の条件の失敗と、ルートの表（`RouteConfiguration`）自体の値の失敗（EnvoyFilter でだけ書けます）は、ルートの表の
+    全体を拒否（NACK）し、前の表のまま動きます。veil の版を上げた直後や再起動の直後は前の設定が無いので、そのポートの
+    全部のホストが 404 になります。
+  - リスナ自体の値の失敗（`server_name`、Zipkin のコレクタ、HBONE のトンネルのホスト名）は、リスナを拒否（NACK）します。
+  - Linkerd では前のポリシーのまま動きます（前の物が無ければ接続を断ります）。
 - veil が読めない・検査しない検証の設定は拒否（NACK）し、前の設定のまま動きます（検証なしの接続にはしません）:
   - 信頼アンカーの与え方: インラインでない `trusted_ca`（ファイル・環境変数。SDS の秘密は可）、`system_root_certs`、
     `ca_certificate_provider_instance`、`watched_directory`、証明書の提供者（`validation_context_certificate_provider`・
