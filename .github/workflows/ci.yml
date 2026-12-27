@@ -182,8 +182,9 @@ jobs:
             docs/guide/migration-envoy.md docs/guide/ja/migration-envoy.md
           python3 tools/grafana/gen_dashboard.py --check
       # B-814: crates/ の下の単体。ルートの `cargo test --lib` は本体だけで、`-p` で名指ししないと走らない。単体を持つ
-      # クレートを crates/ に足したら、ここの `-p` と下の行数へ足す（veil-capi・veil-python は単体が無い）。veil の feature は C のライブラリと同じ組（veil-capi-core が決める。Linux は epoll）で、kit は全部の
-      # feature。1 件も走らないクレートがあっても cargo は成功するので、5 つのクレートの結果の行を数える
+      # クレートを crates/ に足したら、ここの `-p` と下の行数へ足す（veil-capi・veil-python は単体が無い）。veil の
+      # feature は C のライブラリと同じ組（veil-capi-core が決める。Linux は epoll）で、kit は全部の feature。
+      # 1 件も走らないクレートがあっても cargo は成功するので、5 つのクレートの結果の行を数える
       - name: Unit tests (lib, crates/)
         run: |
           set -o pipefail
