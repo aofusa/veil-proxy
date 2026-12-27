@@ -1824,13 +1824,12 @@ fn forward(ra: &p::RouteAction, reg: &mut Registry) -> R<ForwardAction> {
         }
         None => return Err("route action without cluster".into()),
     };
-    let (host_rewrite, auto_host_rewrite) = match &ra.host_rewrite {
+    let host_rewrite = match &ra.host_rewrite {
         Some(p::route_action::HostRewrite::HostRewriteLiteral(h)) => {
             config_host("host_rewrite_literal", h)?;
-            (Some(Bytes::from(h.clone())), false)
+            Some(Bytes::from(h.clone()))
         }
-        Some(p::route_action::HostRewrite::AutoHostRewrite(b)) => (None, b.value),
-        None => (None, false),
+        None => None,
     };
     let regex_rewrite = match &ra.regex_rewrite {
         Some(rr) => regex_rewrite(rr)?,
@@ -1903,7 +1902,6 @@ fn forward(ra: &p::RouteAction, reg: &mut Registry) -> R<ForwardAction> {
         },
         regex_rewrite,
         host_rewrite,
-        auto_host_rewrite,
         mirrors,
         hash,
         websocket,
@@ -1967,8 +1965,12 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
         .transpose()?;
     // veil が自分でする istio の metadata exchange のほかの上流フィルタは実行できないので、指摘する（黙って捨てない）
     for f in &c.filters {
-        if f.typed_config.as_ref().map(inner_type).as_deref() != Some(p::T_METADATA_EXCHANGE) {
-            wire::refuse_value::<p::Cluster>(40);
+        match f.typed_config.as_ref().map(inner_type).as_deref() {
+            Some(p::T_METADATA_EXCHANGE) => {}
+            // 観測のラベル（baggage）を読むだけのフィルタで、安全上の意味は無い。断ると、この設定の waypoint の
+            // EDS のクラスタが全部使えなくなるので、警告の側
+            Some(p::T_PEER_METADATA_UPSTREAM) => wire::warn_value::<p::Cluster>(40),
+            _ => wire::refuse_value::<p::Cluster>(40),
         }
     }
     // B-375: Istio は DestinationRule の TLS（SIMPLE・MUTUAL）に `sni`・`subjectAltNames` を書かないとき、
@@ -3442,10 +3444,10 @@ mod tests {
     }
 
     /// F-431: `envoy.config.cluster.v3.Filter` の `typed_config` は 2。istio の metadata exchange（`TypedStruct` で包む形も）の
-    /// ほかは指摘する
+    /// ほかは指摘する。waypoint の観測のフィルタは、断らずに警告
     #[test]
     fn f431_unknown_upstream_filter_is_refused_but_not_metadata_exchange() {
-        let refused = |filters: &[Vec<u8>]| {
+        let both = |filters: &[Vec<u8>]| {
             let mut bytes = f(1, "c");
             for x in filters {
                 bytes.extend(f(40, x));
@@ -3454,8 +3456,9 @@ mod tests {
             let (res, inner) = wire::collect(|| cluster(&c));
             res.unwrap();
             found.absorb(inner);
-            kinds(&found.refused)
+            (kinds(&found.refused), kinds(&found.warned))
         };
+        let refused = |filters: &[Vec<u8>]| both(filters).0;
         let filter = |config: Vec<u8>| cat(&[f(1, "x"), f(2, config)]);
         let direct = |url: &str| filter(f(1, url));
         let wrapped = |url: &str| filter(cat(&[f(1, p::T_TYPED_STRUCT_UDPA), f(2, f(1, url))]));
@@ -3469,6 +3472,15 @@ mod tests {
         for other in [direct(rbac), wrapped(rbac), f(1, "no-config")] {
             let mx = wrapped(p::T_METADATA_EXCHANGE);
             assert_eq!(refused(&[mx, other]), ["Cluster.filters (40)"]);
+        }
+        // istiod は `TypedStruct` で包んで送る。断らず、警告だけ
+        for peer in [
+            direct(p::T_PEER_METADATA_UPSTREAM),
+            wrapped(p::T_PEER_METADATA_UPSTREAM),
+        ] {
+            let (refused, warned) = both(&[peer]);
+            assert_eq!(refused, Vec::<String>::new());
+            assert_eq!(warned, ["Cluster.filters (40)"]);
         }
     }
 

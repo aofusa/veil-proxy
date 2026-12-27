@@ -2619,7 +2619,6 @@ mod tests {
             prefix_rewrite: None,
             regex_rewrite: None,
             host_rewrite: None,
-            auto_host_rewrite: false,
             mirrors: Vec::new(),
             hash: Vec::new(),
             websocket: None,

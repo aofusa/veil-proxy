@@ -991,7 +991,6 @@ pub struct ForwardAction {
     /// 一致した所を全部置き換える（全体一致ではない）。置き換えの文字列は regex クレートの書き方（`${1}`・`$$`）
     pub regex_rewrite: Option<(regex::Regex, String)>,
     pub host_rewrite: Option<Bytes>,
-    pub auto_host_rewrite: bool,
     /// ミラー先（クラスタ, 百万分率, Host に `-shadow` を付けるか）
     pub mirrors: Vec<(Arc<ClusterSlot>, u32, bool)>,
     pub hash: Vec<HashPolicy>,

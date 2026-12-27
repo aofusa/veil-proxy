@@ -32,7 +32,7 @@ const MAX_KEY_BYTES: usize = 512;
 /// 誤りの文に書く、読まない欄の種類の数。
 const MAX_TOLD: usize = 8;
 
-/// 警告を出して覚える種類の数の上限（制御のスレッドごと）。超えた後は、新しい種類を出さない。
+/// 警告を出して覚える数の上限（制御のスレッドごと。欄の種類と、欄でない行は別の枠）。超えた後は、新しい物を出さない。
 const MAX_LOGGED: usize = 1024;
 
 /// 読まない欄を見つけた時の重さ。
@@ -545,7 +545,10 @@ enum Raw<'a> {
 }
 
 impl Raw<'_> {
-    /// 0 か空（group は、中身が在り得るので既定値とみなさない）
+    /// 0 か空（group は、中身が在り得るので既定値とみなさない）。
+    ///
+    /// 空のメッセージも既定値とみなすので、`BoolValue{false}` のように「在る事」にも意味の在る欄は `ignore_default` に
+    /// できない（`false` と「無い」が veil の動きで同じ欄だけに使う。例 `require_sni`）。
     fn is_default(&self) -> bool {
         match self {
             Raw::Varint(v) => *v == 0,
@@ -689,7 +692,9 @@ fn checked(
         Ok(found) => Ok(found),
         Err(e) if enforce => Err(format!("cannot check {name}: {e}")),
         Err(e) => {
-            warn!("[mesh] cannot check {name} for unsupported fields: {e}");
+            tell_once(format!(
+                "[mesh] cannot check {name} for unsupported fields: {e}"
+            ));
             Ok(Unreads::default())
         }
     }
@@ -708,6 +713,15 @@ fn settle(name: &str, found: Unreads, enforce: bool) -> Result<(), String> {
 /// 型に定義が在って読むが、その値の指定どおりには veil が動けない欄を、断る指摘として [`note`] へ渡す（値の条件は
 /// `#[wire(...)]` の宣言で表せない）。[`decode_any`] の後に呼ぶので、断るかは、最上位の資源の指摘を見る側が決める。
 pub fn refuse_value<M: WireKnown>(tag: u32) {
+    note_value::<M>(tag, Level::Refuse);
+}
+
+/// [`refuse_value`] の警告の側: 指定どおりには動けないが、安全上の意味が無い値。
+pub fn warn_value<M: WireKnown>(tag: u32) {
+    note_value::<M>(tag, Level::Warn);
+}
+
+fn note_value<M: WireKnown>(tag: u32, level: Level) {
     let owner = M::spec();
     let mut found = Unreads::default();
     let u = Unread {
@@ -718,7 +732,7 @@ pub fn refuse_value<M: WireKnown>(tag: u32) {
         tag,
         name: owner.field(tag).map(|f| f.name),
         value: None,
-        level: Level::Refuse,
+        level,
         count: 1,
     };
     found.add(u, Vec::new);
@@ -768,16 +782,14 @@ impl Report {
 #[cfg(test)]
 pub(crate) fn take_told() -> std::collections::BTreeSet<String> {
     TOLD.with(|t| {
-        std::mem::take(&mut *t.borrow_mut())
-            .seen
-            .into_iter()
-            .collect()
+        let told = std::mem::take(&mut *t.borrow_mut());
+        told.seen.into_iter().chain(told.seen_lines).collect()
     })
 }
 
 /// 欄でない読み飛ばし（型の違う `Any` など）の警告。同じ行は 2 度出さない。
 pub fn tell_once(line: String) {
-    if TOLD.with(|t| t.borrow_mut().once(&line)) {
+    if let Some(line) = TOLD.with(|t| t.borrow_mut().once(&line)) {
         warn!("{line}");
     }
 }
@@ -786,17 +798,28 @@ pub fn tell_once(line: String) {
 #[derive(Default)]
 pub struct Told {
     seen: HashSet<String>,
+    /// 欄でない行。行には外からの文字列（型 URL）が入るので、枠を欄の種類と分ける
+    seen_lines: HashSet<String>,
     hidden: bool,
     full: bool,
+    lines_full: bool,
 }
 
 impl Told {
-    /// まだ出していない `line` なら `true` を返し、覚える。
-    pub fn once(&mut self, line: &str) -> bool {
-        if self.seen.len() >= MAX_LOGGED || self.seen.contains(line) {
-            return false;
+    /// まだ出していない `line` なら、書く行を返して覚える。枠が尽きた最初の 1 回は、以後は出さないという行を返す。
+    pub fn once(&mut self, line: &str) -> Option<String> {
+        if self.seen_lines.contains(line) {
+            return None;
         }
-        self.seen.insert(line.to_string())
+        if self.seen_lines.len() >= MAX_LOGGED {
+            return (!std::mem::replace(&mut self.lines_full, true)).then(|| {
+                format!(
+                    "[mesh] more than {MAX_LOGGED} distinct warnings; further ones are not logged"
+                )
+            });
+        }
+        self.seen_lines.insert(line.to_string());
+        Some(line.to_string())
     }
 
     /// `report` のうち、まだ出していない分の行。

@@ -19,6 +19,9 @@ pub const T_JWT: &str =
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(deny(3, "filter_state_rules"))]
+#[wire(warn(6, "strip_failure_response"))]
+#[wire(ignore(7, "stat_prefix", "a name for statistics only"))]
 pub struct JwtAuthentication {
     #[prost(map = "string, message", tag = "1")]
     pub providers: HashMap<String, JwtProviderProto>,
@@ -37,6 +40,11 @@ pub struct JwtAuthentication {
     "clear_route_cache",
     "veil runs the JWT filter before it selects the route"
 ))]
+#[wire(ignore(12, "jwt_cache_config", "veil verifies every token and caches nothing"))]
+#[wire(warn(14, "header_in_metadata"))]
+#[wire(warn(16, "failed_status_in_metadata"))]
+#[wire(deny(19, "subjects"))]
+#[wire(deny(21, "max_lifetime"))]
 pub struct JwtProviderProto {
     #[prost(string, tag = "1")]
     pub issuer: String,
