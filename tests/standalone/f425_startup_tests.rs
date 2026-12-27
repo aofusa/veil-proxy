@@ -57,7 +57,10 @@ fn config(
         write_self_signed(dir)
     };
     let wat = dir.join("m.wat");
-    std::fs::write(&wat, MODULE).unwrap();
+    // 書き直すと、エンジンを引き継ぐリロードがモジュールの変更と見る
+    if !wat.exists() {
+        std::fs::write(&wat, MODULE).unwrap();
+    }
     let mut c = listeners_toml(ports, &cert, &key).replace("level = \"warn\"", "level = \"info\"");
     c.push_str(extra);
     c.push_str("\n[wasm]\nenabled = true\n");

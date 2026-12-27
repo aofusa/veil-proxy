@@ -4853,6 +4853,7 @@ mod exec_smoke_tests {
                 capabilities: ModuleCapabilities {
                     allow_send_local_response: true,
                     allow_http_calls: true,
+                    allow_shared_data: true,
                     ..Default::default()
                 },
                 instance_reuse: reuse,
