@@ -274,7 +274,7 @@ impl ResultRoom {
             return Some(out);
         };
         room.shrink_to(out.len() as u64)
-            .then(|| charge(out, Some(room)))
+            .then_some(out)
     }
 
     /// 表に入れない結果 `out` を、応答に使う形にする（64 KiB までは数えない）
