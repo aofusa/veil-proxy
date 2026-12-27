@@ -782,10 +782,7 @@ impl<'a> ResponseReader<'a> {
                         ChunkedFeedResult::Continue => {}
                         ChunkedFeedResult::Complete => {
                             let parsed = parse_trailers(trailers);
-                            if self
-                                .held
-                                .is_some_and(|held| !held.add(fields_size(&parsed)))
-                            {
+                            if self.held.is_some_and(|held| !held.add(0)) {
                                 return Err(held_over());
                             }
                             self.response.trailers = parsed;

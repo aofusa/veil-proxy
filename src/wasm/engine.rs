@@ -1488,7 +1488,6 @@ impl FilterEngine {
         }
         // 前の要求の `response.code_details` を、後始末（`proxy_on_delete`）に見せない（B-1229。この要求の値は、この後で
         // 置き直す）
-        lease.ctx_mut().code_details = None;
         let (mut lease, deleted) = lease.delete_contexts(pending).await;
         if let Some(Err(e)) = deleted {
             lease.fail();
