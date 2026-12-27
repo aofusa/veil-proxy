@@ -1076,7 +1076,7 @@ impl Drop for Running {
         if std::thread::panicking() || !crate::runtime::has_driver() {
             return;
         }
-        crate::runtime::spawn_or_drop(job.finish());
+        drop(job);
     }
 }
 
