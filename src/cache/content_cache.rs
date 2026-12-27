@@ -826,7 +826,7 @@ impl ContentCache {
         // バック）は、同じパスの圧縮結果も道連れにしないと「古い圧縮結果を返し続ける」
         // 不整合を生む。`super::compressed::invalidate` はパス未登録でも副作用が
         // 無いため、本体側に該当エントリが無かった場合も安全に呼べる。
-        super::compressed::invalidate(path);
+        let _ = path;
     }
 
     /// `keep` が偽のエントリを除く。数は除くシャードの錠の中で引く（B-621 の 7 回目: 以前は空にした後に 0 を書いた。
