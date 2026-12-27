@@ -771,6 +771,14 @@
 - メッシュの、断る単位は、制御プレーンがその設定の書き手に与える単位（鎖・ルート・クラスタ）より広げない。読めない物はその単位で閉じ、
   当てて NACK も返す。閉じた単位は、スロットの登録簿（`Registry::attempt`）と SDS の参照（`sds::tentative`）に何も残さない（B-1253）。
 - メッシュで読み飛ばしてよいフィルタは、働きを変える欄の無いものだけ。型 URL の全体で決め、欄が在り得る型は復号して確かめる（B-1254）。
+- 元の宛先で渡される受け口（`bind_to_port = false`）を当てた版の無いまま断ったら、表にチェーンの無い置き物を入れる（`apply_listeners`。
+  表に無いままだと `virtualOutbound` の素通しへ落ちる）。受け口を断る道を足す時（最上位の欄を断る等）は、`translate::listener` の `Err` と
+  同じ腕を通す（B-1111）。
+- メッシュの接続・TLS の誤りの文をログや誤りの文へ入れる時は `mesh::httpcore::LogError` で包む。rustls の名前の不一致の文は相手の SAN を
+  生のまま含む（B-1246）。
+- 覚える数に上限の在る警告（`wire::tell_once`）の行に、外から変えられる名前を入れない（名前だけを替えて枠を使い切られ、以後の警告が止まる。
+  名前は `debug!` か NACK の文に。型 URL の分は B-1258 が残り。B-1253）。
+- NACK の理由は並べ替えてから繋ぎ、前と同じかは切る前の理由の指紋で比べる（istiod は受け口を map の順で送る。B-1253）。
 - メッシュの制御プレーンの prost の型には `#[derive(veil_macros::WireKnown)]` と `#[wire(refuse)]`／`#[wire(warn)]` を付ける。**定義が在る欄 = veil が使っている欄**を約束にし、使わない欄は定義を消して `#[wire(deny|warn|ignore|ignore_default(番号, "名前", …))]` で宣言する（定義だけ残すと、`mesh::wire` の走査には読んでいる欄に見え、黙って捨てる）。`values(…)` には、veil が扱える enum の値だけを書く。復号は `mesh::wire::decode_any`・`decode_lossy` を通す（`M::decode` を直に呼ぶと走査されない）（F-431）。
 - `mesh::wire` の走査は外からの入力を歩く。prost が読める列を断らない事（深さ・varint・group の数え方を `prost::encoding` と同じにする）を `wire_never_panics_and_reads_what_prost_reads` と `wire_nesting_is_limited_like_prost` が縛る。prost を上げたら、この 2 本と `assert_matches_prost` が通る事を確かめる（F-431）。
 - 在る事だけを見る欄の型は `Unparsed`（中を指摘しない）にする。`Empty` は、中身の無いメッセージだけに使う。

@@ -116,6 +116,14 @@
   期限 0 の `sleep` は譲るために使わない（io_uring ではタイマーのヒープに載り、park の前にカーネルの `IORING_OP_TIMEOUT` を張る）。
   park を通ること自体が要るときだけ使う（B-601 の閉じる前の読み捨ては、以前は park を通らなかった周回だけ期限 0 の `sleep` で
   譲っていたが、生のソケットを読む形にして譲りそのものを外した）。
+- ワーカーで待つゲストのフューチャ（`TypedFunc::call_async`・`InstancePre::instantiate_async`）は、直に `.await` せず `wasm::metering::drive_guest` を通す
+  （呼び出しは `call_guest`。B-1067）。wasmtime の譲りは自分を起こすだけで、列が空にならないので、そのまま待つと `SUBMIT_INTERVAL`・
+  `EVENT_INTERVAL` 回の poll（1 回が約 1 ms）まで、同じワーカーの I/O とタイマーが止まる。`drive_guest` は、譲った時だけ取り込んで
+  （`reap_for_guest_yield`）から列の後ろへ回る。`fuel` の譲りは wasmtime の中のフューチャで `Resume` を通らないので、譲りの側でなく
+  呼び出しの外側に置く。中へは何もしない Waker を渡す（`Pending` は譲りだけ）ので、**待つホスト関数（`func_wrap_async`）を足すなら、
+  この前提から直す**（デバッグのビルドは、起こさずに `Pending` を返すと落ちる）。reactor は取り込みごとにシステムコールが 1 回要るので、
+  前の park から `COOP_POLL_AFTER` が過ぎた時だけ見る。実行器の輪・間隔の値には触らない（Wasm を使わない要求に費用を足さない）。
+  `drive_guest` が `async fn` でない理由は、[protocols-and-proxy.md](protocols-and-proxy.md) の「引数でフューチャを受ける `async fn`」の規則（B-911）。
 - 例外は reactor の HTTP/3 のメインループの周回の末尾（F-44）だけで、イベントを見ずに列へ積み直すだけの
   `yield_to_ready_tasks_without_reaping` を使う（reactor の版だけにある。B-610）。あのループは周回ごとに譲り、仕事が無くなれば
   すぐ待ちで park するので、譲るたびに poller を見ると要求あたり `epoll_wait` が 2〜3 回増えて HTTP/3 が遅くなった。代わりに
