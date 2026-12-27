@@ -12,6 +12,7 @@ use std::rc::Weak;
 struct Parts {
     configure: &'static str,
     tick: &'static str,
+    response: &'static str,
     /// `$n` がヘッダの数
     headers: &'static str,
 }
@@ -59,7 +60,8 @@ fn module(p: Parts) -> String {
   (func (export "proxy_on_http_call_response") (param $c i32) (param i32 i32 i32 i32)
     (call $root (local.get $c))
     (global.set $responses (i32.add (global.get $responses) (i32.const 1)))
-    (global.set $seen (global.get $deleted)))
+    (global.set $seen (global.get $deleted))
+    {response})
   (func (export "proxy_on_request_headers") (param i32) (param $n i32) (param i32) (result i32)
     (if (i32.eq (local.get $n) (i32.const 1))
       (then
@@ -83,6 +85,7 @@ fn module(p: Parts) -> String {
 )"#,
         configure = p.configure,
         tick = p.tick,
+        response = p.response,
         headers = p.headers,
     )
 }
@@ -283,6 +286,7 @@ fn b966_responses_reach_the_root_of_the_same_instance() {
             configure: "(call $send) (call $period (i32.const 1))",
             tick: "(if (i32.eq (global.get $ticks) (i32.const 1)) (then (call $send)))",
             headers: "(if (i32.eq (local.get $n) (i32.const 3)) (then (call $send)))",
+            ..Default::default()
         };
         let (engine, m) = start("b966-root", parts, 100);
         let s = look_until(&engine, &m, "two responses", |s| s.responses >= 2).await;
@@ -320,6 +324,26 @@ fn b966_requests_run_while_a_root_call_waits() {
     });
 }
 
+/// すぐに失敗する呼び出しを応答のコールバックで出し直しても、間が空く（ワーカーを使い切らない）
+#[test]
+fn b966_a_call_repeated_after_a_failure_waits() {
+    if !runtime_available() {
+        eprintln!("io_uring unavailable; skipping");
+        return;
+    }
+    crate::runtime::block_on(async {
+        let parts = Parts {
+            configure: "(call $send)",
+            response: "(call $send)",
+            ..Default::default()
+        };
+        let (engine, m) = start("b966-repeat", parts, 100);
+        let since = std::time::Instant::now();
+        let s = look_until(&engine, &m, "four responses", |s| s.responses >= 4).await;
+        assert!(since.elapsed() >= Duration::from_millis(400), "{s:?}");
+    });
+}
+
 /// 待つ呼び出しは 4,096 件まで（同時に送っている 256 件のほかに）: root のコールバックでは断り（INTERNAL_FAILURE）、要求の段が
 /// 残したものは捨てる
 #[test]
@@ -331,17 +355,21 @@ fn b966_root_calls_are_bounded() {
     crate::runtime::block_on(async {
         HOLD_HTTP_CALLS.with(|h| h.set(true));
         let parts = Parts {
-            configure: EVERY_MS,
             tick: "(call $period (i32.const 0))
               (loop $next (call $send) (br_if $next (i32.and (i32.eqz (global.get $status))
                 (i32.lt_u (global.get $sent) (i32.const 10000)))))",
-            headers: "(if (i32.eq (local.get $n) (i32.const 3)) (then (call $send)))",
+            headers: "(if (i32.eq (local.get $n) (i32.const 3)) (then (call $send)))
+              (if (i32.eq (local.get $n) (i32.const 6)) (then (call $period (i32.const 1))))",
+            ..Default::default()
         };
         let (engine, m) = start("b966-bound", parts, 100);
-        let s = look_until(&engine, &m, "a refused call", |s| s.status != 0).await;
+        assert_eq!(outcome(Request::on(&engine, &m).request(6).await), Ok(6));
+        let root = root_of(&engine, "b966-bound");
+        // 遅い機械では、tick の終わりを待つ要求が列の待ちの上限（約 1 秒）に当たる。要求を出さずに待つ
+        until("the only tick", || !root.is_ticking()).await;
+        let s = look(&engine, &m).await;
         assert_eq!((s.status, s.ticks, s.configured), (10, 1, 1), "{s:?}");
         assert!((4096..=4096 + 256).contains(&s.sent), "{s:?}");
-        let root = root_of(&engine, "b966-bound");
         until("256 calls at a time", || root.sending() == 256).await;
         // 送っている分だけ、列が空いた
         for _ in 0..300 {
