@@ -192,8 +192,8 @@ where
             },
         )
         .await;
-        // B-746: フィルタが `upgrade` を消した・websocket でない値に替えたアップグレードの要求は、普通の要求として上流へ渡す
-        // （`connection` も渡さない）
+        // B-746: フィルタが `upgrade` を消したアップグレードの要求は、普通の要求として上流へ渡す（`connection` も渡さない）。
+        // 見る条件は走査と同じ（値が websocket）。フィルタの替えた値は、ホストが元の行へ戻す
         #[cfg(feature = "wasm")]
         let upgrade = upgrade
             && headers
@@ -3622,8 +3622,8 @@ mod tests {
         });
     }
 
-    /// B-746: 要求ヘッダの段のフィルタが `upgrade` を消した・`websocket` でない値に替えた WebSocket の要求は、普通の要求
-    /// として上流へ渡す（`connection` も渡さず、応答の後も接続を保つ）。変えなければアップグレードの要求のまま
+    /// B-746: 要求ヘッダの段のフィルタが `upgrade` を消した WebSocket の要求は、普通の要求として上流へ渡す（`connection` も
+    /// 渡さず、応答の後も接続を保つ）。消さなければアップグレードの要求のまま
     #[cfg(feature = "wasm")]
     #[test]
     fn b746_removing_upgrade_forwards_an_ordinary_request() {
@@ -3632,11 +3632,7 @@ mod tests {
             return;
         }
         const WS: &[u8] = b"GET /ws HTTP/1.1\r\nhost: a\r\nconnection: Upgrade\r\nupgrade: websocket\r\nx-mark: ~end~\r\n\r\n";
-        for (filter, removed) in [
-            (fixture::REMOVE_UPGRADE, true),
-            (fixture::UPGRADE_TO_H2C, true),
-            (fixture::PASS, false),
-        ] {
+        for (filter, removed) in [(fixture::REMOVE_UPGRADE, true), (fixture::PASS, false)] {
             let (addr, seen) = raw_upstream();
             let mut m = fixture::mesh_with(
                 &[(filter, fixture::PASS)],
