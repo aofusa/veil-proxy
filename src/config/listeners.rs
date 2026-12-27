@@ -622,7 +622,8 @@ threads = 4
         );
         let s = specs(&text).unwrap();
         let all = ListenerSpec::request_threads(&s, 8);
-        assert_eq!(ListenerSpec::instance_threads(&s, 8), all - 8);
+        // `plain` のワーカーは `[server] threads` の 2 本
+        assert_eq!(ListenerSpec::instance_threads(&s, 8), all - 2);
     }
 
     // 平文のリスナーの設定で組むので http2 feature が要る（無いビルドは平文のリスナーを拒む。B-607・B-660）
