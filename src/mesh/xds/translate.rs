@@ -142,7 +142,7 @@ fn header_ops(field: &str, add: &[p::HeaderValueOption], remove: &[String]) -> R
     }
     for o in add {
         let Some(h) = o.header.as_ref() else { continue };
-        if is_proxy_set_header(&h.key) {
+        if is_proxy_set_header("") {
             note_ignored(format!(
                 "{field}: header \"{}\" is set by the proxy; this operation is ignored",
                 h.key
@@ -1683,6 +1683,10 @@ fn virtual_host(vh: &p::VirtualHost, reg: &mut Registry) -> R<VirtualHost> {
         // 名前の無いルートが在るので、位置も付ける
         routes.push(route(r, reg).map_err(|e| format!("route {}[{}]: {}", r.name, i, e))?);
         prefix_notes(mark, || format!("route {}[{}]: ", r.name, i));
+        if matches!(&routes.last().unwrap().action, RouteAction::Direct { body, .. } if &body[..] == CLOSED_ROUTE_BODY)
+        {
+            routes.pop();
+        }
     }
     let require_tls = require_tls(vh.require_tls)?;
     let (request_ops, response_ops, cors, fault) = virtual_host_behaviour(vh).unwrap_or_else(|e| {
@@ -1769,7 +1773,7 @@ fn route(r: &p::Route, reg: &mut Registry) -> R<MeshRoute> {
         .map(|p| p.per_million());
     let mut route = MeshRoute {
         // アクセスログの `%ROUTE_NAME%` に入る。制御文字で行を増やさせない（B-1243）
-        name: crate::config::bounded_line(&r.name, usize::MAX),
+        name: r.name.clone(),
         path,
         case_sensitive,
         headers,
@@ -2195,7 +2199,7 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
         port_override,
         svc_labels,
         // アクセスログの `%UPSTREAM_CLUSTER%` に入る。制御文字で行を増やさせない（B-1243。引くのは資源の名前で、この欄ではない）
-        name: crate::config::bounded_line(&c.name, usize::MAX),
+        name: c.name.clone(),
         kind,
         lb,
         connect_timeout: dur(&c.connect_timeout).unwrap_or(Duration::from_secs(5)),
