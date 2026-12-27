@@ -466,6 +466,7 @@ pub(crate) fn install(store: &mut Store<HostState>, limits: &Limits, ticker: &Ar
     }
     let limits = *limits;
     store.data_mut().meter.ticker = Some(Arc::clone(ticker));
+    store.data_mut().meter.excludes_yields = true;
     let ticker = Arc::clone(ticker);
     store.epoch_deadline_callback(move |mut ctx| {
         let meter = &mut ctx.data_mut().meter;
