@@ -1131,14 +1131,14 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 2);
 
         // 大きさと更新時刻が同じでも、別のファイル（シンボリックリンクを付け替えた先・名前の差し替えで置き換わったファイル）
-        // なら版が違う: 前の本体を残さず、圧縮し直す（B-546）
+        // なら版が違う: 前の本体を残さず、圧縮し直す（B-546）。本体は版と同じ長さにする（違えば入れない。B-1198）
         let other_file = crate::cache::FileVersion {
             id: crate::cache::FileId::for_test(2),
             ..v2
         };
         cache.insert_bytes(
             path,
-            Bytes::from_static(b"v2-other-file"),
+            Bytes::from_static(b"V2"),
             mime.clone(),
             &cfg,
             None,
@@ -1149,7 +1149,7 @@ mod tests {
         let body = block_on_fresh_thread(|| {
             futures::executor::block_on(cache.get_cached(path, &cfg, other_file))
         });
-        assert_eq!(body, Some(Bytes::from_static(b"v2-other-file")));
+        assert_eq!(body, Some(Bytes::from_static(b"V2")));
 
         // 更新時刻の分からない版は同じとみなさない
         let v3 = crate::cache::FileVersion {
