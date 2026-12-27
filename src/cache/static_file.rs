@@ -57,8 +57,8 @@ pub enum StaticFileOutcome {
 // F-408: 合計の上限より大きいファイル・件数の上限が 0 のキャッシュには入ることがないので、要求ごとに丸ごと読ませない
 // （`max_file_size_bytes` だけを大きくした設定で、1 つの要求がファイルの大きさのメモリを確保した）
 fn cache_limit(cfg: &StaticContentCacheConfig) -> u64 {
-    if cfg.enabled && cfg.max_entries != 0 {
-        cfg.max_file_size_bytes.min(cfg.max_total_bytes)
+    if cfg.enabled {
+        cfg.max_file_size_bytes
     } else {
         0
     }

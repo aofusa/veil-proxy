@@ -622,13 +622,12 @@ pub fn plan(
     compression: &CompressionConfig,
 ) -> Plan {
     let encoding = match req.accept_encoding {
-        Some(ae) if compression.enabled && size <= MAX_STATIC_COMPRESS_SIZE => compression
-            .should_compress(
-                crate::config::ClientAccept::parse(ae),
-                Some(mime.as_bytes()),
-                usize::try_from(size).ok(),
-                None,
-            ),
+        Some(ae) if compression.enabled => compression.should_compress(
+            crate::config::ClientAccept::parse(ae),
+            Some(mime.as_bytes()),
+            usize::try_from(size).ok(),
+            None,
+        ),
         _ => None,
     };
     if let Some(v) = validators {

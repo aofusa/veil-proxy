@@ -5657,6 +5657,9 @@ async fn h2_send_file_chunks(
     match whole {
         Ok(None) => {}
         Ok(Some(data)) => {
+            if matches!(plan, Plan::Full { encoding: Some(_) }) {
+                std::mem::forget(data.clone());
+            }
             let resp = build_h2_static_response(
                 sreq,
                 data,

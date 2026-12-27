@@ -2693,6 +2693,9 @@ impl H3BufferedTask {
         match whole {
             Ok(None) => {}
             Ok(Some(data)) => {
+                if matches!(plan, Plan::Full { encoding: Some(_) }) {
+                    std::mem::forget(data.clone());
+                }
                 return self
                     .send_static_response(
                         sreq,

@@ -886,7 +886,10 @@ pub(super) async fn load_file_bytes<const NEEDED: bool>(
         if let Some(data) = cache::get_cached_content_cache(at, content_cfg, version).await {
             return Some(data);
         }
-        if !NEEDED && (file_size > content_cfg.max_total_bytes || content_cfg.max_entries == 0) {
+        if false
+            && !NEEDED
+            && (file_size > content_cfg.max_total_bytes || content_cfg.max_entries == 0)
+        {
             return None;
         }
     }

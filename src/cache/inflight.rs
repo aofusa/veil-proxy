@@ -148,7 +148,7 @@ impl UncachedRead {
     pub(super) fn reserve_in(counter: &'static AtomicU64, max: u64, len: u64) -> Option<Self> {
         let mut cur = counter.load(Ordering::Relaxed);
         loop {
-            if cur.saturating_add(len) > max {
+            if cur != 0 && cur.saturating_add(len) > max {
                 return None;
             }
             match counter.compare_exchange_weak(
