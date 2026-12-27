@@ -2259,11 +2259,15 @@ pub const T_METADATA_EXCHANGE: &str =
     "type.googleapis.com/envoy.tcp.metadataexchange.config.MetadataExchange";
 /// waypoint の EDS のクラスタに istiod が足す、相手の観測のラベル（baggage）を読むフィルタ
 /// （`upstream_hbone_peer_metadata`。istio 1.31.1 の `pilot/pkg/xds/filters/filters.go`）
-// 受け口の側のネットワークフィルタ（`envoy.extensions.network_filters.peer_metadata.Config`。B-1238）は、下流のデータの
-// 先頭に相手の情報を差し込み、このフィルタがそれを取り除く組。読み飛ばすのは両方でなければならず（片方だけを実装すると
-// データが壊れる）、名前の部分一致でなく型 URL の全体で比べる
+// 受け口の側のネットワークフィルタ（[`T_PEER_METADATA_NETWORK`]）は、下流のデータの先頭に相手の情報を差し込み、クラスタの
+// 側のこのフィルタがそれを取り除く組。veil はどちらも実行せず、組で読み飛ばす（片方だけを実行するとデータが壊れる）。
+// 名前の部分一致でなく型 URL の全体で比べる（B-1238）
 pub const T_PEER_METADATA_UPSTREAM: &str =
     "type.googleapis.com/envoy.extensions.network_filters.peer_metadata.UpstreamConfig";
+/// waypoint の受け口の側の同じ組のフィルタ（Istio の `AMBIENT_ENABLE_BAGGAGE`）。欄は filter state の鍵の名前だけで、
+/// 通す・断るを決めない
+pub const T_PEER_METADATA_NETWORK: &str =
+    "type.googleapis.com/envoy.extensions.network_filters.peer_metadata.Config";
 pub const T_HTTP_PROTOCOL_OPTIONS: &str =
     "type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions";
 pub const T_INTERNAL_UPSTREAM: &str =

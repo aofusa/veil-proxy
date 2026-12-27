@@ -657,6 +657,20 @@ fn san_matches(sans: &[San], matchers: &[SanMatcher]) -> bool {
     })
 }
 
+/// 受け入れた接続の相手の証明書を、身元として使う前に調べる（接続ごとに 1 回）。SAN をそのままヘッダとラベルへ書くので、
+/// 使えない文字の在る証明書は、身元なしにして通さず、誤りにする（身元なしは、身元の条件の無い許可の規則に当たる）。
+/// 誤りの文に相手の文字列は入れない。
+// B-1244
+pub(crate) fn check_peer_names(cert: Option<&[u8]>) -> std::io::Result<()> {
+    match cert {
+        Some(c) if !crate::x509_san::san_names_are_plain(c) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "peer certificate has a subject alternative name with a disallowed character",
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// 証明書の SHA-256（XFCC の `Hash=`）を 16 進で。
 pub fn cert_sha256_hex(der: &[u8]) -> String {
     let d = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, der);

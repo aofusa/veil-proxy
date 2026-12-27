@@ -386,7 +386,7 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   - Header additions (`add` and `set`, on requests and on responses) must have a valid header name. Names that start
     with `:` and `Host` are not accepted; to change the host, use `rewrite.authority`.
 - Some headers are decided by the proxy, so veil ignores only that one operation, applies the rest of the
-  configuration and logs a warning (with Istio, the configuration is accepted):
+  configuration and logs a warning:
   - adding or setting `Content-Length`, `Transfer-Encoding`, `Connection`, `Keep-Alive`, `Proxy-Connection`, `TE`,
     `Trailer` or `Upgrade`;
   - removing `Content-Length` or `Transfer-Encoding`. Other removals are applied.
@@ -397,10 +397,13 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
     virtual host and the route. A failing value on a virtual host closes all of its routes.
   - A failure in a match condition, or in a value on the route configuration itself (only possible with an
     EnvoyFilter), rejects the whole route table (NACK) and the previous one stays in effect. Right after veil is
-    upgraded or restarted there is no previous configuration, so every host on that port answers 404.
+    upgraded or restarted there is no previous configuration, so every host on that port answers 404. When the route
+    table is part of the listener (a waypoint), the listener is rejected instead; right after an upgrade or restart
+    there is no previous listener, so all traffic through that waypoint fails (503).
   - A failure in a value of the listener itself (`server_name`, the Zipkin collector, the HBONE tunnel host name)
     rejects the listener (NACK).
-  - With Linkerd, the previous policy stays in use, and without one, connections are refused.
+- With Linkerd, a configuration that fails a check leaves the previous policy in use, and without one, connections are
+  refused.
 - Validation settings that veil cannot read or does not check are rejected (NACK), and the previous configuration stays
   in effect; veil never falls back to an unverified connection:
   - trust anchors: a `trusted_ca` that is not inline (a file or an environment variable; SDS secrets are fine),
@@ -421,6 +424,11 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
 - When a downstream TLS context has subject alt name matchers, a client certificate is required even without
   `require_client_certificate` (this includes a Gateway in `OPTIONAL_MUTUAL` mode with `subjectAltNames`; to keep the
   certificate optional, remove `subjectAltNames` and restrict names with an AuthorizationPolicy).
+- A client certificate whose URI or DNS subject alternative name contains a control character, a space, `"`, `,`,
+  `;`, `\`, `=` or a non-ASCII byte is refused: the connection is closed. These names are used as the peer identity and
+  written into `x-forwarded-client-cert` and `l5d-client-id`. SPIFFE IDs and DNS names do not contain these characters.
+- Istio's `AMBIENT_ENABLE_BAGGAGE` (waypoints): veil accepts the `peer_metadata` network and upstream filters but does
+  not run them, so the peer's `baggage` labels are not recorded. A warning is logged.
 - Settings that relax validation (`allow_expired_certificate`, `trust_chain_verification: ACCEPT_UNTRUSTED`) have no
   effect: expired and untrusted certificates are refused.
 - An inbound `x-forwarded-client-cert` header is kept only when the client presented a certificate over TLS

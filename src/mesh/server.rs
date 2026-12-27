@@ -422,7 +422,11 @@ async fn tls_accept(
         }
     };
     match crate::runtime::timeout(TLS_ACCEPT_TIMEOUT, fut).await {
-        Ok(r) => r,
+        // B-1244: 相手の SAN は、身元にする・ヘッダに書く前にここで 1 回調べる
+        Ok(r) => r.and_then(|(stream, cert)| {
+            super::identity::check_peer_names(cert.as_deref())?;
+            Ok((stream, cert))
+        }),
         Err(_) => Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             "TLS handshake timeout",
@@ -967,6 +971,169 @@ mod tests {
                 assert!(resp.starts_with(want), "outer TLS {tls}: {resp}");
             }
         });
+    }
+
+    const B1244_CLIENT: &str = "spiffe://cluster.local/ns/demo/sa/client";
+
+    /// クライアント証明書を必須にした受け口の接続を 1 本受け、`dns`・`uri` の SAN の証明書のクライアントから GET を 1 つ
+    /// 送る。戻り値は（上流へ届いた要求の頭〈届かなければ `None`〉, クライアントが受けたバイト, 証明書の SHA-256）
+    // 理由付き allow: 試験の前提（下流と上流のソケット）を同期の I/O で作る（データプレーンの外）
+    #[allow(clippy::disallowed_methods)]
+    fn b1244_exchange(
+        tag: &str,
+        dns: &str,
+        uri: &str,
+        linkerd: bool,
+    ) -> (Option<String>, Vec<u8>, String) {
+        use crate::mesh::identity::{self, test_pki};
+        use std::io::{Read as _, Write as _};
+        let ca = test_pki::root(&format!("b1244-ca-{tag}"));
+        let srv = test_pki::leaf(&ca, 1, "srv.test", "spiffe://cluster.local/ns/demo/sa/srv");
+        let client = test_pki::leaf(&ca, 2, dns, uri);
+        let cert_name = format!("b1244-cert-{tag}");
+        let roots_name = format!("b1244-roots-{tag}");
+        identity::set_cert_der(&cert_name, vec![srv.der.clone()], srv.key()).unwrap();
+        identity::set_roots_pem(&roots_name, ca.pem.as_bytes()).unwrap();
+        let server =
+            identity::server_config(&cert_name, Some(&roots_name), Vec::new(), true, &[]).unwrap();
+        let tls = Arc::new(DownstreamTls {
+            require_client_cert: true,
+            alpn: Vec::new(),
+            san_matchers: Vec::new(),
+            cert_name,
+            validation_name: Some(roots_name),
+            server_config: server.clone(),
+            server_config_no_alpn: server,
+        });
+
+        let up = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let up_addr = up.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let upstream = std::thread::spawn(move || {
+            let Ok((mut s, _)) = up.accept() else { return };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
+            let mut head = Vec::new();
+            let mut b = [0u8; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut b) {
+                    Ok(n) if n > 0 => head.extend_from_slice(&b[..n]),
+                    _ => return,
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&head).into_owned());
+            let _ =
+                s.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
+        });
+
+        let mut m = crate::mesh::testing::mesh(crate::mesh::testing::Opts {
+            upstream: Some(up_addr),
+            ..Default::default()
+        });
+        let hcm = {
+            let ctx = Arc::get_mut(&mut m.ctx).unwrap();
+            let hcm = Arc::get_mut(&mut ctx.hcm).unwrap();
+            hcm.xfcc = XfccMode::AppendForward;
+            hcm.xfcc_uri = true;
+            hcm.xfcc_dns = true;
+            hcm.linkerd = linkerd;
+            ctx.hcm.clone()
+        };
+        let lst = Arc::new(MeshListener {
+            name: "b1244".into(),
+            addr: "127.0.0.1:1".parse().unwrap(),
+            use_original_dst: false,
+            bind_to_port: false,
+            direction: Direction::Inbound,
+            chains: vec![Arc::new(FilterChain {
+                name: "c".into(),
+                m: ChainMatch::default(),
+                tls: Some(tls),
+                action: ChainAction::Http(hcm),
+                stats: false,
+            })],
+            default_chain: None,
+            tls_inspector: false,
+            http_inspector: false,
+            needs_sniff: false,
+            internal: false,
+            matcher: None,
+        });
+
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let config = test_pki::stock_client(&ca, Some(&client), &[]);
+        let requester = std::thread::spawn(move || {
+            let s = std::net::TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            let name = rustls::pki_types::ServerName::try_from("srv.test").unwrap();
+            let conn = rustls::ClientConnection::new(config, name).unwrap();
+            let mut t = rustls::StreamOwned::new(conn, s);
+            // 受け口が閉じる時は、書き込みも読み取りも失敗し得る
+            let _ = t.write_all(b"GET / HTTP/1.1\r\nhost: svc\r\nconnection: close\r\n\r\n");
+            let mut resp = Vec::new();
+            let _ = t.read_to_end(&mut resp);
+            resp
+        });
+        let (stream, peer) = l.accept().unwrap();
+        crate::runtime::block_on(async move {
+            let stream = crate::mesh::testing::rt(stream);
+            dispatch(stream, peer, addr, addr, lst, 0, false, None).await;
+        });
+        let resp = requester.join().unwrap();
+        // 上流が何も受けていなければ、待っている受け付けを終わらせる
+        drop(std::net::TcpStream::connect(up_addr));
+        upstream.join().unwrap();
+        (
+            rx.try_recv().ok(),
+            resp,
+            identity::cert_sha256_hex(&client.der),
+        )
+    }
+
+    /// B-1244: 使える字面の SAN の証明書は通り、上流へ書く `x-forwarded-client-cert`・`l5d-client-id` は値そのまま
+    #[test]
+    fn b1244_plain_san_is_written_as_is() {
+        if crate::mesh::route_condition_tests::no_runtime() {
+            return;
+        }
+        let (head, resp, hash) = b1244_exchange("good", "c.test", B1244_CLIENT, false);
+        let head = head.expect("the request reaches the upstream");
+        assert!(resp.starts_with(b"HTTP/1.1 200 "), "{resp:?}");
+        let xfcc = head
+            .split("\r\n")
+            .find_map(|l| l.strip_prefix("x-forwarded-client-cert: "))
+            .unwrap_or_else(|| panic!("{head}"));
+        // `By=` は自分の証明書（プロセスに 1 つの `default`。ほかの試験が置いた時だけ在る）
+        let by = xfcc
+            .strip_suffix(&format!("Hash={hash};URI={B1244_CLIENT};DNS=c.test"))
+            .unwrap_or_else(|| panic!("{xfcc}"));
+        assert!(
+            by.is_empty() || (by.starts_with("By=") && by.ends_with(';')),
+            "{xfcc}"
+        );
+        let (head, _, _) = b1244_exchange("good-linkerd", "c.test", B1244_CLIENT, true);
+        let head = head.expect("the request reaches the upstream");
+        assert!(head.contains("\r\nl5d-client-id: c.test\r\n"), "{head}");
+    }
+
+    /// B-1244: 使えない字面の SAN の証明書の接続は閉じ、上流へ何も書かない（身元なしとして通さない）
+    #[test]
+    fn b1244_delimiters_in_san_close_the_connection() {
+        if crate::mesh::route_condition_tests::no_runtime() {
+            return;
+        }
+        for (tag, dns, uri) in [
+            (
+                "crlf",
+                "c.test",
+                "spiffe://cluster.local/ns/demo/sa/x\r\nx-injected: 1",
+            ),
+            ("forged", "c.test,URI=spiffe://forged", B1244_CLIENT),
+        ] {
+            let (head, resp, _) = b1244_exchange(tag, dns, uri, false);
+            assert_eq!(head, None, "{tag}");
+            assert!(resp.is_empty(), "{tag}: {resp:?}");
+        }
     }
 
     #[test]

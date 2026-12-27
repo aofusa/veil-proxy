@@ -53,18 +53,31 @@ fn tbs_fields(cert: &[u8]) -> Option<Vec<(u8, &[u8])>> {
     Some(out)
 }
 
-/// 証明書の SAN（URI・DNS・IP）を取り出す。解析できなければ空。
-pub fn parse_sans(cert: &[u8]) -> Vec<San> {
-    let mut out = Vec::new();
-    let Some(fields) = tbs_fields(cert) else {
-        return out;
+/// SubjectAltName の GeneralName を、(タグ, 値の DER のバイト) の順に渡す（確保しない）。解析できなければ何も渡さない。
+fn each_general_name<'a>(cert: &'a [u8], mut f: impl FnMut(u8, &'a [u8])) {
+    let Some((0x30, cert_body, _)) = der_next(cert) else {
+        return;
     };
-    // extensions は [3] EXPLICIT
-    let Some((_, ext_wrap)) = fields.iter().find(|(t, _)| *t == 0xa3) else {
-        return out;
+    let Some((0x30, tbs, _)) = der_next(cert_body) else {
+        return;
+    };
+    // extensions は [3] EXPLICIT。TBSCertificate の要素が 1 つでも読めなければ、名前は無いものとする
+    let mut ext_wrap = None;
+    let mut fields = tbs;
+    while !fields.is_empty() {
+        let Some((tag, body, rest)) = der_next(fields) else {
+            return;
+        };
+        if tag == 0xa3 && ext_wrap.is_none() {
+            ext_wrap = Some(body);
+        }
+        fields = rest;
+    }
+    let Some(ext_wrap) = ext_wrap else {
+        return;
     };
     let Some((0x30, exts, _)) = der_next(ext_wrap) else {
-        return out;
+        return;
     };
     let mut rest = exts;
     while let Some((0x30, ext, r)) = der_next(rest) {
@@ -89,31 +102,55 @@ pub fn parse_sans(cert: &[u8]) -> Vec<San> {
         let mut nrest = names;
         while let Some((tag, v, r3)) = der_next(nrest) {
             nrest = r3;
-            match tag {
-                0x86 => {
-                    if let Ok(s) = std::str::from_utf8(v) {
-                        out.push(San::Uri(s.to_string()));
-                    }
-                }
-                0x82 => {
-                    if let Ok(s) = std::str::from_utf8(v) {
-                        out.push(San::Dns(s.to_string()));
-                    }
-                }
-                0x87 => match v.len() {
-                    4 => out.push(San::Ip(std::net::IpAddr::from([v[0], v[1], v[2], v[3]]))),
-                    16 => {
-                        let mut a = [0u8; 16];
-                        a.copy_from_slice(v);
-                        out.push(San::Ip(std::net::IpAddr::from(a)));
-                    }
-                    _ => {}
-                },
-                _ => {}
-            }
+            f(tag, v);
         }
     }
+}
+
+/// 証明書の SAN（URI・DNS・IP）を取り出す。解析できなければ空。
+pub fn parse_sans(cert: &[u8]) -> Vec<San> {
+    let mut out = Vec::new();
+    each_general_name(cert, |tag, v| match tag {
+        0x86 => {
+            if let Ok(s) = std::str::from_utf8(v) {
+                out.push(San::Uri(s.to_string()));
+            }
+        }
+        0x82 => {
+            if let Ok(s) = std::str::from_utf8(v) {
+                out.push(San::Dns(s.to_string()));
+            }
+        }
+        0x87 => match v.len() {
+            4 => out.push(San::Ip(std::net::IpAddr::from([v[0], v[1], v[2], v[3]]))),
+            16 => {
+                let mut a = [0u8; 16];
+                a.copy_from_slice(v);
+                out.push(San::Ip(std::net::IpAddr::from(a)));
+            }
+            _ => {}
+        },
+        _ => {}
+    });
     out
+}
+
+/// 証明書の URI・DNS の SAN の全部が、身元として使い、ヘッダとメトリクスのラベルへそのまま書ける字面か（確保しない）。
+/// 使えるのは、表示できる ASCII（空白を除く）のうち `"` `,` `;` `\` `=` でない文字。SPIFFE の ID と DNS 名（ワイルドカードを
+/// 含む）はこの中に収まる。制御文字はヘッダの注入に、区切りと引用の文字は `x-forwarded-client-cert` の要素の偽造になる。
+/// UTF-8 でない値は [`parse_sans`] が捨てて身元なしになるので、DER のバイトを見る。
+// B-1244
+#[cfg(any(feature = "mesh", test))]
+pub(crate) fn san_names_are_plain(cert: &[u8]) -> bool {
+    let mut plain = true;
+    each_general_name(cert, |tag, v| {
+        if matches!(tag, 0x82 | 0x86) {
+            plain &= v
+                .iter()
+                .all(|&b| b.is_ascii_graphic() && !matches!(b, b'"' | b',' | b';' | b'\\' | b'='));
+        }
+    });
+    plain
 }
 
 /// 証明書の validity（notBefore・notAfter の 2 つの時刻を持つ SEQUENCE）の中身。
@@ -637,6 +674,73 @@ fn folded(value: &[u8]) -> impl Iterator<Item = u8> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SAN の拡張だけを持つ、証明書の形の DER（署名などは無い）。`names` は (タグ, 値)
+    fn cert_with_names(names: &[(u8, &[u8])]) -> Vec<u8> {
+        let tlv = |tag: u8, body: &[u8]| {
+            let n = body.len();
+            assert!(n < 0x1_0000);
+            let mut out = vec![tag];
+            if n < 0x80 {
+                out.push(n as u8);
+            } else {
+                out.extend_from_slice(&[0x82, (n >> 8) as u8, n as u8]);
+            }
+            out.extend_from_slice(body);
+            out
+        };
+        let general: Vec<u8> = names.iter().flat_map(|(t, v)| tlv(*t, v)).collect();
+        let ext = tlv(
+            0x30,
+            &[
+                tlv(0x06, &[0x55, 0x1d, 0x11]),
+                tlv(0x04, &tlv(0x30, &general)),
+            ]
+            .concat(),
+        );
+        tlv(0x30, &tlv(0x30, &tlv(0xa3, &tlv(0x30, &ext))))
+    }
+
+    /// B-1244: 身元として使い、ヘッダへ書ける SAN の字面
+    #[test]
+    fn b1244_san_names_with_delimiters_or_non_ascii_are_refused() {
+        const URI: u8 = 0x86;
+        const DNS: u8 = 0x82;
+        let spiffe: &[u8] = b"spiffe://cluster.local/ns/demo-1/sa/client_a.b";
+        for names in [
+            &[(URI, spiffe)][..],
+            &[(DNS, b"a-1.example.com"), (DNS, b"*.example.com")],
+            &[(DNS, b"sa.ns.serviceaccount.identity.linkerd.cluster.local")],
+            &[(URI, b"urn:uuid:0d9c%3D"), (DNS, b"_x.example")],
+            // IP は 16 進から作るので字面を見ない
+            &[(0x87, &[10, b',', b'\r', 1])],
+        ] {
+            assert!(san_names_are_plain(&cert_with_names(names)), "{names:?}");
+        }
+        for bad in [
+            b'\r', b'\n', 0, b'\t', 0x1f, 0x7f, b' ', b',', b';', b'"', b'\\', b'=', 0x80, 0xff,
+        ] {
+            for tag in [URI, DNS] {
+                let value = [&b"spiffe://a/b"[..], &[bad], b"c"].concat();
+                // 1 つ目が正しくても、後ろの 1 つで断る
+                let der = cert_with_names(&[(tag, spiffe), (tag, &value)]);
+                assert!(!san_names_are_plain(&der), "{tag:#x} {bad:#x}");
+                let alone = cert_with_names(&[(tag, &value)]);
+                assert!(!san_names_are_plain(&alone), "{tag:#x} {bad:#x}");
+            }
+        }
+        // UTF-8 の名前も、UTF-8 でない名前（`parse_sans` は捨てる）も断る
+        for value in ["spiffe://a/é".as_bytes(), b"spiffe://a/\xc3"] {
+            assert!(!san_names_are_plain(&cert_with_names(&[(URI, value)])));
+        }
+        let lossy = cert_with_names(&[(URI, b"spiffe://a/\xc3")]);
+        assert_eq!(parse_sans(&lossy), Vec::new());
+        // 長い形の長さの DER も同じ
+        let long = vec![b'a'; 300];
+        let der = cert_with_names(&[(DNS, &long)]);
+        assert_eq!(parse_sans(&der).len(), 1);
+        assert!(san_names_are_plain(&der));
+    }
 
     /// B-776: 名前の緩い比べ。符号化だけの違いは同じかもしれない・違う名前は違うと言い切る・判断できないものは
     /// 同じかもしれない
