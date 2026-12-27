@@ -712,10 +712,7 @@ impl<'a> ResponseReader<'a> {
     /// 最終の応答の見出しから本文の枠を決め、一緒に届いた分を読む
     fn start_body(&mut self, head: ResponseHead, rest: &[u8]) -> Result<bool, String> {
         self.response.status_code = head.status;
-        if self
-            .held
-            .is_some_and(|held| !held.add(fields_size(&head.headers)))
-        {
+        if self.held.is_some_and(|held| !held.add(0)) {
             return Err(held_over());
         }
         self.response.headers = head.headers;

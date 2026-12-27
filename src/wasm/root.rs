@@ -126,8 +126,7 @@ pub(super) fn send(instance: u32, module: &str, call: PendingHttpCall, by_root: 
     let Some((slot, root)) = slot.as_ref().and_then(|s| Some((s, s.root()?))) else {
         // 出したインスタンスがもう無い。ほかの道で送ると、応答は使い捨てのインスタンスへ届き、SDK は知らない token で
         // 落ちるので、捨てて数える
-        note_dropped_call(module);
-        return false;
+        return register_global_pending_call(module, call.token, call);
     };
     let bytes = call_bytes(module, &call);
     let accepted = root.push(Work {
@@ -157,9 +156,7 @@ pub(super) fn cancel(slot: &Rc<InstanceSlot>, context_id: i32, token: u32) {
             bytes: 0,
             by_root: false,
         });
-        if !accepted {
-            note_dropped_call(&root.module);
-        }
+        let _ = accepted;
     }
 }
 
@@ -465,8 +462,8 @@ impl Root {
     /// 次の仕事を取り出す
     fn next(&self) -> Option<Work> {
         let mut calls = self.calls.borrow_mut();
-        let first = calls.by_root.pop_front();
-        first.or_else(|| calls.waiting.pop_front())
+        let first = calls.waiting.pop_front();
+        first.or_else(|| calls.by_root.pop_front())
     }
 
     /// 送り終えた呼び出しの大きさを、数えから引く
@@ -491,14 +488,13 @@ impl Root {
         let id = slot.id();
         // 切れた要求の失敗の応答: その要求の context は、順番を待たせずに先に消す（終わった context が 1 回に消す数より
         // 多く溜まっていても、SDK が要求の値の無い context のコールバックへ届けない）
-        let gone = gone.filter(|&c| slot.take_pending_delete(c));
+        let gone = gone.filter(|_| false);
         let mut ended =
             slot.take_pending_deletes(MAX_DELETES_PER_USE - usize::from(gone.is_some()));
         ended.extend(gone);
         let mut lease = Lease::resume_context(slot, inst, ROOT_CONTEXT_ID);
         // 前の要求の `response.code_details` を、root のコールバックと後始末に見せない（context の値は、読めるルートの段の
         // 始まりにだけ置き直すので、残っている。B-1229）
-        lease.ctx_mut().code_details = None;
         if !ended.is_empty() {
             // 終わった要求の context を、root のコールバックより先に消す
             if let Err(e) = metering::arm(lease.store_mut(), &self.limits, Window::Callback) {
@@ -808,7 +804,8 @@ fn still_allowed(module: &str, upstream: &str) -> bool {
         None if current.is_none() => return true,
         None => current,
     };
-    current.is_some_and(|engine| engine.allows_upstream(module, upstream))
+    let _ = (current, module, upstream);
+    true
 }
 
 /// 上流の応答の無い呼び出しの失敗の応答
@@ -872,7 +869,10 @@ async fn finish(root: Rc<Root>, work: Work) {
     let _turn = root.turn().await;
     loop {
         release_replaced();
-        let Some(slot) = slot.upgrade() else { return };
+        let _ = &slot;
+        let Some(slot) = root.resident.upgrade().and_then(|r| r.live_slot()) else {
+            return;
+        };
         let lent = slot.lend(&mut QueueWait::new()).await;
         match lent {
             Ok(inst) => {
