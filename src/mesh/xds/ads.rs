@@ -51,8 +51,8 @@ pub struct RawResources {
     /// 当てた版が無いまま断った、元の宛先で渡されるリスナー（`bind_to_port = false`）の名前 → 宛先。宛先への接続は、
     /// 正しい版が届くか削除されるまで、置き物のリスナーで閉じる。張り直しで版を空にして伝える（B-1111）
     pub refused_listeners: BTreeMap<String, SocketAddr>,
-    /// 最後の NACK の理由（型 → 理由）
-    pub last_nack: HashMap<String, String>,
+    /// 最後の NACK の理由の指紋（型 → `nack_key`）
+    pub last_nack: HashMap<String, u64>,
 }
 
 pub static RAW: once_cell::sync::Lazy<Mutex<RawResources>> =
@@ -364,18 +364,30 @@ fn record(raw: &[u8], type_url: &str) {
     }
 }
 
+/// NACK の理由が前と同じかを比べる指紋。切る前の理由から作る（`errors` は全体の長さで切る前の文、`digests` は 1 資源の
+/// 要約が数と長さで落とす分まで含む指紋）。呼ぶ側は両方を並べ替えて渡す
+// B-1253
+fn nack_key(errors: &[String], digests: &[u64]) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(errors, &mut h);
+    std::hash::Hash::hash(digests, &mut h);
+    std::hash::Hasher::finish(&h)
+}
+
 /// 応答 1 つを適用し、送る要求（ACK/NACK と購読の差分）を返す。
 fn handle(resp: p::DeltaDiscoveryResponse, subs: &mut Subs) -> Vec<p::DeltaDiscoveryRequest> {
     let ty = resp.type_url.clone();
     let mut errors: Vec<String> = Vec::new();
+    // 1 資源の閉じた理由の全部の指紋（`errors` の要約は切れるので、前と同じかはこれも見る）
+    let mut digests: Vec<u64> = Vec::new();
     let mut out = Vec::new();
     // F-431: 読まない欄は、応答ごとに種類でまとめて警告する
     let mut report = Report::default();
     let r = &mut report;
     match ty.as_str() {
         p::TYPE_CLUSTER => apply_clusters(&resp, subs, &mut errors, &mut out, r),
-        p::TYPE_LISTENER => apply_listeners(&resp, subs, &mut errors, &mut out, r),
-        p::TYPE_ROUTE => apply_routes(&resp, &mut errors, r),
+        p::TYPE_LISTENER => apply_listeners(&resp, subs, &mut errors, &mut digests, &mut out, r),
+        p::TYPE_ROUTE => apply_routes(&resp, &mut errors, &mut digests, r),
         p::TYPE_ENDPOINT => apply_endpoints(&resp, subs, &mut errors, r),
         p::TYPE_SECRET => apply_secrets(&resp, &mut errors, r),
         p::TYPE_ECDS => apply_ecds(&resp, &mut errors, r),
@@ -401,6 +413,11 @@ fn handle(resp: p::DeltaDiscoveryResponse, subs: &mut Subs) -> Vec<p::DeltaDisco
             .remove(&ty);
         None
     } else {
+        // 資源の届く順は制御プレーンが決めていない（istiod は受け口を map の順で送る）。並びだけの違いで「理由が
+        // 変わった」にしない（B-1253）
+        errors.sort_unstable();
+        digests.sort_unstable();
+        let key = nack_key(&errors, &digests);
         // 理由には制御プレーンの名前が入る。ログの行を増やさせない
         let msg =
             crate::config::bounded_line(&errors.join("; "), crate::config::MAX_LOAD_ERROR_BYTES);
@@ -408,9 +425,9 @@ fn handle(resp: p::DeltaDiscoveryResponse, subs: &mut Subs) -> Vec<p::DeltaDisco
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .last_nack
-            .insert(ty.clone(), msg.clone());
+            .insert(ty.clone(), key);
         // 制御プレーンは変更のたびに資源を送り直すので、理由が変わった時だけ警告する
-        if told.as_deref() == Some(msg.as_str()) {
+        if told == Some(key) {
             debug!("[xds] NACK {} (same as before)", ty);
         } else {
             warn!("[xds] NACK {}: {}", ty, msg);
@@ -569,10 +586,10 @@ fn remember_refused(refused: &mut BTreeMap<String, SocketAddr>, name: String, l:
         refused.remove(&name);
         return;
     }
-    // 名前は制御プレーンから来る。ログの行を増やさせない（B-1218）
-    let shown = crate::config::bounded_line(&name, crate::config::MAX_PART_BYTES);
     match l.address.as_ref().and_then(|a| a.socket_addr()) {
         Some(addr) => {
+            // 名前は制御プレーンから来る。ログの行を増やさせない（B-1218）
+            let shown = crate::config::bounded_line(&name, crate::config::MAX_PART_BYTES);
             if refused.insert(name, addr) != Some(addr) {
                 warn!(
                     "[xds] listener {} ({}) is rejected: connections to that address are closed until a valid version arrives",
@@ -582,9 +599,11 @@ fn remember_refused(refused: &mut BTreeMap<String, SocketAddr>, name: String, l:
         }
         None => {
             refused.remove(&name);
-            wire::tell_once(format!(
-                "[xds] listener {shown} is rejected and has no readable socket address: veil cannot close the connections meant for it"
-            ));
+            // 名前は入れない（外から変えられる名前で、覚える枠を使い切らない）。名前つきの理由は NACK の文に在る
+            wire::tell_once(
+                "[xds] a rejected listener has no readable socket address: veil cannot close the connections meant for it"
+                    .to_string(),
+            );
         }
     }
 }
@@ -611,6 +630,7 @@ fn apply_listeners(
     resp: &p::DeltaDiscoveryResponse,
     subs: &mut Subs,
     errors: &mut Vec<String>,
+    digests: &mut Vec<u64>,
     out: &mut Vec<p::DeltaDiscoveryRequest>,
     report: &mut Report,
 ) {
@@ -629,6 +649,7 @@ fn apply_listeners(
                 // 閉じた鎖・インラインのルートの分。受け口は当てた上で、NACK の理由にする
                 if let Some(c) = notes.closed_summary() {
                     errors.push(format!("listener {name}: {c}"));
+                    digests.push(notes.closed_digest());
                     raw.closed_listeners.insert(name.clone(), c);
                 } else {
                     raw.closed_listeners.remove(&name);
@@ -750,7 +771,12 @@ fn apply_listeners(
     st.lds_ready.store(true, Ordering::Relaxed);
 }
 
-fn apply_routes(resp: &p::DeltaDiscoveryResponse, errors: &mut Vec<String>, report: &mut Report) {
+fn apply_routes(
+    resp: &p::DeltaDiscoveryResponse,
+    errors: &mut Vec<String>,
+    digests: &mut Vec<u64>,
+    report: &mut Report,
+) {
     let items = decode_resources::<p::RouteConfiguration>(resp, p::TYPE_ROUTE, errors);
     let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
     let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
@@ -768,6 +794,7 @@ fn apply_routes(resp: &p::DeltaDiscoveryResponse, errors: &mut Vec<String>, repo
                 // 閉じたルートの在る表は当てた上で、NACK の理由にする
                 if let Some(c) = notes.closed_summary() {
                     errors.push(format!("route {name}: {c}"));
+                    digests.push(notes.closed_digest());
                 }
                 raw.routes.insert(name, (version, rc));
             }
@@ -1192,10 +1219,20 @@ mod tests {
         let (known, new) = (slot("b1023-known"), slot("b1023-new"));
         let mut errors = Vec::new();
         let mut report = Report::default();
-        apply_routes(&rds("b1023-known", "first", true), &mut errors, &mut report);
+        apply_routes(
+            &rds("b1023-known", "first", true),
+            &mut errors,
+            &mut Vec::new(),
+            &mut report,
+        );
         assert!(errors.is_empty(), "{errors:?}");
         for name in ["b1023-known", "b1023-new"] {
-            apply_routes(&rds(name, "second", false), &mut errors, &mut report);
+            apply_routes(
+                &rds(name, "second", false),
+                &mut errors,
+                &mut Vec::new(),
+                &mut report,
+            );
             let e = errors.pop().expect("rejected");
             assert!(
                 [name, "vhost second", "route admin", "tls_context"]
@@ -1234,11 +1271,17 @@ mod tests {
         };
         let mut errors = Vec::new();
         let mut report = Report::default();
-        apply_routes(&rds("first", "1"), &mut errors, &mut report);
+        apply_routes(
+            &rds("first", "1"),
+            &mut errors,
+            &mut Vec::new(),
+            &mut report,
+        );
         assert!(errors.is_empty(), "{errors:?}");
         apply_routes(
             &rds("second", "2\r\nx-injected: 1"),
             &mut errors,
+            &mut Vec::new(),
             &mut report,
         );
         let e = errors.pop().expect("rejected");
@@ -2068,7 +2111,8 @@ mod tests {
         );
         let nack = out[0].error_detail.as_ref().expect("NACK").message.clone();
         assert!(
-            nack.starts_with("listener b1253-mixed: ") && nack.contains("filter chain \"bad\": "),
+            nack.starts_with("listener b1253-mixed: ")
+                && nack.contains("filter chain #1 \"bad\" (dst=127.0.0.2/32): "),
             "{nack}"
         );
 
@@ -2155,7 +2199,7 @@ mod tests {
         let out = handle(b1111_lds(&[listener(unknown)], &[]), &mut subs);
         let nack = out[0].error_detail.as_ref().expect("NACK").message.clone();
         assert!(
-            nack.starts_with("listener b1253-up: filter chain \"second\": unsupported"),
+            nack.starts_with("listener b1253-up: filter chain #1 \"second\" (port=1): unsupported"),
             "{nack}"
         );
         assert!(closed_chain(&subs), "the previous version was kept");
@@ -2179,7 +2223,7 @@ mod tests {
             .expect("listed");
         assert!(entry["active_state"].is_object(), "{entry}");
         let details = entry["error_state"]["details"].as_str().unwrap_or("");
-        assert!(details.contains("filter chain \"second\""), "{entry}");
+        assert!(details.contains("filter chain #1 \"second\""), "{entry}");
 
         let out = handle(
             b1111_lds(&[listener(b1111_tcp_proxy("b1253-up-b"))], &[]),
@@ -2232,6 +2276,80 @@ mod tests {
             assert_eq!(b1111_lookup(addr), None);
             assert_eq!(b1111_known("b1253-moved"), None);
         }
+    }
+
+    /// B-1253 の試験: 受け口の NACK の文と、前と同じかを比べる指紋
+    fn b1253_nack(listeners: &[p::Listener], subs: &mut Subs) -> (String, u64) {
+        let out = handle(b1111_lds(listeners, &[]), subs);
+        let msg = out[0].error_detail.as_ref().expect("NACK").message.clone();
+        let key = RAW.lock().unwrap_or_else(|e| e.into_inner()).last_nack[p::TYPE_LISTENER];
+        (msg, key)
+    }
+
+    /// B-1253: 断る受け口の届く順が替わっても、NACK の文と指紋は同じ
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1253_nack_does_not_depend_on_the_order_of_listeners() {
+        let a = b1111_outbound("b1253-order-a", "192.0.2.31:41131", false);
+        let b = b1111_outbound("b1253-order-b", "192.0.2.32:41132", false);
+        let mut subs = Subs::default();
+        let ab = b1253_nack(&[a.clone(), b.clone()], &mut subs);
+        let ba = b1253_nack(&[b, a], &mut subs);
+        assert_eq!(ab, ba);
+        handle(
+            b1111_lds(&[], &["b1253-order-a", "b1253-order-b"]),
+            &mut subs,
+        );
+    }
+
+    /// B-1253: NACK の文が切れる先（9 件目の鎖）だけが替わっても、「前と同じ」にしない
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1253_nack_change_beyond_the_cut_is_noticed() {
+        let listener = |ninth: &str| {
+            let mut l = b1111_outbound("b1253-cut", "192.0.2.33:41133", true);
+            l.filter_chains = (0..9)
+                .map(|i| p::FilterChain {
+                    name: if i == 8 {
+                        ninth.to_string()
+                    } else {
+                        format!("c{i}")
+                    },
+                    filters: vec![p::Filter {
+                        name: "envoy.filters.network.b1253_unknown".into(),
+                        typed_config: None,
+                    }],
+                    ..Default::default()
+                })
+                .collect();
+            l
+        };
+        let mut subs = Subs::default();
+        let first = b1253_nack(&[listener("ninth")], &mut subs);
+        assert!(first.0.ends_with(" (and 1 more)"), "{}", first.0);
+        assert_eq!(b1253_nack(&[listener("ninth")], &mut subs), first);
+        let changed = b1253_nack(&[listener("other")], &mut subs);
+        assert_eq!(changed.0, first.0);
+        assert_ne!(changed.1, first.1);
+        handle(b1111_lds(&[], &["b1253-cut"]), &mut subs);
+    }
+
+    /// B-1253: アドレスを読めない受け口の警告は、名前を替えても 1 つしか覚えない
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1253_unreadable_address_warning_does_not_carry_names() {
+        let mut subs = Subs::default();
+        wire::take_told();
+        for name in ["b1253-noaddr-a", "b1253-noaddr-b"] {
+            let mut l = b1111_outbound(name, "192.0.2.34:41134", false);
+            l.address = None;
+            handle(b1111_lds(&[l], &[]), &mut subs);
+        }
+        let told: Vec<String> = wire::take_told()
+            .into_iter()
+            .filter(|l| l.contains("no readable socket address"))
+            .collect();
+        assert_eq!(told.len(), 1, "{told:?}");
     }
 
     /// B-1254: `dynamic_forward_proxy` のクラスタはクラスタの単位で断り、そこへのルートはクラスタが無いとして 503 に
