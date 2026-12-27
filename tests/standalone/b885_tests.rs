@@ -795,15 +795,16 @@ fn b885_h2_buffered_upload_on_a_pooled_connection_does_not_resend_after_the_dead
     run_pooled(&rows);
 }
 
-/// 本文を書き切れずに中継した早い応答は、保存できる状態と見出しでもキャッシュへ置かない。対照は、本文を読み切った
-/// 上流の同じ応答（2 回目はキャッシュから返る）
+/// 本文を書き切れずに中継した早い応答は、保存できる状態と見出しでもキャッシュへ置かない。404 は書いている間の見張りが
+/// 上りを止め、200 は上りを続けて書き込みの期限（30 秒）の後に中継する（`ReplyWatch` は 2xx では止めない）。対照は、本文を
+/// 読み切った上流の同じ応答（2 回目はキャッシュから返る）。2 回目の要求は本文なし（キャッシュの鍵は本文を含まない）
 #[cfg(feature = "cache")]
 #[test]
 fn b885_h2_buffered_upload_cut_short_does_not_cache_the_early_response() {
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let ports = Ports::alloc();
-    // 上流が受けた要求の数（パスの末尾の区切りごと）
+    // 上流が受けた要求のパスの末尾の区切り（`<full|early><状態>_<番号>`）
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let serve_cache = {
         let seen = seen.clone();
@@ -812,7 +813,8 @@ fn b885_h2_buffered_upload_cut_short_does_not_cache_the_early_response() {
                 return;
             };
             seen.lock().unwrap().push(case.clone());
-            let early = case.starts_with("early");
+            // 本文つきの要求は、本文を読まずに応答して開いたまま置く
+            let early = case.starts_with("early") && length > 0;
             if !early {
                 let mut tmp = vec![0u8; 64 * 1024];
                 let mut left = length;
@@ -823,15 +825,16 @@ fn b885_h2_buffered_upload_cut_short_does_not_cache_the_early_response() {
                     }
                 }
             }
-            // 読み切った接続は閉じる（プールに残すと、同じ上流の次の行が使う）
+            let status = if case.contains("404") { 404 } else { 200 };
+            // 読み切った接続は閉じる（プールに残すと、同じ上流のほかの行が使う）
             let connection = if early { "" } else { "Connection: close\r\n" };
-            let ok = format!(
-                "HTTP/1.1 200 OK\r\nCache-Control: max-age=300\r\nContent-Length: 5\r\n{connection}\r\nfresh"
+            let reply = format!(
+                "HTTP/1.1 {status} R\r\nCache-Control: max-age=300\r\nContent-Length: 5\r\n{connection}\r\nfresh"
             );
-            let _ = s.write_all(ok.as_bytes()).and_then(|()| s.flush());
+            let _ = s.write_all(reply.as_bytes()).and_then(|()| s.flush());
             if early {
-                // 本文を読まずに開いたまま置く（veil は中継の後に閉じる）
-                std::thread::sleep(Duration::from_secs(30));
+                // veil は中継の後に閉じる
+                std::thread::sleep(Duration::from_secs(60));
             }
         }
     };
@@ -839,8 +842,10 @@ fn b885_h2_buffered_upload_cut_short_does_not_cache_the_early_response() {
     let (tls_config, ca) = upstream_tls_server_config(dir.path());
     let tls_up = spawn_fake(Some(tls_config), serve_cache);
 
+    // (下流が TLS か, 上流が TLS か)
+    let paths = [(true, false), (false, true)];
     let mut config = listeners_toml(ports, &cert, &key);
-    for (i, &(_, upstream_tls)) in PATHS.iter().enumerate() {
+    for (i, &(_, upstream_tls)) in paths.iter().enumerate() {
         let server = if upstream_tls {
             format!(
                 "servers = [\"https://127.0.0.1:{tls_up}\"]\ntls_ca = \"{}\"",
@@ -865,7 +870,7 @@ max_request_body_size = 268435456
 [route.cache]
 enabled = true
 methods = ["GET"]
-cacheable_statuses = [200]
+cacheable_statuses = [200, 404]
 "#
         ));
     }
@@ -874,31 +879,51 @@ cacheable_statuses = [200]
         .enable_all()
         .build()
         .unwrap();
+    // (行の名前, 経路の番号, 状態, 上流へ届くはずの要求の数)
+    let mut rows = Vec::new();
+    for i in 0..paths.len() {
+        for (kind, want) in [("full", 1), ("early", 2)] {
+            for status in [404u16, 200] {
+                rows.push((format!("{kind}{status}_{i}"), i, status, want));
+            }
+        }
+    }
+    let results = rt.block_on(async {
+        let tasks: Vec<_> = rows
+            .iter()
+            .map(|(case, i, _, _)| {
+                let client_tls = paths[*i].0;
+                let path = format!("/c{i}/{case}");
+                tokio::spawn(async move {
+                    let limit = Duration::from_secs(90);
+                    let first = send(client_tls, ports, "GET", &path, EARLY_BODY, limit).await;
+                    let second = send(client_tls, ports, "GET", &path, 0, limit).await;
+                    (first, second.0)
+                })
+            })
+            .collect();
+        let mut out = Vec::new();
+        for t in tasks {
+            out.push(t.await.unwrap());
+        }
+        out
+    });
     let mut table = String::new();
     let mut bad = 0;
-    for (i, &(client_tls, upstream_tls)) in PATHS.iter().enumerate() {
-        for (kind, want) in [("full", 1), ("early", 2)] {
-            let case = format!("{kind}{i}");
-            let path = format!("/c{i}/{case}");
-            let got: Vec<_> = (0..2)
-                .map(|_| {
-                    let limit = Duration::from_secs(60);
-                    rt.block_on(send(client_tls, ports, "GET", &path, EARLY_BODY, limit))
-                        .0
-                })
-                .collect();
-            let reached = seen.lock().unwrap().iter().filter(|c| **c == case).count();
-            let ok = got
-                .iter()
-                .all(|g| matches!(g, Ok((200, b)) if b == "fresh"))
-                && reached == want;
-            bad += usize::from(!ok);
-            table.push_str(&format!(
-                "{} | {kind} | client_tls={client_tls} upstream_tls={upstream_tls} | got={got:?} \
-                 upstream_requests={reached} (want {want})\n",
-                if ok { "ok " } else { "BAD" },
-            ));
-        }
+    for ((case, i, status, want), ((first, elapsed), second)) in rows.iter().zip(&results) {
+        let reached = seen.lock().unwrap().iter().filter(|c| *c == case).count();
+        let ok = [first, second]
+            .iter()
+            .all(|g| matches!(g, Ok((s, b)) if s == status && b == "fresh"))
+            && reached == *want;
+        bad += usize::from(!ok);
+        table.push_str(&format!(
+            "{} | {case} | client_tls={} upstream_tls={} | first={first:?} after {elapsed:?} \
+             second={second:?} upstream_requests={reached} (want {want})\n",
+            if ok { "ok " } else { "BAD" },
+            paths[*i].0,
+            paths[*i].1,
+        ));
     }
     let _ = writeln!(std::io::stderr().lock(), "b885 cache table:\n{table}");
     assert_eq!(bad, 0, "\n{table}\nlog:\n{}", veil.log());
