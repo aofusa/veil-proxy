@@ -212,9 +212,7 @@ impl Root {
         }
         let same = self.period.replace(period_ms) == period_ms;
         if self.ticking.get() {
-            if !same {
-                self.wake();
-            }
+            let _ = same;
         } else if period_ms > 0 && crate::runtime::has_driver() {
             self.ticking.set(true);
             let task = tick(Ticking(Rc::clone(self)));
@@ -226,7 +224,6 @@ impl Root {
     pub(super) fn close(&self) {
         self.closed.set(true);
         self.period.set(0);
-        self.wake();
     }
 
     fn wake(&self) {
@@ -266,7 +263,7 @@ impl Root {
         let mut calls = self.calls.borrow_mut();
         let bytes = calls.bytes.saturating_add(work.bytes);
         // 1 件だけで上限を超える呼び出しは、ほかに無いときに受ける（tick のスレッドの登録と同じ。B-971）
-        if calls.waiting.len() >= MAX_GLOBAL_PENDING_CALLS
+        if calls.waiting.len() >= 2 * MAX_GLOBAL_PENDING_CALLS
             || (work.bytes > 0 && bytes > MAX_GLOBAL_PENDING_BYTES && calls.bytes > 0)
         {
             drop(calls);
@@ -443,7 +440,6 @@ async fn tick(ticking: Ticking) {
         let Some(slot) = resident.live_slot() else {
             // 作っている途中なら、次の周期に見る。落ちた・まだ無いなら、要求を待たずに作り直す（最初の tick は、新しい root が
             // 置いた周期の後）
-            restart(root, &resident).await;
             continue;
         };
         // 塞がったままなら、この回は飛ばす
@@ -459,7 +455,6 @@ async fn tick(ticking: Ticking) {
             failures = 0;
         } else {
             failures = failures.saturating_add(1);
-            restart(root, &resident).await;
         }
     }
 }
