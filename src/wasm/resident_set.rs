@@ -241,9 +241,10 @@ const VMAS_PER_RESIDENT: u64 = 2;
 /// 動いている veil は確かにこれ以上を使うので、見積もりは多すぎない
 const OTHER_MAPPINGS: u64 = 128;
 
-/// インスタンス 1 つが足す写像の数の上限（多めの見積もり）。メモリの枠の予約が、像の前・像・像の後・残り（アクセス不可）に
+/// プールの枠 1 つにつき足す写像の数の上限（多めの見積もり）。メモリの枠の予約が、像の前・像・像の後・残り（アクセス不可）に
 /// 割れる。プールはモジュールごとにメモリも表も 1 つまで（`max_memories_per_module`・`max_tables_per_module` の既定）で、表の
-/// プールは全体が 1 つの区画なので割れない。枠を返しても割れた形は残る（`MemoryImageSlot` は写像を戻さない）
+/// プールは全体が 1 つの区画なので割れない。枠を返しても割れた形は残る（`MemoryImageSlot` は写像を戻さない）ので、今生きている
+/// インスタンスでなく、全部の枠を数える（温かい空きの無い作り直しは、まだ使っていない枠を取るので、時間がたてば全部が割れ得る）
 const VMAS_PER_INSTANCE_MAX: u64 = 4;
 
 /// 多めの見積もりの「プール以外の写像」: 固定の分（実行ファイル・モジュールのコード・起動時のアロケータの区画など）と、
@@ -288,8 +289,8 @@ pub(crate) struct WorkerThreads {
 }
 
 /// 1 つのエンジンのプールが使う番地の広さと写像の数。番地と `mappings` は少なめに数える（ページへの丸め・表・ほかの割り当てを
-/// 数えない）ので、起動を断るのに使う。`mappings_max` は多めで、起動の警告と作り直すリロードの拒否に使う（断っても前の設定で
-/// 動き続けるので、間違えるなら断る側。B-1107）
+/// 数えない）ので、起動を断るのに使う。`mappings_max` は多め（全部の枠が割れたと数える）で、起動の警告と作り直すリロードの
+/// 拒否に使う（断っても前の設定で動き続けるので、間違えるなら断る側。B-1107）
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PoolFootprint {
     /// インスタンスの枠の数（`total_memories` + 使い回すインスタンスの分）
@@ -305,8 +306,8 @@ pub(crate) struct PoolFootprint {
 }
 
 impl PoolFootprint {
-    /// `extra`: 使い回すインスタンスのために足す枠。`residents`: 起動の後、全ワーカーで生きている使い回すインスタンスの数。
-    /// OpenBSD はプールを使わないので 0
+    /// `extra`: 使い回すインスタンスのために足す枠。`residents`: 起動の後、全ワーカーで生きている使い回すインスタンスの数
+    /// （少なめの写像の数だけが使う）。OpenBSD はプールを使わないので 0
     pub(crate) fn new(
         pooling: &PoolingConfig,
         extra: usize,
@@ -323,10 +324,6 @@ impl PoolFootprint {
         let stack = super::registry::STACK_SLOT_SIZE as u128;
         let residents = residents as u64;
         let stack_mappings = stacks.saturating_mul(VMAS_PER_STACK);
-        // 多めの側は、使い回さないインスタンスも `total_memories` まで同時に生きると数える
-        let instances = u64::from(pooling.total_memories)
-            .saturating_add(residents)
-            .min(slots);
         Self {
             slots,
             reserved: extra as u64,
@@ -335,7 +332,7 @@ impl PoolFootprint {
                 .saturating_add(u128::from(stacks).saturating_mul(stack)),
             mappings: stack_mappings.saturating_add(residents.saturating_mul(VMAS_PER_RESIDENT)),
             mappings_max: stack_mappings
-                .saturating_add(instances.saturating_mul(VMAS_PER_INSTANCE_MAX)),
+                .saturating_add(slots.saturating_mul(VMAS_PER_INSTANCE_MAX)),
         }
     }
 
