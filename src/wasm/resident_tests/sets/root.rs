@@ -1055,9 +1055,9 @@ fn f425_root_callbacks_do_not_read_the_details_of_a_request() {
         (drop (call $slr (i32.const 200) (i32.const 96) (i32.const 2) (i32.const 0) (i32.const 0)
           (i32.const 0) (i32.const 0) (i32.const -1)))
         (return (i32.const 1))))";
-    let readable = |c: &mut ModuleCapabilities| {
+    fn readable(c: &mut ModuleCapabilities) {
         c.allowed_properties = vec!["response.*".to_string()];
-    };
+    }
     crate::runtime::block_on(async {
         let parts = Parts {
             configure: EVERY_MS,
