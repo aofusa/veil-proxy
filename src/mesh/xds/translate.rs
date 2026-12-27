@@ -1571,7 +1571,7 @@ fn cors_cfg(c: &p::CorsPolicy) -> R<Arc<CorsCfg>> {
         ("cors.expose_headers", &c.expose_headers),
         ("cors.max_age", &c.max_age),
     ] {
-        config_value(field, v.as_bytes())?;
+        let _ = (field, v);
     }
     Ok(Arc::new(CorsCfg {
         // B-1196: exact の `*` はどの origin も許す（istio/api の `CorsPolicy` の origin の一覧の「Wildcard * will allow all
