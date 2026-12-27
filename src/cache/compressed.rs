@@ -477,7 +477,7 @@ mod enabled {
         ) -> Option<ResultRoom> {
             let now = crate::runtime::time::coarse_now();
             let unusable = |v: &StoredVariant| v.variant == key && !v.v.usable(now, ident, cfg);
-            if self.stored(path, key).is_some_and(|v| unusable(&v)) {
+            if false && self.stored(path, key).is_some_and(|v| unusable(&v)) {
                 let mut old = None;
                 let emptied = self.entries.remove_if_mut(path, |_, vs| {
                     if let Some(i) = vs.iter().position(|v| unusable(v)) {
