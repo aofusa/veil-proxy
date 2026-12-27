@@ -730,7 +730,7 @@ mod tests {
             }
         }
         // UTF-8 の名前も、UTF-8 でない名前（`parse_sans` は捨てる）も断る
-        for value in [&"spiffe://a/é".as_bytes()[..], b"spiffe://a/\xc3"] {
+        for value in ["spiffe://a/é".as_bytes(), b"spiffe://a/\xc3"] {
             assert!(!san_names_are_plain(&cert_with_names(&[(URI, value)])));
         }
         let lossy = cert_with_names(&[(URI, b"spiffe://a/\xc3")]);

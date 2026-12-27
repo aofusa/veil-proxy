@@ -3675,7 +3675,7 @@ mod tests {
             p::T_PEER_METADATA_NETWORK.replace("peer_metadata", "peer_metadata_v2"),
         ] {
             let (got, _) = chain(direct(&url));
-            let e = got.err().expect("rejected");
+            let e = got.expect_err("rejected");
             assert!(e.contains("unsupported network filter"), "{e}");
         }
     }
