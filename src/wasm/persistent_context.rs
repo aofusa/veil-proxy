@@ -508,7 +508,7 @@ mod tests {
     }
 
     fn push(r: &mut GlobalPendingCalls, call: GlobalPendingCall) -> bool {
-        let size = held_bytes(&call);
+        let size = call_bytes(&call.module_name, &call.call);
         r.push(call, size).is_none()
     }
 
