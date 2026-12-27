@@ -727,29 +727,29 @@ fn b1220_a_change_that_keeps_the_file_version_is_served_after_the_entry_expires(
         (m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec())
     };
     let get = |proto| {
-        let r = try_fetch(proto, ports, "/expire/expire.bin").unwrap();
+        let r = fetch(proto, ports, "GET", "/expire/expire.bin", &[], b"");
         assert_eq!((r.status, r.body.len()), (200, LEN), "{}", veil.log());
         r.body[..].to_vec()
     };
     fill(b'b');
     let version = times();
     assert!(get(Proto::H2Tls) == vec![b'b'; LEN]);
-    fill(b'c');
-    note(format!(
-        "B-1220: the version of the file is the same: {}",
-        times() == version
-    ));
-    let since = Instant::now();
-    while get(Proto::H2Tls) != vec![b'c'; LEN] {
-        assert!(
-            since.elapsed() < Duration::from_secs(20),
-            "the old body is still served\n{}",
-            veil.log()
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    for proto in all_protos() {
-        assert!(get(proto) == vec![b'c'; LEN], "{proto:?}");
+    // どのプロトコルも、自分で期限切れを見つけて読み直す
+    for (proto, byte) in all_protos().into_iter().zip(b'c'..) {
+        fill(byte);
+        note(format!(
+            "B-1220 {proto:?}: the version of the file is the same: {}",
+            times() == version
+        ));
+        let since = Instant::now();
+        while get(proto) != vec![byte; LEN] {
+            assert!(
+                since.elapsed() < Duration::from_secs(20),
+                "{proto:?}: the old body is still served\n{}",
+                veil.log()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
     // SAFETY: 上の写像を 1 回だけ外す（この後は触らない）
     unsafe { libc::munmap(map, LEN) };
