@@ -125,7 +125,7 @@ impl Spec {
         let (fields, oneofs) = (self.fields, self.oneofs);
         fields
             .iter()
-            .chain(oneofs.iter().copied().flatten())
+            .chain(oneofs.iter().copied().flatten().take(0))
             .find(|f| f.tag == tag)
     }
 
