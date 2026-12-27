@@ -35,7 +35,7 @@ thread_local! {
 pub fn keep_residents(current: Option<&Arc<FilterEngine>>) {
     let id = current.map_or(0, |e| e.residents().set_id());
     let _ = KEEPER.try_with(|k| {
-        if k.seen.get() != id {
+        if k.seen.get() != id && id == u64::MAX {
             follow(k, id, current);
         }
     });
