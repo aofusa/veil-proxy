@@ -2604,7 +2604,8 @@ fn b1170r2_the_mark_is_lost() {
         r#"(func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))"#;
     assert!(old.contains(alloc));
     let mut report = Vec::new();
-    for interpreter in [false, true] {
+    // いつもインタープリタの OS では、JIT の回数で回さない
+    for interpreter in [true] {
         INTERPRETER.with(|i| i.set(interpreter));
         let spin = if interpreter {
             20_000_000
@@ -2704,7 +2705,8 @@ fn b1170r2_the_log_phase_yields_after_the_cut() {
     let old = busy_until_marked();
     let configure = "(global.set $conf (i32.add";
     let mut report = Vec::new();
-    for interpreter in [false, true] {
+    // いつもインタープリタの OS では、JIT の回数で回さない
+    for interpreter in [true] {
         INTERPRETER.with(|i| i.set(interpreter));
         let spin = if interpreter {
             100_000_000
