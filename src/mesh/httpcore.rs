@@ -209,6 +209,20 @@ pub(crate) fn is_proxy_set_header(name: &str) -> bool {
     PROXY_SET.iter().any(|n| name.eq_ignore_ascii_case(n))
 }
 
+/// 接続・TLS の誤りの文をログへ出す形（B-1246）。上流の証明書の名前が合わない時の rustls の文は、相手の SAN を生のまま
+/// 含む（改行・制御文字でログの行を偽れる）。制御文字・行の区切り・双方向の制御文字をエスケープし、長さを切る。整形は
+/// ログが書かれる時だけ（`debug!` が無効なら何もしない）
+pub(crate) struct LogError<'a, E: ?Sized>(pub &'a E);
+
+impl<E: std::fmt::Display + ?Sized> std::fmt::Display for LogError<'_, E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::config::bounded_line(
+            &self.0.to_string(),
+            crate::config::MAX_LOAD_ERROR_BYTES,
+        ))
+    }
+}
+
 /// 本文の切れ目を決めるヘッダか。制御プレーンの削除の指定は当てない（枠付けの無い本文は、次の要求に見える）
 // B-1242
 pub(crate) fn is_framing_header(name: &str) -> bool {
@@ -493,6 +507,31 @@ pub fn local_sends_body(status: u16, body_len: usize, head_req: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-1246: 上流の証明書の名前が合わない時の rustls の誤りの文は SAN を生のまま含む。ログへ出す形は 1 行で、制御文字が無い
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1246_name_mismatch_error_is_logged_on_one_line() {
+        use crate::mesh::identity::{self, test_pki};
+        let ca = test_pki::root("b1246-ca");
+        let uri = "spiffe://a/x\r\nforged line\u{1b}[31m";
+        let srv = test_pki::leaf(&ca, 1, "other.test", uri);
+        identity::set_roots_pem("b1246-roots", ca.pem.as_bytes()).unwrap();
+        let client =
+            identity::client_config(None, Some("b1246-roots"), Vec::new(), &[], false).unwrap();
+        let refused = test_pki::Pair::new(client, test_pki::stock_server(&srv, &[]), "srv.test")
+            .handshake(false)
+            .unwrap_err();
+        let e = std::io::Error::new(std::io::ErrorKind::InvalidData, refused.error().clone());
+        let raw = e.to_string();
+        assert!(
+            raw.contains('\n') && raw.contains('\u{1b}'),
+            "the premise: {raw:?}"
+        );
+        let line = LogError(&e).to_string();
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert!(line.contains("forged line"), "{line:?}");
+    }
 
     /// B-1218: プロキシが決めるヘッダは、呼び手が外し忘れても足し込めない
     #[test]

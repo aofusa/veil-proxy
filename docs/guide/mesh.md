@@ -285,6 +285,11 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
 
 - Envoy filters veil does not implement are rejected (NACK) unless the filter is marked optional; the previous
   configuration stays in effect, as with Envoy. `config_dump` contains what istioctl reads, not every field.
+- When an outbound listener that receives connections by original destination (`bindToPort: false`) is rejected (NACK)
+  the first time it arrives, veil closes connections to its destination until a valid version arrives or the listener is
+  removed; it does not pass them through, even with `ALLOW_ANY`. For a `0.0.0.0` listener, this covers every destination
+  on that port that has no listener of its own. The reason is in the NACK and in a `warn` log, and `config_dump` lists
+  the rejected listener under `error_state`.
 - A rejected SDS secret counts as not arrived for readiness: the proxy keeps waiting for an accepted version under the
   same `initial_fetch_timeout` (with `0s`, until one is accepted) and logs one error naming the secret and the reason.
   Envoy ends the wait when it rejects a secret and becomes ready without it. veil differs on purpose: when the

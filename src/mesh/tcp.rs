@@ -18,6 +18,7 @@
 //! `l4::tls_relay`（TLS 終端の中継。B-774）と考えは同じだが、あちらは TLS の側が 1 つに決まっていて feature も別なので、
 //! 分岐を増やさずに済むように分けて書く。
 
+use super::httpcore::LogError;
 use crate::pool::{buf_get, buf_put_vec};
 use crate::runtime::buf::SlicedIoBuf;
 use crate::runtime::handle::{AsRawFd, RawFd};
@@ -389,7 +390,7 @@ async fn one_way<R: RelayIo, W: RelayIo>(
         if !pending {
             if let Some(e) = failed {
                 if is_tls_error(&e) {
-                    ftlog::debug!("[mesh] tcp relay: TLS error: {}", e);
+                    ftlog::debug!("[mesh] tcp relay: TLS error: {}", LogError(&e));
                     return Err(Stop);
                 }
                 break;
