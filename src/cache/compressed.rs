@@ -46,8 +46,21 @@
 //! （`max_entries`/`max_total_bytes`）に収まる場合のみ挿入する。収まらない場合は
 //! 挿入せず、以降も毎回再圧縮にフォールバックし続ける（安全側・キャッシュ本体は
 //! 破損しない。`content_cache` の admission control と同じ方針）。
+//!
+//! ## 結果の数え方（B-903）
+//!
+//! 圧縮する前に `Wanted::find` で結果の場所（`Place`）を取り、圧縮した後に実際の大きさへ縮める。数えは結果の持ち主が持ち、
+//! 最後に持つ者（応答・ワーカーの索引・表）が手放した時に戻る。表に入る結果は表の合計（`max_total_bytes`）、入らない結果
+//! （キャッシュが無効・満杯）は別の合計（上限は同じ `max_total_bytes`。64 KiB までは数えない）に数える。場所が取れなければ
+//! 圧縮しない（呼び出し側は圧縮せずに送る）。
+//!
+//! 表の合計を本体のキャッシュの合計・表に入らない結果の合計と分けるのは、溢れたものが、ほかの席を奪わないため（どの表も追い
+//! 出しをしないので、1 つの合計にすると、本体で埋まったキャッシュのファイルや、読まないクライアントの居る間の要求が、ずっと
+//! 圧縮されなくなる）。
 
+use super::inflight::ResultRoom;
 use crate::config::{AcceptedEncoding, CompressionConfig};
+use bytes::Bytes;
 
 /// エンコーディングに対応する圧縮レベルを取り出す（キャッシュキーの一部として使う。
 /// `CompressionConfig` はエンコーディングごとに異なる型（`zstd_level: i32` /
@@ -90,11 +103,155 @@ pub fn file_ident(size: u64, mtime_secs: Option<u64>, id: super::FileId) -> File
     }
 }
 
+/// 求める圧縮結果
+#[derive(Clone, Copy)]
+pub(crate) struct Wanted<'a> {
+    /// 元のファイルを開いたルートのハンドルとその下の名前（B-621: キーはルートの id と名前。別のルートで開いた結果を引かない）
+    pub(crate) at: super::At<'a>,
+    pub(crate) encoding: AcceptedEncoding,
+    pub(crate) level: i32,
+    /// 元のファイル（大きさは、圧縮する前の本文の長さ）
+    pub(crate) ident: FileIdent,
+    /// 元のファイルを開く（本体を読む）前に読んだルートの監視の世代。入れる結果に付ける（B-584: 以前はここで読んでいたので、
+    /// 本体を読んだ後に差し替わると、古い本体の圧縮結果が新しい世代で残った）
+    pub(crate) read: super::ReadStamp,
+    pub(crate) cfg: &'a super::StaticContentCacheConfig,
+}
+
+/// [`Wanted::find`] の答え
+pub(crate) enum Found {
+    /// 使える結果が在った
+    #[cfg(feature = "cache")]
+    Stored(Bytes),
+    /// 場所を取った（圧縮して [`Place::fill`] へ）
+    Make(Place),
+    /// 場所が無い（圧縮せずに送る）
+    Full,
+}
+
+/// 圧縮する前に取った、結果の場所（使わずに落とすと戻る）
+pub(crate) struct Place {
+    room: ResultRoom,
+    /// 表の合計の中に取ったか（表へ入れる）
+    #[cfg(feature = "cache")]
+    in_table: bool,
+}
+
+impl Wanted<'_> {
+    /// 在る結果を引き、無ければ、読んで圧縮する前に結果の場所を取る
+    #[inline]
+    pub(crate) fn find(&self) -> Found {
+        #[cfg(feature = "cache")]
+        if self.cfg.enabled {
+            return enabled::find(self);
+        }
+        self.outside()
+    }
+
+    /// 在る結果か、`compress` で作った結果（[`get_or_compress`]）
+    #[inline]
+    pub(crate) fn get_or<O: Into<Option<Vec<u8>>>>(
+        &self,
+        compress: impl FnOnce() -> O,
+    ) -> Option<Bytes> {
+        match self.find() {
+            #[cfg(feature = "cache")]
+            Found::Stored(data) => Some(data),
+            Found::Make(place) => {
+                let out: Option<Vec<u8>> = compress().into();
+                // 圧縮器が失敗したら、場所は戻る
+                place.fill(self, out?)
+            }
+            Found::Full => None,
+        }
+    }
+
+    /// 表に入れない結果の場所
+    fn outside(&self) -> Found {
+        match ResultRoom::outside(self.ident.size, self.cfg) {
+            Some(room) => Found::Make(Place {
+                room,
+                #[cfg(feature = "cache")]
+                in_table: false,
+            }),
+            None => Found::Full,
+        }
+    }
+}
+
+impl Place {
+    /// [`Self::fill`] の、場所を取ってから本文の読みを待った後の版: 圧縮の前に結果をもう 1 度引き、在ればそれを返して圧縮しない。
+    /// `None` は、圧縮器の失敗か、取った場所に収まらなかった。どの道でも、使わなかった場所は戻る
+    // B-903: 読みを待つ間に、同じファイルを圧縮した要求の結果が入る。引き直さないと、同時の外れの数だけワーカーの上で圧縮した
+    pub(crate) fn fill_after_read(
+        self,
+        of: &Wanted<'_>,
+        compress: impl FnOnce() -> Option<Vec<u8>>,
+    ) -> Option<Bytes> {
+        #[cfg(feature = "cache")]
+        if of.cfg.enabled {
+            if let Some(stored) = enabled::stored(of) {
+                return Some(stored);
+            }
+        }
+        self.fill(of, compress()?)
+    }
+
+    /// 圧縮した結果 `out` を（入るなら表へ入れて）、応答に使う本文にする。`None` は、取った場所に収まらなかった（圧縮せずに送る）
+    pub(crate) fn fill(self, of: &Wanted<'_>, out: Vec<u8>) -> Option<Bytes> {
+        #[cfg(feature = "cache")]
+        {
+            if self.in_table {
+                return enabled::store(of, self.room, out);
+            }
+            // 大きさの上限の分は表に空いていなかったが、実際の大きさなら入るかもしれない
+            if let Some(room) = enabled::room_for(of, &out) {
+                return enabled::store(of, room, out);
+            }
+        }
+        #[cfg(not(feature = "cache"))]
+        let _ = (of.level, of.read);
+        self.room.keep(out)
+    }
+}
+
+/// 静的配信の圧縮結果をキャッシュ優先で取得する（`Wanted::find` と `Place::fill`）。
+///
+/// `cfg.enabled`（= `static_file_cache` の有効状態）が `false` の場合はキャッシュを一切使わず、`compress` を毎回そのまま呼ぶ。
+/// `compress` は結果が無く、結果の場所が取れた時にだけ呼ぶ。圧縮器の失敗は `None` を返す（結果はどこにも持たない）。`None` は
+/// 場所が取れなかったか圧縮器の失敗（呼び出し側は圧縮せずに送る）。
+pub fn get_or_compress<F, O>(
+    at: super::At<'_>,
+    encoding: AcceptedEncoding,
+    level: i32,
+    ident: FileIdent,
+    read: super::ReadStamp,
+    cfg: &super::StaticContentCacheConfig,
+    compress: F,
+) -> Option<Bytes>
+where
+    F: FnOnce() -> O,
+    O: Into<Option<Vec<u8>>>,
+{
+    Wanted {
+        at,
+        encoding,
+        level,
+        ident,
+        read,
+        cfg,
+    }
+    .get_or(compress)
+}
+
 #[cfg(feature = "cache")]
 mod enabled {
-    use super::{AcceptedEncoding, FileIdent};
+    use super::{AcceptedEncoding, FileIdent, Found, Place, ResultRoom, Wanted};
+    use crate::cache::inflight::compressed_bound;
     use crate::cache::local::{self, Dead, Grave, Held, Local, LocalAccess, ThisThread};
-    use crate::cache::{KeyHash, ReadStamp, StaticContentCacheConfig};
+    #[cfg(test)]
+    use crate::cache::ReadStamp;
+    use crate::cache::{KeyHash, StaticContentCacheConfig};
     use bytes::Bytes;
     use dashmap::mapref::entry::Entry;
     use dashmap::DashMap;
@@ -219,36 +376,30 @@ mod enabled {
     /// そのパスの全エンコーディング・全レベルの結果をまとめて破棄する（F-361: ミスの経路・掃除・統計だけが触る）
     struct CompressedCache {
         entries: DashMap<Arc<[u8]>, Vec<Arc<StoredVariant>>>,
-        /// 全パス・全バリアントの `data` 合計バイト数（admission control 用）
-        total_bytes: AtomicU64,
+        /// 結果の合計バイト数（圧縮する前に [`Self::room`] が上限と比べて足し、結果の持ち主が落ちた時に引く。表に在る結果と、
+        /// 除いた後も応答・ワーカーの索引が持っている結果。B-903）
+        total_bytes: &'static AtomicU64,
         /// 全パス・全バリアントの件数（`max_entries` 判定用。`DashMap::len()` は
         /// シャード横断の read ロックを取るため使わない）。
         ///
-        /// B-690: 2 つの数は、バリアントを入れる・置き換える・除くのと同じ表の錠の中で上限と比べて足し引きする（以前は
-        /// 置き換える大きさを錠の外で読んで引き、同時に除かれると両方が引いて数が回った。同時の初めての挿入はどれも足して
-        /// 表には 1 つだけ残った）
+        /// B-690: バリアントを入れる・除くのと同じ表の錠の中で、上限と比べて足し引きする
         entry_count: AtomicUsize,
         /// 当たり・外れの数（F-321: スレッドごとに行を分けて数える）
         hits: crate::striped::StripedCounter,
         misses: crate::striped::StripedCounter,
     }
 
-    /// `n` を上限 `max` の中で予約する（足した後が上限を超えれば戻して偽）
-    #[inline]
-    fn reserve_u64(total: &AtomicU64, n: u64, max: u64) -> bool {
-        let before = total.fetch_add(n, Ordering::Relaxed);
-        if before.saturating_add(n) > max {
-            total.fetch_sub(n, Ordering::Relaxed);
-            return false;
-        }
-        true
-    }
-
     impl CompressedCache {
+        /// 試験用: 自分だけの表と数え
+        #[cfg(test)]
         fn new() -> Self {
+            Self::with_total(Box::leak(Box::new(AtomicU64::new(0))))
+        }
+
+        fn with_total(total_bytes: &'static AtomicU64) -> Self {
             Self {
                 entries: DashMap::with_capacity(64),
-                total_bytes: AtomicU64::new(0),
+                total_bytes,
                 entry_count: AtomicUsize::new(0),
                 hits: crate::striped::StripedCounter::new(),
                 misses: crate::striped::StripedCounter::new(),
@@ -341,21 +492,58 @@ mod enabled {
             Some(v.v.data.clone())
         }
 
-        /// 上限を満たす場合のみ挿入する（admission control）。件数と大きさは表の錠の中で上限と比べて足し、超えるなら足した
-        /// 分を戻して入れない（並行して入れても上限を超えない。B-690）。入れたバリアント
+        /// 当たらなかった結果の場所を、合計の中に取る（件数は入れる時に取る）。使えなくなった同じバリアントが在れば、もう当たらない
+        /// ので先に除く（満杯に近い表でも、期限の切れた結果・変わったファイルの結果が入れ替わる）
+        fn room(
+            &self,
+            path: &[u8],
+            key: VariantKey,
+            ident: FileIdent,
+            cfg: &StaticContentCacheConfig,
+        ) -> Option<ResultRoom> {
+            let now = crate::runtime::time::coarse_now();
+            let unusable = |v: &StoredVariant| v.variant == key && !v.v.usable(now, ident, cfg);
+            if self.stored(path, key).is_some_and(|v| unusable(&v)) {
+                let mut old = None;
+                let emptied = self.entries.remove_if_mut(path, |_, vs| {
+                    if let Some(i) = vs.iter().position(|v| unusable(v)) {
+                        self.release(&vs[i..=i]);
+                        old = Some(vs.swap_remove(i));
+                    }
+                    vs.is_empty()
+                });
+                if old.is_some() {
+                    local::note_death();
+                }
+                // 数えが戻るのは、ほかに持つ者が居なければここ（錠の外）
+                drop((old, emptied));
+            }
+            self.room_for(compressed_bound(ident.size) as usize, cfg)
+        }
+
+        /// 出来た結果の大きさ `len` の場所を、合計の中に取る（大きさの上限の分は空いていなかった時）
+        fn room_for(&self, len: usize, cfg: &StaticContentCacheConfig) -> Option<ResultRoom> {
+            if self.entry_count.load(Ordering::Relaxed) >= cfg.max_entries {
+                return None;
+            }
+            ResultRoom::in_table(self.total_bytes, cfg.max_total_bytes, len as u64)
+        }
+
+        /// 数えの付いた結果を表に入れる。件数は表の錠の中で上限と比べて足す（並行して入れても上限を超えない。B-690）。
+        /// 入れなければ、応答に使う本文を返す（同時に圧縮した要求が先に入れた結果か、件数の上限なら渡されたもの）
         ///
         /// **`self.entries.entry()` を保持したまま `self.entries` へ他の操作を呼ばないこと**（`DashMap::entry()` は
         /// 該当シャードの write ロックを取得し、`Entry` が生きている間はそれを保持し続けるため、同一シャードへの再入で
         /// 自己デッドロックする）
-        fn try_insert(
+        fn insert(
             &self,
             path: &[u8],
             key: VariantKey,
             content: CachedVariant,
             cfg: &StaticContentCacheConfig,
-        ) -> Option<Arc<StoredVariant>> {
-            let new_len = content.len;
+        ) -> Result<Arc<StoredVariant>, Bytes> {
             let path: Arc<[u8]> = Arc::from(path);
+            let ident = content.ident;
             let new = Arc::new(StoredVariant {
                 v: content,
                 variant: key,
@@ -367,27 +555,20 @@ mod enabled {
                     let vs = o.get_mut();
                     match vs.iter().position(|v| v.variant == key) {
                         Some(i) => {
-                            let old_len = vs[i].v.len;
-                            if new_len > old_len
-                                && !reserve_u64(
-                                    &self.total_bytes,
-                                    new_len - old_len,
-                                    cfg.max_total_bytes,
-                                )
+                            // 同時に圧縮した要求は、先に入った 1 つを分け合う
+                            if vs[i]
+                                .v
+                                .usable(crate::runtime::time::coarse_now(), ident, cfg)
                             {
-                                return None;
+                                return Err(vs[i].v.data.clone());
                             }
                             let old = std::mem::replace(&mut vs[i], Arc::clone(&new));
-                            if old_len > new_len {
-                                self.total_bytes
-                                    .fetch_sub(old_len - new_len, Ordering::Relaxed);
-                            }
                             old.dead.set();
                             Some(old)
                         }
                         None => {
-                            if !self.reserve_one(new_len, cfg) {
-                                return None;
+                            if !self.count_one(cfg) {
+                                return Err(new.v.data.clone());
                             }
                             vs.push(Arc::clone(&new));
                             None
@@ -395,8 +576,8 @@ mod enabled {
                     }
                 }
                 Entry::Vacant(v) => {
-                    if !self.reserve_one(new_len, cfg) {
-                        return None;
+                    if !self.count_one(cfg) {
+                        return Err(new.v.data.clone());
                     }
                     v.insert(vec![Arc::clone(&new)]);
                     None
@@ -406,31 +587,33 @@ mod enabled {
                 local::note_death();
             }
             drop(old);
-            Some(new)
+            Ok(new)
         }
 
-        /// 新しいバリアント 1 つ分（件数 1 と大きさ `len`）を予約する（表の錠の中で呼ぶ）
+        /// 新しいバリアント 1 つを件数に足す（表の錠の中で呼ぶ）
         #[inline]
-        fn reserve_one(&self, len: u64, cfg: &StaticContentCacheConfig) -> bool {
-            if self.entry_count.fetch_add(1, Ordering::Relaxed) >= cfg.max_entries {
-                self.entry_count.fetch_sub(1, Ordering::Relaxed);
-                return false;
+        fn count_one(&self, cfg: &StaticContentCacheConfig) -> bool {
+            let mut n = self.entry_count.load(Ordering::Relaxed);
+            while n < cfg.max_entries {
+                match self.entry_count.compare_exchange_weak(
+                    n,
+                    n + 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => return true,
+                    Err(now) => n = now,
+                }
             }
-            if !reserve_u64(&self.total_bytes, len, cfg.max_total_bytes) {
-                self.entry_count.fetch_sub(1, Ordering::Relaxed);
-                return false;
-            }
-            true
+            false
         }
 
-        /// 除くパスのバリアントの数を引いて `dead` を立てる（表の錠の中で呼ぶ）
+        /// 除くバリアントの件数を引いて `dead` を立てる（表の錠の中で呼ぶ。大きさは結果の持ち主が落ちた時に戻る）
         #[inline]
         fn release(&self, vs: &[Arc<StoredVariant>]) {
-            let freed: u64 = vs.iter().map(|v| v.v.len).sum();
             for v in vs {
                 v.dead.set();
             }
-            self.total_bytes.fetch_sub(freed, Ordering::Relaxed);
             self.entry_count.fetch_sub(vs.len(), Ordering::Relaxed);
         }
 
@@ -498,74 +681,69 @@ mod enabled {
         data
     }
 
-    static COMPRESSED_CACHE: Lazy<CompressedCache> = Lazy::new(CompressedCache::new);
+    /// [`CompressedCache::total_bytes`]（プロセスに 1 つ）
+    static TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
+    static COMPRESSED_CACHE: Lazy<CompressedCache> =
+        Lazy::new(|| CompressedCache::with_total(&TOTAL_BYTES));
 
-    /// 静的配信の圧縮結果をキャッシュ優先で取得する。
-    ///
-    /// `cfg.enabled`（= `static_file_cache` の有効状態）が `false` の場合は
-    /// キャッシュを一切使わず、`compress` を毎回そのまま呼ぶ。
-    ///
-    /// `compress` はキャッシュミス時にのみ呼ばれる（`FnOnce`）。
-    ///
-    /// `at` は元のファイルを開いたルートのハンドルとその下の名前（B-621: キーはルートの id と名前。別のルートで開いた
-    /// 結果を引かない）。`read` は元のファイルを開く（本体を読む）前に読んだルートの監視の世代で、入れる結果に付ける
-    /// （B-584: 以前はここで読んでいたので、本体を読んだ後に差し替わると、古い本体の圧縮結果が新しい世代で残った）。
-    pub fn get_or_compress<F>(
-        at: crate::cache::At<'_>,
-        encoding: AcceptedEncoding,
-        level: i32,
-        ident: FileIdent,
-        read: ReadStamp,
-        cfg: &StaticContentCacheConfig,
-        compress: F,
-    ) -> Bytes
-    where
-        F: FnOnce() -> Vec<u8>,
-    {
-        get_or_compress_in(ThisThread, at, encoding, level, ident, read, cfg, compress)
+    /// 使える結果（[`Wanted::find`] の当たりと、読んだ後の引き直し）
+    pub(super) fn stored(of: &Wanted<'_>) -> Option<Bytes> {
+        let key = (of.encoding, of.level);
+        ThisThread.with(|l| COMPRESSED_CACHE.hit(l, of.at, key, of.ident, of.cfg))
     }
 
-    /// [`get_or_compress`] の、使う索引を選べる版
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn get_or_compress_in<L: LocalAccess, F>(
-        l: L,
-        at: crate::cache::At<'_>,
-        encoding: AcceptedEncoding,
-        level: i32,
-        ident: FileIdent,
-        read: ReadStamp,
-        cfg: &StaticContentCacheConfig,
-        compress: F,
-    ) -> Bytes
-    where
-        F: FnOnce() -> Vec<u8>,
-    {
-        if !cfg.enabled {
-            return Bytes::from(compress());
+    /// [`Wanted::find`] の、キャッシュの有効なルート
+    pub(super) fn find(of: &Wanted<'_>) -> Found {
+        if let Some(hit) = stored(of) {
+            return Found::Stored(hit);
         }
-        let key = (encoding, level);
-        if let Some(hit) = l.with(|l| COMPRESSED_CACHE.hit(l, at, key, ident, cfg)) {
-            return hit;
-        }
+        let key = (of.encoding, of.level);
         COMPRESSED_CACHE.misses.incr();
+        // 退いたハンドル（切り替え・リロードの後）で作る結果は入れない（その id は掃除済み）
+        let room = of.at.root.is_current().then(|| {
+            of.at
+                .with_key(|path| COMPRESSED_CACHE.room(path, key, of.ident, of.cfg))
+        });
+        match room.flatten() {
+            Some(room) => Found::Make(Place {
+                room,
+                in_table: true,
+            }),
+            None => of.outside(),
+        }
+    }
+
+    /// 結果 `out` を入れる場所を、表の合計の中に取る（圧縮する前に取れなかった時）
+    pub(super) fn room_for(of: &Wanted<'_>, out: &[u8]) -> Option<ResultRoom> {
+        (of.cfg.enabled && of.at.root.is_current())
+            .then(|| COMPRESSED_CACHE.room_for(out.len(), of.cfg))
+            .flatten()
+    }
+
+    /// 表の合計の中に場所 `room` を取った結果 `out` を表へ入れ、応答に使う本文（表と分け合うもの）を返す。入れられなければ、数えの
+    /// 付いた結果をそのまま返す
+    pub(super) fn store(of: &Wanted<'_>, room: ResultRoom, out: Vec<u8>) -> Option<Bytes> {
+        let data = room.charge(out)?;
+        if !of.at.root.is_current() {
+            return Some(data);
+        }
         // N7（B-584 の見直し）: 結果に付けるのは静的コンテンツキャッシュの監視の世代だけ（open_file_cache だけを監視する
         // ルートの世代を付けると、ルートの下の変更のたびに全部の圧縮結果を捨てて圧縮し直していた）。読むのは本体の前のまま
-        let stamp = read.stamp.filter(|_| cfg.watch_gen.is_some());
-        let data = Bytes::from(compress());
-        // 退いたハンドル（切り替え・リロードの後）で作った結果は入れない（その id は掃除済み）
-        if at.root.is_current() {
-            let inserted = at.with_key(|path| {
-                COMPRESSED_CACHE
-                    .try_insert(path, key, variant(data.clone(), stamp, ident), cfg)
-                    .is_some()
-            });
-            // B-621 の 2 回目: 入れた後にハンドルが退いていたら除く（圧縮の間に切り替え・リロードが退かせて掃除を済ませて
-            // いた。掃除は退かせた後に走るので、入れた後に退いていなければ、残ったエントリは掃除が除く）。ミスの経路だけ
-            if inserted && !at.root.is_current() {
-                at.with_key(|path| COMPRESSED_CACHE.invalidate(path));
-            }
+        let stamp = of.read.stamp.filter(|_| of.cfg.watch_gen.is_some());
+        let content = variant(data, stamp, of.ident);
+        let put = of.at.with_key(|path| {
+            COMPRESSED_CACHE.insert(path, (of.encoding, of.level), content, of.cfg)
+        });
+        let stored = match put {
+            Ok(stored) => stored,
+            Err(data) => return Some(data),
+        };
+        // B-621 の 2 回目: 入れた後にハンドルが退いていたら除く（圧縮の間に切り替え・リロードが退かせて掃除を済ませていた。
+        // 掃除は退かせた後に走るので、入れた後に退いていなければ、残ったエントリは掃除が除く）。ミスの経路だけ
+        if !of.at.root.is_current() {
+            of.at.with_key(|path| COMPRESSED_CACHE.invalidate(path));
         }
-        data
+        Some(stored.v.data.clone())
     }
 
     /// 入れるバリアント
@@ -647,7 +825,26 @@ mod enabled {
     }
 
     #[cfg(test)]
+    impl CompressedCache {
+        /// 試験用: `content` を、大きさちょうどの場所を取って入れる（入れたバリアント。上限を超える・先に在れば `None`）
+        fn try_insert(
+            &self,
+            path: &[u8],
+            key: VariantKey,
+            mut content: CachedVariant,
+            cfg: &StaticContentCacheConfig,
+        ) -> Option<Arc<StoredVariant>> {
+            use crate::cache::inflight::{charge, UncachedRead};
+            let room =
+                UncachedRead::reserve_in(self.total_bytes, cfg.max_total_bytes, content.len)?;
+            content.data = charge(content.data, Some(room));
+            self.insert(path, key, content, cfg).ok()
+        }
+    }
+
+    #[cfg(test)]
     mod tests {
+        use super::super::get_or_compress;
         use super::*;
         use std::sync::atomic::AtomicUsize;
 
@@ -719,13 +916,7 @@ mod enabled {
                             cache.try_insert(
                                 path.as_bytes(),
                                 (AcceptedEncoding::Gzip, 1),
-                                CachedVariant {
-                                    data: Bytes::from(vec![t; len]),
-                                    len: len as u64,
-                                    cached_at: Instant::now(),
-                                    stamp: None,
-                                    ident: FileIdent::default(),
-                                },
+                                variant(len),
                                 cfg,
                             );
                             i += 1;
@@ -754,14 +945,14 @@ mod enabled {
             assert_eq!(cache.entry_count.load(Ordering::Relaxed), 0);
         }
 
-        /// 試験用: 大きさ `len` のバリアント
+        /// 試験用: 大きさ `len` のバリアント（長さが違えば、別のファイルから作った結果）
         fn variant(len: usize) -> CachedVariant {
             CachedVariant {
                 data: Bytes::from(vec![b'v'; len]),
                 len: len as u64,
                 cached_at: Instant::now(),
                 stamp: None,
-                ident: FileIdent::default(),
+                ident: super::super::file_ident(len as u64, None, Default::default()),
             }
         }
 
@@ -1153,7 +1344,7 @@ mod enabled {
                     compress()
                 },
             );
-            assert_eq!(first, Bytes::from_static(b"z"));
+            assert_eq!(first.as_deref(), Some(&b"z"[..]));
             assert!(!root.is_current());
             // 前のハンドルの要求がもう一度来る: 残っていなければ圧縮し直す
             let _ = get_or_compress(
@@ -1472,7 +1663,12 @@ mod enabled {
                 .unwrap();
             assert!(cache.hit(&w, at, key, id, &cfg).is_some());
 
-            // 置き換え: 前のものは死に、引けば新しいものを使う
+            // 置き換え（元のファイルが変わった）: 前のものは死に、引けば新しいものを使う
+            let id = super::super::file_ident(1, None, Default::default());
+            let body = |data, stamp| CachedVariant {
+                ident: id,
+                ..body(data, stamp)
+            };
             let new = cache
                 .try_insert(&at.key(), key, body(b"new", stamp), &cfg)
                 .unwrap();
@@ -1506,6 +1702,205 @@ mod enabled {
             assert!(cache.hit(&w, at, key, id, &cfg).is_some());
             gen.bump_for_test();
             assert!(cache.hit(&w, at, key, id, &cfg).is_none());
+        }
+
+        /// 元のファイルが `size` バイトの、`len` バイトの結果
+        fn result_of(size: u64, len: usize) -> CachedVariant {
+            CachedVariant {
+                ident: super::super::file_ident(size, None, Default::default()),
+                ..variant(len)
+            }
+        }
+
+        /// B-903: 表から除いた結果は、応答とワーカーの索引が手放すまで合計に数える（以前は除いた時に引いたので、読まない
+        /// クライアントが持ち続ける分だけ、上限を超えて新しい結果が入った）
+        #[test]
+        fn b903_a_removed_result_is_counted_until_its_last_holder_drops_it() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = crate::cache::StaticRoot::open_dir_for_test(dir.path());
+            let at = crate::cache::At::new(&root, "a.js");
+            let cache = CompressedCache::new();
+            let cfg = test_cfg();
+            let key = (AcceptedEncoding::Gzip, 6);
+            let total = || cache.total_bytes.load(Ordering::Relaxed);
+            drop(cache.try_insert(&at.key(), key, variant(1000), &cfg));
+            let w = worker(5);
+            let ident = super::super::file_ident(1000, None, Default::default());
+            let response = cache.hit(&w, at, key, ident, &cfg).unwrap();
+            cache.invalidate(&at.key());
+            assert_eq!((held(&cache), total()), ((0, 0), 1000));
+            w.sweep_idle();
+            assert_eq!(total(), 1000, "the response still holds it");
+            drop(response);
+            // 索引の持っていた最後の参照は、裏のスレッドが落とす
+            let since = Instant::now();
+            while total() != 0 {
+                assert!(since.elapsed() < Duration::from_secs(20), "{}", total());
+                std::thread::yield_now();
+            }
+
+            // 除かれた結果が合計を埋めている間は、新しい場所を取れない
+            let small = StaticContentCacheConfig {
+                max_total_bytes: 5000,
+                ..cfg
+            };
+            let v = cache
+                .try_insert(b"x", key, variant(4000), &small)
+                .expect("the table is empty");
+            let response = v.v.data.clone();
+            drop(v);
+            cache.invalidate(b"x");
+            let room = || cache.room(b"y", key, FileIdent::default(), &small);
+            assert!(room().is_none());
+            drop(response);
+            assert!(room().is_some());
+            assert_eq!(total(), 0, "unused room is given back");
+        }
+
+        /// B-903: 場所は大きさの上限で取り、同じバリアントの使えなくなった結果は先に除く（満杯に近い表でも入れ替わる）。使える
+        /// 結果は除かない。件数の上限に届いた表の場所は取れない
+        #[test]
+        fn b903_room_replaces_an_unusable_result_and_keeps_a_usable_one() {
+            let cache = CompressedCache::new();
+            let key = (AcceptedEncoding::Gzip, 6);
+            let bound = compressed_bound(10_000);
+            let cfg = StaticContentCacheConfig {
+                max_total_bytes: bound + 100,
+                max_entries: 1,
+                ..test_cfg()
+            };
+            let total = || cache.total_bytes.load(Ordering::Relaxed);
+            let ident = |size| super::super::file_ident(size, None, Default::default());
+            cache
+                .try_insert(b"a", key, result_of(9_000, 5_000), &cfg)
+                .unwrap();
+            assert!(
+                cache.room(b"b", key, ident(10), &cfg).is_none(),
+                "one entry"
+            );
+            assert!(cache.room(b"a", key, ident(9_000), &cfg).is_none());
+            assert_eq!(held(&cache), (5_000, 1), "still usable");
+
+            let room = cache
+                .room(b"a", key, ident(10_000), &cfg)
+                .expect("replaced");
+            assert_eq!((held(&cache), total()), ((0, 0), bound));
+            drop(room);
+            assert_eq!(total(), 0);
+        }
+
+        /// B-903: 大きさの上限の分は空いていなくても、実際の大きさが入るなら表に入る（以前と同じだけ使い回す）
+        #[test]
+        fn b903_a_finished_result_that_fits_is_stored() {
+            let cache = CompressedCache::new();
+            let cfg = StaticContentCacheConfig {
+                max_total_bytes: 5_000,
+                ..test_cfg()
+            };
+            let key = (AcceptedEncoding::Gzip, 6);
+            let ident = super::super::file_ident(10_000, None, Default::default());
+            assert!(cache.room(b"a", key, ident, &cfg).is_none());
+            assert!(cache.room_for(5_001, &cfg).is_none());
+            assert!(cache.room_for(5_000, &cfg).is_some());
+        }
+
+        /// B-903: 圧縮した後の実際の大きさが入る結果は、製品の道（`Place::fill`）で表に入り、次の要求が分け合う。取った場所より
+        /// 大きい結果は、返さず、入れもしない
+        #[test]
+        fn b903_a_result_that_fits_after_compression_is_stored_by_fill() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = crate::cache::StaticRoot::open_dir_for_test(dir.path());
+            let cfg = StaticContentCacheConfig {
+                max_entries: usize::MAX,
+                max_total_bytes: u64::MAX / 2,
+                ..test_cfg()
+            };
+            let of = |name: &'static str| Wanted {
+                at: crate::cache::At::new(&root, name),
+                encoding: AcceptedEncoding::Gzip,
+                level: 6,
+                ident: super::super::file_ident(10, None, Default::default()),
+                read: ReadStamp::default(),
+                cfg: &cfg,
+            };
+
+            // 大きさの上限の分が表に空いていなくて、表の外に場所を取った形
+            let place = Place {
+                room: ResultRoom::outside(10, &cfg).expect("small files are not counted"),
+                in_table: false,
+            };
+            let made = place.fill(&of("fits.js"), b"made".to_vec()).unwrap();
+            let Found::Stored(stored) = of("fits.js").find() else {
+                panic!("the result is not in the table");
+            };
+            assert_eq!(stored.as_ptr(), made.as_ptr());
+
+            let Found::Make(place) = of("large.js").find() else {
+                panic!("nothing is stored for this file");
+            };
+            assert!(place.fill(&of("large.js"), vec![0; 5_000]).is_none());
+            assert!(matches!(of("large.js").find(), Found::Make(_)));
+        }
+
+        /// B-903: 同時に圧縮した要求は、先に入った 1 つを分け合う（以前は後の結果が置き換え、応答ごとに別の写しが残った）
+        #[test]
+        fn b903_results_made_together_share_the_first_one() {
+            let cache = CompressedCache::new();
+            let cfg = test_cfg();
+            let key = (AcceptedEncoding::Gzip, 6);
+            let first = cache
+                .try_insert(b"a", key, variant(1000), &cfg)
+                .expect("the first one is stored");
+            let second = cache.insert(b"a", key, variant(1000), &cfg);
+            assert_eq!(
+                second.err().map(|d| d.as_ptr()),
+                Some(first.v.data.as_ptr())
+            );
+            assert!(!first.dead.get());
+            drop(first);
+            assert_counts_match(&cache, "shared");
+        }
+
+        /// B-903: 結果のキャッシュに当たる要求は、何も確保しない（ワーカーの索引でも、共有の表でも）
+        #[cfg(feature = "alloc-stats")]
+        #[test]
+        #[serial_test::serial]
+        fn b903_a_hit_allocates_nothing() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = crate::cache::StaticRoot::open_dir_for_test(dir.path());
+            let cfg = test_cfg();
+            for (on_worker, name) in [(false, "table.js"), (true, "worker.js")] {
+                let run = || {
+                    if on_worker {
+                        ThisThread.with(|l| l.make_worker(77));
+                    }
+                    let at = crate::cache::At::new(&root, name);
+                    let mut costs = [(0, 0); 4];
+                    for c in &mut costs {
+                        let mut made = 0;
+                        let before = crate::alloc_stats::allocs_here();
+                        let got = get_or_compress(
+                            at,
+                            AcceptedEncoding::Gzip,
+                            6,
+                            FileIdent::default(),
+                            ReadStamp::default(),
+                            &cfg,
+                            || {
+                                made += 1;
+                                b"body".to_vec()
+                            },
+                        );
+                        let allocs = crate::alloc_stats::allocs_here() - before;
+                        assert_eq!(got.as_deref(), Some(&b"body"[..]));
+                        *c = (made, allocs);
+                    }
+                    costs
+                };
+                let costs = std::thread::scope(|s| s.spawn(run).join().unwrap());
+                assert!(costs[0].0 == 1 && costs[0].1 > 0, "{costs:?}");
+                assert_eq!(costs[2..], [(0, 0), (0, 0)], "{name}: {costs:?}");
+            }
         }
 
         /// 件数・大きさの上限で並行して入れても、表はちょうど上限まで入り、数は表と一致する
@@ -1547,28 +1942,9 @@ mod enabled {
 }
 
 #[cfg(feature = "cache")]
-pub use enabled::{clear, get_or_compress, hits, invalidate, misses};
+pub use enabled::{clear, hits, invalidate, misses};
 #[cfg(feature = "cache")]
 pub(crate) use enabled::{sweep_ids, LocalVariant, StoredVariant};
-
-/// `cache` feature 無効時のスタブ: キャッシュ本体が無いため常に呼び出し元の
-/// 圧縮クロージャをそのまま実行する（静的配信自体は成立させる。`content_cache`
-/// の無効時挙動と同じ設計）。
-#[cfg(not(feature = "cache"))]
-pub fn get_or_compress<F>(
-    _at: crate::cache::At<'_>,
-    _encoding: AcceptedEncoding,
-    _level: i32,
-    _ident: FileIdent,
-    _read: crate::cache::ReadStamp,
-    _cfg: &crate::cache::StaticContentCacheConfig,
-    compress: F,
-) -> bytes::Bytes
-where
-    F: FnOnce() -> Vec<u8>,
-{
-    bytes::Bytes::from(compress())
-}
 
 #[cfg(not(feature = "cache"))]
 pub fn invalidate(_path: &[u8]) {}

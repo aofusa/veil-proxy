@@ -897,6 +897,7 @@ mod tests {
                         &cfg,
                         || out.to_vec(),
                     )
+                    .expect("there is room")
                 };
                 assert_eq!(&compress(b"of partial")[..], b"of partial");
                 let get = || match futures::executor::block_on(load(at, None, &cfg)) {
@@ -1343,6 +1344,7 @@ mod tests {
                 &cfg,
                 || out.to_vec(),
             )
+            .expect("there is room")
         };
         let ident = |m: &std::fs::Metadata| {
             let secs = m
@@ -1717,6 +1719,7 @@ mod tests {
                 &content_cfg,
                 || body.to_vec(),
             )
+            .expect("there is room")
         };
         assert_eq!(&compressed(outer, b"outer-gzip")[..], b"outer-gzip");
         let pre = Precompressed::parse(&["br"]).unwrap();

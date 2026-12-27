@@ -1236,15 +1236,21 @@ pub(super) async fn proxy_h1_via_https_h2(
                 Err(_) => gateway_error!(504),
             }
         }
-        let compressed = compress_body_h2(&body, enc, compression);
+        // 圧縮器が失敗したら、圧縮せずに送る（`Vary` は付ける。B-1235）
+        let (compressed, encoded) = match compress_body_h2(&body, enc, compression) {
+            Some(out) => (out, true),
+            None => (body, false),
+        };
         resp_headers.retain(|(n, _)| {
             !n.eq_ignore_ascii_case(b"content-length")
                 && !n.eq_ignore_ascii_case(b"content-encoding")
         });
-        resp_headers.push((
-            Bytes::from_static(b"content-encoding"),
-            Bytes::from_static(enc.as_header_value()),
-        ));
+        if encoded {
+            resp_headers.push((
+                Bytes::from_static(b"content-encoding"),
+                Bytes::from_static(enc.as_header_value()),
+            ));
+        }
         resp_headers.push((
             Bytes::from_static(b"vary"),
             Bytes::from_static(b"Accept-Encoding"),
@@ -1684,14 +1690,17 @@ pub(super) async fn proxy_h2c(
     if let Some(enc) = should_compress {
         // 圧縮して返す応答は保存しない（F-257）
         cache_ctx = None;
-        response.body = Bytes::from(compress_body_h2(&response.body, enc, compression));
-        response
-            .headers
-            .retain(|(n, _)| !n.eq_ignore_ascii_case(b"content-encoding"));
-        response.headers.push((
-            Bytes::from_static(b"content-encoding"),
-            Bytes::from_static(enc.as_header_value()),
-        ));
+        // 圧縮器が失敗したら、圧縮せずに送る（`Vary` は付ける。B-1235）
+        if let Some(out) = compress_body_h2(&response.body, enc, compression) {
+            response.body = Bytes::from(out);
+            response
+                .headers
+                .retain(|(n, _)| !n.eq_ignore_ascii_case(b"content-encoding"));
+            response.headers.push((
+                Bytes::from_static(b"content-encoding"),
+                Bytes::from_static(enc.as_header_value()),
+            ));
+        }
         response.headers.push((
             Bytes::from_static(b"vary"),
             Bytes::from_static(b"Accept-Encoding"),

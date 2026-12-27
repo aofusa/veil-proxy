@@ -398,14 +398,14 @@ pub(super) fn push_h2_static_server_headers(
     }
 }
 
-/// HTTP/2 用レスポンスボディ圧縮（`static_response::compress_body` と同じ。失敗したら元のまま）
+/// HTTP/2 用レスポンスボディ圧縮（`static_response::compress_body` と同じ。`None` は圧縮器の失敗）
 #[cfg(all(feature = "http2", feature = "compression"))]
 #[inline]
 pub(super) fn compress_body_h2(
     body: &[u8],
     encoding: AcceptedEncoding,
     compression: &CompressionConfig,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     crate::static_response::compress_body(body, encoding, compression)
 }
 
@@ -413,11 +413,11 @@ pub(super) fn compress_body_h2(
 #[cfg(all(feature = "http2", not(feature = "compression")))]
 #[inline]
 pub(super) fn compress_body_h2(
-    body: &[u8],
+    _body: &[u8],
     _encoding: AcceptedEncoding,
     _compression: &CompressionConfig,
-) -> Vec<u8> {
-    body.to_vec()
+) -> Option<Vec<u8>> {
+    None
 }
 
 #[cfg(all(test, feature = "http2"))]

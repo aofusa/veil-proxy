@@ -2699,7 +2699,7 @@ pub(super) async fn handle_backend(
                 ),
                 None => (data.len(), &data.validators, route_compression),
             };
-            let plan = crate::static_response::plan(
+            let mut plan = crate::static_response::plan(
                 &sreq,
                 rep_len,
                 mime_type,
@@ -2715,7 +2715,7 @@ pub(super) async fn handle_backend(
                 );
             let body = match sibling {
                 Some(sib) => crate::static_response::slice_for_plan(&sib.body, &plan),
-                None => data.body_for(&plan, route_compression),
+                None => data.body_for(&mut plan, route_compression),
             };
             let header = sendfile::build_h1_static_head(
                 &plan,

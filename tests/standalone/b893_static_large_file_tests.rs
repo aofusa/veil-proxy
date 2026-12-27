@@ -142,6 +142,19 @@ type = "File"
 path = "{www}"
 [route.compression]
 enabled = true
+[[route]]
+[route.conditions]
+path = "/gzonce/*"
+[route.action]
+type = "File"
+path = "{www}"
+[route.static_file_cache]
+enabled = false
+max_total_bytes = 16777216
+[route.compression]
+enabled = true
+preferred_encodings = ["zstd"]
+zstd_level = 1
 "#,
         www = tp(&www),
     ));
@@ -535,7 +548,7 @@ fn fetch_midsize_and_large(ports: Ports, veil: &VeilProcess) {
 fn check_held(label: &str, held: usize, before: u64, after: u64) {
     let growth = after.saturating_sub(before);
     note(format!(
-        "B-1198 {label}: {held} held responses, VmRSS before={:.1} growth={:.1} MiB",
+        "{label}: {held} held responses, VmRSS before={:.1} growth={:.1} MiB",
         before as f64 / MIB as f64,
         growth as f64 / MIB as f64
     ));
@@ -555,21 +568,36 @@ fn fill_cache(ports: Ports, path: Option<&str>) {
 
 /// 1 MiB の応答を 2 接続 × 200 本、読まずに抱える
 fn h2_hold_cacheable(label: &str, path: &str, first: Option<&str>) {
-    const CONNS: usize = 2;
-    const STREAMS: usize = 200;
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (veil, ports) = spawn_server(dir.path());
     fill_cache(ports, first);
+    let _held = h2_hold_many(label, ports, &veil, path, b"");
+    let r = try_fetch(Proto::H2Tls, ports, path).unwrap();
+    assert_eq!((r.status, r.body.len()), (200, MIB), "{}", veil.log());
+}
+
+/// `path`（1 MiB の応答）を 2 接続 × 200 本、読まずに抱えた接続を返す。増えは [`check_held`]。`extra` は要求に足す HPACK の表現
+fn h2_hold_many(
+    label: &str,
+    ports: Ports,
+    veil: &VeilProcess,
+    path: &str,
+    extra: &[u8],
+) -> (Vec<H2<Box<dyn Io>>>, usize) {
+    const CONNS: usize = 2;
+    const STREAMS: usize = 200;
     let before = rss(veil.pid()).0;
     // ストリームの窓は 2 MiB、接続の窓は既定の 65535 のまま（どの応答も途中で止まる）
     let mut held: Vec<_> = (0..CONNS)
         .map(|_| h2_open(ports, true, 2 * MIB as u32, 65535))
         .collect();
-    let deadline = Instant::now() + Duration::from_secs(40);
+    let deadline = Instant::now() + Duration::from_secs(120);
+    // `content-encoding` の無い応答の数
+    let mut plain = 0;
     for c in &mut held {
         for i in 0..STREAMS as u32 {
-            c.get(1 + 2 * i, path);
+            c.get_with(1 + 2 * i, path, extra);
         }
         let mut heads = 0;
         while heads < STREAMS {
@@ -577,7 +605,9 @@ fn h2_hold_cacheable(label: &str, path: &str, first: Option<&str>) {
             let Some(f) = c.next().unwrap() else { continue };
             match f.kind {
                 1 => {
-                    assert_eq!(c.status(&f.payload), 200, "{}", veil.log());
+                    let (status, encoded) = c.head(&f.payload);
+                    assert_eq!(status, 200, "{}", veil.log());
+                    plain += usize::from(!encoded);
                     heads += 1;
                 }
                 3 => panic!("reset\n{}", veil.log()),
@@ -586,8 +616,7 @@ fn h2_hold_cacheable(label: &str, path: &str, first: Option<&str>) {
         }
     }
     check_held(label, CONNS * STREAMS, before, rss(veil.pid()).0);
-    let r = try_fetch(Proto::H2Tls, ports, path).unwrap();
-    assert_eq!((r.status, r.body.len()), (200, MIB), "{}", veil.log());
+    (held, plain)
 }
 
 /// `open_file_cache` の無いルートでも、本体はキャッシュと分け合う（以前は本体のキャッシュを引かずに要求ごとに読んだ）
@@ -606,36 +635,158 @@ fn b1198_h2_held_cacheable_responses_are_bounded_with_a_full_cache() {
 /// ソケットのバッファに収まらない大きさにする）
 #[test]
 fn b1198_h1_held_cacheable_responses_are_bounded_with_a_full_cache() {
-    use std::io::{Read, Write};
-    const CONNS: usize = 60;
+    use std::io::Read;
     let _serial = serial();
     let dir = tempfile::tempdir().unwrap();
     let (veil, ports) = spawn_server(dir.path());
     fill_cache(ports, Some("/full4/band.bin"));
+    let (mut held, _) = h1_hold_many("h1(tls) full cache", ports, &veil, "/full4/four.bin", "");
+    // 1 本は最後まで読める
+    let mut c = held.pop().unwrap();
+    let mut got = vec![0u8; 4 * MIB];
+    c.read_exact(&mut got).unwrap();
+}
+
+type H1Tls = rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>;
+
+/// `path`（4 MiB の応答）を 60 接続で 1 本ずつ、読まずに抱えた接続と、そのうち `content-encoding` の無い応答の番号を返す。
+/// 増えは [`check_held`]。`extra` は要求に足す見出しの行
+fn h1_hold_many(
+    label: &str,
+    ports: Ports,
+    veil: &VeilProcess,
+    path: &str,
+    extra: &str,
+) -> (Vec<H1Tls>, Vec<usize>) {
+    use std::io::{Read, Write};
+    const CONNS: usize = 60;
     let before = rss(veil.pid()).0;
     let config = Arc::new(tls_client_config(b"http/1.1"));
     let mut held = Vec::new();
-    for _ in 0..CONNS {
+    let mut plain = Vec::new();
+    for i in 0..CONNS {
         let sock = connect_local(ports.tls, Duration::from_secs(5)).unwrap();
         sock.set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
         let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
         let conn = rustls::ClientConnection::new(config.clone(), name).unwrap();
         let mut c = rustls::StreamOwned::new(conn, sock);
-        c.write_all(b"GET /full4/four.bin HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .unwrap();
-        let mut head = [0u8; 12];
-        c.read_exact(&mut head).unwrap();
-        assert_eq!(&head, b"HTTP/1.1 200", "{}", veil.log());
+        write!(c, "GET {path} HTTP/1.1\r\nHost: localhost\r\n{extra}\r\n").unwrap();
+        // 見出しだけを読む（本文は読まない）
+        let mut head = Vec::new();
+        let mut byte = [0u8];
+        while !head.ends_with(b"\r\n\r\n") {
+            c.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+        assert!(head.starts_with("http/1.1 200"), "{head}\n{}", veil.log());
+        let encoded = head.contains("\r\ncontent-encoding:");
+        assert_eq!(head.contains("\r\netag: w/"), encoded, "{head}");
+        if !encoded {
+            plain.push(i);
+        }
         held.push(c);
     }
     // 本文は読まない
     std::thread::sleep(Duration::from_secs(2));
-    check_held("h1(tls) full cache", CONNS, before, rss(veil.pid()).0);
-    // 1 本は最後まで読める
-    let mut c = held.pop().unwrap();
-    let mut got = vec![0u8; 4 * MIB];
-    c.read_exact(&mut got).unwrap();
+    check_held(label, CONNS, before, rss(veil.pid()).0);
+    (held, plain)
+}
+
+// ===================== B-903: その場で圧縮した結果 =====================
+
+/// 圧縮の効かない中身（`text/plain` として圧縮の対象になる）
+#[cfg(feature = "compression")]
+fn write_noise(dir: &Path, name: &str, len: usize) -> Vec<u8> {
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.truncate(len);
+    std::fs::write(dir.join("www").join(name), &out).unwrap();
+    out
+}
+
+/// `path`（中身は `plain`）を、圧縮を受けると言って求め、圧縮されていたかを返す。どちらでも 200 で、見出しと中身が合う
+#[cfg(feature = "compression")]
+fn fetch_compressible(proto: Proto, ports: Ports, path: &str, plain: &[u8]) -> bool {
+    let ae = [("accept-encoding", "zstd")];
+    let r = fetch(proto, ports, "GET", path, &ae, b"");
+    assert_eq!(r.status, 200, "{proto:?} {path}");
+    let vary = r.header("vary").unwrap_or_default().to_ascii_lowercase();
+    assert!(vary.contains("accept-encoding"), "{proto:?} vary: {vary:?}");
+    let length = r.header("content-length").map(|v| v.parse().unwrap());
+    assert_eq!(length, Some(r.body.len()), "{proto:?}");
+    let weak = r.header("etag").expect("an etag").starts_with("W/");
+    match r.header("content-encoding") {
+        Some(enc) => {
+            assert_eq!(enc, "zstd");
+            assert!(weak, "a compressed response has a weak etag");
+            assert!(zstd::decode_all(&r.body[..]).unwrap() == plain);
+            true
+        }
+        None => {
+            assert!(!weak, "an uncompressed response has the strong etag");
+            assert!(r.body[..] == *plain);
+            false
+        }
+    }
+}
+
+/// 結果のキャッシュの無いルートでは、要求ごとに別の圧縮結果になる。読まずに抱えられても、持つのは `max_total_bytes`（この
+/// ルートは 16 MiB）まで。入らない応答は圧縮せずに塊で送り、抱えた接続が閉じれば、また圧縮する
+#[cfg(feature = "compression")]
+#[test]
+fn b903_h2_held_compressed_results_stay_within_the_limit() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = spawn_server(dir.path());
+    let path = "/gzonce/noise.txt";
+    let plain = write_noise(dir.path(), "noise.txt", MIB);
+    let get = || fetch_compressible(Proto::H2Tls, ports, path, &plain);
+    assert!(get(), "nothing is held yet");
+    // `accept-encoding: zstd`（名前は静的テーブルの 16 番）
+    let (held, uncompressed) =
+        h2_hold_many("h2 compressed", ports, &veil, path, b"\x0f\x01\x04zstd");
+    // 抱えている間に場所が尽きた事は、抱えた応答の見出しで見る（後から求めると、遅い機械では抱えが打ち切られて場所が戻り得る）
+    assert!(uncompressed > 0, "the limit is reached");
+    drop(held);
+    let since = Instant::now();
+    while !get() {
+        assert!(
+            since.elapsed() < Duration::from_secs(60),
+            "the results of closed connections are still counted\n{}",
+            veil.log()
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// HTTP/1.1（ユーザー空間の TLS。1 接続に 1 本 × 60 接続 × 4 MiB）
+#[cfg(feature = "compression")]
+#[test]
+fn b903_h1_held_compressed_results_stay_within_the_limit() {
+    let _serial = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let (veil, ports) = spawn_server(dir.path());
+    let path = "/gzonce/noise4.txt";
+    let plain = write_noise(dir.path(), "noise4.txt", 4 * MIB);
+    assert!(
+        fetch_compressible(Proto::H1, ports, path, &plain),
+        "nothing is held yet"
+    );
+    let ae = "Accept-Encoding: zstd\r\n";
+    let (mut held, uncompressed) = h1_hold_many("h1(tls) compressed", ports, &veil, path, ae);
+    // 抱えている間に場所が尽きた事は、抱えた応答の見出しで見る。最後の 1 本は本文も読んで、元の中身である事を見る
+    let last = *uncompressed.last().expect("the limit is reached");
+    let mut body = vec![0u8; 4 * MIB];
+    std::io::Read::read_exact(&mut held[last], &mut body).unwrap();
+    assert!(body == plain, "the uncompressed body");
 }
 
 /// B-1219: 差し替わり続ける 1 MiB のファイルを、読まずに 2 接続 × 150 本求める。どの応答も違う版なので分け合えないが、本体の
@@ -878,13 +1029,15 @@ mod h3_cases {
         growth.check(label);
     }
 
-    /// `:method: GET`・`:scheme: https`・`:authority`・`:path` の HEADERS フレーム（QPACK は静的テーブルだけ）
-    fn headers_frame(port: u16, path: &str) -> Vec<u8> {
+    /// `:method: GET`・`:scheme: https`・`:authority`・`:path` の HEADERS フレーム（QPACK は静的テーブルだけ。`extra` は後ろに
+    /// 足す QPACK の表現）
+    fn headers_frame(port: u16, path: &str, extra: &[u8]) -> Vec<u8> {
         let authority = format!("localhost:{port}");
         let mut block = vec![0x00, 0x00, 0xd1, 0xd7, 0x50, authority.len() as u8];
         block.extend_from_slice(authority.as_bytes());
         block.extend_from_slice(&[0x51, path.len() as u8]);
         block.extend_from_slice(path.as_bytes());
+        block.extend_from_slice(extra);
         assert!(block.len() < 64);
         let mut out = vec![0x01, block.len() as u8];
         out.extend_from_slice(&block);
@@ -903,7 +1056,7 @@ mod h3_cases {
             let mut streams = Vec::new();
             for _ in 0..HELD {
                 let (mut tx, rx) = conn.open_bi().await.unwrap();
-                tx.write_chunk(Bytes::from(headers_frame(ports.tls, "/file/four.bin")))
+                tx.write_chunk(Bytes::from(headers_frame(ports.tls, "/file/four.bin", b"")))
                     .await
                     .unwrap();
                 tx.finish().unwrap();
@@ -988,9 +1141,8 @@ mod h3_cases {
                 let mut streams = Vec::new();
                 for _ in 0..STREAMS {
                     let (mut tx, rx) = conn.open_bi().await.unwrap();
-                    tx.write_chunk(Bytes::from(headers_frame(ports.tls, "/nocache/band.bin")))
-                        .await
-                        .unwrap();
+                    let req = headers_frame(ports.tls, "/nocache/band.bin", b"");
+                    tx.write_chunk(Bytes::from(req)).await.unwrap();
                     tx.finish().unwrap();
                     streams.push(rx);
                 }
@@ -1046,12 +1198,28 @@ mod h3_cases {
 
     /// 1 MiB の応答を 4 接続 × 90 本、読まずに抱える（HTTP/2 の `h2_hold_cacheable` と同じ）
     fn h3_hold_cacheable(label: &str, path: &str, first: Option<&str>) {
-        const CONNS: usize = 4;
-        const STREAMS: usize = 90;
         let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let (veil, ports) = spawn_server(dir.path());
         fill_cache(ports, first);
+        h3_hold_many(label, ports, &veil, path, b"", || {
+            let r = try_fetch(Proto::H3, ports, path).unwrap();
+            assert_eq!((r.status, r.body.len()), (200, MIB), "{}", veil.log());
+        });
+    }
+
+    /// `path`（1 MiB の応答）を 4 接続 × 90 本、読まずに抱えて増えを確かめ（[`check_held`]）、抱えたまま `then` を呼ぶ。`extra` は
+    /// 要求に足す QPACK の表現
+    fn h3_hold_many(
+        label: &str,
+        ports: Ports,
+        veil: &VeilProcess,
+        path: &str,
+        extra: &[u8],
+        then: impl FnOnce(),
+    ) {
+        const CONNS: usize = 4;
+        const STREAMS: usize = 90;
         let before = rss(veil.pid()).0;
         // 試験が `/proc` を見ている間も ACK を返す
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1069,9 +1237,8 @@ mod h3_cases {
                 let mut streams = Vec::new();
                 for _ in 0..STREAMS {
                     let (mut tx, rx) = conn.open_bi().await.unwrap();
-                    tx.write_chunk(Bytes::from(headers_frame(ports.tls, path)))
-                        .await
-                        .unwrap();
+                    let req = headers_frame(ports.tls, path, extra);
+                    tx.write_chunk(Bytes::from(req)).await.unwrap();
                     tx.finish().unwrap();
                     streams.push(rx);
                 }
@@ -1097,8 +1264,54 @@ mod h3_cases {
                 assert!(conn.close_reason().is_none(), "{:?}", conn.close_reason());
             }
         });
-        let r = try_fetch(Proto::H3, ports, path).unwrap();
-        assert_eq!((r.status, r.body.len()), (200, MIB), "{}", veil.log());
+        then();
+    }
+
+    /// B-903: HTTP/2 と同じ
+    #[cfg(feature = "compression")]
+    #[test]
+    fn b903_h3_held_compressed_results_stay_within_the_limit() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let (veil, ports) = spawn_server(dir.path());
+        let path = "/gzonce/noise.txt";
+        let plain = write_noise(dir.path(), "noise.txt", MIB);
+        let get = || fetch_compressible(Proto::H3, ports, path, &plain);
+        assert!(get(), "nothing is held yet");
+        // `accept-encoding: zstd`（名前は静的テーブルの 31 番）
+        h3_hold_many(
+            "h3 compressed",
+            ports,
+            &veil,
+            path,
+            b"\x5f\x10\x04zstd",
+            || {
+                let uncompressed = h3_uncompressed_while_held(ports, path);
+                assert!(uncompressed > 0, "the limit is reached\n{}", veil.log());
+            },
+        );
+    }
+
+    /// `path`（1 MiB の応答）を `accept-encoding: zstd` で 24 本求め、応答の見出しだけを受けて抱え、圧縮せずに返った本数を返す。
+    /// 16 MiB の上限に入る結果は 16 本までなので、前の抱えが打ち切られていても、先の本が場所を埋めて、後の本は圧縮せずに返る
+    #[cfg(feature = "compression")]
+    fn h3_uncompressed_while_held(ports: Ports, path: &str) -> usize {
+        runtime().block_on(async {
+            let window = transport(16 * 1024, 32 * MIB as u32);
+            let (_endpoint, mut send) = h3_connect_with(ports.tls, window).await.unwrap();
+            let mut held = Vec::new();
+            let mut uncompressed = 0;
+            for _ in 0..24 {
+                let req = h3_request(ports.tls, "GET", path, &[("accept-encoding", "zstd")]);
+                let mut stream = send.send_request(req).await.unwrap();
+                stream.finish().await.unwrap();
+                let resp = stream.recv_response().await.unwrap();
+                assert_eq!(resp.status().as_u16(), 200);
+                uncompressed += usize::from(!resp.headers().contains_key("content-encoding"));
+                held.push(stream);
+            }
+            uncompressed
+        })
     }
 
     #[test]

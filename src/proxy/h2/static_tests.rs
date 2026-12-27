@@ -43,6 +43,8 @@ struct Setup {
     stalled: bool,
     /// その場の圧縮のための読みの枠（プロセス全体）を使い切っておく
     no_compress_budget: bool,
+    /// 圧縮した結果の場所（プロセス全体）を使い切っておく
+    no_result_room: bool,
 }
 
 /// 1 つの応答のためにしたこと（最初の要求で埋まるスレッドごとの覚えを除くため、同じスレッドの 2 回目を数える）
@@ -202,6 +204,7 @@ fn get_with(
         let _compress = setup
             .no_compress_budget
             .then(cache::exhaust_compress_budget);
+        let _results = setup.no_result_room.then(cache::exhaust_result_room);
         run_once();
         run_once()
     };
@@ -550,6 +553,40 @@ fn b1206_h2_without_the_compress_budget_the_file_is_sent_uncompressed() {
         if !encoded {
             let sent = value(b"content-length").map(|(_, v)| &v[..]);
             assert_eq!(sent, Some(length.as_bytes()));
+        }
+    }
+}
+
+/// B-903: 圧縮した結果を持つ場所が無ければ、読まずに・圧縮せずに送る（`Vary` は付く）。丸ごと読んで送る大きさ（256 KiB まで。
+/// ワーカーの枠も尽きている）も、塊で送る大きさも
+#[cfg(feature = "compression")]
+#[test]
+#[serial_test::serial(compress_budget)]
+// 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+#[allow(clippy::disallowed_methods)]
+fn b903_h2_without_room_for_the_result_the_file_is_sent_uncompressed() {
+    let dir = tempfile::tempdir().unwrap();
+    let slot = cache::RootSlot::opened_for_test(dir.path(), cache::RootKind::Dir);
+    let ae = [("accept-encoding", "gzip")];
+    for (exhausted, len) in [(true, 100 * 1024usize), (false, 300 * 1024)] {
+        std::fs::write(dir.path().join("app.js"), vec![b'd'; len]).unwrap();
+        for no_result_room in [true, false] {
+            let setup = Setup {
+                gzip: true,
+                exhausted,
+                no_result_room,
+                ..Default::default()
+            };
+            let (status, headers, sent, _) = get_with(&slot, "GET", "app.js", &ae, &[], setup);
+            assert_eq!(status, 200);
+            let value = |name: &[u8]| headers.iter().find(|(n, _)| &n[..] == name);
+            assert!(value(b"vary").is_some());
+            assert_eq!(value(b"content-encoding").is_none(), no_result_room);
+            assert_eq!(sent == Sent::Pulled, no_result_room, "{len}");
+            if no_result_room {
+                let sent = value(b"content-length").map(|(_, v)| &v[..]);
+                assert_eq!(sent, Some(len.to_string().as_bytes()));
+            }
         }
     }
 }

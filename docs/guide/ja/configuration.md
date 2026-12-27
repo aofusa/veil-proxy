@@ -50,7 +50,7 @@
 | `[static_file_cache]` | `valid_duration_secs` | `60` | キャッシュ有効期間（秒） |
 | `[static_file_cache]` | `max_entries` | `1024` | 最大キャッシュエントリ数 |
 | `[static_file_cache]` | `max_file_size_bytes` | `1048576` | キャッシュ対象の最大ファイルサイズ（バイト）。`max_total_bytes` より大きいファイルはキャッシュしません |
-| `[static_file_cache]` | `max_total_bytes` | `67108864` | キャッシュ全体の最大バイト数 |
+| `[static_file_cache]` | `max_total_bytes` | `67108864` | キャッシュ全体の最大バイト数。その場で圧縮した結果のうちキャッシュに入っていないものの上限でもあります（キャッシュが無効でも効きます） |
 | `[static_file_cache]` | `revalidate_mtime` | `false` | ヒット時に mtime を再検証するか（true でホットパスに syscall が復活） |
 | `[static_file_cache]` | `watch` | `false` | ディスクの変更を通知で追従する（ヒット時は原子変数の読み取り 1 回。ルートの既定値） |
 | `[static_file_cache]` | *(専用キー無し)* | — | 本セクションが有効なとき、File ルート静的配信の圧縮結果（パス/エンコーディング/レベル単位）もキャッシュします。上限は本セクションの `max_entries`/`max_total_bytes` を共用し、本体キャッシュのエントリと連動して無効化されます |

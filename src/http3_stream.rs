@@ -1632,14 +1632,21 @@ async fn h2_relay_compressed(
             Ok(Some(UpResp::Reset { .. })) => return Err(502),
         }
     }
-    let compressed = crate::http3_server::compress_body_h3(&body, enc, compression);
+    // 圧縮器が失敗したら、圧縮せずに送る（B-1235）
+    let (compressed, encoded) = match crate::http3_server::compress_body_h3(&body, enc, compression)
+    {
+        Some(out) => (out, true),
+        None => (body, false),
+    };
     headers.retain(|(n, _)| {
         !n.eq_ignore_ascii_case(b"content-length") && !n.eq_ignore_ascii_case(b"content-encoding")
     });
-    headers.push((
-        Bytes::from_static(b"content-encoding"),
-        Bytes::from_static(enc.as_header_value()),
-    ));
+    if encoded {
+        headers.push((
+            Bytes::from_static(b"content-encoding"),
+            Bytes::from_static(enc.as_header_value()),
+        ));
+    }
     if resp_tx
         .send(RespMsg::Head {
             status,
@@ -2416,17 +2423,24 @@ async fn stream_response_compressed(
         }
     }
 
-    let compressed = crate::http3_server::compress_body_h3(&body, enc, compression);
+    // 圧縮器が失敗したら、圧縮せずに送る（B-1235）
+    let (compressed, encoded) = match crate::http3_server::compress_body_h3(&body, enc, compression)
+    {
+        Some(out) => (out, true),
+        None => (body, false),
+    };
 
     // ヘッダ調整: content-length / content-encoding を差し替え。
     let mut headers = parsed.headers;
     headers.retain(|(n, _)| {
         !n.eq_ignore_ascii_case(b"content-length") && !n.eq_ignore_ascii_case(b"content-encoding")
     });
-    headers.push((
-        Bytes::from_static(b"content-encoding"),
-        Bytes::from_static(enc.as_header_value()),
-    ));
+    if encoded {
+        headers.push((
+            Bytes::from_static(b"content-encoding"),
+            Bytes::from_static(enc.as_header_value()),
+        ));
+    }
 
     if resp_tx
         .send(RespMsg::Head {

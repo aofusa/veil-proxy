@@ -3,7 +3,9 @@
 //!
 //! 丸ごと持ってよいのは、本体のキャッシュと同じ確保を指す本体（キャッシュの合計の上限が抑える）、64 KiB（[`WHOLE_READ_MAX`]）以下、
 //! ワーカーの枠（[`StreamBudget`]）が取れた 256 KiB（[`STREAM_WHOLE_MAX`]）以下、その場で圧縮するファイル（8 MiB 以下。圧縮し終える
-//! まで）だけ。ほかは開くだけにして塊で送る
+//! まで）だけ。ほかは開くだけにして塊で送る。
+//!
+//! その場で圧縮した結果も、送り終えるまで数える（[`ResultRoom`]。B-903）
 
 use bytes::Bytes;
 use std::cell::Cell;
@@ -13,6 +15,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 static COMPRESS_INFLIGHT: AtomicU64 = AtomicU64::new(0);
 /// その上限（プロセス全体）。ワーカーの枠（[`StreamBudget`]）の合計も、下限に当たらなければこの大きさ
 const WHOLE_INFLIGHT_MAX: u64 = 256 * 1024 * 1024;
+
+/// その場で圧縮した結果のうち、圧縮結果のキャッシュの表に入っていないものの量（[`ResultRoom`]。送り終えるまで）。上限はルートの
+/// `max_total_bytes`
+static RESULTS_INFLIGHT: AtomicU64 = AtomicU64::new(0);
 
 /// 塊で送る配信（F-408）でも、この大きさまでは丸ごと読む（塊 1 つと同じ大きさなので、枠に数えない）
 pub(crate) const WHOLE_READ_MAX: u64 = crate::pool::BUF_SIZE as u64;
@@ -178,6 +184,16 @@ impl UncachedRead {
             }
         }
     }
+
+    /// 予約を `len` まで減らす（減らした分を戻す）。予約より大きければ何もせずに偽
+    fn shrink_to(&mut self, len: u64) -> bool {
+        let Some(rest) = self.len.checked_sub(len) else {
+            return false;
+        };
+        self.counter.fetch_sub(rest, Ordering::Relaxed);
+        self.len = len;
+        true
+    }
 }
 
 impl Drop for UncachedRead {
@@ -205,6 +221,78 @@ pub(super) fn charge(data: Bytes, reserved: Option<UncachedRead>) -> Bytes {
     }
 }
 
+/// `len` バイトの本文を圧縮した結果の、大きさの上限。どの方式も、縮まない中身は素のまま数十 KiB ごとに数バイトの見出しを付けて
+/// 入れる（zstd の 1/256 が一番大きい）
+pub(super) fn compressed_bound(len: u64) -> u64 {
+    len.saturating_add(len / 128 + 1024)
+}
+
+/// その場の圧縮を始める前に取った、結果の場所（B-903）。中は、結果の大きさの上限の予約（`None` は数えない大きさ）。落とすと戻る
+// 以前は結果を数えずに送り終えるまで持ったので、結果のキャッシュの効かないルートでは、読まないクライアントが要求ごとに 8 MiB まで
+// を握れた
+pub(super) struct ResultRoom(Option<UncachedRead>);
+
+impl ResultRoom {
+    /// 圧縮結果のキャッシュの合計 `counter` の中に、`len` バイトの場所を取る
+    #[cfg(feature = "cache")]
+    pub(super) fn in_table(counter: &'static AtomicU64, max: u64, len: u64) -> Option<Self> {
+        UncachedRead::reserve_in(counter, max, len).map(|r| Self(Some(r)))
+    }
+
+    /// 表に入らない結果の場所を取る。`len`（圧縮する前の大きさ）が 64 KiB までは数えず、[`STREAM_WHOLE_MAX`] まではワーカーの枠が
+    /// 先、ほかは `cfg.max_total_bytes` まで（本体を送る時の決まりと同じ）。`None` なら、圧縮せずに送る
+    pub(super) fn outside(len: u64, cfg: &super::StaticContentCacheConfig) -> Option<Self> {
+        if len <= WHOLE_READ_MAX {
+            return Some(Self(None));
+        }
+        let bound = compressed_bound(len);
+        if len <= STREAM_WHOLE_MAX {
+            let (counter, max) = worker_stream_budget();
+            if let Some(r) = UncachedRead::reserve_in(counter, max, bound) {
+                return Some(Self(Some(r)));
+            }
+        }
+        #[cfg(feature = "cache")]
+        let max = cfg.max_total_bytes;
+        // `cache` の無いビルドは設定を読まない（`max_total_bytes` の既定と同じ）
+        #[cfg(not(feature = "cache"))]
+        let max = {
+            let _ = cfg;
+            64 * 1024 * 1024
+        };
+        if max == 0 {
+            return None;
+        }
+        // 上限がこのファイルより小さいルートでも、縮めば収まる: 空いていれば全部を取って圧縮してみる
+        UncachedRead::reserve_in(&RESULTS_INFLIGHT, max, bound.min(max)).map(|r| Self(Some(r)))
+    }
+
+    /// 圧縮した結果 `out` を、余りの確保を返してちょうどの大きさにし、数えを付ける。`None` は、取った場所に収まらない
+    pub(super) fn charge(self, out: Vec<u8>) -> Option<Bytes> {
+        let out = Bytes::from(out.into_boxed_slice());
+        let Some(mut room) = self.0 else {
+            return Some(out);
+        };
+        room.shrink_to(out.len() as u64)
+            .then(|| charge(out, Some(room)))
+    }
+
+    /// 表に入れない結果 `out` を、応答に使う形にする（64 KiB までは数えない）
+    pub(super) fn keep(self, out: Vec<u8>) -> Option<Bytes> {
+        if out.len() as u64 <= WHOLE_READ_MAX {
+            return Some(Bytes::from(out.into_boxed_slice()));
+        }
+        self.charge(out)
+    }
+}
+
+/// 試験用: 表に入らない圧縮結果の場所（プロセス全体）を使い切る（返した値を落とすと戻す）。使う試験と、その場所を取れることに
+/// 頼る試験は `#[serial_test::serial(compress_budget)]` にする
+#[cfg(all(test, any(feature = "http2", feature = "http3")))]
+pub(crate) fn exhaust_result_room() -> impl Drop {
+    UncachedRead::reserve_in(&RESULTS_INFLIGHT, u64::MAX, u64::MAX / 2).expect("the count is small")
+}
+
 /// 丸ごと読む前に取った場所（B-1198）。読まずに落とせば戻る
 pub(crate) enum Hold {
     /// 本体のキャッシュの中（読んだ本体は、開く前に読んだ監視の世代を付けて入れ、応答と分け合う）
@@ -218,6 +306,18 @@ pub(crate) enum Hold {
 }
 
 impl Hold {
+    /// 本体のキャッシュと分け合わない読みか（満杯・大きすぎる等）
+    pub(crate) fn is_unshared(&self) -> bool {
+        #[cfg(feature = "cache")]
+        {
+            matches!(self, Hold::Counted(_))
+        }
+        #[cfg(not(feature = "cache"))]
+        {
+            true
+        }
+    }
+
     /// 読んだ本体 `data`（版は `version`）を、応答に使う形にする
     pub(crate) fn finish(
         self,
@@ -412,6 +512,154 @@ async fn read_reserved(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// B-903: 場所として取る量は、どの方式も縮められない中身の結果より大きい
+    #[cfg(feature = "compression")]
+    #[test]
+    fn b903_the_reserved_room_holds_what_cannot_be_compressed() {
+        use crate::config::AcceptedEncoding::{Brotli, Deflate, Gzip, Zstd};
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let noise: Vec<u8> = (0..1024 * 1024)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 32) as u8
+            })
+            .collect();
+        for encoding in [Brotli, Deflate, Gzip, Zstd] {
+            for len in [0, 1, 1000, WHOLE_READ_MAX as usize + 1, noise.len()] {
+                let out = crate::static_response::compress_body(
+                    &noise[..len],
+                    encoding,
+                    &crate::config::CompressionConfig::default(),
+                )
+                .expect("compressed");
+                let bound = compressed_bound(len as u64);
+                assert!(
+                    out.len() as u64 <= bound,
+                    "{encoding:?} {len}: {}",
+                    out.len()
+                );
+            }
+        }
+    }
+
+    /// B-903: 設定できるレベルの端でも、場所として取る量は結果より大きい
+    #[cfg(feature = "compression")]
+    #[test]
+    fn b903_the_reserved_room_holds_results_at_the_level_limits() {
+        use crate::config::AcceptedEncoding::{Brotli, Deflate, Gzip, Zstd};
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let noise: Vec<u8> = (0..300 * 1024)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 32) as u8
+            })
+            .collect();
+        let at = |encoding, level: u32| {
+            let mut c = crate::config::CompressionConfig::default();
+            match encoding {
+                Brotli => c.brotli_level = level,
+                Zstd => c.zstd_level = level as i32,
+                _ => c.gzip_level = level,
+            }
+            c
+        };
+        for (encoding, levels) in [
+            (Gzip, &[1, 9][..]),
+            (Deflate, &[1, 9]),
+            (Brotli, &[0, 1, 11]),
+            (Zstd, &[1, 19]),
+        ] {
+            for &level in levels {
+                for len in [0, 1, 1000, WHOLE_READ_MAX as usize + 1, noise.len()] {
+                    let out = crate::static_response::compress_body(
+                        &noise[..len],
+                        encoding,
+                        &at(encoding, level),
+                    )
+                    .expect("compressed");
+                    let bound = compressed_bound(len as u64);
+                    assert!(
+                        out.len() as u64 <= bound,
+                        "{encoding:?} level {level}, {len}: {} > {bound}",
+                        out.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// B-903: 表に入らない結果は、最後に持つ者が手放すまで、縮めた大きさで数える。上限を超えるなら圧縮を始めない。64 KiB まで
+    /// のファイルと結果は数えない
+    #[test]
+    #[serial_test::serial(compress_budget)]
+    fn b903_results_outside_the_table_are_counted_until_dropped() {
+        const KIB: u64 = 1024;
+        let held = || RESULTS_INFLIGHT.load(Ordering::Relaxed);
+        // `cache` の無いビルドは設定によらず 64 MiB
+        let max = if cfg!(feature = "cache") {
+            1024 * KIB
+        } else {
+            64 * 1024 * KIB
+        };
+        let cfg = super::super::StaticContentCacheConfig {
+            enabled: false,
+            max_total_bytes: max,
+            ..Default::default()
+        };
+        // 上限の 3/10 のファイルが 2/10 に縮む
+        let (len, small) = (max / 10 * 3, max / 10 * 2);
+        let out = |n: u64| {
+            let mut v = Vec::with_capacity(len as usize);
+            v.resize(n as usize, 7u8);
+            v
+        };
+        let before = held();
+        let place = ResultRoom::outside(len, &cfg).expect("nothing is held");
+        assert_eq!(held() - before, compressed_bound(len));
+        drop(place);
+        assert_eq!(held(), before, "unused room is given back");
+
+        let make = || ResultRoom::outside(len, &cfg).and_then(|r| r.keep(out(small)));
+        let bodies: Vec<Bytes> = std::iter::from_fn(make).take(100).collect();
+        assert_eq!(bodies.len(), 4, "the fifth does not fit");
+        assert_eq!(held() - before, 4 * small);
+        assert!(ResultRoom::outside(WHOLE_READ_MAX, &cfg).is_some());
+        let slice = bodies[0].slice(1..2);
+        drop(bodies);
+        assert_eq!(held() - before, small, "a slice still holds the whole body");
+        drop(slice);
+        assert_eq!(held(), before);
+
+        let tiny = ResultRoom::outside(len, &cfg).unwrap();
+        let tiny = tiny.keep(out(WHOLE_READ_MAX)).expect("fits");
+        assert_eq!((tiny.len() as u64, held()), (WHOLE_READ_MAX, before));
+        // 圧縮器の出力の余りの確保は返してある
+        assert_eq!(Vec::from(tiny).capacity() as u64, WHOLE_READ_MAX);
+        // 上限より大きいファイルも、縮んで収まれば圧縮して返す
+        let big = || ResultRoom::outside(2 * max, &cfg).unwrap();
+        assert!(big().keep(out(max + 1)).is_none());
+        assert_eq!(held(), before);
+        assert!(big().keep(out(max)).is_some());
+        assert_eq!(held(), before);
+    }
+
+    /// B-903: 256 KiB までのファイルの結果は、まずワーカーの枠に数える
+    #[test]
+    fn b903_midsize_results_use_the_worker_budget_first() {
+        let cfg = super::super::StaticContentCacheConfig::default();
+        let worker = || worker_stream_budget().0.load(Ordering::Relaxed);
+        let place = ResultRoom::outside(STREAM_WHOLE_MAX, &cfg).unwrap();
+        assert_eq!(worker(), compressed_bound(STREAM_WHOLE_MAX));
+        let body = place.keep(vec![1; 100 * 1024]).unwrap();
+        assert_eq!(worker(), 100 * 1024);
+        drop(body);
+        assert_eq!(worker(), 0);
+    }
 
     /// F-408: 塊 1 つまでは枠を使わずに丸ごと読み、1 単位（[`STREAM_WHOLE_MAX`]）を超えれば開くだけ。どちらでもワーカーの枠を
     /// 引かない

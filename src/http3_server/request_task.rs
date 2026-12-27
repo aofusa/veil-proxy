@@ -2075,17 +2075,23 @@ impl H3BufferedTask {
                     )
                 };
 
+                // 圧縮器が失敗したら `None` で、圧縮せずに送る（`Vary` は付ける。B-1235）
+                let compressed =
+                    should_compress.and_then(|enc| compress_body_h3(&body, enc, compression));
+
                 // レスポンスヘッダ + H2C trailers をマージ（B-39）
                 let mut owned_headers = merge_response_headers_and_trailers(
                     &resp_header_store,
                     &trailers,
-                    should_compress.is_some(),
+                    compressed.is_some(),
                 );
                 // B-279: 圧縮した本文には Content-Encoding と Vary を付ける（以前は付けず、クライアントは圧縮された
                 // 本文をそのまま受け取った。バッファ経路＝Wasm・`buffering = "full"` の上流の応答）
                 if let Some(enc) = should_compress {
-                    owned_headers
-                        .push((b"content-encoding".to_vec(), enc.as_header_value().to_vec()));
+                    if compressed.is_some() {
+                        owned_headers
+                            .push((b"content-encoding".to_vec(), enc.as_header_value().to_vec()));
+                    }
                     if !owned_headers
                         .iter()
                         .any(|(n, _)| n.eq_ignore_ascii_case(b"vary"))
@@ -2098,12 +2104,7 @@ impl H3BufferedTask {
                 if should_compress.is_some() {
                     cache_ctx = None;
                 }
-                let response_body = if let Some(enc) = should_compress {
-                    compress_body_h3(&body, enc, compression)
-                } else {
-                    body
-                };
-                let response_body = Bytes::from(response_body);
+                let response_body = Bytes::from(compressed.unwrap_or(body));
 
                 let resp_headers: Vec<(&[u8], &[u8])> = owned_headers
                     .iter()
@@ -2474,9 +2475,7 @@ impl H3BufferedTask {
         force_vary: bool,
         #[cfg(feature = "wasm")] wasm_modules: Option<&crate::wasm_plugin_config::WasmModules>,
     ) -> io::Result<(u16, usize)> {
-        use crate::http3_stream::RespMsg;
-        #[cfg_attr(not(feature = "wasm"), allow(unused_mut))]
-        let (status, mut headers, body) = crate::static_response::build_bytes_response(
+        let resp = crate::static_response::build_bytes_response(
             sreq,
             data,
             mime,
@@ -2487,6 +2486,22 @@ impl H3BufferedTask {
             memory,
             force_vary,
         );
+        self.send_whole_static(
+            resp,
+            #[cfg(feature = "wasm")]
+            wasm_modules,
+        )
+        .await
+    }
+
+    /// 本文まで揃った静的配信の応答（ステータス・ヘッダ・本文）を送る
+    #[cfg_attr(not(feature = "wasm"), allow(unused_mut))]
+    async fn send_whole_static(
+        &mut self,
+        (status, mut headers, body): (u16, crate::http3_stream::RespHeaders, Bytes),
+        #[cfg(feature = "wasm")] wasm_modules: Option<&crate::wasm_plugin_config::WasmModules>,
+    ) -> io::Result<(u16, usize)> {
+        use crate::http3_stream::RespMsg;
         // F-132: h1/h2 と同様、静的配信にも WASM on_response_headers を適用する。
         #[cfg(feature = "wasm")]
         if let Some(modules) = wasm_modules.filter(|m| !m.is_empty()) {
@@ -2684,15 +2699,41 @@ impl H3BufferedTask {
         let mut plan =
             crate::static_response::plan(sreq, size, mime, Some(validators), compression);
         let whole = match plan {
-            // その場の圧縮（`MAX_STATIC_COMPRESS_SIZE` まで）は全体が要る。読む量の枠は圧縮し終えるまでだけ持つ
-            Plan::Full { encoding: Some(_) } => cache::read_whole_file(file, size).await,
+            // その場の圧縮（`MAX_STATIC_COMPRESS_SIZE` まで）。送る間に持つのは圧縮した本文だけ
+            Plan::Full { encoding: Some(_) } => {
+                let resp = crate::static_response::compress_open_file(
+                    file,
+                    size,
+                    mime,
+                    validators,
+                    &plan,
+                    compression,
+                    route.security,
+                    static_ctx,
+                )
+                .await;
+                match resp {
+                    Ok(Some(resp)) => {
+                        return self
+                            .send_whole_static(
+                                resp,
+                                #[cfg(feature = "wasm")]
+                                route.wasm_modules,
+                            )
+                            .await;
+                    }
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
             Plan::Full { encoding: None } if !sreq.head => {
                 cache::read_midsize_file(file, size).await
             }
             _ => Ok(None),
         };
         match whole {
-            // 圧縮のための枠が尽きていれば、圧縮せずに塊で送る（B-1206。`Vary` は付けたまま）
+            // 圧縮した結果を持つ場所か、圧縮のために読む枠が尽きていれば、圧縮せずに塊で送る（B-903・B-1206。`Vary` は付けた
+            // まま）
             Ok(None) => {
                 if let Plan::Full { encoding } = &mut plan {
                     *encoding = None;
@@ -3102,6 +3143,8 @@ mod static_tests {
         stalled: bool,
         /// その場の圧縮のための読みの枠（プロセス全体）を使い切っておく
         no_compress_budget: bool,
+        /// 圧縮した結果の場所（プロセス全体）を使い切っておく
+        no_result_room: bool,
     }
 
     /// 1 つの応答のためにしたこと（最初の要求で埋まるスレッドごとの覚えを除くため、同じスレッドの 2 回目を数える）
@@ -3244,6 +3287,7 @@ mod static_tests {
             let _compress = setup
                 .no_compress_budget
                 .then(cache::exhaust_compress_budget);
+            let _results = setup.no_result_room.then(cache::exhaust_result_room);
             run_once();
             run_once()
         };
@@ -3515,6 +3559,40 @@ mod static_tests {
             assert!(has(b"vary"));
             assert_eq!(has(b"content-encoding"), encoded);
             assert_eq!(sent == Sent::File(0, 300 * 1024), !encoded);
+        }
+    }
+
+    /// B-903: 圧縮した結果を持つ場所が無ければ、読まずに・圧縮せずに送る（`Vary` は付く）。丸ごと読んで送る大きさ（256 KiB まで。
+    /// ワーカーの枠も尽きている）も、塊で送る大きさも
+    #[cfg(feature = "compression")]
+    #[test]
+    #[serial_test::serial(compress_budget)]
+    // 理由付き allow: テストのフィクスチャ作成（ホットパス外）
+    #[allow(clippy::disallowed_methods)]
+    fn b903_h3_without_room_for_the_result_the_file_is_sent_uncompressed() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = cache::RootSlot::opened_for_test(dir.path(), cache::RootKind::Dir);
+        let ae = [("accept-encoding", "gzip")];
+        for (exhausted, len) in [(true, 100 * 1024usize), (false, 300 * 1024)] {
+            std::fs::write(dir.path().join("app.js"), vec![b'd'; len]).unwrap();
+            for no_result_room in [true, false] {
+                let setup = Setup {
+                    gzip: true,
+                    exhausted,
+                    no_result_room,
+                    ..Default::default()
+                };
+                let (status, headers, sent, _) = get_with(&slot, "GET", "app.js", &ae, &[], setup);
+                assert_eq!(status, 200);
+                let value = |name: &[u8]| headers.iter().find(|(n, _)| &n[..] == name);
+                assert!(value(b"vary").is_some());
+                assert_eq!(value(b"content-encoding").is_none(), no_result_room);
+                assert_eq!(sent == Sent::File(0, len as u64), no_result_room, "{len}");
+                if no_result_room {
+                    let sent = value(b"content-length").map(|(_, v)| &v[..]);
+                    assert_eq!(sent, Some(len.to_string().as_bytes()));
+                }
+            }
         }
     }
 

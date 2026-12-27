@@ -123,7 +123,8 @@ pub use file_cache::{
 pub use index::CacheIndex;
 #[cfg(all(test, any(feature = "http2", feature = "http3")))]
 pub(crate) use inflight::{
-    assert_compress_budget_is_released, exhaust_compress_budget, exhaust_worker_stream_budget,
+    assert_compress_budget_is_released, exhaust_compress_budget, exhaust_result_room,
+    exhaust_worker_stream_budget,
 };
 
 /// 試験用: 静的配信の読みを失敗させる・事前圧縮の兄弟を開いた回数と待たずに読む口を呼んだ回数を数える（どれもこのスレッドだけ。
