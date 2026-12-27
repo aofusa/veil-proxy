@@ -27,6 +27,7 @@ pub mod integration;
 // OpenBSD は wasmtime 既定のファイバスタック（MAP_STACK なし）で SIGSEGV するため、
 // MAP_STACK 付きでスタックを確保する StackCreator を差し込む（B-52）。
 mod instance_pool;
+mod keeper;
 mod metering;
 #[cfg(target_os = "openbsd")]
 mod openbsd_stack;
@@ -74,6 +75,7 @@ pub use integration::{
     resume_after_http_call, worker_engine, PendingHttpCallInfo, RequestStr, TickConfig,
     WasmHttpCallResult, WorkerEngine,
 };
+pub use keeper::keep_residents;
 pub use persistent_context::{
     cleanup_old_contexts,
     context_exists,
@@ -113,12 +115,22 @@ pub fn init(config: &WasmConfig) -> anyhow::Result<FilterEngine> {
     init_engine(config, || FilterEngine::new(config))
 }
 
-/// 設定の読み込みの [`init`]: ルートが使う、使い回すモジュールの組と、要求の段を走らせるスレッドの数の分の枠を足す（F-425）
+/// 設定の読み込みの [`init`]: ルートが使う、使い回すモジュールの組と、要求の段を走らせるスレッドの数の分の枠を足す（F-425）。
+/// 同じ大きさのエンジンが `engines` 個、番地の空間に収まらなければ断る（B-1107）
 pub(crate) fn init_for_routes(
     config: &WasmConfig,
     residents: std::sync::Arc<ResidentSet>,
     threads: usize,
+    engines: u32,
 ) -> anyhow::Result<FilterEngine> {
+    if let Some(why) = resident_set::address_space_error(
+        &config.defaults.pooling,
+        residents.reserve(threads),
+        uses_pulley(config),
+        engines,
+    ) {
+        anyhow::bail!(why);
+    }
     init_engine(config, || {
         FilterEngine::with_residents(config, Some(residents), threads)
     })

@@ -406,6 +406,8 @@ fn spawn_workers<S, Fut>(
                 // F-267: ライブラリの `App::on_worker_start`（登録が無ければ空の確認だけ）
                 #[cfg(feature = "handler")]
                 crate::api::app::run_worker_start(&label, thread_id);
+                #[cfg(feature = "wasm")]
+                crate::upstream::start_worker_instances();
 
                 // F-46: 接続ハンドラの型付きタスクプール（spawn ごとの Box 確保を排除）
                 let conn_pool = crate::runtime::TaskPool::new();

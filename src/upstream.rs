@@ -1005,7 +1005,11 @@ pub fn release_stale_worker_routes() {
         })
         .unwrap_or(false);
     #[cfg(feature = "wasm")]
-    crate::wasm::release_stale_worker_engine(config.wasm_filter_engine.as_ref());
+    {
+        crate::wasm::release_stale_worker_engine(config.wasm_filter_engine.as_ref());
+        // F-425: 使い回す組が替わっていたら（番号の比べだけ）、要求を待たずに作っておく
+        crate::wasm::keep_residents(config.wasm_filter_engine.as_ref());
+    }
     drop(config);
     if stale {
         release_worker_routes();
@@ -1017,6 +1021,13 @@ pub fn release_stale_worker_routes() {
     // 原子変数の読み取り 1 回）
     #[cfg(feature = "cache")]
     crate::cache::local::release_dead();
+}
+
+/// ワーカーが受け付けを始める前に、使い回す Wasm のインスタンスを作り始める（ワーカーのタスクが作るので、受け付けは待たない。
+/// F-425）
+#[cfg(feature = "wasm")]
+pub(crate) fn start_worker_instances() {
+    crate::wasm::keep_residents(CURRENT_CONFIG.load().wasm_filter_engine.as_ref());
 }
 
 /// ルートのパスの前置き（解決済みなら `Arc` の複製のみ。F-159）
@@ -1073,6 +1084,8 @@ fn route_match(
             {
                 drop(w);
                 crate::wasm::release_unused();
+                // 新しい設定の組のインスタンスを作っておく（受け付けの途切れないワーカーは、アイドル点を通らない）
+                crate::wasm::keep_residents(CURRENT_CONFIG.load().wasm_filter_engine.as_ref());
                 w = routes.borrow_mut();
             }
         }

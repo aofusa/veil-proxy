@@ -1,5 +1,8 @@
 //! F-425: 使い回すインスタンスの組を中身で揃える・リロードで使わなくなった組を手放す・インスタンスの枠（`super::super::resident_set`）
 
+mod checks;
+mod keeper;
+
 use std::sync::Barrier;
 
 use super::super::resident::release_unused;
@@ -27,7 +30,9 @@ fn resolve(
     let raw = |c: &str| PluginConfiguration::Raw(c.to_string());
     let modules = routes
         .iter()
-        .map(|(name, over)| {
+        .enumerate()
+        .map(|(i, (name, over))| {
+            set.set_place(&format!("route[{i}]"));
             let base = config.modules.iter().find(|m| m.name == *name);
             let over = over.map(raw);
             let c = PluginConfiguration::merge_over(base.map(|m| &m.configuration), over.as_ref())

@@ -508,6 +508,9 @@ pub async fn run_http3_server_async(
     // ループ外で 1 度だけ確保し、毎イテレーション clear して使い回す。
     let mut send_targets: Vec<ConnKey> = Vec::new();
 
+    #[cfg(feature = "wasm")]
+    crate::upstream::start_worker_instances();
+
     // メインループ: パケット受信とディスパッチ
     loop {
         // シャットダウンチェック（F-187: 停止中もメインループを回し続ける。以前は受信も送信も

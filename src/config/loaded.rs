@@ -417,7 +417,19 @@ pub(crate) fn reload_config_locked(path: &Path, _held: &ConfigInstallGuard) -> i
     if let Some(engine) = &runtime_config.wasm_filter_engine {
         engine.residents().adopt(loaded.wasm_residents);
     }
+    // F-425: 作り直したリロードなら、替わるエンジン
+    #[cfg(feature = "wasm")]
+    let replaced = current.wasm_filter_engine.clone().filter(|old| {
+        let new = runtime_config.wasm_filter_engine.as_ref();
+        !new.is_some_and(|new| Arc::ptr_eq(old, new))
+    });
     CURRENT_CONFIG.store(Arc::new(runtime_config));
+    // 替わったエンジンの使い回すインスタンスを、どのワーカーも手放せるようにする（Wasm の要求の来ないワーカーは、先に作った
+    // インスタンスを持ち続ける）。処理中の要求は、終わるまで前のインスタンスを使う
+    #[cfg(feature = "wasm")]
+    if let Some(old) = replaced {
+        old.residents().retire();
+    }
     // B-621: この読み込みで使わなくなった静的配信のルートのハンドルを退かせ、その id と落ちたハンドルの id のエントリを
     // キャッシュから除く（ルートの先が変わったリロードは新しいハンドル・新しい id なので、前の先のエントリは引かれない）
     crate::cache::root::after_store();
@@ -831,6 +843,9 @@ fn reload_wasm_engine(
                 ),
             ));
         }
+        if let Some(engine) = &engine {
+            check_new_module_configurations(engine, residents)?;
+        }
         return Ok(engine);
     }
     let exec_memory = crate::security::exec_memory();
@@ -840,7 +855,10 @@ fn reload_wasm_engine(
             wasm,
             residents,
         ) {
-            Some(Ok(engine)) => return Ok(Some(engine)),
+            Some(Ok(engine)) => {
+                check_new_module_configurations(&engine, residents)?;
+                return Ok(Some(engine));
+            }
             Some(Err(change)) if exec_memory == ExecMemory::Denied => {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -860,7 +878,46 @@ fn reload_wasm_engine(
             None => {}
         }
     }
-    build_wasm_engine(wasm, Arc::clone(residents), threads)
+    // 作り直すリロードは、次のリロードも作り直す（新旧の 2 つが並ぶ）
+    build_wasm_engine(wasm, Arc::clone(residents), threads, 2)
+}
+
+/// 引き継ぐエンジンで、新しい設定に初めて現れたモジュールの設定（ルート・L4 の `module_configuration`）を検査する（B-986）
+#[cfg(feature = "wasm")]
+fn check_new_module_configurations(
+    engine: &crate::wasm::FilterEngine,
+    residents: &crate::wasm::ResidentSet,
+) -> io::Result<()> {
+    engine.validate_new_configurations(residents).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("WASM module configuration rejected: {e:#}"),
+        )
+    })
+}
+
+/// リロードの間に並ぶ WASM のエンジンの数（B-1107）。エンジンを引き継ぐ構成（seccomp の `filter`・`strict` でネイティブの
+/// コードを使う・FreeBSD の capability mode）は 1
+#[cfg(feature = "wasm")]
+pub(super) fn engines_during_reload(config: &Config) -> u32 {
+    use crate::security::SeccompMode;
+    let sec = &config.security;
+    let native = config
+        .wasm
+        .as_ref()
+        .is_some_and(|w| !crate::wasm::uses_pulley(w));
+    let no_exec_memory = cfg!(target_os = "linux")
+        && sec.enable_seccomp
+        && matches!(
+            SeccompMode::parse_str(&sec.seccomp_mode),
+            SeccompMode::Filter | SeccompMode::Strict
+        );
+    let capability_mode = cfg!(target_os = "freebsd") && sec.capsicum_capability_mode;
+    if (no_exec_memory && native) || capability_mode {
+        1
+    } else {
+        2
+    }
 }
 
 /// 今のエンジンを新しい `[wasm]` にそのまま使えるか（B-404）。ネイティブのコードが要らない（WASM を使わない・
@@ -883,12 +940,14 @@ fn compiled_wasm_engine(
     })
 }
 
-/// `[wasm]` からフィルタのエンジンを作る（起動時とリロード。B-383）。無効なら `None`
+/// `[wasm]` からフィルタのエンジンを作る（起動時とリロード。B-383）。無効なら `None`。`engines` は
+/// [`engines_during_reload`]
 #[cfg(feature = "wasm")]
 pub(super) fn build_wasm_engine(
     wasm: Option<&crate::wasm::WasmConfig>,
     residents: Arc<crate::wasm::ResidentSet>,
     threads: usize,
+    engines: u32,
 ) -> io::Result<Option<Arc<crate::wasm::FilterEngine>>> {
     let Some(wasm_config) = wasm.filter(|w| w.enabled) else {
         return Ok(None);
@@ -901,13 +960,14 @@ pub(super) fn build_wasm_engine(
         )
     })?;
     info!("Initializing WASM Filter Engine...");
-    let engine = crate::wasm::init_for_routes(wasm_config, residents, threads).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            // B-1010: 原因の連なりを出す（`{}` は一番外の文だけで、根の原因が落ちる）
-            format!("Failed to initialize WASM Filter Engine: {:#}", e),
-        )
-    })?;
+    let engine =
+        crate::wasm::init_for_routes(wasm_config, residents, threads, engines).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                // B-1010: 原因の連なりを出す（`{}` は一番外の文だけで、根の原因が落ちる）
+                format!("Failed to initialize WASM Filter Engine: {:#}", e),
+            )
+        })?;
     info!("WASM Filter Engine initialized successfully");
     Ok(Some(Arc::new(engine)))
 }
@@ -1105,6 +1165,10 @@ pub(super) fn resolve_routes(
                     list,
                 )?;
             }
+            #[cfg(feature = "wasm")]
+            if route.modules.is_some() {
+                residents.set_place(&route_label(i, &route));
+            }
             // F-148: モジュール設定の合成は設定ロード時に 1 回だけ行い、`resolved_modules`
             // へ Arc 共有で持たせる（load_backend はリクエストごとに呼ばれるため）。
             resolve_route_modules(
@@ -1137,6 +1201,17 @@ pub(super) fn resolve_routes(
     } else {
         Arc::new(Vec::new())
     };
+
+    // B-986: L4 のリスナーのモジュールの設定も、起動の検査が見る
+    #[cfg(all(feature = "wasm", feature = "l4-proxy"))]
+    for l4 in config.l4.iter().flatten() {
+        residents.set_place(&format!("the [[l4]] listener \"{}\"", shown(&l4.name)));
+        for m in l4_wasm_modules(l4, config.wasm.as_ref()) {
+            if let Some(configuration) = &m.configuration {
+                residents.note(&m.name, configuration);
+            }
+        }
+    }
 
     Ok(ResolvedRoutes {
         upstream_groups,
@@ -1398,7 +1473,8 @@ pub fn load_config(path: &Path) -> io::Result<LoadedConfig> {
     let wasm_filter_engine = {
         let threads = request_threads(&config, &listeners);
         let _ = STARTUP_REQUEST_THREADS.set(threads);
-        build_wasm_engine(config.wasm.as_ref(), wasm_residents, threads)?
+        let engines = engines_during_reload(&config);
+        build_wasm_engine(config.wasm.as_ref(), wasm_residents, threads, engines)?
     };
     #[cfg(feature = "wasm")]
     if config.wasm.as_ref().is_some_and(|w| !w.enabled) {
@@ -1482,8 +1558,16 @@ pub(super) fn resolve_l4_wasm_modules(
     l4: &mut L4ListenerConfig,
     wasm_config: Option<&crate::wasm::WasmConfig>,
 ) {
-    let resolved: Vec<ModuleRef> = l4
-        .wasm_modules
+    l4.resolved_wasm_modules = Arc::new(l4_wasm_modules(l4, wasm_config));
+}
+
+/// L4 リスナーの `wasm_modules` に、合成した設定を付けたもの
+#[cfg(all(feature = "wasm", feature = "l4-proxy"))]
+fn l4_wasm_modules(
+    l4: &L4ListenerConfig,
+    wasm_config: Option<&crate::wasm::WasmConfig>,
+) -> Vec<ModuleRef> {
+    l4.wasm_modules
         .iter()
         .map(|name| {
             let base = wasm_config
@@ -1495,8 +1579,7 @@ pub(super) fn resolve_l4_wasm_modules(
                 None => ModuleRef::from_name(name),
             }
         })
-        .collect();
-    l4.resolved_wasm_modules = Arc::new(resolved);
+        .collect()
 }
 
 /// 起動の最初（ログの初期化・最初のスレッドより前）に要る設定
@@ -4204,5 +4287,71 @@ mod f425_resident_set_tests {
             loaded.residents.base("m").unwrap(),
             &configurations[0]
         ));
+    }
+
+    /// B-986: 起動の検査が見る一覧は、使い回さないモジュールと L4 のリスナーも含めて、設定の中身ごとに 1 つ（最初に使う所の名前）
+    #[test]
+    fn b986_every_module_configuration_is_listed_once() {
+        let mut text = String::from(
+            "[server]\nlisten_cleartext = \"127.0.0.1:18080\"\nenable_secure_redirect = false\n\
+             [wasm]\nenabled = true\n\
+             [[wasm.modules]]\nname = \"m\"\npath = \"m.wasm\"\nconfiguration = { limit = 1 }\n\
+             [[wasm.modules]]\nname = \"unused\"\npath = \"m.wasm\"\n",
+        );
+        for over in ["", "limit = 2", "limit = 1", "limit = 2"] {
+            text.push_str(&format!(
+                "[[route]]\nmodules = [\"m\"]\nmodule_configuration.m = {{ {over} }}\n\
+                 [route.conditions]\npath = \"/\"\n\
+                 [route.action]\ntype = \"Respond\"\nstatus = 200\nbody = \"ok\"\n"
+            ));
+        }
+        let mut places = vec!["route[0] (path \"/\")", "route[1] (path \"/\")"];
+        if cfg!(feature = "l4-proxy") {
+            for limit in [2, 3] {
+                text.push_str(&format!(
+                    "[[l4]]\nname = \"tcp{limit}\"\nlisten = \"127.0.0.1:0\"\n\
+                     wasm_modules = [\"m\"]\nmodule_configuration.m = {{ limit = {limit} }}\n\
+                     [[l4.upstreams]]\naddr = \"127.0.0.1:1\"\n"
+                ));
+            }
+            places.push("the [[l4]] listener \"tcp3\"");
+        }
+        let mut config: Config = toml::from_str(&text).unwrap();
+        let loaded =
+            resolve_routes(&mut config, LoadStage::Test, WatchDefaults::default()).unwrap();
+        let uses = loaded.residents.uses("m");
+        assert_eq!(uses.iter().map(|u| &*u.place).collect::<Vec<_>>(), places);
+        assert!(loaded.residents.uses("unused").is_empty());
+        assert_eq!(loaded.residents.len(), 0, "instance_reuse = false");
+    }
+
+    /// B-1107: リロードでエンジンを引き継ぐ構成では、エンジンは並ばない
+    #[test]
+    fn b1107_a_kept_engine_is_counted_once() {
+        for (security, interpreter, engines) in [
+            ("", false, 2),
+            ("enable_seccomp = true\nseccomp_mode = \"log\"", false, 2),
+            (
+                "enable_seccomp = false\nseccomp_mode = \"filter\"",
+                false,
+                2,
+            ),
+            ("enable_seccomp = true\nseccomp_mode = \"filter\"", false, 1),
+            ("enable_seccomp = true\nseccomp_mode = \"strict\"", false, 1),
+            ("enable_seccomp = true\nseccomp_mode = \"filter\"", true, 2),
+        ] {
+            let config: Config = toml::from_str(&format!(
+                "[server]\nlisten = \"127.0.0.1:0\"\n[security]\n{security}\n\
+                 [wasm]\nenabled = true\ninterpreter = {interpreter}\n"
+            ))
+            .unwrap();
+            let native = !crate::wasm::uses_pulley(config.wasm.as_ref().unwrap());
+            let expected = if cfg!(target_os = "linux") && native {
+                engines
+            } else {
+                2
+            };
+            assert_eq!(engines_during_reload(&config), expected, "{security}");
+        }
     }
 }

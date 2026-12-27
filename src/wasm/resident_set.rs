@@ -11,7 +11,7 @@
 //!   いないエンジン（使い回すインスタンスを使うルートが無い・一覧を渡さない・OpenBSD）は数えない。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use super::types::{PoolingConfig, WasmConfig};
@@ -39,11 +39,20 @@ impl ModuleSet {
     }
 }
 
+/// 設定（ルート・L4 のリスナー）に現れる、モジュールの設定の 1 つ（使い回さないモジュールも。中身ごとに 1 つ）
+pub(crate) struct ConfigurationUse {
+    pub(crate) configuration: Arc<[u8]>,
+    /// 最初に使う所（起動の検査の文に出す。設定の中身は秘密を含み得るので出さない）
+    pub(crate) place: Arc<str>,
+}
+
 /// 1 回の設定の読み込みの、使い回すモジュールの組の一覧（作った後は変えない）
 pub struct ResidentSet {
-    /// 一覧ごとに違う番号（ワーカーが、一覧が替わったことを見分ける）
+    /// 一覧ごとに違う番号（ワーカーが、一覧が替わったことを見分ける。0 は使わない）
     id: u64,
     modules: HashMap<String, ModuleSet>,
+    /// モジュールごとの、設定に現れる設定（起動の検査が 1 つずつ見る。B-986）
+    uses: HashMap<String, Vec<ConfigurationUse>>,
 }
 
 impl ResidentSet {
@@ -56,8 +65,20 @@ impl ResidentSet {
         self.modules.values().map(|m| m.used.len()).sum()
     }
 
+    /// 組（モジュール, 設定）の全部（ワーカーが先に作る。F-425）
+    pub(crate) fn pairs(&self) -> impl Iterator<Item = (&str, &Arc<[u8]>)> {
+        self.modules
+            .iter()
+            .flat_map(|(name, m)| m.used.iter().map(move |c| (name.as_str(), c)))
+    }
+
+    /// 設定に現れる、`module` の設定（どこも使わなければ空）
+    pub(crate) fn uses(&self, module: &str) -> &[ConfigurationUse] {
+        self.uses.get(module).map_or(&[], Vec::as_slice)
+    }
+
     /// `threads` 本のスレッドのために足す枠の数
-    fn reserve(&self, threads: usize) -> usize {
+    pub(crate) fn reserve(&self, threads: usize) -> usize {
         self.len()
             .saturating_mul(threads)
             .saturating_mul(PER_THREAD)
@@ -82,6 +103,11 @@ pub struct ResidentSetBuilder {
     /// 今のエンジンの一覧
     previous: Option<Arc<ResidentSet>>,
     modules: HashMap<String, ModuleSet>,
+    uses: HashMap<String, Vec<ConfigurationUse>>,
+    /// `uses` に在る設定（ルートの数だけ来るので、列を先頭から探さない）
+    seen: HashMap<String, HashSet<Arc<[u8]>>>,
+    /// 今読んでいるルート・リスナー
+    place: Arc<str>,
 }
 
 impl ResidentSetBuilder {
@@ -90,6 +116,9 @@ impl ResidentSetBuilder {
         let mut builder = Self {
             previous,
             modules: HashMap::new(),
+            uses: HashMap::new(),
+            seen: HashMap::new(),
+            place: Arc::from(""),
         };
         let modules = config.filter(|c| c.enabled).map(|c| &c.modules);
         for m in modules.into_iter().flatten().filter(|m| m.instance_reuse) {
@@ -114,8 +143,26 @@ impl ResidentSetBuilder {
             .map_or(configuration, Arc::clone)
     }
 
+    /// この後の [`Self::share`]・[`Self::note`] のルート・リスナーの名前（起動の検査の文に出す）
+    pub fn set_place(&mut self, place: &str) {
+        self.place = Arc::from(place);
+    }
+
+    /// `module` を `configuration` で使う所が在る（起動の検査が見る。B-986）
+    pub fn note(&mut self, module: &str, configuration: &Arc<[u8]>) {
+        let known = self.seen.entry(module.to_string()).or_default();
+        if known.insert(Arc::clone(configuration)) {
+            let uses = self.uses.entry(module.to_string()).or_default();
+            uses.push(ConfigurationUse {
+                configuration: Arc::clone(configuration),
+                place: Arc::clone(&self.place),
+            });
+        }
+    }
+
     /// ルートが `module` を `configuration` で使う。使い回すモジュールなら、同じ中身で 1 つの `Arc` を返す
     pub fn share(&mut self, module: &str, configuration: Arc<[u8]>) -> Arc<[u8]> {
+        self.note(module, &configuration);
         let shared = match self.modules.get(module) {
             // 使い回さないモジュールは `Arc` で見分けない
             None => return configuration,
@@ -134,8 +181,71 @@ impl ResidentSetBuilder {
         Arc::new(ResidentSet {
             id: NEXT_SET_ID.fetch_add(1, Ordering::Relaxed),
             modules: self.modules,
+            uses: self.uses,
         })
     }
+}
+
+/// wasmtime が 1 つのメモリの枠に予約する番地の広さ（64 ビットの既定。`Tunables::default_u64` の `memory_reservation`）
+const MEMORY_RESERVATION: u128 = 1 << 32;
+
+/// 枠ごとに後ろへ置く守りの広さ（同じく `memory_guard_size`。番地の割り込みを使わないインタープリタでは数えない）
+const MEMORY_GUARD: u128 = 32 << 20;
+
+/// プロセスが使える番地の広さ（ビットの数）。小さい値で動く核もあるので、これより広くは使えない値を置く。分からない
+/// アーキテクチャは検査しない
+const ADDRESS_BITS: Option<u32> = if cfg!(target_os = "openbsd") {
+    // プールを使わない
+    None
+} else if cfg!(target_arch = "x86_64") {
+    Some(47)
+} else if cfg!(all(
+    target_arch = "aarch64",
+    any(target_os = "macos", target_os = "windows")
+)) {
+    Some(47)
+} else if cfg!(target_arch = "aarch64") {
+    Some(48)
+} else {
+    None
+};
+
+/// 枠を足したエンジン `engines` 個（リロードの間は新旧の 2 つ）が、番地の空間に収まらなければその理由（B-1107）。
+///
+/// 起動はできてもリロードのたびに失敗する構成を、読み込みで断る。要る広さは少なめに数える（ページへの丸め・表・ほかの
+/// 割り当てを数えない）ので、動く構成は断らない。`extra`（使い回すインスタンスの分）が 0 なら見ない
+pub(crate) fn address_space_error(
+    pooling: &PoolingConfig,
+    extra: usize,
+    pulley: bool,
+    engines: u32,
+) -> Option<String> {
+    if extra == 0 {
+        return None;
+    }
+    let limit = 1u128 << ADDRESS_BITS?;
+    let slots = u128::from(pooling.total_memories) + extra as u128;
+    let guard = if pulley { 0 } else { MEMORY_GUARD };
+    let memory = MEMORY_RESERVATION.max(pooling.max_memory_size as u128) + guard;
+    let stack = super::registry::STACK_SLOT_SIZE as u128;
+    let stacks = slots.max(u128::from(super::registry::DEFAULT_TOTAL_INSTANCES));
+    let needed = u128::from(engines) * (slots * memory + stacks * stack);
+    (needed > limit).then(|| {
+        let twice = if engines > 1 {
+            " (a reload holds the old and the new instances at the same time)"
+        } else {
+            ""
+        };
+        format!(
+            "{slots} WASM instances ({} from [wasm.defaults.pooling] total_memories and {extra} for \
+             instance_reuse modules: 2 per configuration and worker thread) need about {} TiB of \
+             address space{twice}, and a process can use at most {} TiB; lower total_memories, the \
+             number of worker threads or the number of module_configuration values",
+            pooling.total_memories,
+            needed.div_ceil(1 << 40),
+            limit >> 40
+        )
+    })
 }
 
 /// 使い回さないインスタンス（既定のモジュール・L4・要求の外のコールバック）の数の上限。枠を足したエンジンに 1 つ（全ワーカーで合わせて
@@ -201,6 +311,8 @@ pub(crate) struct EngineResidents {
     /// 使い回さないインスタンスの数の上限。プールを使う OS（OpenBSD 以外）で枠を足したときだけ `Some`（足していなければ
     /// プールの大きさは設定の値のままで、上限はプールが守る）。エンジンを作るときに決まり、エンジンを引き継ぐリロードでも変わらない
     pub(crate) quota: Option<InstanceQuota>,
+    /// リロードで別のエンジンに替わった（[`Self::retire`]）
+    retired: AtomicBool,
 }
 
 impl EngineResidents {
@@ -221,6 +333,7 @@ impl EngineResidents {
             quota: counted.then(|| {
                 InstanceQuota::new(pooling.total_memories.min(pooling.total_tables) as usize)
             }),
+            retired: AtomicBool::new(false),
         }
     }
 
@@ -233,6 +346,28 @@ impl EngineResidents {
     /// 今の設定の組
     pub(crate) fn set(&self) -> Option<Arc<ResidentSet>> {
         self.set.load_full()
+    }
+
+    /// 今の一覧の番号（一覧が無ければ 0）
+    pub(crate) fn set_id(&self) -> u64 {
+        self.set.load().as_ref().map_or(0, |s| s.id())
+    }
+
+    /// リロードで別のエンジンに替わった: どの組も、新しい要求は使わない。ワーカーは [`super::resident::release_unused`] で
+    /// インスタンスを手放し、処理中の要求が使うものは、その要求が終わると無くなる。一覧の無いエンジンでは何もしない
+    pub(crate) fn retire(&self) {
+        if self.set_id() == 0 {
+            return;
+        }
+        self.retired.store(true, Ordering::Release);
+        self.set
+            .store(Some(ResidentSetBuilder::new(None, None).finish()));
+    }
+
+    /// [`Self::retire`] の後か。新しいインスタンスは作らないので、交代したインスタンスの数を限らない（限ると、処理中の要求の
+    /// インスタンスを捨てる）
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
     }
 
     /// 次の設定の組に替える（設定を入れ替える直前。ワーカーは [`super::resident::release_unused`] で古い組を手放す）

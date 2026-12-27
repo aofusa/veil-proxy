@@ -5,6 +5,7 @@
 //! only after resolving it by that module's name (the `vm_id`). All of it needs the `allow_shared_data` capability.
 
 use crate::wasm::exports::GuestMemory;
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, RwLock};
 
@@ -117,6 +118,17 @@ impl SharedQueueRegistry {
     }
 }
 
+thread_local! {
+    /// 起動の検査（とコールバックのためだけのインスタンスの起動）の間に、このスレッドでキューを登録したか
+    static REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether a module registered a queue on this thread while its calls were discarded (the startup check), since the
+/// last call of this function.
+pub(crate) fn take_registered() -> bool {
+    REGISTERED.with(|r| r.replace(false))
+}
+
 /// The calling module's name when it may use shared queues (they need `allow_shared_data`, like shared data).
 fn queue_caller(caller: &Caller<'_, HostState>) -> Option<Arc<str>> {
     let ctx = &caller.data().http_ctx;
@@ -151,6 +163,10 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
                 Ok(mut registry) => registry.register(&owner, &name),
                 Err(_) => return PROXY_RESULT_INTERNAL_FAILURE,
             };
+
+            if caller.data().http_ctx.discard_calls {
+                REGISTERED.with(|r| r.set(true));
+            }
 
             // Write queue_id to return pointer
             if return_queue_id_ptr > 0 && !write_u32(&mut caller, return_queue_id_ptr, queue_id) {

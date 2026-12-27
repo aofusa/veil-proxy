@@ -530,12 +530,17 @@ Fails](#when-an-instance-fails)) and requests that waited too long for the insta
 Reuse keeps state; it does not add callbacks. With or without `instance_reuse`, veil does not call `proxy_on_tick`
 (periodic work) or `proxy_on_queue_ready` (shared-queue notifications), and the response to an HTTP or gRPC call that a
 filter makes while an instance starts (`proxy_on_vm_start`, `proxy_on_configure`) does not reach the instance that made
-the call. A filter that depends on any of these does not work. Filters that the mesh control plane configures
+the call. A filter that depends on any of these does not work. For a module without `instance_reuse`, veil logs a warning
+at startup and on reload when the module sets a tick period, makes HTTP calls or registers a shared queue while it
+starts. Filters that the mesh control plane configures
 (WasmPlugin) cannot turn `instance_reuse` on.
 
 Each worker keeps one instance per module and per distinct `module_configuration`, and it holds the HTTP contexts of all
 the requests that worker is processing. Routes whose configuration has the same content share the instance. The number
 of reused instances depends only on the configuration, not on the traffic.
+Each worker creates its instances when it starts and after a reload, without waiting for a request, so `proxy_on_vm_start`
+and `proxy_on_configure` run once per worker right after startup. Requests that arrive before an instance is ready wait
+for it. If an instance cannot start, the worker logs a warning and the next request that needs it tries again.
 What follows from sharing one instance:
 
 - **Isolation.** Modules stay isolated from each other and from veil, and the memory and CPU limits are the same. The
@@ -606,7 +611,8 @@ configurations, veil adds 2 × 2 × 8 = 32 slots.
 
 Each slot reserves about 4 GiB of address space (not memory), and a reload that loads the modules again holds the old and
 the new ones at the same time. On 64-bit Linux, keep `total_memories` + 2 × *configurations* × *worker threads* below about
-16,000; above that, startup or a reload can fail. On OpenBSD veil does not use the pooling allocator: no slots are
+16,000. When the slots, counted twice for a reload, cannot fit in the address space, veil rejects the configuration at
+startup, on reload and in `veil -t`. On OpenBSD veil does not use the pooling allocator: no slots are
 reserved and these limits do not apply.
 
 #### When an Instance Fails
@@ -755,8 +761,10 @@ passes them again, followed by the next bytes read, on the next call. If more th
 closed.
 
 At startup and on reload veil runs each module's `_start` (or `_initialize`), `proxy_on_context_create` for the root
-context, `proxy_on_vm_start` and `proxy_on_configure` once. (A reload that keeps the running modules, described below,
-does not run this check.)
+context, `proxy_on_vm_start` and `proxy_on_configure` once for each distinct configuration that the module has in the
+routes and `[[l4]]` listeners (`configuration` from `[[wasm.modules]]`, merged with their `module_configuration`). A module
+that none of them uses is checked with its `configuration`. A reload that keeps the running modules, described below,
+checks only the configurations that it adds.
 
 - A module that cannot be instantiated, or that traps in `_start`, `_initialize` or `proxy_on_context_create`
   (including exceeding its CPU limit), is broken: the configuration is rejected under every `failure_policy`.
@@ -767,8 +775,8 @@ does not run this check.)
   - `fail_open`: the configuration is used. veil logs one error at startup and on each reload, and requests skip the
     module while it fails to start. `veil -t` prints it as a warning on standard error and succeeds.
 
-The check shows the module its `configuration` from `[[wasm.modules]]` (not the routes' `module_configuration`), and
-does not send the HTTP or gRPC calls the module makes in it.
+The error names the route or listener whose `module_configuration` the module rejected. The check does not send the HTTP
+or gRPC calls the module makes in it.
 
 A reload loads the modules again from the new `[wasm]` section, so modules (and `data_files`) that the reload adds or
 changes take effect from the next request; requests already in progress finish with the previous modules. Routes

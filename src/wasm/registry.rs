@@ -48,8 +48,7 @@ fn root_id_value(root_id: &str) -> Option<Arc<str>> {
 }
 
 /// wasmtime のプールの、インスタンスとファイバーのスタックの数の既定（64 ビット。`InstanceLimits::default`）
-#[cfg(not(target_os = "openbsd"))]
-const DEFAULT_TOTAL_INSTANCES: u32 = 1_000;
+pub(super) const DEFAULT_TOTAL_INSTANCES: u32 = 1_000;
 
 /// ゲストの呼び出し 1 回が使えるスタック（wasmtime の既定と同じ）
 const MAX_WASM_STACK: usize = 512 * 1024;
@@ -63,6 +62,9 @@ const MAX_WASM_STACK: usize = 512 * 1024;
 /// 収まる大きさにした（足りないと、入れ子のゲストがスタックの上限の検査より先にファイバーのガードページに届く）。
 /// 大きさと下の検査はそのまま残す（上限の検査を受けないホストのフレームの余裕になる）。
 const ASYNC_STACK_SIZE: usize = 2 * 1024 * 1024;
+
+/// プールのスタック 1 つの番地の広さ（守りのページを足す。ページの大きさは OS で違うので、一番小さい 4 KiB で数える）
+pub(super) const STACK_SLOT_SIZE: usize = ASYNC_STACK_SIZE + 4096;
 const _: () = assert!(ASYNC_STACK_SIZE >= 2 * MAX_WASM_STACK + 512 * 1024);
 
 /// `config` のエンジンが Pulley インタープリタで動くか（ネイティブのコードを作らない）。

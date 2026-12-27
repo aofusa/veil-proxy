@@ -262,6 +262,7 @@ pub fn test_config_for_startup(path: &Path) -> io::Result<()> {
         config.wasm.as_ref(),
         resolved.residents,
         super::loaded::request_threads(&config, &normalize_listeners(&config)?),
+        super::loaded::engines_during_reload(&config),
     )? {
         // B-974: 拒否しなかった失敗（`fail_open`）の `error!` は、`-t` ではロガーの前なので出ない。標準エラーへ出す
         for message in engine.skipped_at_startup() {

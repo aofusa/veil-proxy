@@ -197,6 +197,7 @@ pub fn worker_engine(engine: &Arc<FilterEngine>) -> std::rc::Rc<WorkerEngine> {
 /// スレッドローカルの破棄の中でエンジンを落とさない。B-118 と同じ）
 pub fn release_worker_engine() {
     drop_worker_engine();
+    super::keeper::release_local();
     // 使い回すインスタンスも、ランタイムが生きているうちに手放す（F-425）
     super::resident::release_local();
 }
@@ -226,7 +227,8 @@ pub fn release_stale_worker_engine(current: Option<&Arc<FilterEngine>>) {
         // 使い回すインスタンスは、もう誰も使わないエンジンのものだけを手放す（F-425）
         super::resident::release_unloaded();
     }
-    // エンジンを引き継いだリロードで、どのルートも使わなくなった組のインスタンスも手放す
+    // リロードで、どのルートも使わなくなった組のインスタンスも手放す（替わったエンジンのものは全部。Wasm の要求の来ない
+    // ワーカーは、先に作ったインスタンスだけを持ち、エンジンの写しを持たない）
     super::resident::release_unused();
 }
 
