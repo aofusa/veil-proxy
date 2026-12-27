@@ -152,8 +152,14 @@ Results kept in the cache of compressed results (see
 second total with the same limit, 64 MiB by default, which applies even when `[static_file_cache]` is off; files and
 results up to 64 KiB do not count, and files up to 256 KiB use the separate limit above first. When there is no room
 for a result, the file is sent uncompressed. If many clients download large compressible files slowly and you see
-responses without `Content-Encoding`, raise `max_total_bytes` or serve
+responses without `Content-Encoding`, first enable `[static_file_cache]`, so that all clients share one cached result
+of a file instead of each holding its own. You can also raise `max_total_bytes` or serve
 [precompressed files](#precompressed-static-files).
+
+With `max_total_bytes = 0` there is nowhere to hold these results: files over 256 KiB are never compressed, and files
+over 64 KiB up to 256 KiB only while their separate limit has room. A file over 256 KiB whose compressed result is
+larger than `max_total_bytes` is not compressed either. To turn off only the cache, use `enabled = false`, not
+`max_total_bytes = 0`.
 
 To compress, veil collects the whole upstream body first, up to 64 MiB. If a response of unknown length or a chunked response goes past that, veil stops and returns 502.
 

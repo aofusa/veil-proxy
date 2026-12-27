@@ -157,12 +157,20 @@ impl<S: Read + Write> H2<S> {
 
     /// HEADERS のブロックの `:status`（動的テーブルを保つので、全部の HEADERS を順に通す）
     pub(super) fn status(&mut self, block: &[u8]) -> u16 {
-        self.hpack
-            .decode(block)
-            .unwrap()
+        self.head(block).0
+    }
+
+    /// [`H2::status`] と、`content-encoding` が在るか
+    pub(super) fn head(&mut self, block: &[u8]) -> (u16, bool) {
+        let headers = self.hpack.decode(block).unwrap();
+        let status = headers
             .iter()
             .find(|h| h.name.as_ref() == b":status")
             .and_then(|h| std::str::from_utf8(&h.value).ok()?.parse().ok())
-            .unwrap()
+            .unwrap();
+        let encoded = headers
+            .iter()
+            .any(|h| h.name.as_ref() == b"content-encoding");
+        (status, encoded)
     }
 }

@@ -26,10 +26,14 @@
   クライアントが本体のキャッシュの席まで奪う
 - 64 KiB までのファイルと結果は数えない。256 KiB まではワーカーの枠が先（本体を丸ごと送る時の決まりと同じ）
 - 同時に圧縮した要求は、先に表に入った 1 つを分け合う。`mode = "memory"` は方式ごとに 2 つのレベルを覚える
+- 読みを待った後は、圧縮する前に結果をもう 1 度引く（同じファイルの同時の外れの圧縮は、ワーカーごとに 1 回）。HTTP/1.1 は、
+  本体のキャッシュが満杯で分け合えない時も、丸ごと読む前に結果を引く
+- 圧縮器が失敗した時は、`Content-Encoding` を付けずに圧縮しない応答を送り、失敗した結果をどこにも持たない（静的配信と中継。
+  以前は元の本文を `Content-Encoding` 付きで返し、結果のキャッシュにも入った）
 
 ## 試験
 
 - 単体: `b903_*`（`src/cache/inflight.rs`・`src/cache/compressed.rs`・`src/static_response.rs`・`src/proxy/h2/static_tests.rs`・
-  `src/http3_server/request_task.rs`）
+  `src/http3_server/request_task.rs`・`src/proxy/sendfile.rs`）。圧縮器の失敗は `b1235_*`
 - E2E: `b903_h1_*`・`b903_h2_*`・`b903_h3_*`（`tests/standalone/b893_static_large_file_tests.rs`）。直す前の増えは HTTP/1.1
   60 接続 × 4 MiB で 246 MiB、HTTP/2 400 本 × 1 MiB で 405 MiB、HTTP/3 360 本 × 1 MiB で 365 MiB
