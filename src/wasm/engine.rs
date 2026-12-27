@@ -14,7 +14,7 @@ use super::constants::{ACTION_CONTINUE, ACTION_PAUSE};
 use super::context::{HostState, HttpContext};
 use super::exports::{self, Callback};
 use super::instance_pool::RequestSessions;
-use super::metering::{Limits, Window};
+use super::metering::{call_guest, Limits, Window};
 use super::registry::{LoadedModule, ModuleRegistry};
 use super::resident::{Lease, NoInstance, PooledInstance, QueueWait, Start};
 use super::resident_set::{
@@ -1107,9 +1107,7 @@ impl FilterEngine {
             if let Ok(func) =
                 instance.get_typed_func::<(i32, i32), ()>(&mut store, "proxy_on_context_create")
             {
-                let _ = func
-                    .call_async(&mut store, (HTTP_CONTEXT_ID, ROOT_CONTEXT_ID))
-                    .await;
+                let _ = call_guest(&func, &mut store, (HTTP_CONTEXT_ID, ROOT_CONTEXT_ID)).await;
             }
         }
         let http_ctx = &mut store.data_mut().http_ctx;
@@ -2457,19 +2455,19 @@ impl FilterEngine {
                 // 同期 `call` は wasmtime が "must use `call_async` with async stores" で
                 // panic する（tick スレッドから本経路に入った場合に tick スレッドが死に、
                 // 取得済み pending コールが失われて対象リクエストがハングする。
-                // F-120 Phase 2 の E2E で顕在化した既存バグ）。必ず call_async を使う。
-                if let Err(e) = func
-                    .call_async(
-                        &mut store,
-                        (
-                            ROOT_CONTEXT_ID,
-                            token as i32,
-                            num_headers,
-                            body_size,
-                            num_trailers,
-                        ),
-                    )
-                    .await
+                // F-120 Phase 2 の E2E で顕在化した既存バグ）。必ず `call_guest`（`call_async`）を使う。
+                if let Err(e) = call_guest(
+                    &func,
+                    &mut store,
+                    (
+                        ROOT_CONTEXT_ID,
+                        token as i32,
+                        num_headers,
+                        body_size,
+                        num_trailers,
+                    ),
+                )
+                .await
                 {
                     ftlog::debug!(
                         "[wasm:{}] proxy_on_http_call_response returned: {}",
@@ -3146,7 +3144,7 @@ impl FilterEngine {
         // Call proxy_on_done
         // Signature: (context_id) -> bool (1 = keep alive, 0 = delete)
         if let Ok(func) = instance.get_typed_func::<i32, i32>(&mut store, "proxy_on_done") {
-            match func.call_async(&mut store, http_context_id).await {
+            match call_guest(&func, &mut store, http_context_id).await {
                 Ok(result) => {
                     ftlog::debug!(
                         "[wasm:{}] proxy_on_done({}) => {}",
@@ -3192,7 +3190,7 @@ impl FilterEngine {
         // Call proxy_on_tick on root context
         // Signature: (context_id) -> void
         if let Ok(func) = instance.get_typed_func::<i32, ()>(&mut store, "proxy_on_tick") {
-            match func.call_async(&mut store, root_context_id).await {
+            match call_guest(&func, &mut store, root_context_id).await {
                 Ok(()) => {
                     ftlog::debug!(
                         "[wasm:{}] proxy_on_tick({}) OK",
@@ -3478,10 +3476,7 @@ impl FilterEngine {
         if let Ok(func) =
             instance.get_typed_func::<(i32, i32), ()>(&mut store, "proxy_on_queue_ready")
         {
-            match func
-                .call_async(&mut store, (root_context_id, queue_id as i32))
-                .await
-            {
+            match call_guest(&func, &mut store, (root_context_id, queue_id as i32)).await {
                 Ok(()) => {
                     ftlog::debug!(
                         "[wasm:{}] proxy_on_queue_ready({}, {}) OK",
@@ -3563,9 +3558,12 @@ impl FilterEngine {
             "proxy_on_grpc_receive_initial_metadata",
         ) {
             let num_headers = headers.len() as i32;
-            match func
-                .call_async(&mut store, (ROOT_CONTEXT_ID, call_id as i32, num_headers))
-                .await
+            match call_guest(
+                &func,
+                &mut store,
+                (ROOT_CONTEXT_ID, call_id as i32, num_headers),
+            )
+            .await
             {
                 Ok(()) => {
                     ftlog::debug!(
@@ -3634,9 +3632,12 @@ impl FilterEngine {
             instance.get_typed_func::<(i32, i32, i32), ()>(&mut store, "proxy_on_grpc_receive")
         {
             let message_size = message.len() as i32;
-            match func
-                .call_async(&mut store, (ROOT_CONTEXT_ID, call_id as i32, message_size))
-                .await
+            match call_guest(
+                &func,
+                &mut store,
+                (ROOT_CONTEXT_ID, call_id as i32, message_size),
+            )
+            .await
             {
                 Ok(()) => {
                     ftlog::debug!(
@@ -3714,9 +3715,12 @@ impl FilterEngine {
             "proxy_on_grpc_receive_trailing_metadata",
         ) {
             let num_trailers = trailers.len() as i32;
-            match func
-                .call_async(&mut store, (ROOT_CONTEXT_ID, call_id as i32, num_trailers))
-                .await
+            match call_guest(
+                &func,
+                &mut store,
+                (ROOT_CONTEXT_ID, call_id as i32, num_trailers),
+            )
+            .await
             {
                 Ok(()) => {
                     ftlog::debug!(
@@ -3782,9 +3786,12 @@ impl FilterEngine {
         if let Ok(func) =
             instance.get_typed_func::<(i32, i32, i32), ()>(&mut store, "proxy_on_grpc_close")
         {
-            match func
-                .call_async(&mut store, (ROOT_CONTEXT_ID, call_id as i32, status_code))
-                .await
+            match call_guest(
+                &func,
+                &mut store,
+                (ROOT_CONTEXT_ID, call_id as i32, status_code),
+            )
+            .await
             {
                 Ok(()) => {
                     ftlog::debug!(
@@ -3891,15 +3898,13 @@ impl FilterEngine {
         if let Ok(func) =
             instance.get_typed_func::<(i32, i32), ()>(&mut store, "proxy_on_context_create")
         {
-            let _ = func
-                .call_async(&mut store, (stream_context_id, root_context_id))
-                .await;
+            let _ = call_guest(&func, &mut store, (stream_context_id, root_context_id)).await;
         }
 
         if let Ok(func) =
             instance.get_typed_func::<(i32,), i32>(&mut store, "proxy_on_new_connection")
         {
-            let _ = func.call_async(&mut store, (stream_context_id,)).await?;
+            let _ = call_guest(&func, &mut store, (stream_context_id,)).await?;
         }
 
         if store.data().http_ctx.close_requested {
@@ -4026,9 +4031,7 @@ impl FilterEngine {
         if let Ok(func) =
             instance.get_typed_func::<(i32, i32), ()>(&mut store, "proxy_on_context_create")
         {
-            let _ = func
-                .call_async(&mut store, (stream_context_id, root_context_id))
-                .await;
+            let _ = call_guest(&func, &mut store, (stream_context_id, root_context_id)).await;
         }
 
         let callback_name = direction.callback_name();
@@ -4036,9 +4039,12 @@ impl FilterEngine {
         let mut action = ACTION_CONTINUE;
         if let Ok(func) = instance.get_typed_func::<(i32, i32, i32), i32>(&mut store, callback_name)
         {
-            action = func
-                .call_async(&mut store, (stream_context_id, data_len, end_of_stream_i32))
-                .await?;
+            action = call_guest(
+                &func,
+                &mut store,
+                (stream_context_id, data_len, end_of_stream_i32),
+            )
+            .await?;
         }
 
         let state = store.data();
@@ -4153,14 +4159,12 @@ impl FilterEngine {
         if let Ok(func) =
             instance.get_typed_func::<(i32, i32), ()>(&mut store, "proxy_on_context_create")
         {
-            let _ = func
-                .call_async(&mut store, (stream_context_id, root_context_id))
-                .await;
+            let _ = call_guest(&func, &mut store, (stream_context_id, root_context_id)).await;
         }
 
         // Signature: (context_id, close_type) -> void（close_type は未使用のため 0 固定）
         if let Ok(func) = instance.get_typed_func::<(i32, i32), ()>(&mut store, callback_name) {
-            let _ = func.call_async(&mut store, (stream_context_id, 0)).await;
+            let _ = call_guest(&func, &mut store, (stream_context_id, 0)).await;
         }
 
         Ok(())
@@ -4241,11 +4245,11 @@ async fn run_lifecycle(
     let root_context_id = ROOT_CONTEXT_ID;
     // 失敗には段の名前を付ける（起動の検査のログが示す）
     if let Ok(func) = instance.get_typed_func::<(), ()>(&mut *store, "_start") {
-        func.call_async(&mut *store, ())
+        call_guest(&func, &mut *store, ())
             .await
             .map_err(|e| e.context("_start failed"))?;
     } else if let Ok(func) = instance.get_typed_func::<(), ()>(&mut *store, "_initialize") {
-        func.call_async(&mut *store, ())
+        call_guest(&func, &mut *store, ())
             .await
             .map_err(|e| e.context("_initialize failed"))?;
     }
@@ -4262,8 +4266,7 @@ async fn run_lifecycle(
         r.map_err(|e| e.context("proxy_on_context_create failed"))?;
     }
     if let Ok(func) = instance.get_typed_func::<(i32, i32), i32>(&mut *store, "proxy_on_vm_start") {
-        if func
-            .call_async(&mut *store, (root_context_id, config_size))
+        if call_guest(&func, &mut *store, (root_context_id, config_size))
             .await
             .map_err(|e| e.context(ConfigStage("proxy_on_vm_start failed")))?
             == 0
@@ -4275,8 +4278,7 @@ async fn run_lifecycle(
     }
     if let Ok(func) = instance.get_typed_func::<(i32, i32), i32>(&mut *store, "proxy_on_configure")
     {
-        if func
-            .call_async(&mut *store, (root_context_id, config_size))
+        if call_guest(&func, &mut *store, (root_context_id, config_size))
             .await
             .map_err(|e| e.context(ConfigStage("proxy_on_configure failed")))?
             == 0

@@ -32,14 +32,16 @@
 //!   並べる配置でアイドルの起床を増やさない）。
 
 use std::cell::Cell;
-use std::future::Future;
-use std::pin::Pin;
+use std::future::{poll_fn, Future};
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use wasmtime::{AsContext, AsContextMut, Engine, Store, UpdateDeadline};
+use wasmtime::{
+    AsContext, AsContextMut, Engine, Store, TypedFunc, UpdateDeadline, WasmParams, WasmResults,
+};
 
 use super::context::HostState;
 use super::types::{Metering, WasmConfig};
@@ -663,6 +665,45 @@ impl Future for Resume {
     }
 }
 
+/// ゲストの関数を呼ぶ。ゲストが協調で譲るたびに、届いた I/O の完了と満了したタイマーを取り込んでから、実行の列の後ろへ回る
+/// （B-1067）。ワーカーで走るゲストの呼び出しは、`TypedFunc::call_async` を直に使わずに全部ここを通す。
+///
+/// 譲った `call_async` は自分を起こすだけなので、そのまま待つと列が空にならず、実行器は決まった回数の poll ごとにしか I/O と
+/// タイマーを見ない。重いコールバックが続く間、同じワーカーのほかの接続が、最悪でコールバックが終わるまで進まなかった。
+///
+/// 譲りの側（[`Resume`]）でなく呼び出しの外側で取り込む理由: `fuel` の譲りは wasmtime の中のフューチャで [`Resume`] を通らない。
+/// ファイバーのスタックの上で完了の後始末を走らせない。
+///
+/// `Pending` になるのは譲りだけ（待つホスト関数は無い）なので、中へは何もしない Waker を渡し、取り込んだ後に自分を起こす。
+/// 完了で起きたタスクは、先に列へ載るので、このコールバックの続きより先に走る。譲らない呼び出しは何も取り込まない
+pub(crate) async fn call_guest<P, R>(
+    func: &TypedFunc<P, R>,
+    store: impl AsContextMut<Data = HostState>,
+    params: P,
+) -> anyhow::Result<R>
+where
+    P: WasmParams + Sync,
+    R: WasmResults + Sync,
+{
+    let mut call = pin!(func.call_async(store, params));
+    poll_fn(|cx| {
+        let r = call.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        if r.is_pending() {
+            guest_yielded(cx);
+        }
+        r
+    })
+    .await
+}
+
+/// 譲ったゲストの [`call_guest`]
+#[cold]
+#[inline(never)]
+fn guest_yielded(cx: &Context<'_>) {
+    crate::runtime::executor::reap_for_guest_yield();
+    cx.waker().wake_by_ref();
+}
+
 /// エポックを進める専用スレッドを起こすための状態（エンジンごと）。2 つの印は専用スレッドが [`ACTIVE_WINDOW`] ごとに
 /// 下ろし、窓の間に立った印で次の窓の間隔を決める（[`Limits::pace`]）
 #[derive(Debug)]
@@ -843,6 +884,9 @@ pub(crate) fn spawn_ticker(engine: &Engine, limits: &Limits) -> anyhow::Result<A
         }
     }
 }
+
+#[cfg(test)]
+mod yield_tests;
 
 #[cfg(test)]
 mod tests {
