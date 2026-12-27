@@ -36,10 +36,12 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use wasmtime::{AsContext, AsContextMut, Engine, Store, UpdateDeadline};
+use wasmtime::{
+    AsContext, AsContextMut, Engine, Store, TypedFunc, UpdateDeadline, WasmParams, WasmResults,
+};
 
 use super::context::HostState;
 use super::types::{Metering, WasmConfig};
@@ -663,6 +665,106 @@ impl Future for Resume {
     }
 }
 
+/// ゲストの関数を呼ぶ（[`drive_guest`] を通す）。ワーカーで走るゲストの呼び出しは、`TypedFunc::call_async` を直に
+/// 使わずに全部ここを通す。
+///
+/// `async fn` にしない: 引数を自分の欄と `call_async` の欄の 2 か所に載せず、先に `call_async` のフューチャを作る
+pub(crate) fn call_guest<'a, P, R>(
+    func: &'a TypedFunc<P, R>,
+    store: impl AsContextMut<Data = HostState> + 'a,
+    params: P,
+) -> impl Future<Output = anyhow::Result<R>> + 'a
+where
+    P: WasmParams + Sync + 'a,
+    R: WasmResults + Sync + 'a,
+{
+    drive_guest(func.call_async(store, params))
+}
+
+/// ゲストを走らせるフューチャ（`call_async`・`instantiate_async`）を回す。ゲストが協調で譲るたびに、届いた I/O の完了と
+/// 満了したタイマーを取り込んでから、実行の列の後ろへ回る（B-1067）。ワーカーで待つゲストのフューチャは全部ここを通す。
+///
+/// 譲ったゲストのフューチャは自分を起こすだけなので、そのまま待つと列が空にならず、実行器は決まった回数の poll ごとにしか
+/// I/O とタイマーを見ない。重いコールバックが続く間、同じワーカーのほかの接続が、最悪でコールバックが終わるまで進まなかった。
+///
+/// 譲りの側（[`Resume`]）でなく呼び出しの外側で取り込む理由: `fuel` の譲りは wasmtime の中のフューチャで [`Resume`] を通らない。
+/// ファイバーのスタックの上で完了の後始末を走らせない。
+///
+/// `Pending` になるのは譲りだけ（待つホスト関数は無い。デバッグのビルドは [`poll_guest`] が確かめる）なので、中へは
+/// 何もしない Waker を渡し、取り込んだ後に自分を起こす。完了で起きたタスクは、先に列へ載るので、このゲストの続きより先に
+/// 走る。譲らない呼び出しは何も取り込まない
+pub(crate) fn drive_guest<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+    DriveGuest { fut }
+}
+
+/// [`drive_guest`] のフューチャ。`async fn` にすると、受け取ったフューチャが引数の欄とピン留めの欄の 2 か所に載る
+struct DriveGuest<F> {
+    /// ゲストのフューチャ（構造的にピン留めする欄）
+    fut: F,
+}
+
+impl<F: Future> Future for DriveGuest<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        // SAFETY: `fut` は構造的にピン留めする欄。`DriveGuest` は `Drop` を実装せず、`repr(packed)` でなく、`Unpin` は
+        // 自動実装（`F: Unpin` の時だけ）。ピン留めした後に `fut` を動かすコードは無い（触るのはこの射影だけ）
+        let fut = unsafe { self.map_unchecked_mut(|s| &mut s.fut) };
+        let r = poll_guest(fut);
+        if r.is_pending() {
+            guest_yielded(cx);
+        }
+        r
+    }
+}
+
+/// ゲストのフューチャを 1 回進める。中へは何もしない Waker を渡す（取り込んだ後に呼び出し元を起こすのは [`guest_yielded`]）
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+fn poll_guest<F: Future>(fut: Pin<&mut F>) -> Poll<F::Output> {
+    fut.poll(&mut Context::from_waker(Waker::noop()))
+}
+
+/// デバッグのビルド: 起こされたかを記録する Waker を渡し、[`drive_guest`] の前提（`Pending` は協調の譲りだけで、譲りは
+/// 自分を起こしてから返る）が崩れたら落とす。起こさずに `Pending` を返すのは、待つホスト関数が足された時
+#[cfg(debug_assertions)]
+fn poll_guest<F: Future>(fut: Pin<&mut F>) -> Poll<F::Output> {
+    struct Woken(AtomicBool);
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let woken = Arc::new(Woken(AtomicBool::new(false)));
+    let r = fut.poll(&mut Context::from_waker(&Waker::from(Arc::clone(&woken))));
+    debug_assert!(
+        r.is_ready() || woken.0.load(Ordering::Relaxed),
+        "a guest future returned Pending without waking its task: a waiting host function was \
+         added, but drive_guest assumes that Pending is only a cooperative yield"
+    );
+    r
+}
+
+/// 譲ったゲストの [`drive_guest`]
+#[cold]
+#[inline(never)]
+fn guest_yielded(cx: &Context<'_>) {
+    off_the_segment(crate::runtime::executor::reap_for_guest_yield);
+    cx.waker().wake_by_ref();
+}
+
+/// `f`（取り込み）に掛かった時間を、今の区間の走った時間に数えない（`fuel` の使い回すインスタンス。[`YieldClock`] は
+/// 仕事の外側で測るので、区間の始まりをその分だけ後ろへずらす）。区間の始まりが無い時（最初の区間・使い回さない
+/// インスタンス・`clock`）は、時計を読まない
+fn off_the_segment(f: impl FnOnce()) {
+    let Some((ran, since)) = SEGMENT.with(Cell::get) else {
+        return f();
+    };
+    let started = Instant::now();
+    f();
+    SEGMENT.with(|c| c.set(Some((ran, since + started.elapsed()))));
+}
+
 /// エポックを進める専用スレッドを起こすための状態（エンジンごと）。2 つの印は専用スレッドが [`ACTIVE_WINDOW`] ごとに
 /// 下ろし、窓の間に立った印で次の窓の間隔を決める（[`Limits::pace`]）
 #[derive(Debug)]
@@ -843,6 +945,9 @@ pub(crate) fn spawn_ticker(engine: &Engine, limits: &Limits) -> anyhow::Result<A
         }
     }
 }
+
+#[cfg(test)]
+mod yield_tests;
 
 #[cfg(test)]
 mod tests {

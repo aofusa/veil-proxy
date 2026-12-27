@@ -12,7 +12,7 @@
 use wasmtime::{Caller, Func, Instance, Memory, Store, TypedFunc, ValRaw, WasmParams, WasmResults};
 
 use super::context::HostState;
-use super::metering::{Limits, Window};
+use super::metering::{call_guest, Limits, Window};
 use super::types::LocalResponse;
 
 /// 1 つのエクスポートの状態
@@ -196,7 +196,7 @@ where
     R: WasmResults + Sync,
 {
     let func = take(store, instance, pick, name)?;
-    let r = func.call_async(&mut *store, params).await;
+    let r = call_guest(&func, &mut *store, params).await;
     put(store, pick, func);
     Some(r)
 }
@@ -331,7 +331,7 @@ where
     };
     let mut r = Ok(());
     for id in ids {
-        r = func.call_async(&mut *store, id).await;
+        r = call_guest(&func, &mut *store, id).await;
         if r.is_err() {
             break;
         }
@@ -489,7 +489,7 @@ pub(crate) async fn run_set_chain(
             }
         },
     };
-    let r = chain.call_async(&mut *store, ()).await;
+    let r = call_guest(&chain, &mut *store, ()).await;
     let e = &mut store.data_mut().exports;
     e.chain = Export::Present(chain);
     e.chain_io.failed = r.is_err();

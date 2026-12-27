@@ -1370,7 +1370,7 @@ thread_local! {
 
 /// park せずに、積まれた SQE を提出し、届いた完了を刈り取り、期限の過ぎたタイマーを起こす（B-610）。
 ///
-/// 呼ぶのは譲り（`yield_now` の最初の poll と [`raw_io_proceed`]）、生の書き込みが [`RAW_IO_MAX`] 続いた時（[`raw_io_limit`]。譲らない）、
+/// 呼ぶのは譲り（`yield_now` の最初の poll・[`raw_io_proceed`]・Wasm のゲストの譲りの [`reap_for_guest_yield`]）、生の書き込みが [`RAW_IO_MAX`] 続いた時（[`raw_io_limit`]。譲らない）、
 /// `run_ready_tasks` の `SUBMIT_INTERVAL` 回ごとだけ（列が空になる普段の経路は park がこれを行うので、何も足さない）。カーネルへ入るのは、積まれた SQE があるとき（提出する）か、
 /// 処理を待つ完了があるとき（`IORING_SQ_TASKRUN`。`COOP_TASKRUN` のリングでは完了の後処理はカーネルへ入るまで走らない）
 /// だけで、どちらも無ければ SQ・CQ のメモリを読むだけ。失敗は次の park が受け取る（`submit_enter_error`）。
@@ -1421,6 +1421,14 @@ pub(crate) fn reap_ready() {
     }
     // 空の刈り取りは周を進めないので、周の比べだけに頼らず、ここで 0 に戻す（戻さないと、書くたびに刈り取る。B-908）
     raw_io_reaped();
+}
+
+/// 譲ったゲスト（Wasm のコールバック）を列へ戻す前に、届いた完了とタイマーを取り込む（B-1067。呼ぶのは
+/// `wasm::metering::call_guest` だけ）。実行器の輪には何も足さない。中身は [`reap_ready`]（取り込む物が無ければシステムコールを
+/// 打たない）
+#[cfg(feature = "wasm")]
+pub(crate) fn reap_for_guest_yield() {
+    reap_ready();
 }
 
 /// 満了したタイマーを起こす直前に、そこまでに届いた完了を配る（B-983。呼ぶのは `timer::expire` だけ = 期限が切れる回だけ）。

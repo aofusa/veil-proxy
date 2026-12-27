@@ -690,6 +690,10 @@ veil は上流ごとに HTTP/2 の接続をプールします（キーはホス�
 例外で、常に `503` で、`fail_reload` でもインスタンスを作り直しません。`fail_open` は、フィルタを失敗させられる相手がフィルタを外せます。
 `instance_reuse` では、同じインスタンスで処理中のほかの要求にも及びます。要求を断るためのフィルタ（認可・WAF）には使わないでください。
 
+重いコールバックは、譲るたびに同じワーカーのほかの接続へ順番を回します（io_uring のバックエンドでも）。そのため混んだワーカーでは、
+使い回さないモジュールの重いコールバックは実時間が延び、「コールバックの CPU 時間 ÷ (1 − そのワーカーのほかの仕事の割合)」が約 1 秒以上に
+なると、実時間の上限で打ち切られます（扱いは `failure_policy` どおり）。CPU の上限（`max_execution_time_ms`）は変わりません。
+
 Envoy の `FAIL_CLOSED` と違い、1 つの要求の失敗で後の要求は失敗しません（次の要求は必ず正常なインスタンスで始める）。失敗する前に
 フィルタが設定したローカル応答は、ポリシーに関係なく返します。失敗は `veil_wasm_failures_total{filter, phase, reason, action}`
 （`reason` は `trap`・`fuel`・`timeout`・`instantiate`・`lifecycle`・`http_call_resume`・`unsupported_pause`・`instance_lost`・
