@@ -844,6 +844,7 @@ mod enabled {
 
     #[cfg(test)]
     mod tests {
+        #[cfg(any(unix, feature = "alloc-stats"))]
         use super::super::get_or_compress;
         use super::*;
         use std::sync::atomic::AtomicUsize;
