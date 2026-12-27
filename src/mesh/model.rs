@@ -1098,11 +1098,24 @@ pub struct FaultCfg {
 #[derive(Debug)]
 pub struct CorsCfg {
     pub allow_origins: Vec<StringMatcher>,
+    /// 照合に exact の `*` が在る（どの origin も許す。変換の時に 1 度だけ判定する。B-1196）
+    pub allow_any_origin: bool,
     pub allow_methods: Bytes,
     pub allow_headers: Bytes,
     pub expose_headers: Bytes,
     pub max_age: Bytes,
     pub allow_credentials: bool,
+    /// origin の合わない preflight を上流へ渡す（`forward_not_matching_preflights`。指定が無ければ真。偽なら veil が 403 で
+    /// 答える。B-1195）
+    pub forward_unmatched_preflights: bool,
+}
+
+impl CorsCfg {
+    /// `origin` を許すか。評価できない値は許さない（`allow_any_origin` なら値を見ない）
+    #[inline]
+    pub fn allows(&self, origin: &[u8]) -> bool {
+        self.allow_any_origin || match_any(&self.allow_origins, |m| m.matches(origin)) == Ok(true)
+    }
 }
 
 // ---------------------------------------------------------------------------

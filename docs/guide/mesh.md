@@ -63,6 +63,12 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   inbound from `127.0.0.6`), peer metadata exchange (Istio's telemetry labels).
 - Traffic management tasks: fault injection (abort, delay), timeouts, retries, header changes, traffic shifting,
   rewrites and subsets, mirroring, circuit breaking and outlier detection, consistent hashing.
+  - CORS (`corsPolicy`): veil answers preflights from allowed origins and adds the CORS headers to responses. An
+    `exact: "*"` entry allows every origin (veil returns the request's `Origin`, also with `allowCredentials: true`,
+    so any site can then make credentialed requests). When veil adds its headers, it replaces the upstream's
+    `Access-Control-Allow-Origin` and `-Allow-Credentials` (and `-Expose-Headers` with `exposeHeaders`); responses of
+    a route that allows at least one origin carry `Vary: Origin`. Preflights from other origins are forwarded to the
+    upstream, or answered with `403` with `unmatchedPreflights: IGNORE`.
   - Outlier detection ejects and readmits as Envoy does. The ejection time is `baseEjectionTime` times the number of
     consecutive ejections, up to Envoy's `max_ejection_time` (by default 300 s or `baseEjectionTime`, whichever is
     longer); that number goes down by one per `interval` without an ejection. A cluster whose `max_ejection_time` is

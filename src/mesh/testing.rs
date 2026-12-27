@@ -320,6 +320,8 @@ pub(crate) fn h1_upstream(n: usize) -> SocketAddr {
 /// - パスが `/reset` で始まる: 応答の後に RST_STREAM(INTERNAL_ERROR) で終える（本文を持たない応答にも）
 /// - パスが `/stream` で始まる: 長さの無い 200 に本文 `hello` の DATA を送り、ストリームを終えない（流し続ける上流）
 /// - パスが `/te` で始まる: 受けた要求の `te` の値（無ければ空）を `x-te` に載せる（B-746）
+/// - パスが `/cors` で始まる: 上流も CORS のヘッダを返す（`access-control-allow-origin: https://upstream.example`・
+///   `-credentials: true`・`-expose-headers: x-up` と `vary: accept-encoding`。B-1194）
 /// - パスが `/cl/` で始まる: `content-length` を `/cl/agree`（`5` を 2 つ）・`/cl/list`（`5, 5`）・`/cl/differ`（`5` と `6`）・
 ///   `/cl/bad`（`abc`）にする（R8-2）
 pub(crate) fn h2_upstream(n: usize) -> SocketAddr {
@@ -450,6 +452,19 @@ fn serve_h2_upstream(
                 let te = field(b"te");
                 if has(b"/te") {
                     resp.push((&b"x-te"[..], te.as_slice(), false));
+                }
+                if has(b"/cors") {
+                    for (n, v) in [
+                        (
+                            &b"access-control-allow-origin"[..],
+                            &b"https://upstream.example"[..],
+                        ),
+                        (b"access-control-allow-credentials", b"true"),
+                        (b"access-control-expose-headers", b"x-up"),
+                        (b"vary", b"accept-encoding"),
+                    ] {
+                        resp.push((n, v, false));
+                    }
                 }
                 let Ok(block) = henc.encode(&resp) else {
                     return;

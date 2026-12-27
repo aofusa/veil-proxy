@@ -1438,10 +1438,7 @@ fn per_filter_cors(
         Some(any) if any.type_url == T_CORS => {
             let c = decode_any::<p::CorsFilterPolicy>(any, T_CORS)
                 .map_err(|e| format!("envoy.filters.http.cors: {e}"))?;
-            check_cors_values::<p::CorsFilterPolicy>(
-                (7, c.filter_enabled.as_ref()),
-                (10, c.forward_not_matching_preflights.as_ref()),
-            );
+            check_cors_values::<p::CorsFilterPolicy>(7, c.filter_enabled.as_ref());
             cors_cfg(&p::CorsPolicy {
                 allow_origin_string_match: c.allow_origin_string_match,
                 allow_methods: c.allow_methods,
@@ -1460,29 +1457,21 @@ fn per_filter_cors(
         }
         None => legacy
             .map(|c| {
-                check_cors_values::<p::CorsPolicy>(
-                    (9, c.filter_enabled.as_ref()),
-                    (13, c.forward_not_matching_preflights.as_ref()),
-                );
+                check_cors_values::<p::CorsPolicy>(9, c.filter_enabled.as_ref());
                 cors_cfg(c)
             })
             .transpose(),
     }
 }
 
-/// veil は CORS の指定を常に効かせ、origin の合わない preflight は上流へ渡す。それより緩くなる指定（一部の要求にだけ
-/// 効かせる = 残りに許可のヘッダを付けない・合わない preflight を上流へ渡さない）は指摘する。引数は（欄の番号, 値）
+/// veil は CORS の指定を常に効かせる。それより緩くなる指定（一部の要求にだけ効かせる = 残りに許可のヘッダを付けない）は
+/// 指摘する。`tag` は `filter_enabled` の欄の番号
 fn check_cors_values<M: wire::WireKnown>(
-    filter_enabled: (u32, Option<&p::RuntimeFractionalPercent>),
-    forward_not_matching_preflights: (u32, Option<&p::BoolValue>),
+    tag: u32,
+    filter_enabled: Option<&p::RuntimeFractionalPercent>,
 ) {
-    if let (tag, Some(f)) = filter_enabled {
+    if let Some(f) = filter_enabled {
         if f.default_value.as_ref().map_or(0, |v| v.per_million()) < 1_000_000 {
-            wire::refuse_value::<M>(tag);
-        }
-    }
-    if let (tag, Some(f)) = forward_not_matching_preflights {
-        if !f.value {
             wire::refuse_value::<M>(tag);
         }
     }
@@ -1490,6 +1479,16 @@ fn check_cors_values<M: wire::WireKnown>(
 
 fn cors_cfg(c: &p::CorsPolicy) -> R<Arc<CorsCfg>> {
     Ok(Arc::new(CorsCfg {
+        // B-1196: exact の `*` はどの origin も許す（istio/api の `CorsPolicy` の origin の一覧の「Wildcard * will allow all
+        // origins」。文字どおりの照合では、`Origin` が `*` になる事は無いので、何にも一致しない指定になる）
+        allow_any_origin: c
+            .allow_origin_string_match
+            .iter()
+            .any(|m| matches!(&m.pattern, Some(p::string_matcher::Pattern::Exact(s)) if s == "*")),
+        forward_unmatched_preflights: c
+            .forward_not_matching_preflights
+            .as_ref()
+            .is_none_or(|b| b.value),
         allow_origins: c
             .allow_origin_string_match
             .iter()
@@ -3144,17 +3143,13 @@ mod tests {
         let (c, refused, warned) = filter_cors(body(istio));
         assert_cors(&c);
         assert_eq!((refused, warned), (Vec::new(), Vec::new()));
-        // veil の動き（常に効かせる・合わない preflight は上流へ）より厳しい指定は断る側
+        assert!(c.forward_unmatched_preflights && !c.allow_any_origin);
+        // veil の動き（常に効かせる）より厳しい指定は断る側。合わない preflight を渡さない指定は読む（B-1195）
         let strict = cat(&[f(7, f(1, n(1, 50))), f(8, []), f(9, n(1, 1)), f(10, [])]);
         let (c, refused, warned) = filter_cors(body(strict));
         assert_cors(&c);
-        assert_eq!(
-            refused,
-            [
-                "CorsFilterPolicy.filter_enabled (7)",
-                "CorsFilterPolicy.forward_not_matching_preflights (10)"
-            ]
-        );
+        assert!(!c.forward_unmatched_preflights, "{c:?}");
+        assert_eq!(refused, ["CorsFilterPolicy.filter_enabled (7)"]);
         assert_eq!(
             warned,
             [
@@ -3173,17 +3168,13 @@ mod tests {
         let (c, refused, warned) = route_cors(body(istio));
         assert_cors(&c);
         assert_eq!((refused, warned), (Vec::new(), Vec::new()));
+        assert!(c.forward_unmatched_preflights);
         // `filter_enabled` が在って割合が無ければ 0%
         let strict = cat(&[f(9, []), f(10, []), f(12, n(1, 1)), f(13, [])]);
         let (c, refused, warned) = route_cors(body(strict));
         assert_cors(&c);
-        assert_eq!(
-            refused,
-            [
-                "CorsPolicy.filter_enabled (9)",
-                "CorsPolicy.forward_not_matching_preflights (13)"
-            ]
-        );
+        assert!(!c.forward_unmatched_preflights, "{c:?}");
+        assert_eq!(refused, ["CorsPolicy.filter_enabled (9)"]);
         assert_eq!(
             warned,
             [
@@ -3191,6 +3182,25 @@ mod tests {
                 "CorsPolicy.shadow_enabled (10)"
             ]
         );
+    }
+
+    /// B-1196: exact の `*` はどの origin も許す。ほかの照合の `*` は文字のまま
+    #[test]
+    fn b1196_exact_star_allows_any_origin() {
+        // `StringMatcher`: exact = 1・prefix = 2
+        let cors = |matcher: Vec<u8>| filter_cors(cat(&[f(1, matcher), f(6, n(1, 1))])).0;
+        let c = cors(f(1, "*"));
+        assert!(c.allow_any_origin, "{c:?}");
+        for origin in [&b"https://a.example"[..], b"null", b"https://a\xff"] {
+            assert!(c.allows(origin), "{origin:?}");
+        }
+        for matcher in [f(1, "*.example"), f(1, "https://*"), f(2, "*")] {
+            let c = cors(matcher);
+            assert!(!c.allow_any_origin, "{c:?}");
+            assert!(!c.allows(b"https://a.example"), "{c:?}");
+        }
+        // route.v3 の型（origin は 11）も同じ
+        assert!(route_cors(f(11, f(1, "*"))).0.allow_any_origin);
     }
 
     /// F-431: `envoy.config.cluster.v3.Filter` の `typed_config` は 2。istio の metadata exchange（`TypedStruct` で包む形も）の
