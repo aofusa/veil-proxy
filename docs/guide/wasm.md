@@ -613,20 +613,30 @@ that the routes use. For example, with 4 TLS workers, 4 HTTP/3 workers and one `
 configurations, veil adds 2 × 2 × 8 = 32 slots.
 
 Each slot reserves about 4 GiB of address space (not memory), and a reload that loads the modules again holds the slots of
-the running modules and of the new ones at the same time. When routes use a module with `instance_reuse`, veil checks
-before it loads the modules that the slots fit:
+the old modules and of the new ones at the same time. Old modules stay loaded while a request or connection that started
+with them is still open (a long response, a WebSocket, a TCP connection), so several generations can be loaded at once.
+When routes use a module with `instance_reuse`, veil checks before it loads the modules that the slots fit:
 
 - If they cannot fit even once, veil rejects the configuration (at startup, on reload and in `veil -t`).
 - If they fit once but not twice, veil starts and logs a warning (`veil -t` prints it on standard error). A reload that
   loads the modules again is then rejected, the previous configuration stays in effect, and a restart applies the change.
-- A reload is checked with the slots of the running modules plus those of the new ones, so a reload from a large
-  configuration to a small one can go through.
+- A reload is checked with the slots of all loaded modules plus those of the new ones, so a reload from a large
+  configuration to a small one can go through, and a reload can be rejected while long requests keep old modules loaded
+  (try again after they end). A reload that removes `instance_reuse` everywhere is checked too.
 
-On Linux veil also counts memory mappings against `vm.max_map_count`, which it reads once at startup: two for each slot
-(at least 1,000 slots) and two more for each reused instance (*configurations* × *worker threads*). With the kernel
-default of 65530 and `total_memories = 128`, reloads are rejected above about 5,400 *configurations* × *worker threads*, and
-startup above about 10,800. With a high enough `vm.max_map_count` (some distributions set 1048576), the 64-bit address
-space sets the limits on x86-64: about 8,000 and 16,000. To get below a limit, use fewer configurations of
+On Linux veil also counts memory mappings against `vm.max_map_count`, which it reads once at startup, so raising the value
+takes effect after a restart. The counts differ on purpose:
+
+- **Refusing to start** uses a low count (two for each slot, at least 1,000 slots, plus two for each reused instance), so a
+  configuration that can run is not refused. With the kernel default of 65530 and `total_memories = 128`, startup is
+  refused above about 10,800 *configurations* × *worker threads*.
+- **Warnings and refusing reloads** use a high count: two for each slot, four for each instance that can be alive (reused
+  instances and the `total_memories` of the other modules), and about 500 plus 32 per worker thread for the rest of the
+  process. With the same defaults, a reload is refused above about 3,700 to 4,000 *configurations* × *worker threads*
+  (lower with more threads), and startup warns that some instances may fail to be created above about 7,500 to 8,000.
+
+With a high enough `vm.max_map_count` (some distributions set 1048576), the 64-bit address space sets the limits on
+x86-64: about 8,000 for reloads and 16,000 for startup. To get below a limit, use fewer configurations of
 `instance_reuse` modules, fewer worker threads or a smaller `total_memories`. On OpenBSD veil does not use the pooling
 allocator: no slots are reserved and these limits do not apply.
 
