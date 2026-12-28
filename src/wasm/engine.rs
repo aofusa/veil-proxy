@@ -5677,13 +5677,20 @@ mod exec_smoke_tests {
 
     /// B-1067: start 関数で譲るモジュールのインスタンスを作る間（ワーカーで走る `instantiate_async`）にも、待つタスクが
     /// 進む。待つ側が「start 関数の何回目の譲りの後に進んだか」で縛る
+    ///
+    /// 上限の中で何回譲れるかは実時間に依る（B-1265）。上限で切れるまで走らせずに、上限を十分に長くして、
+    /// `SEGMENTS` 回譲った所で試験がインスタンスの作成のフューチャを落とす
     #[test]
     fn b1067_timers_fire_while_a_start_function_yields() {
         use crate::wasm::types::Metering;
         use std::cell::Cell;
         use std::future::{poll_fn, Future};
         use std::rc::Rc;
+        use std::task::Poll;
         use std::time::Duration;
+
+        /// 終わらない start 関数を、試験が止めるまでの譲りの回数
+        const SEGMENTS: u32 = 20;
 
         #[cfg(veil_rt_uring)]
         if crate::runtime::ring::IoUring::new(8, 0).is_err() {
@@ -5696,14 +5703,14 @@ mod exec_smoke_tests {
             let config = WasmConfig {
                 metering: Some(metering),
                 defaults: WasmDefaults {
-                    max_execution_time_ms: 10,
+                    max_execution_time_ms: 10_000,
                     yield_interval_us: 1_000,
                     ..Default::default()
                 },
                 ..Default::default()
             };
             let engine = crate::wasm::registry::ModuleRegistry::test_engine(&config);
-            // 終わらない start 関数（起動時の CPU の上限 = 10 倍の 100 ms で切れる）
+            // 終わらない start 関数。上限（起動の窓で CPU は 100 秒・実時間は 60 秒）には掛からない
             let module =
                 wasmtime::Module::new(&engine, "(module (func $s (loop $l (br $l))) (start $s))")
                     .expect("module");
@@ -5742,20 +5749,86 @@ mod exec_smoke_tests {
                     &configuration,
                     None
                 ));
+                // `SEGMENTS` 回目の譲りの後（ほかのタスクが走った後）は、次の区間を始めない
                 let created = poll_fn(|cx| {
+                    if yields.get() >= SEGMENTS {
+                        return Poll::Ready(None);
+                    }
                     let r = create.as_mut().poll(cx);
                     if r.is_pending() {
                         yields.set(yields.get() + 1);
                     }
-                    r
+                    r.map(Some)
                 })
                 .await;
-                assert!(created.is_err(), "an endless start function must be cut");
+                assert!(
+                    created.is_none(),
+                    "{metering:?}: the start function ended after {} yields",
+                    yields.get()
+                );
                 let (ran_at, yields) = (ran_at.get(), yields.get());
                 assert!(yields > 2, "{metering:?}: only {yields} yields");
                 assert!(
                     ran_at.is_some_and(|at| at <= 2),
                     "{metering:?}: the task waiting for a timer ran after yield {ran_at:?} of {yields}"
+                );
+            });
+        }
+    }
+
+    /// 終わらない start 関数は、インスタンスの作成の道でも上限で切れる。譲りの回数は見ない（機械が止まって 1 回も
+    /// 譲らずに切れても、実時間の上限で切れても通る）
+    #[test]
+    fn b1067_an_endless_start_function_is_cut() {
+        use crate::wasm::types::Metering;
+
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::ring::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping b1067_an_endless_start_function_is_cut");
+            return;
+        }
+        for metering in [Metering::Clock, Metering::Fuel] {
+            let config = WasmConfig {
+                metering: Some(metering),
+                defaults: WasmDefaults {
+                    max_execution_time_ms: 10,
+                    yield_interval_us: 1_000,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let engine = crate::wasm::registry::ModuleRegistry::test_engine(&config);
+            // 起動時の CPU の上限 = 10 倍の 100 ms で切れる
+            let module =
+                wasmtime::Module::new(&engine, "(module (func $s (loop $l (br $l))) (start $s))")
+                    .expect("module");
+            let instance_pre = wasmtime::Linker::new(&engine)
+                .instantiate_pre(&module)
+                .expect("instance_pre");
+            let limits = Limits::new(&config);
+            let ticker = super::super::metering::spawn_ticker(&engine, &limits).expect("ticker");
+            crate::runtime::block_on(async move {
+                let rig = Rig {
+                    engine: &engine,
+                    limits,
+                    ticker: &ticker,
+                };
+                let store = rig.new_store(HostState::new(HttpContext::new(
+                    1,
+                    ModuleCapabilities::default(),
+                )));
+                let configuration: Arc<[u8]> = Arc::from(&b""[..]);
+                let e = rig
+                    .configured_instance(store, &instance_pre, &configuration, None)
+                    .await
+                    .err()
+                    .expect("an endless start function must be cut");
+                assert!(
+                    matches!(
+                        e.downcast_ref::<wasmtime::Trap>(),
+                        Some(wasmtime::Trap::OutOfFuel | wasmtime::Trap::Interrupt)
+                    ),
+                    "{metering:?}: {e:#}"
                 );
             });
         }
