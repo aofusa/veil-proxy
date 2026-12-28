@@ -5750,7 +5750,20 @@ mod exec_smoke_tests {
                     None
                 ));
                 // `SEGMENTS` 回目の譲りの後（ほかのタスクが走った後）は、次の区間を始めない
+                // probe (B-1265): 2 回目の区間の間、エポックを進めるスレッドが 150 ms 走れない形にする
+                let held = Arc::clone(&ticker);
+                let mut segments = 0u32;
                 let created = poll_fn(|cx| {
+                    segments += 1;
+                    if segments == 2 {
+                        held.hold();
+                        let t = Arc::clone(&held);
+                        std::thread::spawn(move || {
+                            #[allow(clippy::disallowed_methods)]
+                            std::thread::sleep(Duration::from_millis(150));
+                            t.release();
+                        });
+                    }
                     if yields.get() >= SEGMENTS {
                         return Poll::Ready(None);
                     }
