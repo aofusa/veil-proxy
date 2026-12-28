@@ -16,6 +16,11 @@
 //! 1 回の間隔（[`Limits::slow_tick`]）までに切り詰めて足す。読むのは締切に届いたとき（走り続けるゲストでエポックごと）と
 //! 再開したときだけで、エポックの間に終わる普通のコールバックは読まない。
 //!
+//! 譲るのは、区間が `yield_interval_us` 続いたとき。まだ譲っていない呼び出しは、最初の検査では譲らず（CPU と実時間の上限は
+//! 見る）、最初の検査の時刻から測る（B-1293）: 呼び出しの始まりは実行器の粗い時計で、混んだワーカーでは数 ms〜1 秒ほど古いので、
+//! そこから測ると、数十 µs のコールバックがエポックをまたいだだけで譲る。長く走るコールバックの最初の譲りは、最初の検査の次の
+//! 検査になる。
+//!
 //! 既定は `clock`。ただし Pulley インタープリタ（`interpreter = true`、OpenBSD・NetBSD・FreeBSD aarch64 は常に）では
 //! `fuel` にする（[`resolve`]）。インタープリタはゲストのコードが 10〜30 倍遅く、時間で測ると fuel で収まっていた
 //! モジュールが上限を超える。
@@ -25,7 +30,8 @@
 //! - 締切に届いた呼び出しが、呼び出しを始めてから [`Limits::slow_tick`] の半分を超えて続いている（長く走るゲストが
 //!   いる）間は `yield_interval_us` ごと（[`Limits::tick`]）。譲る間隔と CPU の上限の検査はこの間隔になる。
 //! - 呼び出しが来ているだけの間は 10 ms ごと（[`SLOW_TICK`]）。エポックの間に終わる普通の呼び出しは締切に届かない。
-//!   長く走るゲストは最初の検査（長くても 10 ms 後）で見つかる。専用スレッドが起きるたびにワーカーが 1 つ CPU を
+//!   長く走るゲストは最初の検査（長くても 10 ms 後）で見つかる（粗い時計が古くないワーカーで、始めてから 5 ms たつ前に最初の
+//!   検査が来たときは、その 10 ms 後の次の検査）。専用スレッドが起きるたびにワーカーが 1 つ CPU を
 //!   奪われるので、呼び出しが来ている間ずっと 1 ms ごとに起こすと、aofish の epoll の h1-wasm で 1 要求の CPU が
 //!   約 15% 増えた（2 ms で約 10%、5 ms 以上は差が無い）。
 //! - Wasm の呼び出しが無い間は 100 ms ごと（呼び出しを始めたワーカーが起こす。サイドカーのように多くのプロセスを
@@ -257,10 +263,10 @@ impl Limits {
 #[derive(Debug)]
 pub(crate) struct Meter {
     /// 呼び出しを始めた時刻（実時間の上限の起点）。実行器の粗い時計なので、最初の検査で [`Limits::slow_tick`] 前までに
-    /// 引き直す（`unchecked`）。使い回すインスタンスでは、譲っていた間だけ後ろへずらす（`excludes_yields`）
+    /// 引き直す。使い回すインスタンスでは、譲っていた間だけ後ろへずらす（`excludes_yields`）
     armed_at: Instant,
-    /// 起点を入れてから、まだ 1 度も検査していない
-    unchecked: bool,
+    /// 起点を入れてから最初の検査の時刻（まだ検査していなければ無し）。最初の区間が譲るまでの長さをここから測る（B-1293）
+    first_check: Option<Instant>,
     /// 実時間の上限に、譲っていた間を数えない（[`exclude_yields`]）
     excludes_yields: bool,
     /// 走った時間をどこまで足したか
@@ -281,7 +287,7 @@ impl Meter {
     /// 呼び出しの始まり（CPU と実時間の両方を測り直す）
     fn arm(&mut self, now: Instant, window: Window, limits: &Limits) {
         self.armed_at = now;
-        self.unchecked = true;
+        self.first_check = None;
         self.counted_to = now;
         self.cpu_mark = None;
         self.run = Duration::ZERO;
@@ -292,7 +298,7 @@ impl Meter {
     /// 実時間の上限だけを測り直す（[`rearm_wall`]）
     fn rearm_wall(&mut self, now: Instant, window: Window) {
         self.armed_at = now;
-        self.unchecked = true;
+        self.first_check = None;
         self.counted_to = now;
         self.cpu_mark = None;
         self.wall = window.wall();
@@ -310,7 +316,7 @@ impl Default for Meter {
         let now = crate::runtime::time::coarse_now();
         Self {
             armed_at: now,
-            unchecked: true,
+            first_check: None,
             excludes_yields: false,
             counted_to: now,
             cpu_mark: None,
@@ -615,13 +621,15 @@ fn decide(
     // 検査が来るまでの本当の時間も `slow_tick` を超えた分は除かれるので、実時間の上限はその分（最初の検査が来るまでの時間 −
     // `slow_tick`）だけ延びる。起点を入れ直すたびに 1 度だけで、普通は 0〜数ミリ秒（長くなるのは、スレッドが CPU を
     // もらえないときと、長いホスト呼び出しのとき）
-    if std::mem::take(&mut m.unchecked) && resumed.is_none() {
+    let first = m.first_check.is_none() && resumed.is_none();
+    let first_check = *m.first_check.get_or_insert(now);
+    if first {
         if let Some(oldest) = now.checked_sub(limits.slow_tick) {
             m.armed_at = m.armed_at.max(oldest);
         }
     }
-    // 今の区間の始まり: 譲ったあとなら再開した時刻、まだ譲っていなければ呼び出しを始めた時刻
-    let segment_start = resumed.map_or(m.armed_at, |r| r.at);
+    // 今の区間の始まり: 譲ったあとなら再開した時刻、まだ譲っていなければ最初の検査の時刻
+    let segment_start = resumed.map_or(first_check, |r| r.at);
     // 最後に数えたあとに再開していれば、再開したところから数える
     let (from, from_cpu) = match resumed {
         Some(r) if r.at > m.counted_to => {
@@ -647,8 +655,14 @@ fn decide(
     if now.saturating_duration_since(m.armed_at) >= m.wall {
         return Decision::OutOfTime;
     }
-    // 区間の長さが平均で `yield_interval` になるように譲る（区間の途中から始まったエポックの半端を均す）
-    if now.saturating_duration_since(segment_start) + limits.tick / 2 < limits.yield_interval {
+    // B-1293: 最初の検査では譲らない。起点（粗い時計）からの時間では、始めたばかりの軽いコールバックと長く走っている
+    // コールバックを見分けられない（見分けるのは、もう 1 度検査が来たか）
+    //
+    // 区間の長さが平均で `yield_interval` になるように譲る（区間の途中から始まったエポックの半端を均す）。スレッドの CPU
+    // 時間でなく実時間で測る: 同じワーカーの他の要求が待つのは実時間
+    if first
+        || now.saturating_duration_since(segment_start) + limits.tick / 2 < limits.yield_interval
+    {
         Decision::Continue
     } else {
         Decision::Yield
@@ -1003,6 +1017,14 @@ mod tests {
         m
     }
 
+    /// [`meter`] の、始めたところで最初の検査（譲らない。B-1293）を済ませたもの。最初の区間は `at` から測る
+    fn checked_meter(at: Instant, l: &Limits) -> Meter {
+        let mut m = meter(at, l);
+        assert_eq!(decide(&mut m, l, at, None, None), Decision::Continue);
+        assert_eq!(m.run, Duration::ZERO);
+        m
+    }
+
     /// 再開の記録（スレッドの CPU 時間を読めない OS と同じく、実時間で数える）
     fn resumed(at: Instant) -> Option<Resumed> {
         Some(Resumed {
@@ -1062,7 +1084,7 @@ mod tests {
     fn a_short_segment_continues_and_a_long_one_yields() {
         let l = limits(100, 1_000);
         let t0 = Instant::now();
-        let mut m = meter(t0, &l);
+        let mut m = checked_meter(t0, &l);
         assert_eq!(
             decide(&mut m, &l, t0 + MS / 4, None, None),
             Decision::Continue
@@ -1083,7 +1105,7 @@ mod tests {
     fn the_cpu_budget_counts_only_the_running_segments() {
         let l = limits(10, 1_000);
         let t0 = Instant::now();
-        let mut m = meter(t0, &l);
+        let mut m = checked_meter(t0, &l);
         // 1 ms 走って譲り、9 ms 待ってから再開する（最初の区間は呼び出しの始まりから）
         let mut last = None;
         let mut now = t0;
@@ -1108,7 +1130,7 @@ mod tests {
         let t0 = Instant::now();
         let mut m = meter(t0, &l);
         let d = decide(&mut m, &l, t0 + Duration::from_millis(500), None, None);
-        assert_eq!(d, Decision::Yield);
+        assert_eq!(d, Decision::Continue);
         assert_eq!(m.run, SLOW_TICK);
     }
 
@@ -1117,13 +1139,13 @@ mod tests {
     fn the_wall_limit_includes_the_time_spent_yielding() {
         let l = limits(100, 1_000);
         let t0 = Instant::now();
-        let mut m = meter(t0, &l);
+        let mut m = checked_meter(t0, &l);
         let at = t0 + Duration::from_millis(1_200);
         assert_eq!(
             decide(&mut m, &l, at + MS, None, resumed(at)),
             Decision::OutOfTime
         );
-        let mut m = meter(t0, &l);
+        let mut m = checked_meter(t0, &l);
         m.wall = Window::Lifecycle.wall();
         assert_eq!(
             decide(&mut m, &l, at + MS, None, resumed(at)),
@@ -1137,7 +1159,7 @@ mod tests {
         let l = limits(100, 1_000);
         for resident in [true, false] {
             let mut now = Instant::now();
-            let mut m = meter(now, &l);
+            let mut m = checked_meter(now, &l);
             m.excludes_yields = resident;
             let mut last = None;
             // 1 ms 走って 600 ms 譲る
@@ -1165,7 +1187,7 @@ mod tests {
         let l = limits(100, 1_000);
         for resident in [true, false] {
             let t0 = Instant::now();
-            let mut m = meter(t0, &l);
+            let mut m = checked_meter(t0, &l);
             m.excludes_yields = resident;
             assert_eq!(decide(&mut m, &l, t0 + MS, None, None), Decision::Yield);
             let at = t0 + 5 * MS;
@@ -1182,7 +1204,7 @@ mod tests {
         let l = limits(10, 1_000);
         let rounds = [true, false].map(|resident| {
             let mut now = Instant::now();
-            let mut m = meter(now, &l);
+            let mut m = checked_meter(now, &l);
             m.excludes_yields = resident;
             let mut last = None;
             let mut round = 0;
@@ -1247,12 +1269,19 @@ mod tests {
                 let mut m = meter(stale, &l);
                 m.excludes_yields = resident;
                 if rearmed {
-                    assert_eq!(decide(&mut m, &l, stale + MS, None, None), Decision::Yield);
+                    assert_eq!(
+                        decide(&mut m, &l, stale + MS, None, None),
+                        Decision::Continue
+                    );
                     m.rearm_wall(stale + MS, Window::Callback);
                 }
                 let now = stale + Duration::from_secs(2);
                 let c = Some(Duration::from_secs(3));
-                assert_eq!(decide(&mut m, &l, now, c, None), Decision::Yield, "{what}");
+                assert_eq!(
+                    decide(&mut m, &l, now, c, None),
+                    Decision::Continue,
+                    "{what}"
+                );
                 // 起点は `slow_tick` 前: 上限までちょうど 990 ms
                 let d = decide(&mut m, &l, now + 989 * MS, c, None);
                 assert_eq!(d, Decision::Yield, "{what}");
@@ -1262,16 +1291,157 @@ mod tests {
         }
     }
 
+    // 起点（粗い時計）が古いだけの呼び出しは、最初の検査で譲らない（始めたときも、外部 I/O の後に測り直したときも）。走った
+    // 時間の数え方は変わらない
+    #[test]
+    fn b1293_a_stale_start_does_not_make_a_light_callback_yield() {
+        let l = limits(100, 1_000);
+        for stale in [Duration::ZERO, MS, 8 * MS, Duration::from_secs(1)] {
+            for cpu in [None, Some(Duration::from_secs(3))] {
+                for rearmed in [false, true] {
+                    let what = format!("stale: {stale:?}, cpu: {cpu:?}, rearmed: {rearmed}");
+                    let at = Instant::now();
+                    let mut m = meter(at, &l);
+                    if rearmed {
+                        m.rearm_wall(at, Window::Callback);
+                    }
+                    let d = decide(&mut m, &l, at + stale, cpu, None);
+                    assert_eq!(d, Decision::Continue, "{what}");
+                    assert_eq!(m.run, stale.min(SLOW_TICK), "{what}");
+                }
+            }
+        }
+    }
+
+    // 走り続ける呼び出しは、最初の検査から `yield_interval` たった検査で譲る（起点が古くても同じ）。エポックの間隔が
+    // `yield_interval` より短い構成（CPU の上限が小さい）で検査が何度来ても、測り始めは最初の検査のまま
+    #[test]
+    fn b1293_a_heavy_callback_yields_one_interval_after_the_first_check() {
+        for (cpu_ms, yield_us) in [(100, 1_000), (100, 10_000), (2, 1_000), (20, 10_000)] {
+            let l = limits(cpu_ms, yield_us);
+            for stale in [Duration::ZERO, Duration::from_secs(1)] {
+                let what = format!("{cpu_ms} ms, {yield_us} us, stale: {stale:?}");
+                let start = Instant::now();
+                let mut m = meter(start, &l);
+                let first = start + stale + l.tick;
+                let mut now = first;
+                // スレッドの CPU 時間は進めない（譲りは実時間で決まり、CPU の上限には当たらない）
+                let cpu = Some(Duration::from_secs(3));
+                while now - first + l.tick / 2 < l.yield_interval {
+                    let d = decide(&mut m, &l, now, cpu, None);
+                    assert_eq!(d, Decision::Continue, "{what}, {:?}", now - first);
+                    now += l.tick;
+                }
+                assert!(now > first, "{what}");
+                let d = decide(&mut m, &l, now, cpu, None);
+                assert_eq!(d, Decision::Yield, "{what}, {:?}", now - first);
+                assert_eq!(now - first, l.yield_interval, "{what}");
+            }
+        }
+        // 検査が 3 回以上来る構成を含む
+        assert_eq!(limits(2, 1_000).tick, MS / 2);
+    }
+
+    // 譲らない最初の検査でも、CPU と実時間の上限では打ち切る
+    #[test]
+    fn b1293_the_first_check_still_applies_the_limits() {
+        let l = limits(100, 1_000);
+        let t0 = Instant::now();
+        // 外部 I/O の前のコールバックが使った分を引き継いだ呼び出し
+        for (used, expected) in [(98, Decision::Continue), (99, Decision::OutOfCpu)] {
+            let mut m = meter(t0, &l);
+            m.run = used * MS;
+            m.rearm_wall(t0, Window::Callback);
+            let d = decide(&mut m, &l, t0 + MS, None, None);
+            assert_eq!(d, expected, "{used} ms used");
+        }
+        // 起点は `slow_tick` 前までに引き直すので、普通の実時間の上限（1 秒）には最初の検査では届かない
+        let mut m = meter(t0, &l);
+        m.wall = SLOW_TICK;
+        let d = decide(&mut m, &l, t0 + 20 * MS, None, None);
+        assert_eq!(d, Decision::OutOfTime);
+    }
+
+    /// `run(n)` が `n` 回エポックをまたぐ（1 回ごとにホスト関数がエポックを進め、輪の戻りで検査が来る）ゲストを走らせ、譲った
+    /// 回数を返す。起点は `stale` だけ古い。専用スレッドは動かさないので、検査の数は機械の速さに依らない
+    fn yields_across_epochs(crossings: i32, yield_us: u64, stale: Duration) -> u32 {
+        use crate::wasm::capabilities::ModuleCapabilities;
+        use crate::wasm::context::HttpContext;
+
+        let config = config(Some(Metering::Clock), 10_000, yield_us);
+        let engine = crate::wasm::registry::ModuleRegistry::test_engine(&config);
+        let module = wasmtime::Module::new(
+            &engine,
+            r#"(module (import "t" "advance" (func $advance))
+                (func (export "run") (param i32)
+                    (loop $l (if (local.get 0) (then
+                        (call $advance)
+                        (local.set 0 (i32.sub (local.get 0) (i32.const 1)))
+                        (br $l))))))"#,
+        )
+        .unwrap();
+        let mut linker = wasmtime::Linker::new(&engine);
+        linker
+            .func_wrap("t", "advance", |caller: wasmtime::Caller<'_, HostState>| {
+                caller.engine().increment_epoch()
+            })
+            .unwrap();
+        let limits = Limits::new(&config);
+        let ticker = Arc::new(Ticker {
+            active: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
+            thread: OnceLock::new(),
+            held: AtomicBool::new(false),
+        });
+        let mut store = Store::new(
+            &engine,
+            HostState::new(HttpContext::new(1, ModuleCapabilities::default())),
+        );
+        install(&mut store, &limits, &ticker);
+        let instance =
+            futures::executor::block_on(linker.instantiate_async(&mut store, &module)).unwrap();
+        let run = instance
+            .get_typed_func::<i32, ()>(&mut store, "run")
+            .unwrap();
+
+        arm(&mut store, &limits, Window::Lifecycle).unwrap();
+        let meter = &mut store.data_mut().meter;
+        let start = meter.armed_at.checked_sub(stale).expect("uptime");
+        (meter.armed_at, meter.counted_to) = (start, start);
+        let mut call = std::pin::pin!(run.call_async(&mut store, crossings));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut yields = 0u32;
+        loop {
+            match call.as_mut().poll(&mut cx) {
+                Poll::Ready(r) => break r.unwrap(),
+                Poll::Pending => yields += 1,
+            }
+        }
+        yields
+    }
+
+    // 実物の呼び出し: 起点が 1 秒古くても、エポックを 1 回またぐだけの軽いコールバックは 1 度も譲らない
+    #[test]
+    fn b1293_a_light_guest_crossing_an_epoch_does_not_yield() {
+        for yield_us in [1_000, 1] {
+            let yields = yields_across_epochs(1, yield_us, Duration::from_secs(1));
+            assert_eq!(yields, 0, "{yield_us} us");
+        }
+        // エポックを続けてまたぐコールバックは、2 回目の検査から譲る（`yield_interval` がエポックの間隔の下限より短いので、
+        // 検査の間の時間に依らない）
+        assert_eq!(yields_across_epochs(4, 1, Duration::ZERO), 3);
+    }
+
     // 外部 I/O を待ったあと（B-56）は実時間の上限だけを測り直し、CPU は引き継ぐ
     #[test]
     fn rearming_the_wall_limit_keeps_the_cpu_used() {
         let l = limits(100, 1_000);
         let t0 = Instant::now();
         let mut m = meter(t0, &l);
-        assert_eq!(decide(&mut m, &l, t0 + MS, None, None), Decision::Yield);
+        assert_eq!(decide(&mut m, &l, t0 + MS, None, None), Decision::Continue);
         let t1 = t0 + Duration::from_secs(5);
         m.rearm_wall(t1, Window::Callback);
-        assert_eq!(decide(&mut m, &l, t1 + MS, None, None), Decision::Yield);
+        assert_eq!(decide(&mut m, &l, t1 + MS, None, None), Decision::Continue);
         assert_eq!(m.run, 2 * MS);
         m.arm(t1, Window::Callback, &l);
         assert_eq!(m.run, Duration::ZERO);
@@ -1285,7 +1455,10 @@ mod tests {
         let c0 = Duration::from_secs(1);
         let mut m = Meter::default();
         m.arm(t0, Window::Lifecycle, &l);
-        assert_eq!(decide(&mut m, &l, t0 + MS, Some(c0), None), Decision::Yield);
+        assert_eq!(
+            decide(&mut m, &l, t0 + MS, Some(c0), None),
+            Decision::Continue
+        );
         let d = decide(&mut m, &l, t0 + 60 * MS, Some(c0 + 50 * MS), None);
         assert_eq!(d, Decision::Yield);
         let d = decide(&mut m, &l, t0 + 120 * MS, Some(c0 + 99 * MS), None);
@@ -1381,11 +1554,11 @@ mod tests {
         use crate::wasm::capabilities::ModuleCapabilities;
         use crate::wasm::context::HttpContext;
 
-        // `clock`: CPU の上限 20 ms・1 ms ごとに譲る。`fuel`: 燃料は実時間に合わせていない（約 1M で 1 ms はネイティブのコードの
+        // `clock`: CPU の上限 25 ms・1 ms ごとに譲る（最初の検査〈約 6 ms〉では譲らないので、譲るのは残りの約 18 ms の間）。`fuel`: 燃料は実時間に合わせていない（約 1M で 1 ms はネイティブのコードの
         // 目安で、Pulley はその何分の 1 かの速さ）。20 ms 分の燃料では、混んだ NetBSD のゲストで使い切る前に実時間の上限
         // （`fuel_ticks` × 100 ms = 1 秒）に掛かった（`Interrupt`）。燃料 1M・5 万ごとに譲る（譲る回数は同じ約 20 回）
-        let config = match resolve(&config(None, 20, 1_000)) {
-            Metering::Clock => config(None, 20, 1_000),
+        let config = match resolve(&config(None, 25, 1_000)) {
+            Metering::Clock => config(None, 25, 1_000),
             Metering::Fuel => config(None, 1, 50),
         };
         let engine = crate::wasm::registry::ModuleRegistry::test_engine(&config);
