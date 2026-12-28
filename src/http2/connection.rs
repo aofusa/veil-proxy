@@ -4933,13 +4933,6 @@ mod tests {
     }
 
     #[cfg(feature = "mesh")]
-    impl crate::runtime::io::BufferedReadState for SilentPeer {
-        fn has_buffered_read_data(&self) -> bool {
-            false
-        }
-    }
-
-    #[cfg(feature = "mesh")]
     impl AsyncWriteRent for SilentPeer {
         async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
             let n = buf.bytes_init();
