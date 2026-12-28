@@ -2559,11 +2559,11 @@ pub fn cluster_with(c: &p::Cluster, found: &Unreads) -> R<ClusterCfg> {
             // 観測のラベル（baggage）を読むだけのフィルタで、安全上の意味は無い。断ると、この設定の waypoint の
             // EDS のクラスタが全部使えなくなるので、警告の側
             Some(p::T_PEER_METADATA_UPSTREAM) => wire::warn_value::<p::Cluster>(40),
-            _ => {
+            other => {
                 return Err(format!(
                     "cluster {}: unsupported upstream filter \"{}\"",
                     c.name,
-                    crate::config::shown(&f.name)
+                    crate::config::shown(other.unwrap_or("without a typed_config"))
                 ))
             }
         }

@@ -437,7 +437,7 @@ fn f431_u4_3_cluster_updates_close_only_for_their_own_contents() {
     let rows = [
         (
             filter,
-            "unsupported upstream filter \"u4-3-filter\"",
+            "unsupported upstream filter \"type.example/x\"",
             false,
             false,
         ),
