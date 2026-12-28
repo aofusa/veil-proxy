@@ -1223,13 +1223,16 @@ mod tests {
             // ミラーは別のタスクが送るので、ランタイムを回しながら待つ
             let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut got = Vec::new();
-            for rx in [&seen, &mirrored] {
+            for (to, rx) in [("upstream", &seen), ("mirror", &mirrored)] {
                 loop {
                     if let Ok(h) = rx.try_recv() {
                         got.push(h);
                         break;
                     }
-                    assert!(std::time::Instant::now() < until, "no request arrived");
+                    assert!(
+                        std::time::Instant::now() < until,
+                        "no request arrived at the {to} within 10 s"
+                    );
                     crate::runtime::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
             }
@@ -1282,6 +1285,8 @@ mod tests {
                     "h2 (down, up)={protocols:?} {method} {path} token={}",
                     token.is_some()
                 );
+                // 往復の中で落ちたとき、どの組かを試験の出力に残す
+                eprintln!("{name}");
                 let mut headers = vec![("x-keep".to_string(), "1".to_string())];
                 headers.extend(names.iter().map(|n| (n.clone(), "forged".to_string())));
                 // 同じ名前の 2 つ目も残らない
