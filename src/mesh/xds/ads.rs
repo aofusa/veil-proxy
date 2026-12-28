@@ -811,7 +811,7 @@ fn apply_listeners(
                 errors.push(e);
                 // B-1111: 当てた版の在るリスナーは前の版のまま。無ければ、宛先を覚えて閉じる
                 if !subs.listeners.contains_key(&name) {
-                    subs.gate.set(&name, opens_or_internal(&l));
+                    subs.gate.set(&name, true);
                     remember_refused(&mut raw.refused_listeners, name, &l);
                 }
             }
