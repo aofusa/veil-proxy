@@ -545,6 +545,40 @@ fn b1151_a_failing_subscription_is_told_once() {
     });
 }
 
+/// probe (B-1348, not for merge): the retries of an unreachable controller reach whoever takes its port
+#[test]
+fn b1348_probe_stray_connections() {
+    run(async {
+        let ctl = Control::unreachable("all-unauthenticated");
+        let addr: SocketAddr = ctl.cfg.policy_addr.parse().unwrap();
+        let dst: SocketAddr = "192.0.2.77:80".parse().unwrap();
+        target(dst);
+        crate::runtime::spawn(watch_outbound(ctl.cfg.clone(), dst));
+        // another test's `bind(:0)` could be given this port
+        let l = std::net::TcpListener::bind(addr).unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        std::thread::spawn(move || {
+            while let Ok((mut s, _)) = l.accept() {
+                let mut b = [0u8; 24];
+                let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                let got = s
+                    .read(&mut b)
+                    .map(|n| b[..n].escape_ascii().to_string())
+                    .map_err(|e| e.kind());
+                s2.lock().unwrap().push(got);
+            }
+        });
+        crate::runtime::time::sleep(Duration::from_secs(2)).await;
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            seen.is_empty(),
+            "B1348 PROBE: {} connections at {addr} in 2s: {seen:?}",
+            seen.len()
+        );
+    });
+}
+
 /// ポート `port` の設定の置き場
 pub(super) fn in_target(port: u16) -> Arc<InPort> {
     let new = Arc::new(InPort {
