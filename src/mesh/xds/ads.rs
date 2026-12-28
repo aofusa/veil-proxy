@@ -247,25 +247,19 @@ fn initial_versions(raw: &RawResources, ty: &str) -> HashMap<String, String> {
     }
 }
 
-/// 張り直しで実際に伝える版: [`initial_versions`] に、待っている名前（`unmet`）と、一度も当たらず断っている名前を
-/// 版を空で足す。切断の間にサーバの側で消えた名前が `removed_resources` で返り、永久に待たない・拒否の文が残らない
+/// 張り直しで実際に伝える版: [`initial_versions`] に、断っている名前を版を空で足す（当てた版の在る物は、その版の
+/// まま）。待っている名前（[`Gate::unmet`]）は、断っている名前か、版を空で伝える閉じた受け口のどれか。切断の間にサーバの
+/// 側で消えた名前が `removed_resources` で返り、永久に待たない・拒否の文が残らない
 // B-1175
-fn reconnect_versions(
-    raw: &RawResources,
-    ty: &str,
-    unmet: &BTreeSet<String>,
-) -> HashMap<String, String> {
+fn reconnect_versions(raw: &RawResources, ty: &str) -> HashMap<String, String> {
     let mut versions = initial_versions(raw, ty);
-    let mut add = |name: &String| {
-        versions.entry(name.clone()).or_default();
+    let refused = match ty {
+        p::TYPE_CLUSTER => &raw.cluster_errors,
+        p::TYPE_LISTENER => &raw.listener_errors,
+        _ => return versions,
     };
-    match ty {
-        p::TYPE_CLUSTER => raw.cluster_errors.keys().for_each(&mut add),
-        p::TYPE_LISTENER => unmet
-            .iter()
-            .chain(raw.listener_errors.keys())
-            .for_each(&mut add),
-        _ => {}
+    for name in refused.keys() {
+        versions.entry(name.clone()).or_default();
     }
     versions
 }
@@ -305,8 +299,7 @@ async fn session(
         if first {
             return HashMap::new();
         }
-        let raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
-        reconnect_versions(&raw, ty, &subs.gate.unmet)
+        reconnect_versions(&RAW.lock().unwrap_or_else(|e| e.into_inner()), ty)
     };
     if cfg.workload_discovery {
         send(
@@ -3227,9 +3220,9 @@ mod tests {
         ];
         handle(b1111_lds(&listeners, &[]), &mut subs);
         handle(b1175_undecodable("b1175-re-undecodable"), &mut subs);
-        let tell = |subs: &Subs| {
+        let tell = || {
             let raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
-            reconnect_versions(&raw, p::TYPE_LISTENER, &subs.gate.unmet)
+            reconnect_versions(&raw, p::TYPE_LISTENER)
         };
         let names = [
             "b1175-re-refused",
@@ -3237,14 +3230,14 @@ mod tests {
             "b1175-re-undecodable",
         ];
         for name in names {
-            assert_eq!(tell(&subs).get(name), Some(&String::new()), "{name}");
+            assert_eq!(tell().get(name), Some(&String::new()), "{name}");
         }
         assert!(!subs.gate.ready);
         // サーバは、知らない名前を削除として返す
         assert!(b1175_apply(b1111_lds(&[], &names), &mut subs));
         assert!(subs.gate.ready);
         for name in names {
-            assert_eq!(tell(&subs).get(name), None, "{name}");
+            assert_eq!(tell().get(name), None, "{name}");
         }
     }
 
