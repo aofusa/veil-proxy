@@ -50,11 +50,6 @@ impl H2Service for MeshH2Service {
         resp_tx: Sender<H2RespMsg>,
         notify: Notify,
     ) {
-        // LDS の更新で設定が変わっていれば選び直す（HTTP でなくなったら古い設定のまま。接続は GOAWAY されない）
-        let refreshed = self.ctx.borrow().refreshed();
-        if let Some(r) = refreshed {
-            *self.ctx.borrow_mut() = r;
-        }
         let c = self.ctx.borrow().clone();
         // B-314: ストリームの処理の panic はそのストリームだけで止める
         crate::system::spawn_with_panic_catch(async move {
@@ -62,6 +57,31 @@ impl H2Service for MeshH2Service {
             drop(resp_tx);
             notify.notify();
         });
+    }
+
+    /// 受け口の更新で設定が変わっていれば選び直す。HTTP でなくなっていれば、この接続ではもう受けない
+    // B-1251・B-1156: 以前は、取り消された設定（認可・ルート）で、クライアントが接続を閉じるまで受け続けた
+    #[inline]
+    fn admit(&self) -> bool {
+        let refreshed = self.ctx.borrow().refreshed();
+        if let Some(r) = refreshed {
+            *self.ctx.borrow_mut() = r;
+            return true;
+        }
+        let c = self.ctx.borrow().clone();
+        if !c.is_closed() {
+            ftlog::debug!(
+                "[mesh] h2 connection from {}: its listener no longer serves HTTP, refusing new streams",
+                c.peer
+            );
+            *self.ctx.borrow_mut() = c.closed();
+        }
+        false
+    }
+
+    #[inline]
+    fn closing(&self) -> bool {
+        self.ctx.borrow().is_closed()
     }
 }
 

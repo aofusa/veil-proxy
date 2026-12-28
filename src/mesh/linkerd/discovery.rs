@@ -262,22 +262,42 @@ pub async fn inbound(port: u16) -> Option<Arc<InCfg>> {
     wait(&t.cfg, Duration::from_secs(3)).await
 }
 
+/// 続いている HTTP の接続から見た、宛先・ポートの今のポリシー。
+pub enum CurrentHcm {
+    /// HTTP の設定
+    Http(Arc<HttpCm>),
+    /// 届いているポリシーが HTTP を扱わない（TLS・opaque に替わった・読めないので断っている）
+    NotHttp,
+    /// ポリシーが届いていない（購読が無い・制御プレーンに繋がらない）
+    Unknown,
+}
+
 /// 接続の途中でポリシーが更新されたときの現在の HTTP の設定（要求ごとに呼ぶ。表を 1 回引くだけ）。
-pub fn current_hcm(direction: Direction, dst: SocketAddr) -> Option<Arc<HttpCm>> {
+pub fn current_hcm(direction: Direction, dst: SocketAddr) -> CurrentHcm {
     match direction {
-        Direction::Inbound => IN
+        Direction::Inbound => match IN
             .load()
             .get(&dst.port())
             .and_then(|t| t.cfg.load_full())
-            .map(|c| c.hcm.clone()),
+            .as_deref()
+        {
+            Some(c) => match c.proto {
+                InProto::Detect | InProto::Http1 | InProto::Http2 => {
+                    CurrentHcm::Http(c.hcm.clone())
+                }
+                InProto::Opaque | InProto::Tls => CurrentHcm::NotHttp,
+            },
+            None => CurrentHcm::Unknown,
+        },
         _ => match OUT
             .load()
             .get(&dst)
             .and_then(|t| t.cfg.load_full())
             .as_deref()
         {
-            Some(OutCfg::Http { hcm, .. }) => Some(hcm.clone()),
-            _ => None,
+            Some(OutCfg::Http { hcm, .. }) => CurrentHcm::Http(hcm.clone()),
+            Some(OutCfg::Opaque(_) | OutCfg::Tls(_)) => CurrentHcm::NotHttp,
+            None => CurrentHcm::Unknown,
         },
     }
 }
@@ -1957,6 +1977,13 @@ mod failure_tests;
 #[cfg(test)]
 #[path = "route_hosts_tests.rs"]
 mod route_hosts_tests;
+
+// 接続の途中で種類が HTTP でなくなったポリシー
+#[cfg(test)]
+// 理由付き allow: 試験のクライアント（同期のソケットの別スレッド。データプレーンの外）
+#[allow(clippy::disallowed_methods)]
+#[path = "kind_change_tests.rs"]
+mod kind_change_tests;
 
 // 本物の制御プレーンの応答の控えの変換
 #[cfg(test)]

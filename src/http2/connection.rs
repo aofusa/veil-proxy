@@ -86,6 +86,9 @@ pub struct Http2Connection<S> {
     conn_window_reopened: std::time::Instant,
     /// GOAWAY 送信済みフラグ
     goaway_sent: bool,
+    /// 接続を終えるために処理せず断った最初のストリーム（0 = 無い。[`Self::refuse_from`]）
+    #[cfg(feature = "mesh")]
+    refused_from: u32,
     /// GOAWAY 受信済みフラグ
     goaway_received: bool,
     /// GOAWAY で受信した last_stream_id (RFC 7540 Section 6.8)
@@ -409,6 +412,8 @@ where
             recv_held: 0,
             conn_window_reopened: now,
             goaway_sent: false,
+            #[cfg(feature = "mesh")]
+            refused_from: 0,
             goaway_received: false,
             goaway_last_stream_id: None,
             settings_ack_pending: false,
@@ -2702,6 +2707,16 @@ where
         Ok(())
     }
 
+    /// `stream_id` から後のストリームを処理しない（最初の呼び出しだけが効く）。この後に送る GOAWAY は、それより前の番号を
+    /// 最後に処理したストリームとして伝える（クライアントは、断られた要求を別の接続でやり直せる。RFC 9113 §6.8）
+    // B-1251
+    #[cfg(feature = "mesh")]
+    pub(crate) fn refuse_from(&mut self, stream_id: u32) {
+        if self.refused_from == 0 {
+            self.refused_from = stream_id;
+        }
+    }
+
     /// GOAWAY を送信
     pub async fn send_goaway(
         &mut self,
@@ -2713,6 +2728,12 @@ where
         }
 
         let last_stream_id = self.streams.max_client_stream_id();
+        #[cfg(feature = "mesh")]
+        let last_stream_id = match self.refused_from {
+            0 => last_stream_id,
+            // クライアントのストリームは奇数で、開いた番号より小さい番号は後から開けない
+            first => first.saturating_sub(2),
+        };
         let frame = self
             .frame_encoder
             .encode_goaway(last_stream_id, error_code as u32, debug_data);
