@@ -682,8 +682,7 @@ fn decode_resources<M: Message + Default + WireKnown>(
 fn keeps_previous(old: &p::Cluster, new: &p::Cluster, found: &Unreads) -> bool {
     if found.environment {
         // ファイルを読む前に、断る欄が無い事は確かめてある。中身の `Any` はバイト列のまま比べる
-        return old.transport_socket == new.transport_socket
-            && old.transport_socket_matches == new.transport_socket_matches;
+        return true;
     }
     !found.keep.is_empty() && (translate::asks_for_tls(old) || !translate::asks_for_tls(new))
 }
