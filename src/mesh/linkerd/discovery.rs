@@ -402,6 +402,9 @@ fn apply_outbound(cfg: &Arc<Config>, dst: SocketAddr, t: &OutTarget, pol: &p::Ou
         // 取り消す更新が当たらないまま開いている（B-1033）
         Err(e) => {
             tell_refused(&what, &e);
+            if t.cfg.load().is_some() {
+                return;
+            }
             OutCfg::Opaque(refuse_tcp())
         }
     };
@@ -434,6 +437,9 @@ fn apply_inbound(cfg: &Config, port: u16, t: &InPort, srv: &p::Server) {
         // B-1145: 読めないポリシーは、既定のポリシー（許可かもしれない）でも、前の設定（B-1033）でも代えない
         Err(e) => {
             tell_refused(&what, &e);
+            if t.cfg.load().is_some() {
+                return;
+            }
             refuse_inbound()
         }
     };
