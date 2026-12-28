@@ -76,6 +76,9 @@ pub fn main() -> i32 {
             return 1;
         }
     };
+    if let Some(w) = &cfg.default_policy_warning {
+        ftlog::warn!("[linkerd] {}", w);
+    }
     {
         // 既存のコンポーネント（TLS・HTTP/2）が読む実行時設定（kTLS は使わない）
         let mut rc = crate::config::RuntimeConfig::default();
