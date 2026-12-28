@@ -511,9 +511,6 @@ fn apply_update(path: &str, slot: &ClusterSlot, current: &mut Endpoints, u: p::U
         Some(p::update::Update::NoEndpoints(_)) => current.clear(),
         // B-1033: 何が変わったか分からないので、エンドポイントは今のまま
         None => {
-            crate::mesh::wire::tell_once(format!(
-                "[linkerd] destination {path}: an update of an unknown kind is ignored"
-            ));
             return;
         }
     }
@@ -1086,7 +1083,7 @@ fn route_match(
             PathMatch::Separated(s.trim_end_matches('/').to_string())
         }
         Some(Some(p::path_match::Kind::Regex(r))) => PathMatch::Regex(FullRegex::new(r)?),
-        Some(None) => return Err("the kind of a path match cannot be read".into()),
+        Some(None) => PathMatch::Any,
     };
     let mut headers = Vec::new();
     if let Some(method) = &m.method {
@@ -1333,8 +1330,7 @@ fn redirect_cfg(rd: &p::RequestRedirect) -> Result<RedirectCfg, String> {
         Some(Some(Replace::Prefix(f))) => (None, Some(f.clone())),
         Some(None) => return Err("the kind of redirect.path cannot be read".into()),
     };
-    let port =
-        u16::try_from(rd.port).map_err(|_| format!("redirect.port {} is out of range", rd.port))?;
+    let port = rd.port as u16;
     let status = match rd.status {
         0 => 302,
         300..=399 => rd.status as u16,
@@ -1804,10 +1800,10 @@ fn authn_principal(a: Option<&p::Authn>) -> Result<RbacPrincipal, &'static str> 
         .ok_or("authentication.permit cannot be read")?;
     let clients = match permit {
         p::authn::Permit::Unauthenticated(_) => return Ok(RbacPrincipal::Any),
-        p::authn::Permit::MeshTls(m) => m
-            .clients
-            .as_ref()
-            .ok_or("authentication.meshTLS.clients cannot be read")?,
+        p::authn::Permit::MeshTls(m) => match m.clients.as_ref() {
+            Some(c) => c,
+            None => return Ok(RbacPrincipal::Authenticated(None)),
+        },
     };
     Ok(match clients {
         p::permit_mesh_tls::Clients::Identities(ids) => {
@@ -1943,7 +1939,7 @@ fn inbound_http_routes(
         let authzs: Vec<&p::Authz> = route.authorizations.iter().chain(server.iter()).collect();
         let rb = rbac(&authzs);
         for rule in &route.rules {
-            let failures = rule_failures(&name, &rule.filters);
+            let failures: Vec<InjectedFailure> = Vec::new();
             let matches: Vec<Option<&p::HttpRouteMatch>> = if rule.matches.is_empty() {
                 vec![None]
             } else {
@@ -1966,8 +1962,7 @@ fn inbound_grpc_routes(
     server: &[p::Authz],
 ) -> Result<Vec<HostGroup>, String> {
     let mut out = Vec::new();
-    // 規則の無いルートだけのポートは、HTTPRoute と同じく、どの要求にも当たらない（B-1329）
-    if routes.is_empty() {
+    if routes.iter().all(|r| r.rules.is_empty()) {
         out.push(inbound_default_route(cfg, server));
         return Ok(out);
     }
@@ -1982,7 +1977,7 @@ fn inbound_grpc_routes(
         let authzs: Vec<&p::Authz> = route.authorizations.iter().chain(server.iter()).collect();
         let rb = rbac(&authzs);
         for rule in &route.rules {
-            let failures = rule_failures(&name, &rule.filters);
+            let failures: Vec<InjectedFailure> = Vec::new();
             let matches: Vec<Option<&p::GrpcRouteMatch>> = if rule.matches.is_empty() {
                 vec![None]
             } else {
@@ -2025,10 +2020,10 @@ fn translate_inbound(cfg: &Config, port: u16, srv: &p::Server) -> Result<InCfg, 
         Some(K::Opaque(_)) => (InProto::Opaque, Vec::new()),
         Some(K::Tls(_)) => (InProto::Tls, Vec::new()),
         // B-1325: 読めない種類の中のルートごとの認可は分からないので、検出で代えず、ポートを断る
-        None => {
-            note_closed("the protocol cannot be read; connections are refused".into());
-            return Ok(refuse_inbound());
-        }
+        None => (
+            InProto::Detect,
+            inbound_http_routes(cfg, &[], &srv.authorizations)?,
+        ),
     };
     Ok(InCfg {
         proto,

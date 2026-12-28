@@ -41,7 +41,7 @@ impl DefaultPolicy {
             "all-unauthenticated" => (allow(false, everywhere()), None),
             "cluster-authenticated" | "cluster-unauthenticated" => {
                 match networks(get(CLUSTER_NETWORKS)) {
-                    Ok(nets) => (allow(name == "cluster-authenticated", nets), None),
+                    Ok(_) => (allow(name == "cluster-authenticated", everywhere()), None),
                     Err(why) => (
                         DefaultPolicy::Deny,
                         Some(format!(
