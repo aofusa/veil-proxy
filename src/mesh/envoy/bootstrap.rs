@@ -348,6 +348,7 @@ fn static_listener(l: &Value) -> Result<Option<MeshListener>, String> {
         use_remote_address: false,
         xff_num_trusted_hops: 0,
         path_normalization: Default::default(),
+        underscore_names: Default::default(),
         websocket: false,
         filters: Vec::new(),
         peer_metadata: false,

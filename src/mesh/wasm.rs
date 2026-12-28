@@ -512,6 +512,7 @@ mod tests {
                 headers: &mut headers,
                 scheme: b"http",
                 eos: true,
+                framing: None,
             },
             ran,
         ));

@@ -9,8 +9,9 @@
 use super::httpcore::{self, LogError, ResponseFlag};
 use super::l7::{self, ConnCtx, Decision, Forward, LocalReply, ReqView};
 use super::limits::{Limits, Over};
+use super::model::UnderscoreNames;
 use super::upstream::{self, Alpn, UpIo};
-use crate::http_utils::{ChunkedDecoder, ChunkedFeedResult};
+use crate::http_utils::{ChunkedDecoder, ChunkedFeedResult, ChunkedState};
 use crate::runtime::handle::AsRawFd;
 use crate::runtime::io::{AsyncReadRent, AsyncWriteRentExt, BufferedReadState};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -33,13 +34,30 @@ const UNSENT_REPLY_WAIT: Duration = Duration::from_secs(1);
 /// 本文を読み残したまま中継した応答の後、下流を閉じる前に届く分を読み捨てる時間の上限（B-778）
 const UNREAD_LINGER: Duration = Duration::from_secs(1);
 
+/// 本文の区切り。chunked かを見る時は、`== Framing::Chunked` でなく [`Framing::is_chunked`] を使う
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Framing {
+pub enum Framing {
     None,
     Length(u64),
     Chunked,
+    /// 要求だけ: トレーラの名前を確かめる chunked（`_` を含む名前を断る・除く設定。[`Framing::check_trailers`]）
+    ChunkedChecked(UnderscoreNames),
     /// 応答だけ: 接続が閉じるまで
     UntilClose,
+}
+
+impl Framing {
+    /// 要求の本文が chunked なら、上流へ中継するトレーラの名前も確かめる物にする
+    pub(super) fn check_trailers(&mut self, names: UnderscoreNames) {
+        if *self == Framing::Chunked {
+            *self = Framing::ChunkedChecked(names);
+        }
+    }
+
+    #[inline]
+    fn is_chunked(self) -> bool {
+        matches!(self, Framing::Chunked | Framing::ChunkedChecked(_))
+    }
 }
 
 /// 下流の 1 接続を処理する。
@@ -143,7 +161,7 @@ where
         let Some(ReqHeadScan {
             mut headers,
             mut authority,
-            framing,
+            mut framing,
             mut keep_alive,
             upgrade,
             expect_continue,
@@ -189,6 +207,7 @@ where
                 headers: &mut headers,
                 scheme: if ctx.tls { b"https" } else { b"http" },
                 eos: matches!(framing, Framing::None | Framing::Length(0)),
+                framing: Some(&mut framing),
             },
         )
         .await;
@@ -701,6 +720,18 @@ impl std::fmt::Display for BadChunked {
 
 impl std::error::Error for BadChunked {}
 
+/// 名前に `_` を含むトレーラの在る要求（断る設定）。要求の頭はもう上流へ出ているので、上流の要求を途中で打ち切り、400 で閉じる
+#[derive(Debug)]
+struct UnderscoreTrailer;
+
+impl std::fmt::Display for UnderscoreTrailer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a trailer name contains an underscore")
+    }
+}
+
+impl std::error::Error for UnderscoreTrailer {}
+
 /// 本文が、送る側（要求ならクライアント）で終わった: 途中で閉じた・読み取りの誤り・止まった（[`io::ErrorKind::TimedOut`]）。
 /// 上流へ書けなかった誤りと見分ける印（B-755）。
 #[derive(Debug)]
@@ -720,7 +751,7 @@ impl std::error::Error for BodyCutOff {}
 #[cold]
 fn client_body_fault(e: &io::Error) -> Option<(u16, ResponseFlag)> {
     let cause = e.get_ref()?;
-    if cause.is::<BadChunked>() {
+    if cause.is::<BadChunked>() || cause.is::<UnderscoreTrailer>() {
         Some((400, ResponseFlag::DownstreamProtocolError))
     } else if !cause.is::<BodyCutOff>() {
         None
@@ -759,6 +790,62 @@ fn chunked_end(dec: &mut ChunkedDecoder, data: &[u8]) -> io::Result<Option<usize
             Err(io::Error::new(io::ErrorKind::InvalidData, BadChunked))
         }
     }
+}
+
+/// chunked の本文を、トレーラの節（大きさ 0 のチャンクの行の後ろ）の始まりまで読み進める。始まりが `data` の中か、その
+/// 終わりに在れば、位置を返す
+fn trailers_start(dec: &mut ChunkedDecoder, data: &[u8]) -> io::Result<Option<usize>> {
+    let mut i = 0;
+    while i < data.len() {
+        let n = match dec.state {
+            ChunkedState::ReadingTrailerLine => return Ok(Some(i)),
+            // チャンクの中身はまとめて読み進める
+            ChunkedState::ReadingChunkData => {
+                dec.chunk_remaining.clamp(1, (data.len() - i) as u64) as usize
+            }
+            _ => 1,
+        };
+        chunked_end(dec, &data[i..i + n])?;
+        i += n;
+    }
+    Ok((dec.state == ChunkedState::ReadingTrailerLine).then_some(i))
+}
+
+/// `acc[from..end]`（終わりの空行までそろったトレーラの節）から、名前に `_` を含む行を設定のとおり断るか、その場で除く。
+/// 戻り値は、除いた後の節の終わり（`end` より後ろの次の要求は、詰めてその後ろに残す）
+fn check_trailers(
+    acc: &mut BytesMut,
+    from: usize,
+    end: usize,
+    names: UnderscoreNames,
+) -> io::Result<usize> {
+    // 行末は CRLF だけで、行の中に LF は無い（厳格なデコーダが確かめた）
+    let (mut at, mut kept, mut dropped) = (from, from, false);
+    while at + 2 < end {
+        let next = memchr::memchr(b'\n', &acc[at..end]).map_or(end, |n| at + n + 1);
+        let line = &acc[at..next];
+        let name = memchr::memchr(b':', line).map_or(line, |n| &line[..n]);
+        // 空白で始まる行は、前の行の続きとも読める（RFC 9112 §5.2）。前の行を除いたなら、一緒に除く
+        let folded = matches!(line[0], b' ' | b'\t');
+        dropped = name.contains(&b'_') || (folded && dropped);
+        if !dropped {
+            if kept != at {
+                acc.copy_within(at..next, kept);
+            }
+            kept += next - at;
+        } else if names == UnderscoreNames::Reject {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                UnderscoreTrailer,
+            ));
+        }
+        at = next;
+    }
+    if kept != at {
+        acc.copy_within(at.., kept);
+        acc.truncate(acc.len() - (at - kept));
+    }
+    Ok(kept + (end - at))
 }
 
 /// 本文を読み捨てる（ローカル応答のあと接続を保つため）。
@@ -810,7 +897,7 @@ async fn discard_body<S: AsyncReadRent>(
                 return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
             }
         },
-        Framing::Chunked => {
+        Framing::Chunked | Framing::ChunkedChecked(_) => {
             // 読み捨てる本文は Content-Length と同じく 1MiB まで
             let mut dec = ChunkedDecoder::new_request(1024 * 1024);
             loop {
@@ -880,11 +967,57 @@ where
                 }
             }
         }
+        Framing::ChunkedChecked(names) => {
+            let mut dec = ChunkedDecoder::new_request(0);
+            loop {
+                if acc.is_empty() {
+                    reading.set(true);
+                    read_body(r, acc).await?;
+                    reading.set(false);
+                }
+                let Some(mut from) = trailers_start(&mut dec, acc)? else {
+                    let chunk = acc.split().freeze();
+                    total += chunk.len() as u64;
+                    let (res, _) = w.write_all(chunk).await;
+                    res?;
+                    continue;
+                };
+                // トレーラは、全部そろえて確かめてから渡す（大きさはデコーダが抑える）。そろっていなければ、手前の本文を先に渡す
+                let end = match chunked_end(&mut dec, &acc[from..])? {
+                    Some(n) => from + n,
+                    None => {
+                        if from > 0 {
+                            let chunk = acc.split_to(from).freeze();
+                            total += from as u64;
+                            from = 0;
+                            let (res, _) = w.write_all(chunk).await;
+                            res?;
+                        }
+                        loop {
+                            let fed = acc.len();
+                            reading.set(true);
+                            read_body(r, acc).await?;
+                            reading.set(false);
+                            if let Some(n) = chunked_end(&mut dec, &acc[fed..])? {
+                                break fed + n;
+                            }
+                        }
+                    }
+                };
+                let take = check_trailers(acc, from, end, names)?;
+                let chunk = acc.split_to(take).freeze();
+                total += take as u64;
+                let (res, _) = w.write_all(chunk).await;
+                res?;
+                return Ok(total);
+            }
+        }
     }
 }
 
-/// 本文が全部手元にあれば、その範囲（リトライで再送できる）。
-fn buffered_body(acc: &BytesMut, framing: Framing) -> Option<usize> {
+/// 本文が全部手元にあれば、その範囲（リトライで再送できる）。除く設定のトレーラは、ここで `acc` から除く（断る設定で
+/// 当たれば `None` = ミラーへは送らず、上流へ流す所で断る）。
+fn buffered_body(acc: &mut BytesMut, framing: Framing) -> Option<usize> {
     match framing {
         Framing::None | Framing::UntilClose => Some(0),
         Framing::Length(n) => {
@@ -896,6 +1029,13 @@ fn buffered_body(acc: &BytesMut, framing: Framing) -> Option<usize> {
                 Ok(Some(end)) if end <= RETRY_BODY_LIMIT => Some(end),
                 _ => None,
             }
+        }
+        Framing::ChunkedChecked(names) => {
+            let mut dec = ChunkedDecoder::new_request(0);
+            let from = trailers_start(&mut dec, acc).ok()??;
+            let end = from + chunked_end(&mut dec, &acc[from..]).ok()??;
+            let end = check_trailers(acc, from, end, names).ok()?;
+            (end <= RETRY_BODY_LIMIT).then_some(end)
         }
     }
 }
@@ -1234,7 +1374,7 @@ where
                     host_rw.unwrap_or(authority),
                     headers,
                     Bytes::copy_from_slice(&acc[..n]),
-                    framing == Framing::Chunked,
+                    framing.is_chunked(),
                 );
             }
         }
@@ -1242,7 +1382,7 @@ where
             // 本文を全部読めていて試行が残っていればリトライできる（Linkerd の昇格した HTTP/2 も同じ）
             let again = H2Again {
                 retry: retry.as_deref().filter(|_| attempt < max_attempts),
-                body_len: body_len.filter(|_| framing != Framing::Chunked),
+                body_len: body_len.filter(|_| !framing.is_chunked()),
                 limits: &mut limits,
                 attempt,
                 head_req,
@@ -1274,14 +1414,8 @@ where
                 }
             }
         }
-        let (req_headers, peer_req) = l7::upstream_request_headers(
-            ctx,
-            f,
-            headers,
-            attempt,
-            upgrade,
-            framing == Framing::Chunked,
-        );
+        let (req_headers, peer_req) =
+            l7::upstream_request_headers(ctx, f, headers, attempt, upgrade, framing.is_chunked());
         let host = host_rw.unwrap_or(authority);
         let head = request_head(method, up_path, &req_headers, host, host_rw.is_some());
         picked.begin();
@@ -1640,7 +1774,7 @@ async fn copy_resp_body<W: AsyncWriteRentExt>(
 ) -> io::Result<u64> {
     match framing {
         Framing::None => Ok(0),
-        Framing::Length(_) | Framing::Chunked => {
+        Framing::Length(_) | Framing::Chunked | Framing::ChunkedChecked(_) => {
             copy_req_body(up, rbuf, w, framing, &Cell::new(false)).await
         }
         Framing::UntilClose => {
@@ -1787,6 +1921,9 @@ where
             None => match framing {
                 Framing::Length(n) => length_into(io, acc, &st, n, &mut out.req_bytes).await,
                 Framing::Chunked => dechunk_into(io, acc, &st, &mut out.req_bytes).await,
+                Framing::ChunkedChecked(names) => {
+                    dechunk_checked(io, acc, &st, names, &mut out.req_bytes).await
+                }
                 _ => Ok(()),
             },
             Some(l) => {
@@ -1796,6 +1933,9 @@ where
                             length_into(io, acc, &st, n, &mut out.req_bytes).await
                         }
                         Framing::Chunked => dechunk_into(io, acc, &st, &mut out.req_bytes).await,
+                        Framing::ChunkedChecked(names) => {
+                            dechunk_checked(io, acc, &st, names, &mut out.req_bytes).await
+                        }
                         _ => Ok(()),
                     }
                 };
@@ -2125,6 +2265,40 @@ async fn dechunk_into<S: AsyncReadRent>(
     }
 }
 
+/// [`dechunk_into`] の、トレーラの名前を確かめる版（トレーラはどちらも上流へ渡さない。断る設定で当たれば誤り）
+async fn dechunk_checked<S: AsyncReadRent>(
+    io: &mut S,
+    acc: &mut BytesMut,
+    st: &crate::http2::upstream_mux::UpStream,
+    names: UnderscoreNames,
+    total: &mut u64,
+) -> io::Result<()> {
+    let mut dec = ChunkedDecoder::new_request(0);
+    while dec.state != ChunkedState::ReadingTrailerLine {
+        if acc.is_empty() {
+            read_body(io, acc).await?;
+        }
+        if dec.state != ChunkedState::ReadingChunkData {
+            // 枠を 1 バイトずつ（トレーラの始まりを越えない）
+            chunked_end(&mut dec, &acc[..1])?;
+            acc.advance(1);
+        } else if let (Some(chunk), _) = take_chunk_data(&mut dec, acc)? {
+            *total += chunk.len() as u64;
+            send_h2_body(st, chunk).await?;
+        }
+    }
+    let mut fed = 0;
+    loop {
+        if let Some(n) = chunked_end(&mut dec, &acc[fed..])? {
+            let end = check_trailers(acc, 0, fed + n, names)?;
+            acc.advance(end);
+            return Ok(());
+        }
+        fed = acc.len();
+        read_body(io, acc).await?;
+    }
+}
+
 /// Content-Length の本文を HTTP/2 のストリームへ送る。
 async fn length_into<S: AsyncReadRent>(
     io: &mut S,
@@ -2204,6 +2378,7 @@ mod tests {
             use_remote_address: false,
             xff_num_trusted_hops: 0,
             path_normalization: Default::default(),
+            underscore_names: Default::default(),
             websocket: false,
             filters: Vec::new(),
             peer_metadata: false,
@@ -2416,11 +2591,11 @@ mod tests {
 
     #[test]
     fn buffered_body_detection() {
-        let acc = BytesMut::from(&b"hello"[..]);
-        assert_eq!(buffered_body(&acc, Framing::Length(5)), Some(5));
-        assert_eq!(buffered_body(&acc, Framing::Length(6)), None);
-        let acc = BytesMut::from(&b"0\r\n\r\n"[..]);
-        assert_eq!(buffered_body(&acc, Framing::Chunked), Some(5));
+        let mut acc = BytesMut::from(&b"hello"[..]);
+        assert_eq!(buffered_body(&mut acc, Framing::Length(5)), Some(5));
+        assert_eq!(buffered_body(&mut acc, Framing::Length(6)), None);
+        let mut acc = BytesMut::from(&b"0\r\n\r\n"[..]);
+        assert_eq!(buffered_body(&mut acc, Framing::Chunked), Some(5));
     }
 
     /// 長さの無い応答を返す上流（TLS。`close_notify` を送るかを選ぶ）か平文の上流（`None`）への要求を HTTP/1.1 の下流で
@@ -2667,6 +2842,7 @@ mod tests {
             use_remote_address: false,
             xff_num_trusted_hops: 0,
             path_normalization: Default::default(),
+            underscore_names: Default::default(),
             websocket: false,
             filters: Vec::new(),
             peer_metadata: false,

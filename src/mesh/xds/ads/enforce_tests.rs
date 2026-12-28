@@ -227,7 +227,7 @@ fn check_reason(case: &str, why: &str, field: &str, kept: bool, wrong: &mut Vec<
 #[test]
 #[serial_test::serial(trust_gen)]
 fn f431_u4_3_listener_fields_close_where_they_are() {
-    let rows: [Row; 14] = [
+    let rows: [Row; 15] = [
         // 受け口の直下・受け口のフィルタ・鎖の選び方・一致の条件: 受け口ごと
         (
             "listener",
@@ -287,6 +287,14 @@ fn f431_u4_3_listener_fields_close_where_they_are() {
             "HttpConnectionManager.path_normalization_options (43)",
             "closed tcp tcp",
             false,
+        ),
+        // B-1306: 知らない値を「通す」に丸めない
+        (
+            "hcm",
+            || f(35, n(5, 3)),
+            "HcmHttpProtocolOptions.headers_with_underscores_action = 3",
+            "closed tcp tcp",
+            true,
         ),
         // 中の `Any` の中の知らない番号も、同じに前の版を残す
         (

@@ -1758,7 +1758,7 @@ pub struct HttpConnectionManager {
     pub upgrade_configs: Vec<HcmUpgradeConfig>,
     #[prost(oneof = "hcm::RouteSpecifier", tags = "3, 4")]
     pub route_specifier: Option<hcm::RouteSpecifier>,
-    /// まだ使わない。定義は、走査が中の欄を 1 つずつ名前で出すため（`headers_with_underscores_action` を含む）
+    /// 読むのは `headers_with_underscores_action` だけ（ほかの欄は、走査が 1 つずつ名前で警告する）
     #[prost(message, optional, tag = "35")]
     pub common_http_protocol_options: Option<HcmHttpProtocolOptions>,
 }
@@ -1785,11 +1785,15 @@ pub struct HcmUpgradeConfig {
 #[wire(warn(2, "max_headers_count"))]
 #[wire(warn(3, "max_connection_duration"))]
 #[wire(warn(4, "max_stream_duration"))]
-#[wire(warn(5, "headers_with_underscores_action"))]
 #[wire(warn(6, "max_requests_per_connection"))]
 #[wire(warn(7, "max_response_headers_kb"))]
 #[wire(warn(8, "max_connection_duration_jitter"))]
-pub struct HcmHttpProtocolOptions {}
+pub struct HcmHttpProtocolOptions {
+    /// 0 = ALLOW, 1 = REJECT_REQUEST, 2 = DROP_HEADER。安全上の設定なので、知らない値は断る
+    #[prost(int32, tag = "5")]
+    #[wire(values(0..=2), deny)]
+    pub headers_with_underscores_action: i32,
+}
 
 pub mod hcm {
     #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]

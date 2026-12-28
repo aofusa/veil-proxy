@@ -386,6 +386,7 @@ async fn task(
             headers: &mut headers,
             scheme: &scheme,
             eos: req_rx.is_none() && rq.body.is_empty(),
+            framing: None,
         },
     )
     .await;

@@ -552,6 +552,30 @@ pub enum XfccMode {
     AlwaysForwardOnly,
 }
 
+/// クライアントの要求の、名前に `_` を含むヘッダとトレーラの扱い（HCM の `headers_with_underscores_action`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnderscoreNames {
+    /// そのまま通す（欄が無い時も。名前を見ない）
+    #[default]
+    Allow,
+    /// 要求を断る
+    Reject,
+    /// そのヘッダを、初めから無かった物として除く
+    Drop,
+}
+
+impl UnderscoreNames {
+    /// xDS の列挙値から。知らない値を「通す」に丸めない
+    pub fn from_xds(v: i32) -> Result<Self, String> {
+        match v {
+            0 => Ok(UnderscoreNames::Allow),
+            1 => Ok(UnderscoreNames::Reject),
+            2 => Ok(UnderscoreNames::Drop),
+            _ => Err(format!("unknown headers_with_underscores_action {v}")),
+        }
+    }
+}
+
 /// HTTP の接続マネージャ（Envoy の HCM）。
 #[derive(Debug)]
 pub struct HttpCm {
@@ -570,6 +594,8 @@ pub struct HttpCm {
     pub xff_num_trusted_hops: u32,
     /// 要求のパスの正規化（ルート・RBAC・JWT の照合の前。F-236 の F5）
     pub path_normalization: crate::mesh::path_norm::PathNormalization,
+    /// 名前に `_` を含む要求のヘッダの扱い（どのフィルタより前）
+    pub underscore_names: UnderscoreNames,
     pub websocket: bool,
     /// HTTP フィルタ（順序どおり。fault・cors・rbac 等。未知で任意のものは除いてある）
     pub filters: Vec<HttpFilterCfg>,

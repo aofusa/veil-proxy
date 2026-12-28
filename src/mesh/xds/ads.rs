@@ -687,7 +687,7 @@ fn keeps_previous(old: &p::Cluster, new: &p::Cluster, found: &Unreads) -> bool {
             && old.transport_socket_matches == new.transport_socket_matches
             // `auto_sni`・`auto_san_validation` はここ。TLS に関わらない所だけの違いでも閉じる（安全な側の近似）
             && old.typed_extension_protocol_options == new.typed_extension_protocol_options
-            // ORIGINAL_DST は一致の表を引かない
+            // ORIGINAL_DST は条件の空の項だけを引く
             && old.r#type == new.r#type
             // 一致の表の在る静的・DNS のクラスタは、接続先のメタデータが送り方を選ぶ
             && (old.transport_socket_matches.is_empty()
@@ -3001,7 +3001,6 @@ mod tests {
             "Cookie.ttl (2)",
             "CustomTag.value (6)",
             "FilterChain.transport_socket_connect_timeout (9)",
-            "HcmHttpProtocolOptions.headers_with_underscores_action (5)",
             "HcmHttpProtocolOptions.idle_timeout (1)",
             "HttpConnectionManager.http2_protocol_options (9)",
             "HttpConnectionManager.http_protocol_options (8)",
