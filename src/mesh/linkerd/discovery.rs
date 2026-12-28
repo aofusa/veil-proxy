@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) const OUTBOUND_WATCH: &str = "/io.linkerd.proxy.outbound.OutboundPolicies/Watch";
 pub(super) const INBOUND_WATCH: &str = "/io.linkerd.proxy.inbound.InboundServerPolicies/WatchPort";
@@ -119,6 +119,17 @@ impl HostPattern {
 
 pub struct OutTarget {
     pub cfg: ArcSwapOption<OutCfg>,
+    /// 最初のポリシーを待つ期限（購読を頼んだ時から [`POLICY_WAIT`]。過ぎた後の接続は待たない。B-1335）
+    until: Instant,
+}
+
+impl OutTarget {
+    fn new() -> Self {
+        OutTarget {
+            cfg: ArcSwapOption::empty(),
+            until: Instant::now() + POLICY_WAIT,
+        }
+    }
 }
 
 /// inbound のポートの設定。
@@ -229,27 +240,69 @@ fn backends_of(oc: &OutCfg) -> Vec<Arc<ClusterSlot>> {
     v
 }
 
-async fn wait<T>(slot: &ArcSwapOption<T>, timeout: Duration) -> Option<Arc<T>> {
-    let start = std::time::Instant::now();
-    loop {
-        if let Some(c) = slot.load_full() {
-            return Some(c);
-        }
-        if start.elapsed() >= timeout {
-            return None;
-        }
-        crate::runtime::time::sleep(Duration::from_millis(2)).await;
+// ---------------------------------------------------------------------------
+// 最初のポリシー・端点を待つ接続（B-1335）。認可の前の接続が fd と起床を積み上げないようにする
+// ---------------------------------------------------------------------------
+
+/// 待つ期限。接続 1 本はこれより長く待たない
+const POLICY_WAIT: Duration = Duration::from_secs(3);
+/// 待つ間の見回りの間（倍々に伸ばし、上限まで）
+const POLL_FIRST: Duration = Duration::from_millis(2);
+const POLL_MAX: Duration = Duration::from_millis(64);
+/// ワーカー 1 本で同時に待てる接続の数（超えた接続は閉じる）
+const MAX_WAITING: usize = 1024;
+
+thread_local! {
+    /// このワーカーで、最初のポリシー・端点を待っている接続の数
+    static WAITING: Cell<usize> = const { Cell::new(0) };
+}
+
+/// 待っている接続 1 本の分。drop（接続のタスクが途中で捨てられた時も）で返す
+struct Waiting;
+
+impl Waiting {
+    fn enter() -> Option<Self> {
+        let n = WAITING.get();
+        (n < MAX_WAITING).then(|| {
+            WAITING.set(n + 1);
+            Waiting
+        })
     }
 }
 
-/// outbound の宛先の設定（初めての宛先なら購読を依頼して届くまで待つ。`None` は、制御プレーンの答えがまだ無い）。
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        WAITING.set(WAITING.get() - 1);
+    }
+}
+
+/// 同時に待つ接続が上限を超えた。接続は閉じる（既定のポリシーで通さない）
+#[derive(Debug)]
+pub struct TooManyWaiting;
+
+/// `ready` が値を返すか `until` を過ぎるまで見回る
+async fn poll_until<T>(until: Instant, mut ready: impl FnMut() -> Option<T>) -> Option<T> {
+    let mut step = POLL_FIRST;
+    loop {
+        if let Some(v) = ready() {
+            return Some(v);
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        crate::runtime::time::sleep(step.min(left)).await;
+        step = (step * 2).min(POLL_MAX);
+    }
+}
+
+/// outbound の宛先の設定（初めての宛先なら購読を依頼して届くまで待つ。`None` は、制御プレーンの答えがまだ無いか、
+/// 待つ接続が上限を超えた。どちらも接続は閉じる）。
 pub async fn outbound(dst: SocketAddr) -> Option<Arc<OutCfg>> {
     let t = match OUT.load().get(&dst) {
         Some(t) => t.clone(),
         None => {
-            let t = Arc::new(OutTarget {
-                cfg: ArcSwapOption::empty(),
-            });
+            let t = Arc::new(OutTarget::new());
             let mut created = None;
             OUT.rcu(|m| {
                 let mut m = (**m).clone();
@@ -260,18 +313,35 @@ pub async fn outbound(dst: SocketAddr) -> Option<Arc<OutCfg>> {
             created.unwrap_or(t)
         }
     };
-    let start = std::time::Instant::now();
-    let oc = wait(&t.cfg, Duration::from_secs(3)).await?;
+    // ポリシーと端点が在る接続は、数にも時計にも触らない
+    let mut held = None;
+    let mut limit = None;
+    let oc = match t.cfg.load_full() {
+        Some(c) => c,
+        None => {
+            held = Some(Waiting::enter()?);
+            limit = Some(Instant::now() + POLICY_WAIT);
+            // 期限はスロットを作った時から（過ぎていれば、眠らずに返る）
+            poll_until(t.until, || t.cfg.load_full()).await?
+        }
+    };
     // バックエンドのエンドポイントが届くまで待つ（最初の要求を `no healthy upstream` にしない）
     let slots = backends_of(&oc);
-    while !slots.iter().all(|s| resolved(&s.name)) && start.elapsed() < Duration::from_secs(3) {
-        crate::runtime::time::sleep(Duration::from_millis(2)).await;
+    let pending = |s: &Arc<ClusterSlot>| !resolved(&s.name) && s.requested.elapsed() < POLICY_WAIT;
+    if slots.iter().any(pending) {
+        if held.is_none() {
+            held = Some(Waiting::enter()?);
+        }
+        // ポリシーの待ちと合わせても、接続 1 本の上限を超えない
+        let limit = limit.unwrap_or_else(|| Instant::now() + POLICY_WAIT);
+        poll_until(limit, || (!slots.iter().any(pending)).then_some(())).await;
     }
+    drop(held);
     Some(oc)
 }
 
-/// inbound のポートの設定。
-pub async fn inbound(port: u16) -> Option<Arc<InCfg>> {
+/// inbound のポートの設定（`Ok(None)` は、期限までに答えが無い = 呼び出し側が既定のポリシーで判定する）。
+pub async fn inbound(port: u16) -> Result<Option<Arc<InCfg>>, TooManyWaiting> {
     let t = match IN.load().get(&port) {
         Some(t) => t.clone(),
         None => {
@@ -288,7 +358,12 @@ pub async fn inbound(port: u16) -> Option<Arc<InCfg>> {
             created.unwrap_or(t)
         }
     };
-    wait(&t.cfg, Duration::from_secs(3)).await
+    if let Some(c) = t.cfg.load_full() {
+        return Ok(Some(c));
+    }
+    let _held = Waiting::enter().ok_or(TooManyWaiting)?;
+    // B-1335: 期限は接続ごと。スロットごとにすると、後から届くポリシーの代わりに既定のポリシーで判定する接続が増える
+    Ok(poll_until(Instant::now() + POLICY_WAIT, || t.cfg.load_full()).await)
 }
 
 /// 続いている HTTP の接続から見た、宛先・ポートの今のポリシー。
@@ -2901,6 +2976,11 @@ mod kind_change_tests;
 #[cfg(test)]
 #[path = "fixture_tests.rs"]
 mod fixture_tests;
+
+// B-1335: 最初のポリシー・端点を待つ接続の期限・見回り・上限
+#[cfg(test)]
+#[path = "waiting_tests.rs"]
+mod waiting_tests;
 
 #[cfg(test)]
 mod tests {

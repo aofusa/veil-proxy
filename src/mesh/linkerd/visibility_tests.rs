@@ -218,9 +218,7 @@ fn f431_u5b_translation_warnings_are_told_once() {
         http2: None,
     });
     let pol = policy(Some(kind));
-    let t = OutTarget {
-        cfg: ArcSwapOption::empty(),
-    };
+    let t = OutTarget::new();
     take_told();
     for _ in 0..3 {
         apply_outbound(&cfg, dst(), &t, &pol);
@@ -320,9 +318,7 @@ fn f431_u5b_unreachable_destinations_do_not_use_up_the_warnings() {
     let e = CallError::Other("connection refused".into());
     for i in 0..2000u32 {
         let to = SocketAddr::from((std::net::Ipv4Addr::from(0x0a00_0000 + i), 80));
-        let t = OutTarget {
-            cfg: ArcSwapOption::empty(),
-        };
+        let t = OutTarget::new();
         let mut errors = WatchErrors::new(format!("[linkerd] outbound policy for {to}"));
         let (then, closed) = outbound_unanswered(&cfg, to, &t, &e);
         assert!(closed);
@@ -536,9 +532,7 @@ fn f431_u5b_an_unknown_number_in_a_path_update_closes() {
     };
     h.routes[0].rules[0].matches = matches;
 
-    let t = OutTarget {
-        cfg: ArcSwapOption::empty(),
-    };
+    let t = OutTarget::new();
     assert!(!apply_outbound(
         &cfg,
         dst(),

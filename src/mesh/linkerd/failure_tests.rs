@@ -493,9 +493,7 @@ pub(super) fn policy(kind: Option<p::outbound_protocol::Kind>) -> p::OutboundPol
 
 /// 宛先 `dst` の設定の置き場（在れば今の物）
 pub(super) fn target(dst: SocketAddr) -> Arc<OutTarget> {
-    let new = Arc::new(OutTarget {
-        cfg: ArcSwapOption::empty(),
-    });
+    let new = Arc::new(OutTarget::new());
     OUT.rcu(|m| {
         let mut m = (**m).clone();
         m.entry(dst).or_insert_with(|| new.clone());
