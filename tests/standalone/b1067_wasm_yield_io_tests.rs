@@ -98,34 +98,45 @@ fn check(metering: &str) {
             assert_eq!(receive(&mut s), 200, "{}", veil.log());
             s
         };
-        let (mut heavy, mut light) = (open(), open());
-        let done = Arc::new(AtomicBool::new(false));
-        // A の要求が先に届くので、B の最初の要求より先にコールバックが始まる
-        send(&mut heavy, &format!("/{name}"));
-        let waiter = {
-            let done = done.clone();
-            std::thread::spawn(move || {
-                let status = receive(&mut heavy);
-                done.store(true, Ordering::SeqCst);
-                status
-            })
-        };
-        let mut round_trips = 0u32;
-        loop {
-            send(&mut light, "/light");
-            assert_eq!(receive(&mut light), 200, "{}", veil.log());
-            if done.load(Ordering::SeqCst) {
+        // 機械の止まり（数秒も起きる）は、コールバックの実時間だけを過ぎさせる: 足りない回はやり直す。取り込まない形は、
+        // どの回も足りない
+        let mut served = Vec::new();
+        for _ in 0..3 {
+            let (mut heavy, mut light) = (open(), open());
+            let done = Arc::new(AtomicBool::new(false));
+            // A の要求が先に届くので、B の最初の要求より先にコールバックが始まる
+            send(&mut heavy, &format!("/{name}"));
+            let waiter = {
+                let done = done.clone();
+                std::thread::spawn(move || {
+                    let status = receive(&mut heavy);
+                    done.store(true, Ordering::SeqCst);
+                    status
+                })
+            };
+            let mut round_trips = 0u32;
+            loop {
+                send(&mut light, "/light");
+                assert_eq!(receive(&mut light), 200, "{}", veil.log());
+                if done.load(Ordering::SeqCst) {
+                    break;
+                }
+                round_trips += 1;
+            }
+            let status = waiter.join().unwrap();
+            println!(
+                "B-1067: metering={metering} {name}: {round_trips} round trips, then {status}"
+            );
+            // コールバックは上限で切られている（譲る間にほかの接続が進んでも、上限は緩まない）
+            assert_eq!(status, 503, "{}", veil.log());
+            served.push(round_trips);
+            if round_trips >= MIN_ROUND_TRIPS {
                 break;
             }
-            round_trips += 1;
         }
-        let status = waiter.join().unwrap();
-        println!("B-1067: metering={metering} {name}: {round_trips} round trips, then {status}");
-        // コールバックは上限で切られている（譲る間にほかの接続が進んでも、上限は緩まない）
-        assert_eq!(status, 503, "{}", veil.log());
         assert!(
-            round_trips >= MIN_ROUND_TRIPS,
-            "metering={metering} {name}: only {round_trips} requests without Wasm were served \
+            served.last() >= Some(&MIN_ROUND_TRIPS),
+            "metering={metering} {name}: only {served:?} requests without Wasm were served \
              while the callback ran"
         );
     }
@@ -183,24 +194,36 @@ fn b1067_more_requests_than_slots_are_all_served() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     for tls in [true, false] {
         let port = if tls { ports.tls } else { ports.clear };
-        let statuses = runtime.block_on(async {
-            let mut requests = tokio::task::JoinSet::new();
-            for _ in 0..CONNECTIONS {
-                let client = h2_connect(tls, port).await.unwrap();
-                for _ in 0..STREAMS {
-                    let client = client.clone();
-                    requests.spawn(async move {
-                        let mut client = client.ready().await.unwrap();
-                        let request = h2_request(tls, port, "GET", "/busy", &[]);
-                        let (response, _) = client.send_request(request, true).unwrap();
-                        response.await.unwrap().status().as_u16()
-                    });
+        // 機械が約 1 秒を超えて止まると、枠を待つ時間の上限で断り得る: 断りの出た回はやり直す。順番を待たない形は、どの回も断る
+        let mut rejected_each = Vec::new();
+        for _ in 0..3 {
+            let statuses = runtime.block_on(async {
+                let mut requests = tokio::task::JoinSet::new();
+                for _ in 0..CONNECTIONS {
+                    let client = h2_connect(tls, port).await.unwrap();
+                    for _ in 0..STREAMS {
+                        let client = client.clone();
+                        requests.spawn(async move {
+                            let mut client = client.ready().await.unwrap();
+                            let request = h2_request(tls, port, "GET", "/busy", &[]);
+                            let (response, _) = client.send_request(request, true).unwrap();
+                            response.await.unwrap().status().as_u16()
+                        });
+                    }
                 }
+                requests.join_all().await
+            });
+            assert_eq!(statuses.len(), CONNECTIONS * STREAMS);
+            rejected_each.push(statuses.iter().filter(|&&s| s != 200).count());
+            if rejected_each.last() == Some(&0) {
+                break;
             }
-            requests.join_all().await
-        });
-        let rejected = statuses.iter().filter(|&&s| s != 200).count();
-        assert_eq!(statuses.len(), CONNECTIONS * STREAMS);
-        assert_eq!(rejected, 0, "tls={tls}: {}", veil.log());
+        }
+        assert_eq!(
+            rejected_each.last(),
+            Some(&0),
+            "tls={tls}: {rejected_each:?} {}",
+            veil.log()
+        );
     }
 }

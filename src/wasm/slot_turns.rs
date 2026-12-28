@@ -442,6 +442,15 @@ mod tests {
         pool.ended.borrow().clone()
     }
 
+    /// 列に `n` 人並ぶまで待つ
+    async fn queued(n: usize) {
+        let since = Instant::now();
+        while counts().2 < n {
+            assert!(since.elapsed() < Duration::from_secs(30), "not queued");
+            crate::runtime::yield_now().await;
+        }
+    }
+
     fn poll_once(f: &mut Pin<Box<impl Future>>) -> bool {
         let mut cx = Context::from_waker(Waker::noop());
         f.as_mut().poll(&mut cx).is_ready()
@@ -461,7 +470,7 @@ mod tests {
             for name in 0..4 {
                 crate::runtime::spawn(create(Rc::clone(&pool), name, 1));
             }
-            crate::runtime::time::sleep(Duration::from_millis(5)).await;
+            queued(4).await;
             assert_eq!(counts(), (1, 0, 4));
             pool.free.set(4);
             let ended = ended(&pool, 4).await;
@@ -480,10 +489,17 @@ mod tests {
             return;
         }
         crate::runtime::block_on(async {
+            // 機械が止まっても、試しの数が上限に届く前に、待つ時間の上限で列を抜けない
+            let _wait = ShortQueueWait::new(Duration::from_secs(300));
             let pool = Rc::new(Pool::default());
             let _running = SlotHold::new();
             crate::runtime::spawn(create(Rc::clone(&pool), 0, 8));
+            let since = Instant::now();
             while pool.ended.borrow().is_empty() {
+                assert!(
+                    since.elapsed() < Duration::from_secs(30),
+                    "the waiter never gives up"
+                );
                 drop(SlotHold::new());
                 crate::runtime::yield_now().await;
             }
@@ -521,29 +537,23 @@ mod tests {
         });
     }
 
-    /// 走れるものが在る間に長く並んだ人は、それが無くなっても（枠はほかに取られた）、すぐにはあきらめない
+    /// 走れるものが在る間に長く並んだ人は、それが無くなっても（枠はほかに取られた）、すぐにはあきらめない。機械の速さに依らない
+    /// ように、並んだ時刻を渡して、あきらめてよくなる時刻を見る
     #[test]
     fn b1067_patience_starts_when_nothing_can_run() {
-        if !runtime_available() {
-            eprintln!("io_uring unavailable; skipping");
-            return;
-        }
-        crate::runtime::block_on(async {
-            let _wait = ShortQueueWait::new(Duration::from_secs(300));
-            let pool = Rc::new(Pool::default());
-            let running = SlotHold::new();
-            for name in 0..3 {
-                crate::runtime::spawn(create(Rc::clone(&pool), name, 1));
-            }
-            crate::runtime::time::sleep(PATIENCE * 2).await;
-            assert_eq!(counts(), (1, 0, 3));
-            drop(running);
-            crate::runtime::time::sleep(Duration::from_millis(5)).await;
-            assert_eq!(counts(), (0, 0, 3), "gave up");
-            pool.free.set(3);
-            let ended = ended(&pool, 3).await;
-            assert!(ended.iter().all(|e| e.1), "{ended:?}");
-        });
+        let running = SlotHold::new();
+        let mut wait = SlotWait::new(Some(1));
+        let before = Instant::now();
+        // [`PATIENCE`] より長く並んでいた
+        wait.since = before.checked_sub(PATIENCE * 2);
+        assert!(wait.since.is_some());
+        wait.seat = Some(WORKER.with(|w| w.line.join(Waker::noop())));
+        assert_eq!(wait.gives_up_at(), None, "something can run");
+        drop(running);
+        let at = wait.gives_up_at().expect("nothing can run");
+        assert!(at >= before + PATIENCE, "gives up at once");
+        drop(wait);
+        assert_eq!(counts(), (0, 0, 0));
     }
 
     /// 並んでいる途中で落ちた人（先頭・途中）は席を残さず、次の人が進む
@@ -563,7 +573,7 @@ mod tests {
             for name in 2..4 {
                 crate::runtime::spawn(create(Rc::clone(&pool), name, 1));
             }
-            crate::runtime::time::sleep(Duration::from_millis(5)).await;
+            queued(4).await;
             assert_eq!(counts(), (1, 0, 4));
             drop(second);
             drop(first);

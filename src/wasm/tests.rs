@@ -2512,12 +2512,13 @@ mod failure_policy_tests {
         });
     }
 
-    /// `tasks` 個の要求を、このワーカーで同時に始め、断られた（503 の）数を返す
+    /// `tasks` 個の要求を、このワーカーで同時に始め、(断られた（503 の）数, このワーカーが走れなかった時間の最長) を返す
     #[cfg(not(target_os = "openbsd"))]
-    async fn rejected_of(f: &Arc<Fixture>, tasks: usize) -> usize {
+    async fn rejected_of(f: &Arc<Fixture>, tasks: usize) -> (usize, std::time::Duration) {
         use std::cell::Cell;
         use std::rc::Rc;
         let (done, rejected) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let (mut ran_at, mut longest) = (std::time::Instant::now(), std::time::Duration::ZERO);
         for _ in 0..tasks {
             let (f, done, rejected) = (f.clone(), done.clone(), rejected.clone());
             crate::runtime::spawn(async move {
@@ -2540,8 +2541,11 @@ mod failure_policy_tests {
         }
         while done.get() < tasks {
             crate::runtime::sleep(std::time::Duration::from_millis(1)).await;
+            let now = std::time::Instant::now();
+            longest = longest.max(now - ran_at);
+            ran_at = now;
         }
-        rejected.get()
+        (rejected.get(), longest)
     }
 
     /// `turns` 周する起動時のコールバック（800 万周で数 ms〜十数 ms。何度も譲る）
@@ -2576,7 +2580,7 @@ mod failure_policy_tests {
             .unwrap();
             let f = Arc::new(f);
             crate::runtime::block_on(async move {
-                let rejected = rejected_of(&f, 64).await;
+                let (rejected, _) = rejected_of(&f, 64).await;
                 let exhausted = crate::wasm::resident_tests::pool_exhausted();
                 assert_eq!(
                     rejected, 0,
@@ -2605,19 +2609,35 @@ mod failure_policy_tests {
         })
         .unwrap();
         let f = Arc::new(f);
-        let workers: Vec<_> = (0..2)
-            .map(|_| {
-                let f = f.clone();
-                std::thread::spawn(move || {
-                    let _wait = crate::wasm::resident_tests::ShortQueueWait::new(
-                        std::time::Duration::from_secs(300),
-                    );
-                    crate::runtime::block_on(async move { rejected_of(&f, 128).await })
+        // 枠を持つワーカーのスレッドが止まると（混んだ機械では数秒も起きる）、もう 1 つのワーカーは約 127 ms であきらめる。
+        // 断りは、どちらかのワーカーが `STALL` 以上走れなかった回だけ許して回し直す。止まりの無い回に断れば落ちる
+        const STALL: std::time::Duration = std::time::Duration::from_millis(40);
+        let mut stalled_rounds = Vec::new();
+        for _ in 0..10 {
+            let workers: Vec<_> = (0..2)
+                .map(|_| {
+                    let f = f.clone();
+                    std::thread::spawn(move || {
+                        let _wait = crate::wasm::resident_tests::ShortQueueWait::new(
+                            std::time::Duration::from_secs(300),
+                        );
+                        crate::runtime::block_on(async move { rejected_of(&f, 128).await })
+                    })
                 })
-            })
-            .collect();
-        let rejected: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
-        assert_eq!(rejected, [0, 0]);
+                .collect();
+            let ran: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+            let rejected = [ran[0].0, ran[1].0];
+            if rejected == [0, 0] {
+                return;
+            }
+            let longest = ran[0].1.max(ran[1].1);
+            assert!(
+                longest >= STALL,
+                "rejected {rejected:?} while the workers kept running (longest gap {longest:?})"
+            );
+            stalled_rounds.push((rejected, longest));
+        }
+        panic!("requests were rejected in every round: {stalled_rounds:?}");
     }
 }
 
