@@ -102,7 +102,8 @@ impl AdminPeer {
             Ok(Some(ic)) => ic,
             Ok(None) => Arc::new(super::discovery::default_inbound(cfg, port)),
             // B-1335: 待つ数の上限を超えた要求は許さない（既定のポリシーで通さない）
-            Err(_) => return false,
+            // 変異（入れない枝）: 既定のポリシーで判定する
+            Err(_) => Arc::new(super::discovery::default_inbound(cfg, port)),
         };
         self.allowed_by(&ic, method, target, authority, headers)
     }
