@@ -115,10 +115,12 @@ impl IpAddress {
 }
 
 impl TcpAddress {
+    /// アドレスが読めない・ポートが範囲の外なら `None`（切り詰めると、別のポートになる）
+    // B-1326
     pub fn to_addr(&self) -> Option<std::net::SocketAddr> {
         Some(std::net::SocketAddr::new(
             self.ip.as_ref()?.to_ip()?,
-            self.port as u16,
+            u16::try_from(self.port).ok()?,
         ))
     }
 }

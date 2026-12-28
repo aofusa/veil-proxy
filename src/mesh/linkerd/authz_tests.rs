@@ -256,7 +256,7 @@ fn b1026_an_unknown_inbound_protocol_refuses_the_port() {
         for before in [None, Some(Arc::new(default_inbound(&cfg, 80)))] {
             t.cfg.store(before);
             crate::mesh::wire::take_told();
-            assert!(apply_inbound(&cfg, 80, &t, &srv, false));
+            apply_inbound(&cfg, 80, &t, &srv);
             let told = crate::mesh::wire::take_told();
             assert!(
                 told.iter()
@@ -268,7 +268,7 @@ fn b1026_an_unknown_inbound_protocol_refuses_the_port() {
                 assert!(!tcp(&now(), ip, id) && !http(&now(), "a.test", "/", ip, id));
             }
         }
-        assert!(apply_inbound(&cfg, 80, &t, &open, true));
+        apply_inbound(&cfg, 80, &t, &open);
         assert!(tcp(&now(), "10.1.2.3", None) && http(&now(), "a.test", "/", "10.1.2.3", None));
     }
 }

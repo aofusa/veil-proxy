@@ -157,9 +157,13 @@ fn linkerd_fixtures_translate_without_error() {
                 match p::Update::decode(&raw[..]).unwrap().update {
                     Some(p::update::Update::Add(set)) => {
                         for wa in &set.addrs {
-                            if endpoint(wa, &set.metric_labels).is_none() {
-                                s.errors
-                                    .push(format!("{file}: an address that cannot be read"));
+                            match endpoint(wa, &set.metric_labels) {
+                                Err(e) => s.errors.push(format!("{file}: {e}")),
+                                // 相手の ID の在る端点が平文になっていない
+                                Ok(e) if e.tls.is_some() != wa.tls_identity.is_some() => {
+                                    s.errors.push(format!("{file}: {} in the clear", e.addr));
+                                }
+                                Ok(_) => {}
                             }
                         }
                     }

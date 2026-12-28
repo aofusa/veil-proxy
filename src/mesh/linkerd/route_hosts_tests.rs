@@ -672,7 +672,7 @@ fn b1145_inbound_route_authorization_applies_to_its_hosts_only() {
     }
 }
 
-/// 最初に届いた inbound のポリシーが読めなければ断る（既定のポリシーで許さない）。読めるポリシーの後なら、その設定のまま
+/// 最初に届いた inbound のポリシーが読めなければ断る（既定のポリシーで許さない）。読めるポリシーの後の更新でも同じ（B-1033）
 #[test]
 fn b1145_unreadable_inbound_policy_does_not_use_the_default() {
     let cfg = Config::for_test("all-unauthenticated");
@@ -699,12 +699,14 @@ fn b1145_unreadable_inbound_policy_does_not_use_the_default() {
     );
     for before in [None, Some(Arc::new(default_inbound(&cfg, 80)))] {
         t.cfg.store(before);
-        assert!(!apply_inbound(&cfg, 80, &t, &bad, false));
+        apply_inbound(&cfg, 80, &t, &bad);
         assert!(!allowed());
     }
-    assert!(apply_inbound(&cfg, 80, &t, &good, false));
+    apply_inbound(&cfg, 80, &t, &good);
     assert!(allowed());
-    assert!(apply_inbound(&cfg, 80, &t, &bad, true));
+    apply_inbound(&cfg, 80, &t, &bad);
+    assert!(!allowed());
+    apply_inbound(&cfg, 80, &t, &good);
     assert!(allowed());
 }
 
