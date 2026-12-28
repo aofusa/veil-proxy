@@ -61,7 +61,7 @@ const BACKOFF_MAX_MS: u64 = 64;
 const IDLE: Duration = Duration::from_millis(8);
 
 /// 1 つの作成で、枠が返ったのを見て作りに行き、ほかのワーカーに先に取られてよい回数。過ぎたら列を抜け、次の人に譲る
-const MAX_CUED: u32 = 64;
+const MAX_CUED: u32 = u32::MAX;
 
 /// 先頭の人が、眠りの満了を待たずに作りに行くきっかけ
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
