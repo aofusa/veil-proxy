@@ -401,6 +401,7 @@ fn apply_outbound(cfg: &Arc<Config>, dst: SocketAddr, t: &OutTarget, pol: &p::Ou
         // B-1021: 読めないポリシーは拒否かもしれないので、元の宛先へ素通しにしない。更新でも同じ: 前の設定で続けると、許可を
         // 取り消す更新が当たらないまま開いている（B-1033）
         Err(e) => {
+            tell_closed(&what, notes.closed_summary());
             tell_refused(&what, &e);
             OutCfg::Opaque(refuse_tcp())
         }
@@ -433,6 +434,7 @@ fn apply_inbound(cfg: &Config, port: u16, t: &InPort, srv: &p::Server) {
         }
         // B-1145: 読めないポリシーは、既定のポリシー（許可かもしれない）でも、前の設定（B-1033）でも代えない
         Err(e) => {
+            tell_closed(&what, notes.closed_summary());
             tell_refused(&what, &e);
             refuse_inbound()
         }
@@ -1051,7 +1053,9 @@ fn exact_header(name: &str, value: &str) -> HeaderMatch {
 
 /// ヘッダの条件（HTTP・gRPC）
 fn header_match(h: &p::HeaderMatch) -> HeaderMatch {
+    // 空の名前の条件はどの要求にも当たらず、当たるはずの要求が弱い兄弟の規則へ行くので、読めない条件にする
     let value = match &h.value {
+        _ if h.name.is_empty() => Err("its name is empty".into()),
         Some(p::header_match::Value::Exact(v)) => std::str::from_utf8(v)
             .map(StringMatcher::exact)
             .map_err(|_| "its value is not UTF-8".to_string()),
@@ -1091,14 +1095,15 @@ fn route_match(
     let mut headers = Vec::new();
     if let Some(method) = &m.method {
         headers.push(match method.as_str() {
-            Some(m) => exact_header(":method", &m),
-            None => stand_in(UNREAD_HEADER, "the method match cannot be read"),
+            Some(m) if !m.is_empty() => exact_header(":method", &m),
+            _ => stand_in(UNREAD_HEADER, "the method match cannot be read"),
         });
     }
     headers.extend(m.headers.iter().map(header_match));
     let mut query = Vec::new();
     for q in &m.query_params {
         let value = match &q.value {
+            _ if q.name.is_empty() => Err("its name is empty".into()),
             Some(p::query_param_match::Value::Exact(v)) => Ok(StringMatcher::exact(v)),
             Some(p::query_param_match::Value::Regex(r)) => regex_matcher(r),
             None => Err("its kind cannot be read".into()),
@@ -1498,7 +1503,12 @@ fn http_rule(
     (r.path, r.headers, r.query) = route_match(m).map_err(|e| format!("route {name:?}: {e}"))?;
     prefix_notes(mark, || format!("route {name:?}: "));
     r.failures = answered_failures(&r.headers, failures);
-    apply_http_filters(&mut r, filters).map_err(|e| format!("route {name:?}: {e}"))?;
+    // B-1218: 使えない値の在るフィルタは、その規則だけを 500 にする。ポリシー全体を断ると、更新でも閉じる決め（B-1033）と
+    // 重なって、隣の規則と probe まで止まる
+    if let Err(e) = apply_http_filters(&mut r, filters) {
+        note_closed(format!("route {name:?}: {e}; this rule answers 500"));
+        r.failures = vec![InjectedFailure::UNREADABLE];
+    }
     Ok(r)
 }
 
@@ -2637,10 +2647,10 @@ mod tests {
         path(Replace::Prefix(String::new())).unwrap();
     }
 
-    /// B-1218: 足し込めない値の在る outbound・inbound のポリシーは、ルートの名前つきで読めないポリシーになる（閉じる道に
-    /// 乗る）
+    /// B-1218: 足し込めない値の在る規則は、outbound・inbound のポリシーを読んだまま、その規則だけが 500 になる。理由は
+    /// ルートの名前つきで警告する
     #[test]
-    fn b1218_linkerd_policy_with_an_unwritable_value_is_refused() {
+    fn b1218_linkerd_rule_with_an_unwritable_value_answers_500() {
         let filter = p::HttpFilter {
             kind: Some(p::http_filter::Kind::RequestHeaderModifier(
                 p::HeaderModifier {
@@ -2685,14 +2695,24 @@ mod tests {
             ..Default::default()
         };
         let dst: SocketAddr = "192.0.2.1:80".parse().unwrap();
-        for e in [
-            translate_outbound(&cfg, dst, &out).err(),
-            translate_inbound(&cfg, 80, &inbound).err(),
-        ] {
-            let e = e.expect("refused");
+        let (translated, out_notes) = collect_notes(|| translate_outbound(&cfg, dst, &out));
+        let Ok(OutCfg::Http { hcm: out_hcm, .. }) = translated else {
+            panic!("the outbound policy is refused");
+        };
+        let (translated, in_notes) = collect_notes(|| translate_inbound(&cfg, 80, &inbound));
+        let in_cfg = translated.expect("the inbound policy is read");
+        for (hcm, notes) in [(out_hcm, out_notes), (in_cfg.hcm, in_notes)] {
+            let RouteRef::Inline(t) = &hcm.routes else {
+                panic!("an inline table");
+            };
+            let routes: Vec<_> = t.vhosts.iter().flat_map(|v| v.routes.iter()).collect();
+            assert_eq!(routes.len(), 1);
+            assert_eq!(routes[0].failures, [InjectedFailure::UNREADABLE]);
+            let said = notes.closed_summary().expect("noted");
             assert!(
-                e.contains("b1218") && e.contains("request_header_modifier.add"),
-                "{e}"
+                said.contains("route \"b1218\": request_header_modifier.add")
+                    && said.contains("this rule answers 500"),
+                "{said}"
             );
         }
     }

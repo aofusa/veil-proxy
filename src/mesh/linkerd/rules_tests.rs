@@ -868,3 +868,140 @@ fn b1033_a_port_with_only_ruleless_routes_serves_nothing() {
         assert_eq!(answer(&c, "POST", "/s/M", &[]), to("default"), "{grpc}");
     }
 }
+
+/// 書けない値のフィルタ（`Host` の書き換え）の在る規則は、その規則だけが 500。隣の規則と、Server の認可だけの接続は
+/// 今のまま。更新で届いても同じ
+#[test]
+fn b1218_an_unwritable_filter_closes_only_its_rule() {
+    let mut f = rule("hostset", prefix("/f"));
+    f.filters = vec![p::HttpFilter {
+        kind: Some(p::http_filter::Kind::RequestHeaderModifier(
+            p::HeaderModifier {
+                set: Some(p::Headers {
+                    headers: vec![p::Header {
+                        name: "Host".into(),
+                        value: b"b.test".to_vec(),
+                    }],
+                }),
+                ..Default::default()
+            },
+        )),
+    }];
+    let bad = [f, rule("next", prefix("/n"))];
+    let check = |c: &ConnCtx| {
+        assert_eq!(answer(c, "GET", "/f", &[]), CLOSED);
+        assert_eq!(answer(c, "GET", "/n", &[]), to("next"));
+    };
+    for (c, closed) in http_both(&bad) {
+        check(&c);
+        let closed = closed.expect("noted");
+        assert!(
+            closed.contains("route \"hostset\": request_header_modifier.set")
+                && closed.contains("this rule answers 500"),
+            "{closed}"
+        );
+    }
+
+    let cfg = Arc::new(Config::for_test("all-unauthenticated"));
+    let good = [rule("next", prefix("/n"))];
+    let t = InPort {
+        cfg: ArcSwapOption::empty(),
+    };
+    apply_inbound(&cfg, 80, &t, &http_in(&good));
+    apply_inbound(&cfg, 80, &t, &http_in(&bad));
+    let ic = t.cfg.load_full().unwrap();
+    assert_eq!(ic.proto, InProto::Http1);
+    assert!(conn::tcp_authorized(&ic, dst(), peer(), None));
+    check(&conn::ctx(
+        ic.hcm.clone(),
+        Direction::Inbound,
+        dst(),
+        peer(),
+        None,
+    ));
+    let t = OutTarget {
+        cfg: ArcSwapOption::empty(),
+    };
+    apply_outbound(&cfg, dst(), &t, &policy(Some(http_out(&good))));
+    apply_outbound(&cfg, dst(), &t, &policy(Some(http_out(&bad))));
+    let oc = t.cfg.load_full().unwrap();
+    let OutCfg::Http { hcm, .. } = &*oc else {
+        panic!("the outbound policy is refused");
+    };
+    check(&conn::ctx(
+        hcm.clone(),
+        Direction::Outbound,
+        dst(),
+        peer(),
+        None,
+    ));
+}
+
+/// 名前が空のメソッド・ヘッダ・クエリの条件は読めない条件。その規則が 500 で答え、弱い兄弟へ落ちない
+#[test]
+fn b1033_an_empty_name_in_a_match_closes_its_rule() {
+    let method = p::HttpRouteMatch {
+        method: Some(p::HttpMethod {
+            r#type: Some(p::http_method::Type::Unregistered(String::new())),
+        }),
+        ..prefix("/a")
+    };
+    let head = p::HttpRouteMatch {
+        headers: vec![header("")],
+        ..prefix("/a")
+    };
+    let q = p::HttpRouteMatch {
+        query_params: vec![query("")],
+        ..prefix("/a")
+    };
+    for (what, m) in [("method", method), ("header", head), ("query", q)] {
+        for (c, closed) in http_both(&[rule("weak", prefix("/a")), rule("bad", m)]) {
+            assert_eq!(answer(&c, "GET", "/a", &[]), CLOSED, "{what}");
+            let closed = closed.expect("noted");
+            assert!(closed.contains("this rule answers 500"), "{what}: {closed}");
+        }
+    }
+    let head = p::GrpcRouteMatch {
+        headers: vec![header("")],
+        ..Default::default()
+    };
+    let weak = rule("weak", p::GrpcRouteMatch::default());
+    for (c, closed) in grpc_both(&[weak, rule("bad", head)]) {
+        assert_eq!(answer(&c, "POST", "/s/M", &[GRPC]), GRPC_CLOSED);
+        assert!(closed.expect("noted").contains("its name is empty"));
+    }
+}
+
+/// 変換が `Err` で返る時も、それまでに集めた閉じた物の文を出す
+#[test]
+fn b1033_closed_notes_are_told_when_the_policy_is_refused() {
+    let closed_method = p::HttpRouteMatch {
+        method: Some(p::HttpMethod { r#type: None }),
+        ..prefix("/a")
+    };
+    let unread_path = p::HttpRouteMatch {
+        path: Some(p::PathMatch { kind: None }),
+        ..Default::default()
+    };
+    let rules = [rule("closed", closed_method), rule("refused", unread_path)];
+    let cfg = Arc::new(Config::for_test("all-unauthenticated"));
+    let both = |told: std::collections::BTreeSet<String>| {
+        let noted = |l: &String| l.contains("route \"closed\": the method match cannot be read");
+        let refused = |l: &String| l.contains("connections are refused until");
+        assert!(
+            told.iter().any(noted) && told.iter().any(refused),
+            "{told:?}"
+        );
+    };
+    let t = OutTarget {
+        cfg: ArcSwapOption::empty(),
+    };
+    take_told();
+    apply_outbound(&cfg, dst(), &t, &policy(Some(http_out(&rules))));
+    both(take_told());
+    let t = InPort {
+        cfg: ArcSwapOption::empty(),
+    };
+    apply_inbound(&cfg, 80, &t, &http_in(&rules));
+    both(take_told());
+}

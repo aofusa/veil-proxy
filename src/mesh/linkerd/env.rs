@@ -2,7 +2,7 @@
 //! linkerd2-proxy の `linkerd/app/src/env.rs` から、veil が使うものだけを読む。
 
 use crate::mesh::model::Cidr;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 /// 既定のポリシーの名前と、`cluster-*` の名前が使うクラスタの網（コンマ区切りの CIDR）
@@ -28,11 +28,14 @@ impl DefaultPolicy {
             authenticated,
             networks,
         };
+        // B-1332: IPv4 の網だけだと、ポリシーが届かない間、IPv6 の相手を断る
         let everywhere = || {
-            vec![Cidr {
-                addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                len: 0,
-            }]
+            [
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            ]
+            .map(|addr| Cidr { addr, len: 0 })
+            .to_vec()
         };
         let name = get(DEFAULT_POLICY).unwrap_or_else(|| "all-unauthenticated".into());
         match name.as_str() {
