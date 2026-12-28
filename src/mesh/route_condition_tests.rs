@@ -2,6 +2,7 @@
 //! 「何にも一致しない」に丸めると、絞ったルートに誰でも当たり、DENY の規則が外れる。設定のバイト列から始め（`proto` に無い欄も
 //! 送れるように手で組み立てる）、変換した表と認可を実際の要求の応答のステータスで見る
 
+use super::httpcore::collect_notes;
 use super::jwt::{self, jwt_requirement as need, JwtRequirement};
 use super::l7::ConnCtx;
 use super::model::*;
@@ -416,7 +417,7 @@ fn unreadable_values() -> Vec<(&'static str, Vec<u8>)> {
 /// ルートの条件に veil が評価できない物が在る表は、欄の名前とルートの分かる理由で断る（NACK）。受けた時は、条件に合わない要求の
 /// ステータスを出す（202 = 条件の無いルートとして当たった）
 #[test]
-fn b1023_unreadable_route_conditions_are_rejected() {
+fn b1023_unreadable_route_conditions_are_closed() {
     if no_runtime() {
         return;
     }
@@ -475,25 +476,28 @@ fn b1023_unreadable_route_conditions_are_rejected() {
     crate::runtime::block_on(async move {
         let mut wrong = Vec::new();
         for (what, m) in cases {
-            match table(&m) {
-                Err(e)
-                    if [what, "vhost vh", "route strict"]
-                        .iter()
-                        .all(|s| e.contains(s)) => {}
-                Err(e) => wrong.push(format!("{what}: unclear reason: {e}")),
-                Ok(t) => {
-                    let got = statuses(Vec::new(), t, vec![get("/other?q=z", "x-a: z\r\n")]).await;
-                    wrong.push(format!("{what}: accepted, a request got {got:?}"));
-                }
+            let (t, notes) = collect_notes(|| table(&m));
+            let e = notes.closed_summary().unwrap_or_default();
+            if ![what, "vhost vh", "route strict"]
+                .iter()
+                .all(|s| e.contains(s))
+            {
+                wrong.push(format!("{what}: unclear reason: {e}"));
+            }
+            let req = vec![get("/other?q=z", "x-a: z\r\n")];
+            let got = statuses(Vec::new(), t.unwrap(), req).await;
+            if got != [500] {
+                wrong.push(format!("{what}: a request got {got:?}"));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     });
 }
 
-/// 認可の規則の中の読めない照合も、欄の名前とポリシーの分かる理由で断る。受けた時は、`n` が 7 のトークンの要求のステータスを出す
+/// 認可の規則の中の読めない照合は、要求を断る側へ閉じ、欄の名前とポリシーの分かる理由を NACK に出す（`n` が 7 のトークンの
+/// 要求で見る）
 #[test]
-fn b1023_unreadable_authorization_values_are_rejected() {
+fn b1023_unreadable_authorization_values_are_closed() {
     if no_runtime() {
         return;
     }
@@ -537,15 +541,16 @@ fn b1023_unreadable_authorization_values_are_rejected() {
         let mut wrong = Vec::new();
         for (rule, what, permission, principal) in cases {
             for (action, name) in [(0, "ALLOW"), (1, "DENY")] {
-                match authz(action, &permission, &principal) {
-                    Err(e) if e.contains(what) && e.contains("policy 'pol'") => {}
-                    Err(e) => wrong.push(format!("{name} {rule}: unclear reason: {e}")),
-                    Ok(filter) => {
-                        let filters = vec![optional_jwt(&jwks), filter];
-                        let req = vec![get("/", &bearer(&token))];
-                        let got = statuses(filters, open_table(), req).await;
-                        wrong.push(format!("{name} {rule}: accepted, a request got {got:?}"));
-                    }
+                let (filter, notes) = collect_notes(|| authz(action, &permission, &principal));
+                let e = notes.closed_summary().unwrap_or_default();
+                if !e.contains(what) || !e.contains("policy \"pol\"") {
+                    wrong.push(format!("{name} {rule}: unclear reason: {e}"));
+                }
+                let filters = vec![optional_jwt(&jwks), filter.unwrap()];
+                let req = vec![get("/", &bearer(&token))];
+                let got = statuses(filters, open_table(), req).await;
+                if got != [403] {
+                    wrong.push(format!("{name} {rule}: a request got {got:?}"));
                 }
             }
         }
@@ -982,9 +987,9 @@ fn b1023_unreadable_cors_origin_is_rejected() {
 // 中身の無い集まり・型検査の済んだ CEL
 // ---------------------------------------------------------------------------
 
-/// 認可の中身の無い集まりは断る（空の AND は全員に一致し、空の OR は否定の下で全員に一致する）
+/// 認可の中身の無い集まりは、要求を断る側へ閉じる（空の AND は全員に一致し、空の OR は否定の下で全員に一致する）
 #[test]
-fn b1116_empty_authorization_sets_are_rejected() {
+fn b1116_empty_authorization_sets_are_closed() {
     if no_runtime() {
         return;
     }
@@ -1006,13 +1011,15 @@ fn b1116_empty_authorization_sets_are_rejected() {
         for (what, policy) in cases {
             for (action, name) in [(0, "ALLOW"), (1, "DENY")] {
                 let reason = format!("{what} without a member");
-                match rbac_filter(action, &policy) {
-                    Err(e) if e.contains(&reason) && e.contains("policy 'pol'") => {}
-                    Err(e) => wrong.push(format!("{name} {what}: unclear reason: {e}")),
-                    Ok(filter) => {
-                        let got = statuses(vec![filter], open_table(), vec![get("/", "")]).await;
-                        wrong.push(format!("{name} {what}: accepted, a request got {got:?}"));
-                    }
+                let (filter, notes) = collect_notes(|| rbac_filter(action, &policy));
+                let e = notes.closed_summary().unwrap_or_default();
+                if !e.contains(&reason) || !e.contains("policy \"pol\"") {
+                    wrong.push(format!("{name} {what}: unclear reason: {e}"));
+                }
+                let req = vec![get("/", "")];
+                let got = statuses(vec![filter.unwrap()], open_table(), req).await;
+                if got != [403] {
+                    wrong.push(format!("{name} {what}: a request got {got:?}"));
                 }
             }
         }

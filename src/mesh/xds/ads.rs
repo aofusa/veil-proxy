@@ -1172,10 +1172,10 @@ mod tests {
             .is_none_or(|s| s.cfg.load().is_none()));
     }
 
-    /// B-1023: 読めない条件の在る RouteConfiguration は断り（NACK の理由に名前が付く）、前の表のまま使う。前が無ければ表は空の
-    /// まま = どの要求にもルートが無い（条件を落とした表も、全部を通す表も使わない）
+    /// B-1023: 読めない条件の在る RouteConfiguration は、前の版が在っても無くても、読めないルートを閉じて当てる（NACK の理由に
+    /// 名前が付く。条件を落とした表も、全部を通す表も使わない）
     #[test]
-    fn b1023_rejected_routes_keep_the_previous_table() {
+    fn b1023_unreadable_routes_are_applied_closed() {
         let rds = |name: &str, vhost: &str, readable: bool| {
             let route = p::Route {
                 name: "admin".into(),
@@ -1215,7 +1215,15 @@ mod tests {
             let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
             reg.route_slot(name)
         };
-        let vhost = |s: &RouteSlot| s.table.load().select_vhost(b"svc").map(|v| v.name.clone());
+        let closed = |s: &RouteSlot| {
+            let t = s.table.load();
+            let vh = t.select_vhost(b"svc").expect("the table is applied");
+            let all = vh
+                .routes
+                .iter()
+                .all(|r| matches!(r.action, RouteAction::Direct { status: 500, .. }));
+            (vh.name.to_string(), vh.routes.len(), all)
+        };
         let (known, new) = (slot("b1023-known"), slot("b1023-new"));
         let mut errors = Vec::new();
         let mut report = Report::default();
@@ -1226,6 +1234,7 @@ mod tests {
             &mut report,
         );
         assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(closed(&known), ("first".into(), 1, false));
         for name in ["b1023-known", "b1023-new"] {
             apply_routes(
                 &rds(name, "second", false),
@@ -1233,7 +1242,7 @@ mod tests {
                 &mut Vec::new(),
                 &mut report,
             );
-            let e = errors.pop().expect("rejected");
+            let e = errors.pop().expect("reported");
             assert!(
                 [name, "vhost second", "route admin", "tls_context"]
                     .iter()
@@ -1241,8 +1250,8 @@ mod tests {
                 "{e}"
             );
         }
-        assert_eq!(vhost(&known).as_deref(), Some("first"));
-        assert_eq!(vhost(&new), None);
+        assert_eq!(closed(&known), ("second".into(), 1, true));
+        assert_eq!(closed(&new), ("second".into(), 1, true));
     }
 
     /// B-1218: `RouteConfiguration` の段に不正な値の在る表は断り（NACK の理由に欄の名前が付く）、前の版の表で要求を扱い続ける
@@ -1520,10 +1529,10 @@ mod tests {
         assert_eq!(got, [(200, "kept".to_string())]);
     }
 
-    /// B-1218: 一致の条件を読めないルートが在る表は、今までどおり表の全体を断る（どの要求を閉じるか決められない）。NACK の理由は
-    /// 名前の改行で行を増やさない
+    /// B-1218: 一致の条件を読めないルートが在る表は、そのルートと後ろだけを閉じて当て、NACK を返す。NACK の理由は名前の改行で
+    /// 行を増やさない
     #[test]
-    fn b1218_unreadable_match_condition_rejects_the_table() {
+    fn b1218_unreadable_match_condition_closes_the_rest_of_the_host() {
         let mut bad = b1218_route("a\nforged", "/", None, "bad");
         bad.r#match.as_mut().unwrap().tls_context = Some(p::Unparsed {});
         let rc = p::RouteConfiguration {
@@ -1546,7 +1555,18 @@ mod tests {
             "{nack}"
         );
         assert!(!nack.contains('\n'), "{nack:?}");
-        assert!(slot.table.load().select_vhost(b"svc").is_none());
+        let table = slot.table.load();
+        let vh = table.select_vhost(b"svc").expect("the table is applied");
+        let status: Vec<u16> = vh
+            .routes
+            .iter()
+            .map(|r| match r.action {
+                RouteAction::Direct { status, .. } => status,
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(status[1..], [500]);
+        assert_ne!(status[0], 500);
     }
 
     /// B-1218: 受け口のインラインのルート表も、不正な値の在るルートだけを閉じ、受け口は当てて NACK を返す
@@ -2635,7 +2655,6 @@ mod tests {
             "Listener.listener_filters_timeout (15)",
             "Listener.per_connection_buffer_limit_bytes (5)",
             "ListenerFilter.filter_disabled (4)",
-            "Permission.uri_template (13)",
             "RetryPolicy.retry_priority (4)",
             "RouteAction.max_grpc_timeout (23)",
             "RouteAction.max_stream_duration (36)",
@@ -2658,7 +2677,8 @@ mod tests {
         assert_eq!(told, expected);
     }
 
-    /// F-431: 読まない欄のうち、重さが「断る」の物（今は警告だけで当てる。断る側へ切り替えると、この資源が落ちる）
+    /// F-431: 読まない欄のうち、重さが「断る」の物は無い（断る側へ切り替えても、控えの資源は落ちない）。変換が閉じた所は、
+    /// パスの型紙（`{*}`）の規則だけ
     #[test]
     #[serial_test::serial(trust_gen)]
     fn f431_fixtures_fields_that_would_be_refused() {
@@ -2675,6 +2695,7 @@ mod tests {
             found
         }
         let mut refused = BTreeSet::new();
+        let mut closed = BTreeSet::new();
         for scene in ["client", "whoami"]
             .into_iter()
             .chain(SCENES.iter().map(|(s, _)| *s))
@@ -2707,13 +2728,85 @@ mod tests {
                     for u in &found.refused {
                         refused.insert(format!("{scene}: {}", u.kind()));
                     }
+                    assert!(found.to_close.is_empty() && found.more_to_close == 0);
+                    closed.extend(found.closed.iter().map(|l| format!("{scene}: {l}")));
                 }
             }
         }
-        let expected: BTreeSet<String> = ["sidecar-server: Permission.uri_template (13)"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert_eq!(refused, expected);
+        assert_eq!(refused, BTreeSet::new());
+        assert!(
+            closed.len() == 1
+                && closed.iter().all(|l| {
+                    l.starts_with("sidecar-server: policy \"")
+                        && l.ends_with(
+                            "\": Permission.uri_template (13): the rule never matches (ALLOW)",
+                        )
+                }),
+            "{closed:#?}"
+        );
+    }
+
+    /// ECDS の RBAC の新しい版に値を読めない規則が在れば、NACK して前のフィルタのままにする。型に無い枝だけなら、その葉を
+    /// 閉じた版を当てる
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn f431_u4_1b_ecds_rbac_with_an_unreadable_rule_keeps_the_previous_filter() {
+        use crate::mesh::route_condition_tests::{cat, f, n};
+        let name = "u4-1b-ecds-rbac";
+        // `any: true` の principal と、permission `leaf` のポリシー 1 つ（ALLOW）
+        let ecds = |version: &str, leaf: Vec<u8>| {
+            let policy = cat(&[f(1, leaf), f(2, n(3, 1))]);
+            let rules = f(2, cat(&[f(1, "p"), f(2, policy)]));
+            let config = p::TypedExtensionConfig {
+                name: name.into(),
+                typed_config: Some(p::Any {
+                    type_url: "type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC"
+                        .into(),
+                    value: f(1, rules),
+                }),
+            };
+            p::DeltaDiscoveryResponse {
+                resources: vec![p::Resource {
+                    name: name.into(),
+                    version: version.into(),
+                    resource: Some(p::Any {
+                        type_url: p::TYPE_ECDS.into(),
+                        value: config.encode_to_vec(),
+                    }),
+                }],
+                type_url: p::TYPE_ECDS.into(),
+                nonce: version.into(),
+                ..Default::default()
+            }
+        };
+        let mut subs = Subs::default();
+        let slot = state()
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ecds_slot(name);
+
+        let out = handle(ecds("1", n(3, 1)), &mut subs);
+        assert_eq!(out[0].error_detail, None);
+        let first = slot.filter.load_full().expect("applied");
+
+        // `url_path` の作れない正規表現
+        let out = handle(ecds("2", f(10, f(1, f(5, f(2, "("))))), &mut subs);
+        let why = &out[0].error_detail.as_ref().expect("NACK").message;
+        assert!(why.contains("invalid regex"), "{why}");
+        let kept = slot.filter.load_full().expect("kept");
+        assert!(Arc::ptr_eq(&first, &kept), "the filter was replaced");
+
+        let out = handle(ecds("3", f(99, "x")), &mut subs);
+        assert_eq!(out[0].error_detail, None);
+        let next = slot.filter.load_full().expect("applied");
+        let HttpFilterCfg::Rbac(r) = &*next else {
+            panic!("not an RBAC filter")
+        };
+        let permissions = &r.policies[0].1.permissions;
+        assert!(
+            matches!(&permissions[..], [RbacPermission::Not(a)] if matches!(**a, RbacPermission::Any)),
+            "{permissions:?}"
+        );
     }
 }

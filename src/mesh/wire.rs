@@ -3,7 +3,7 @@
 //! prost は、型に定義の無い番号の欄を黙って捨てる。認可・TLS・ルートの条件がそこに在ると、受け取った設定より緩く動く。
 //! `#[derive(WireKnown)]`（`crates/veil-macros/src/wire.rs`）が prost と同じ属性から「知っている番号」の表
 //! （[`Spec`]）を作り、[`unread`] が元のバイト列をその表と比べる。型に無い番号・範囲の外の enum の値を、
-//! 断る（[`Level::Refuse`]）か警告（[`Level::Warn`]）かの重さと、道つきで返す。
+//! 断る（[`Level::Refuse`]）・警告（[`Level::Warn`]）・変換が閉じる（[`Level::Close`]）の重さと、道つきで返す。
 //!
 //! - 呼ぶのは制御のスレッド（xDS・SDS・Linkerd の制御）だけ。要求の経路から呼ばない。
 //! - バイト列は外からの入力。壊れた列は [`Unreadable`]（呼ぶ側が断る）で、panic しない。入れ子の深さは [`DEPTH`] まで、
@@ -42,6 +42,9 @@ pub enum Level {
     Refuse,
     /// 警告して使う
     Warn,
+    /// 変換が、その欄の在るメッセージ（認可の規則の葉）だけを安全な側へ閉じる。[`Unreads::take_to_close`] で受け取って
+    /// 閉じる変換が無ければ、断る欄として扱う
+    Close,
 }
 
 /// 型 1 つの表（`#[derive(WireKnown)]` が作る）。
@@ -248,17 +251,53 @@ pub struct Unreads {
     pub warned: Vec<Unread>,
     /// `warned` に入らなかった警告の数
     pub more_warned: usize,
+    /// 変換が閉じる欄。同じ種類でも、道ごとに 1 件
+    pub to_close: Vec<Unread>,
+    /// `to_close` に入らなかった、閉じる欄の数（中身の無いメッセージの分も足す）
+    pub more_to_close: usize,
+    /// 変換が安全な側へ閉じた所と、その欄と、向きの文（`policy "…": Permission.uri_template (13): the rule never
+    /// matches (ALLOW)`）。同じ文は 1 件
+    pub closed: Vec<String>,
+    /// `closed` に入らなかった文の数
+    pub more_closed: usize,
 }
 
 impl Unreads {
     pub fn is_empty(&self) -> bool {
-        self.refused.is_empty() && self.warned.is_empty()
+        self.refused.is_empty()
+            && self.warned.is_empty()
+            && self.count_to_close() == 0
+            && self.closed.is_empty()
+    }
+
+    fn count_to_close(&self) -> usize {
+        self.to_close.len().saturating_add(self.more_to_close)
+    }
+
+    /// 変換が閉じる欄を取り出す: 残した指摘と、全部の数。受け取った側は、閉じた葉の数と比べる
+    pub fn take_to_close(&mut self) -> (Vec<Unread>, usize) {
+        let n = self.count_to_close();
+        self.more_to_close = 0;
+        (std::mem::take(&mut self.to_close), n)
+    }
+
+    /// 閉じた所の文を足す
+    pub fn add_closed(&mut self, line: String) {
+        if self.closed.contains(&line) {
+            return;
+        }
+        if self.closed.len() < MAX_FOUND {
+            self.closed.push(line);
+        } else {
+            self.more_closed = self.more_closed.saturating_add(1);
+        }
     }
 
     /// `u` を足す。道は、残す時だけ `path` で作る。
     fn add(&mut self, mut u: Unread, path: impl FnOnce() -> Vec<Seg>) {
         let (list, more) = match u.level {
             Level::Refuse => (&mut self.refused, &mut self.more_refused),
+            Level::Close => (&mut self.to_close, &mut self.more_to_close),
             Level::Warn => {
                 if let Some(w) = self.warned.iter_mut().find(|w| w.same_kind(&u)) {
                     w.count = w.count.saturating_add(u.count);
@@ -277,22 +316,32 @@ impl Unreads {
 
     /// 別の走査の結果を足す。
     pub fn absorb(&mut self, other: Unreads) {
-        for mut u in other.refused.into_iter().chain(other.warned) {
+        for mut u in other
+            .refused
+            .into_iter()
+            .chain(other.warned)
+            .chain(other.to_close)
+        {
             let path = std::mem::take(&mut u.path);
             self.add(u, || path);
         }
+        for line in other.closed {
+            self.add_closed(line);
+        }
+        self.more_to_close = self.more_to_close.saturating_add(other.more_to_close);
+        self.more_closed = self.more_closed.saturating_add(other.more_closed);
         self.more_refused = self.more_refused.saturating_add(other.more_refused);
         self.more_warned = self.more_warned.saturating_add(other.more_warned);
     }
 
-    /// 断る欄が在れば、その文（種類ごとに 1 回・[`MAX_TOLD`] 種類まで）。
+    /// 断る欄（閉じる変換が受け取らなかった `to_close` を含む）が在れば、その文（種類ごとに 1 回・[`MAX_TOLD`] 種類まで）。
     pub fn refusal(&self) -> Option<String> {
-        if self.refused.is_empty() {
+        if self.refused.is_empty() && self.count_to_close() == 0 {
             return None;
         }
         let mut told: Vec<String> = Vec::new();
-        let mut rest = self.more_refused;
-        for u in &self.refused {
+        let mut rest = self.more_refused.saturating_add(self.more_to_close);
+        for u in self.refused.iter().chain(&self.to_close) {
             let kind = u.kind();
             if told.contains(&kind) {
                 continue;
@@ -371,6 +420,11 @@ impl Walk {
         at: Option<&Place<'_>>,
     ) -> Result<(), Unreadable> {
         let mut r = Reader { rest: bytes };
+        if bytes.is_empty() && spec.level == Level::Close {
+            // 中身の無い葉も、変換は読めない葉として閉じる。閉じた葉の数と合うように 1 件と数える（数えないと、その葉が、
+            // 読める枝と読めない枝の両方を持つ葉の、閉じ忘れを隠す）
+            self.out.more_to_close = self.out.more_to_close.saturating_add(1);
+        }
         loop {
             let before = bytes
                 .get(..bytes.len().saturating_sub(r.rest.len()))
@@ -657,6 +711,16 @@ pub fn decode_any<M>(any: &Any, url: &str) -> Result<M, String>
 where
     M: prost::Message + Default + WireKnown,
 {
+    let (m, found) = decode_any_lossy::<M>(any, url)?;
+    settle_found::<M>(found)?;
+    Ok(m)
+}
+
+/// [`decode_any`] の、読まない欄の扱いを呼ぶ側が決める形。閉じる欄を受け取った後の残りは [`settle_found`] へ渡す。
+pub fn decode_any_lossy<M>(any: &Any, url: &str) -> Result<(M, Unreads), String>
+where
+    M: prost::Message + Default + WireKnown,
+{
     if any.type_url != url {
         return Err(format!(
             "expected {}, got \"{}\"",
@@ -664,9 +728,12 @@ where
             crate::config::shown(&any.type_url)
         ));
     }
-    let (m, found) = decode_lossy(&any.value)?;
-    settle(M::spec().name, found, ENFORCE)?;
-    Ok(m)
+    decode_lossy(&any.value)
+}
+
+/// `M` を復号した時の指摘の始末: 断る欄が在れば `Err`（`ENFORCE` が `false` の間は警告）。ほかは、外側の [`collect`] へ渡す。
+pub fn settle_found<M: WireKnown>(found: Unreads) -> Result<(), String> {
+    settle(M::spec().name, found, ENFORCE)
 }
 
 /// `bytes` を `M` として復号し、読まない欄と一緒に返す。断る欄が在っても値を返す（どう扱うかを呼ぶ側が決める所 =
@@ -739,7 +806,8 @@ fn note_value<M: WireKnown>(tag: u32, level: Level) {
     note(found);
 }
 
-/// 応答 1 つ分の読まない欄を、種類（型と欄）ごとにまとめる。
+/// 応答 1 つ分の読まない欄を、種類（型と欄）ごとにまとめる。変換が閉じた所の文（[`Unreads::closed`]）は、閉じた変換が
+/// 自分で警告に書くので、ここには入れない。
 #[derive(Default)]
 pub struct Report {
     /// 種類 → (最初の資源の名前, その欄の在る資源の数)
@@ -754,11 +822,13 @@ impl Report {
         self.hidden = self
             .hidden
             .saturating_add(found.more_refused)
-            .saturating_add(found.more_warned);
+            .saturating_add(found.more_warned)
+            .saturating_add(found.more_to_close);
         let kinds: HashSet<String> = found
             .refused
             .iter()
             .chain(&found.warned)
+            .chain(&found.to_close)
             .map(Unread::kind)
             .collect();
         for kind in kinds {

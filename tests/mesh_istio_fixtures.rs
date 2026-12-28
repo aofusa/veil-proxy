@@ -777,6 +777,45 @@ fn istio_scene_fixtures_translate() {
     }
 }
 
+/// 控えの 8 場面のルートは、1 本も閉じない（読めないルートは、変換の失敗でなく 500 の直接の応答になる）
+#[test]
+fn istio_fixtures_close_no_route() {
+    let scenes = SCENES.iter().map(|(s, _)| *s).chain(["client", "whoami"]);
+    let mut routes = 0;
+    for (v, scene) in VERSIONS
+        .iter()
+        .flat_map(|v| scenes.clone().map(move |s| (v, s)))
+    {
+        let a = apply(v, scene);
+        let mut tables = route_tables(&a);
+        for l in a.listeners.values() {
+            for c in l.chains.iter().chain(&l.default_chain) {
+                if let ChainAction::Http(h) = &c.action {
+                    if let RouteRef::Inline(t) = &h.routes {
+                        tables.push(t.clone());
+                    }
+                }
+            }
+        }
+        for vh in tables.iter().flat_map(|t| &t.vhosts) {
+            for r in &vh.routes {
+                routes += 1;
+                assert!(
+                    !matches!(
+                        &r.action,
+                        RouteAction::Direct { status: 500, body }
+                            if &body[..] == b"invalid route configuration"
+                    ),
+                    "{v} {scene}: vhost {} route {}: closed",
+                    vh.name,
+                    r.name
+                );
+            }
+        }
+    }
+    assert!(routes > 0);
+}
+
 /// WasmPlugin の ECDS の設定は、モジュールのファイルを在る物に差し替えれば、そのまま読み込める
 #[cfg(feature = "wasm")]
 #[test]

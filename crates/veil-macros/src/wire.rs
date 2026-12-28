@@ -348,17 +348,19 @@ fn type_wire(input: &DeriveInput) -> Result<TypeWire> {
                 .unwrap_or_default();
             // 括弧の無い `refuse`・`warn` が型の既定、括弧のある物は番号ごとの宣言
             if !meta.input.peek(syn::token::Paren) {
-                let level =
-                    match word.as_str() {
-                        "refuse" => quote!(crate::mesh::wire::Level::Refuse),
-                        "warn" => quote!(crate::mesh::wire::Level::Warn),
-                        _ => return Err(meta.error(
-                            "expected `refuse`, `warn`, `opaque(\"reason\")`, or a declaration: \
-                             `deny(N, \"name\")`, `warn(N, \"name\")`, \
+                let level = match word.as_str() {
+                    "refuse" => quote!(crate::mesh::wire::Level::Refuse),
+                    "warn" => quote!(crate::mesh::wire::Level::Warn),
+                    "close" => quote!(crate::mesh::wire::Level::Close),
+                    _ => {
+                        return Err(meta.error(
+                            "expected `refuse`, `warn`, `close`, `opaque(\"reason\")`, or: \
+                             `deny(N, \"name\")`, `warn(N, \"name\")`, `close(N, \"name\")`, \
                              `ignore(N, \"name\", \"reason\")`, \
                              `ignore_default(N, \"name\", warn)`",
-                        )),
-                    };
+                        ))
+                    }
+                };
                 if out.level.replace(level).is_some() {
                     return Err(meta.error("the default of the type is given twice"));
                 }
@@ -386,6 +388,9 @@ fn type_wire(input: &DeriveInput) -> Result<TypeWire> {
                 "warn" => quote!(crate::mesh::wire::Act::Report(
                     crate::mesh::wire::Level::Warn
                 )),
+                "close" => quote!(crate::mesh::wire::Act::Report(
+                    crate::mesh::wire::Level::Close
+                )),
                 "ignore" => {
                     inner.parse::<Token![,]>()?;
                     reason(&inner)?;
@@ -405,8 +410,10 @@ fn type_wire(input: &DeriveInput) -> Result<TypeWire> {
                     }
                 }
                 _ => {
-                    return Err(meta
-                        .error("expected `deny`, `warn`, `ignore`, `ignore_default` or `opaque`"))
+                    return Err(meta.error(
+                        "expected `deny`, `warn`, `close`, `ignore`, `ignore_default` or \
+                         `opaque`",
+                    ))
                 }
             };
             end(&inner)?;
@@ -643,6 +650,7 @@ mod tests {
                 }
             },
             quote! { #[wire(warn)] struct Empty {} },
+            quote! { #[wire(close, close(13, "a"))] struct Leaf {} },
             quote! { #[wire(opaque("free-form"))] struct Any { #[prost(string, tag = "1")] a: String } },
             quote! { enum Kind { #[prost(message, tag = "4")] A(M), #[prost(bool, tag = "5")] B(bool) } },
         ];

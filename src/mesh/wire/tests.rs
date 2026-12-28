@@ -164,7 +164,12 @@ fn found<M: Message + Default + WireKnown>(bytes: &[u8]) -> Vec<String> {
     let (_, u) = decode_lossy::<M>(bytes).expect("prost and the walk read it");
     assert_eq!((u.more_refused, u.more_warned), (0, 0));
     let tell = |c: char, l: &[Unread]| l.iter().map(|u| format!("{c} {u}")).collect::<Vec<_>>();
-    [tell('R', &u.refused), tell('W', &u.warned)].concat()
+    [
+        tell('R', &u.refused),
+        tell('W', &u.warned),
+        tell('C', &u.to_close),
+    ]
+    .concat()
 }
 
 fn full() -> Node {
@@ -935,6 +940,56 @@ fn declared<M: Message + Default + WireKnown>(
     }
 }
 
+/// 宣言した番号が、変換が閉じる欄として（ほかの重さでなく）1 件だけ返る
+fn declared_close<M: Message + Default + WireKnown>(close: &[(u32, &str)]) {
+    for (tag, name) in close {
+        let found = found::<M>(&len(*tag, &int(1, 1)));
+        assert!(
+            found.len() == 1
+                && found[0].starts_with("C ")
+                && found[0].ends_with(&format!(".{name} ({tag})")),
+            "{name} ({tag}): {found:?}"
+        );
+    }
+}
+
+/// F-431: 変換が閉じる欄は、断る欄の数の上限に当てず、総数を残す。中身の無いメッセージも 1 件と数える。受け取られなければ断る欄
+#[test]
+fn f431_u4_1_fields_to_close_are_counted_and_refused_when_not_taken() {
+    use crate::mesh::xds::rbac::Rbac;
+    let policies = |leaf: &[u8], n: usize| {
+        let permissions: Vec<u8> = (0..n).flat_map(|_| len(1, leaf)).collect();
+        // `Rbac.policies`（2）の項
+        len(2, &[len(1, b"p"), len(2, &permissions)].concat())
+    };
+    let walk = |bytes: &[u8]| decode_lossy::<Rbac>(bytes).unwrap().1;
+    for (leaf, kept) in [(len(13, b""), MAX_FOUND), (Vec::new(), 0)] {
+        let mut u = walk(&policies(&leaf, MAX_FOUND + 1));
+        assert!(!u.is_empty() && u.refused.is_empty() && u.more_refused == 0);
+        assert!(u.refusal().is_some());
+        let (hits, total) = u.take_to_close();
+        assert_eq!((hits.len(), total), (kept, MAX_FOUND + 1));
+        assert!(u.is_empty() && u.refusal().is_none());
+    }
+    // 読む枝の葉（`any`）は数えない
+    assert!(walk(&policies(&int(3, 1), 2)).is_empty());
+}
+
+/// F-431: 閉じた所の文は、同じ文を 1 つにし、上限を超えた分は数だけを残す
+#[test]
+fn f431_u4_1_closed_lines_are_bounded() {
+    let mut a = Unreads::default();
+    let mut b = Unreads::default();
+    for i in 0..=MAX_FOUND {
+        a.add_closed(format!("{i}"));
+        b.add_closed("0".into());
+    }
+    assert_eq!((a.closed.len(), a.more_closed), (MAX_FOUND, 1));
+    assert_eq!((b.closed.len(), b.more_closed), (1, 0));
+    a.absorb(b);
+    assert_eq!((a.closed.len(), a.more_closed), (MAX_FOUND, 1));
+}
+
 /// F-431: 制御プレーンの型に宣言した番号。番号と名前は、公開の proto の定義と同じ
 #[test]
 fn f431_u3b_declared_numbers_have_the_decided_severity() {
@@ -1298,9 +1353,9 @@ fn f431_u3b_declared_numbers_have_the_decided_severity() {
         &[],
     );
     declared::<r::FilterStateMatcher>(&[(3, "address_match")], &[], &[]);
-    declared::<r::Permission>(&[(13, "uri_template"), (14, "sourced_metadata")], &[], &[]);
+    declared_close::<r::Permission>(&[(13, "uri_template"), (14, "sourced_metadata")]);
     declared::<r::Policy>(&[(5, "cel_config")], &[], &[]);
-    declared::<r::Principal>(&[(13, "sourced_metadata"), (14, "custom")], &[], &[]);
+    declared_close::<r::Principal>(&[(13, "sourced_metadata"), (14, "custom")]);
     declared::<r::Rbac>(&[], &[(3, "audit_logging_options")], &[]);
     declared::<r::RbacFilterHttp>(
         &[],

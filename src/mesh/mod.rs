@@ -39,6 +39,8 @@ pub mod l7;
 mod limits;
 pub mod mirror;
 pub mod model;
+#[cfg(test)]
+mod narrow_closing_tests;
 pub mod net;
 #[cfg(test)]
 mod outlier_tests;

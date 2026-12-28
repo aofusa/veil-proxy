@@ -86,19 +86,32 @@ fn redirect(to: &str) -> Got {
     (301, Some(to.into()), 0)
 }
 
-/// `require_tls` は NONE と ALL だけを受ける。評価できない値（EXTERNAL_ONLY・未知）は断る（黙って NONE と読むと、平文のまま中継する）
+/// `require_tls` は NONE と ALL だけを受ける。評価できない値（EXTERNAL_ONLY・未知）は、その仮想ホストだけを
+/// 閉じる（黙って NONE と読むと、平文のまま中継する）
 #[test]
-fn b1022_unevaluable_require_tls_is_rejected() {
+fn b1022_unevaluable_require_tls_closes_the_virtual_host() {
+    let build = |hosts: &[(&str, i64)]| {
+        let (t, notes) = super::httpcore::collect_notes(|| table(hosts));
+        (t.unwrap(), notes.closed_summary())
+    };
     for ok in [NONE, ALL] {
-        assert!(table(&[("*", ok)]).is_ok(), "{ok}");
+        assert_eq!(build(&[("*", ok)]).1, None, "{ok}");
     }
     for (bad, reason) in [
         (EXTERNAL_ONLY, "EXTERNAL_ONLY"),
         (3, "unknown require_tls value 3"),
         (-1, "unknown require_tls value -1"),
     ] {
-        let e = table(&[("svc", bad)]).map(|_| "accepted").unwrap_err();
+        let (t, e) = build(&[("svc", bad), ("other", ALL)]);
+        let e = e.expect("closed");
         assert!(e.contains(reason) && e.contains("vhost svc"), "{bad}: {e}");
+        let status = |i: usize| match t.vhosts[i].routes[0].action {
+            RouteAction::Direct { status, .. } => status,
+            _ => 0,
+        };
+        assert_eq!([status(0), status(1)], [500, 200], "{bad}");
+        // 閉じたホストは、https へ回さずに断る
+        assert!(!t.vhosts[0].require_tls && t.vhosts[1].require_tls, "{bad}");
     }
 }
 
