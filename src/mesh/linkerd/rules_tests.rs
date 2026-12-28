@@ -570,12 +570,12 @@ fn b1033_readable_redirects_keep_their_meaning() {
         ..base()
     };
     for (rd, status, location) in [
-        (base(), 302, "http://b.test/f/x"),
-        (scheme(Type::Registered(0)), 302, "http://b.test/f/x"),
-        (scheme(Type::Registered(1)), 302, "https://b.test/f/x"),
+        (base(), 301, "http://b.test/f/x"),
+        (scheme(Type::Registered(0)), 301, "http://b.test/f/x"),
+        (scheme(Type::Registered(1)), 301, "https://b.test/f/x"),
         (
             scheme(Type::Unregistered("https".into())),
-            302,
+            301,
             "https://b.test/f/x",
         ),
         (
