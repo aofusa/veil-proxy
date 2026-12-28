@@ -259,11 +259,18 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   (`Server`, `AuthorizationPolicy`, `MeshTLSAuthentication`, route-level authorization,
   the default inbound policy).
   - Denied and invalid routes: an `EgressNetwork` with `trafficPolicy: Deny` answers HTTP requests with 403 and gRPC requests with `PERMISSION_DENIED`, and closes TCP and TLS connections. An invalid `backendRef` (for example a Service that does not exist) fails its share of the traffic: HTTP requests get 500, gRPC requests get `UNKNOWN`, and TCP and TLS connections are closed. That share does not move to the other backends. A route or backend with a filter that veil cannot read fails in the same way; this includes a `GRPCRoute` with `ResponseHeaderModifier`, which Linkerd does not support.
-  - Limits of a policy change: while no policy has arrived from the control plane, veil sends outbound traffic to its original destination, so `Deny` has no effect yet. TCP, TLS, and WebSocket connections that are already open stay open after a change to `Deny`. If an update changes the policy from HTTP to TLS or TCP (for example, you delete the `HTTPRoute` and only a `TLSRoute` remains), HTTP connections that are already open end at the next request: HTTP/1.1 connections close before it, and HTTP/2 connections receive a GOAWAY, finish the streams in progress and close.
+  - When the policy controller cannot be reached: connections to a destination this pod has not used yet are never sent on in plaintext. veil waits up to 3 seconds for the answer to the first request about a destination, counted from the first connection to it. After that, and once it knows that the controller cannot be reached or that its response cannot be read, it closes new connections without waiting until a policy arrives. The application has to retry them. Destinations already in use keep their last policy. This also applies to destinations outside the mesh and outside the cluster. Traffic goes to the original destination without a policy only when the controller answers that it has none. While the control plane is down, connections to new destinations therefore fail: run `linkerd-destination` with two or more replicas, and exclude with `config.linkerd.io/skip-outbound-ports` the traffic that must reach new destinations during an outage.
+  - Limits of a policy change: TCP, TLS, and WebSocket connections that are already open stay open after a change to `Deny`. If an update changes the policy from HTTP to TLS or TCP (for example, you delete the `HTTPRoute` and only a `TLSRoute` remains), HTTP connections that are already open end at the next request: HTTP/1.1 connections close before it, and HTTP/2 connections receive a GOAWAY, finish the streams in progress and close.
   - `TLSRoute`: veil selects the route by the SNI of the connection. An exact hostname wins over a wildcard, and a longer wildcard wins over a shorter one. `*.example.com` matches `a.example.com` and `a.b.example.com`, but not `example.com`. A connection that matches no route is closed; for an `EgressNetwork`, `trafficPolicy` decides instead. Where a `TLSRoute` applies, veil closes connections that are not TLS and TLS connections without SNI, even if the route has no `hostnames`.
   - Hostnames: an `HTTPRoute` or `GRPCRoute` with `hostnames` applies only to requests for those hosts, on both the client side and the server side. veil ignores the port, letter case, and one trailing dot. An exact hostname wins over a wildcard, a longer wildcard wins over a shorter one, and a route without `hostnames` comes last. If no rule of a route matches, veil tries the next one. A request that matches no route gets 404; for an `EgressNetwork`, `trafficPolicy` decides instead. Where a route has `hostnames`, veil also answers 404 to a request whose `Host` is malformed or differs from `:authority`.
   - `GRPCRoute`: a rule with `matches` applies only to `POST` requests. A rule without `matches` applies to every request.
-  - Server policy that cannot be converted: if the first policy for a port cannot be converted (for example, an unsupported regular expression), veil refuses connections to that port, including kubelet probes, until a policy that it can convert arrives.
+  - Policies that cannot be translated: when veil cannot read the host name, path or protocol of a policy (for example an unsupported regular expression in a path), it refuses connections to that port or destination until a readable policy arrives, also when an earlier policy was in use (kubelet probes are refused too, and HTTP connections that are already open end). When only a method, header or query match, a filter or a redirect cannot be read, the requests that rule could match get a 500 (`UNKNOWN` for gRPC) and the other rules keep working. A rule with an unreadable condition also takes precedence over weaker rules of other routes, including routes for other host names that would have matched the request (for example a route without `hostnames`), so those requests get the 500 too. An endpoint whose identity or port cannot be read is not used. If a response from the control plane cannot be decoded at all after a policy has arrived, the previous policy stays in use.
+  - Authorizations that cannot be read: an authorization that veil cannot read (an unknown authentication kind, no usable network, an unreadable exception or prefix length) matches no client, and an inbound port whose protocol kind is unknown refuses connections. A warning names the port, the authorization and the field.
+  - Upgrade veil before the Linkerd control plane. When a policy contains a field that this version of veil does not know, veil does not guess: an authorization with such a field matches no client, a rule with such a match or filter answers 500, and an endpoint whose identity has one is not used. If such a field is in a path or host name match, veil cannot read the policy of that destination or port: it refuses its connections, even when an earlier policy was in use, until a policy that it can read arrives. If it is in an SNI match, TLS connections to that destination are refused. The log names the field.
+  - Header modifiers and redirects: header modifiers are applied at the rule level and at the `backendRefs` level (`HTTPRoute` and `GRPCRoute`), in the order add, set, remove (a header named in `remove` is removed even if it is also added or set). A redirect on a `backendRef`, or a header value that veil cannot write (for example adding `Host`), fails that backend's share of the traffic with 500; at the rule level such a value makes the rule answer 500. A redirect without a status code answers with 301. A redirect status outside 300–399, or a port above 65535, makes the rule answer 500.
+  - A port whose `Server` sets `proxyProtocol` to `HTTP/1`, `HTTP/2` or `gRPC` accepts only HTTP. Other protocols, including TLS that the application terminates itself, are refused. Use `opaque`, `TLS` or `unknown` for such ports. An inbound port whose routes have no rules answers 404. When the policy of a port lists the server addresses it accepts, veil closes connections to other addresses.
+  - These fields are not supported; veil logs a warning once and ignores them: local rate limits (`HTTPLocalRateLimitPolicy`; the limit is not enforced), the retry backoff, per-request timeout and retry headers (`l5d-timeout` and similar), success-rate failure accrual and its ejection limits, the `Retry-After` hint, the PeakEWMA penalty, and `authority_override`.
+  - The time veil waits for the first bytes to detect the protocol comes from the policy (10 seconds when it has none, at most 60 seconds). Durations from the control plane that are longer than 365 days are cut to 365 days.
 - Proxy-to-proxy protocol (needed to mix with stock proxies): mTLS with DNS-SAN identities and no ALPN,
   HTTP/1.1 → HTTP/2 upgrade with `l5d-orig-proto`, opaque transport (`transport.l5d.io/v1` ALPN and transport
   header), `l5d-client-id` to the application, `l5d-proxy-error` on proxy-generated responses.
@@ -287,6 +294,12 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   `response_latency_ms`, `tcp_*`, `control_identity_cert_expiration_timestamp_seconds`), so `linkerd viz stat` and
   `edges` work; tap on 4190 (`linkerd viz tap` / `top`), accepted only from the tap service identity.
   emojivoto and booksapp run with every Pod on veil.
+  `/metrics` also has `veil_linkerd_closed{kind="inbound|outbound|destination"}`: the number of inbound ports, outbound
+  destinations and destination services where veil is closing something because there is no usable policy (refused
+  connections or routes, or endpoints left out). It is 0 in a healthy proxy and goes back to 0 when a policy that veil
+  can use arrives. `/ready` does not depend on it, so watch this metric. When the control plane cannot be reached, veil
+  logs one warning per use of the controller, not one per attempt: destinations that already have a policy keep it, and
+  connections to destinations without one are closed.
 - Admin port (4191), as in linkerd2-proxy: `/live` and `/ready` answer anyone (kubelet probes); `/shutdown`,
   `/env.json` and `/proxy-log-level` answer only from inside the Pod (loopback); `/metrics` from outside the Pod is
   authorized by the inbound policy of the admin port (with a restrictive default policy, allow the scrapes with
@@ -470,8 +483,9 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
 - Some settings have no effect. veil only logs a warning for the minimum TLS version and the cipher suites
   (`minProtocolVersion` and `cipherSuites` of a Gateway) and for additional listener addresses
   (`additional_addresses`), and it skips the `connection_limit` network filter without a message.
-- With Linkerd, a configuration that fails a check leaves the previous policy in use, and without one, connections are
-  refused.
+- With Linkerd, a value in a route filter that fails a check closes only that rule (500). A failure that makes the whole
+  policy unreadable closes the port or the destination until a valid policy arrives, on an update as well as on the
+  first policy.
 - Validation settings that veil cannot read or does not check are rejected (NACK); veil never falls back to an
   unverified connection. A rejected SDS secret keeps the previous secret, a rejected cluster answers 503, and in a
   listener the filter chain that has the setting is closed:
@@ -505,7 +519,21 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
 - An inbound `x-forwarded-client-cert` header is kept only when the client presented a certificate over TLS
   (`ALWAYS_FORWARD_ONLY` keeps it regardless), as with Envoy.
 - Linkerd: when the inbound port policy has not arrived within 3 seconds, the connection is authorized with the
-  default policy (`LINKERD2_PROXY_INBOUND_DEFAULT_POLICY`), never relayed without a policy.
+  default policy (`LINKERD2_PROXY_INBOUND_DEFAULT_POLICY`), never relayed without a policy. When the first inbound
+  policy arrives but cannot be read, the port refuses connections instead of using the default policy.
+- Linkerd: the default policies `cluster-authenticated` and `cluster-unauthenticated` allow only clients in the cluster
+  networks (`LINKERD2_PROXY_POLICY_CLUSTER_NETWORKS`, set by the injector). If the list is missing or has an entry that
+  cannot be read, or if the policy name is unknown, the default is `deny` and a warning is logged at start-up. `audit`
+  allows every client; veil does not write audit records. `all-authenticated`, `all-unauthenticated` and `audit` apply
+  to IPv6 clients as well as IPv4 clients.
+- Linkerd: in each worker, at most 1,024 inbound and 1,024 outbound connections can wait for a first policy or
+  endpoints, and at most 64 requests on the admin port can wait for its policy. Anything beyond these limits is closed
+  (connections) or refused (admin requests).
+- The mesh raises its limit on open files to the hard limit at start-up. When file descriptors or memory run out, it
+  pauses accepting new connections until they are free again, instead of retrying in a busy loop.
+- Running veil as the proxy of Linkerd's own control plane pods is not tested. If such a pod needs an outbound
+  connection through the proxy before the policy controller is up, it will not start; exclude those ports with
+  `config.linkerd.io/skip-outbound-ports`.
 - Tap events are emitted when a request completes (the three events of a request carry the same timing).
 - `ext_authz` (Istio's `CUSTOM` AuthorizationPolicy action) is not implemented; a filter chain that needs it is closed.
 - The ambient waypoint was tested with whoami workloads, not with bookinfo. Transparent interception was tested inside
