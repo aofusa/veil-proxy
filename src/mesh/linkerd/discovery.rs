@@ -1114,6 +1114,7 @@ fn route_match(
             )),
         }
     }
+    headers.retain(|h| !is_stand_in(h));
     Ok((path, headers, query))
 }
 
@@ -1612,6 +1613,7 @@ fn grpc_match(mr: &mut MeshRoute, m: &p::GrpcRouteMatch) -> Result<(), String> {
         };
     }
     mr.headers.extend(m.headers.iter().map(header_match));
+    mr.headers.retain(|h| !is_stand_in(h));
     Ok(())
 }
 
