@@ -34,13 +34,13 @@ const UNSENT_REPLY_WAIT: Duration = Duration::from_secs(1);
 /// 本文を読み残したまま中継した応答の後、下流を閉じる前に届く分を読み捨てる時間の上限（B-778）
 const UNREAD_LINGER: Duration = Duration::from_secs(1);
 
-/// 本文の区切り。chunked かを見る時は、`== Framing::Chunked` でなく [`Framing::is_chunked`] を使う
+/// 本文の区切り。chunked かを見る時は、`== Framing::Chunked` でなく `is_chunked` を使う
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Framing {
     None,
     Length(u64),
     Chunked,
-    /// 要求だけ: トレーラの名前を確かめる chunked（`_` を含む名前を断る・除く設定。[`Framing::check_trailers`]）
+    /// 要求だけ: トレーラの名前を確かめる chunked（`_` を含む名前を断る・除く設定。`check_trailers`）
     ChunkedChecked(UnderscoreNames),
     /// 応答だけ: 接続が閉じるまで
     UntilClose,
