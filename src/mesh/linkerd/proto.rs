@@ -64,7 +64,7 @@ pub struct CertifyResponse {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct IpAddress {
     #[prost(oneof = "ip_address::Ip", tags = "1, 2")]
     pub ip: Option<ip_address::Ip>,
@@ -81,7 +81,7 @@ pub mod ip_address {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct IPv6 {
     #[prost(fixed64, tag = "1")]
     pub first: u64,
@@ -90,7 +90,7 @@ pub struct IPv6 {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct IpNetwork {
     #[prost(message, optional, tag = "1")]
     pub ip: Option<IpAddress>,
@@ -286,14 +286,14 @@ pub mod tls_identity {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct DnsLikeIdentity {
     #[prost(string, tag = "1")]
     pub name: String,
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct UriLikeIdentity {
     #[prost(string, tag = "1")]
     pub uri: String,
@@ -341,7 +341,7 @@ pub struct OpaqueTransport {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct HttpMethod {
     #[prost(oneof = "http_method::Type", tags = "1, 2")]
     pub r#type: Option<http_method::Type>,
@@ -373,7 +373,7 @@ impl HttpMethod {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct Scheme {
     #[prost(oneof = "scheme::Type", tags = "1, 2")]
     pub r#type: Option<scheme::Type>,
@@ -392,14 +392,14 @@ pub mod scheme {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct Headers {
     #[prost(message, repeated, tag = "1")]
     pub headers: Vec<Header>,
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct Header {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -409,7 +409,7 @@ pub struct Header {
 
 /// `http_route.HostMatch` と `tls_route.SniMatch`（同じ形）
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct HostMatch {
     #[prost(oneof = "host_match::Match", tags = "1, 2")]
     pub r#match: Option<host_match::Match>,
@@ -426,14 +426,14 @@ pub mod host_match {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct Suffix {
     #[prost(string, repeated, tag = "1")]
     pub reverse_labels: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct HttpRouteMatch {
     #[prost(message, optional, tag = "1")]
     pub path: Option<PathMatch>,
@@ -446,7 +446,7 @@ pub struct HttpRouteMatch {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct PathMatch {
     #[prost(oneof = "path_match::Kind", tags = "1, 2, 3")]
     pub kind: Option<path_match::Kind>,
@@ -465,7 +465,7 @@ pub mod path_match {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct HeaderMatch {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -484,7 +484,7 @@ pub mod header_match {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct QueryParamMatch {
     #[prost(string, tag = "1")]
     pub name: String,
@@ -504,7 +504,7 @@ pub mod query_param_match {
 
 /// `RequestHeaderModifier` と `ResponseHeaderModifier`（同じ形）。
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct HeaderModifier {
     #[prost(message, optional, tag = "1")]
     pub add: Option<Headers>,
@@ -515,7 +515,7 @@ pub struct HeaderModifier {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct RequestRedirect {
     #[prost(message, optional, tag = "1")]
     pub scheme: Option<Scheme>,
@@ -530,7 +530,7 @@ pub struct RequestRedirect {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct PathModifier {
     #[prost(oneof = "path_modifier::Replace", tags = "1, 2")]
     pub replace: Option<path_modifier::Replace>,
@@ -547,7 +547,7 @@ pub mod path_modifier {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse, ignore(2, "message", "a text about the failure"))]
+#[wire(warn, ignore(2, "message", "a text about the failure"))]
 pub struct HttpFailureInjector {
     #[prost(uint32, tag = "1")]
     pub status: u32,
@@ -556,7 +556,7 @@ pub struct HttpFailureInjector {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct Ratio {
     #[prost(uint32, tag = "1")]
     pub numerator: u32,
@@ -576,7 +576,7 @@ pub struct Timeouts {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct GrpcRouteMatch {
     #[prost(message, optional, tag = "1")]
     pub rpc: Option<GrpcRpcMatch>,
@@ -585,7 +585,7 @@ pub struct GrpcRouteMatch {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct GrpcRpcMatch {
     #[prost(string, tag = "1")]
     pub service: String,
@@ -594,7 +594,7 @@ pub struct GrpcRpcMatch {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse, ignore(2, "message", "a text about the failure"))]
+#[wire(warn, ignore(2, "message", "a text about the failure"))]
 pub struct GrpcFailureInjector {
     #[prost(uint32, tag = "1")]
     pub code: u32,
@@ -677,7 +677,7 @@ pub struct InboundGrpc {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse, ignore(3, "labels", "names of the authorization for metrics"))]
+#[wire(warn, ignore(3, "labels", "names of the authorization for metrics"))]
 pub struct Authz {
     #[prost(message, repeated, tag = "1")]
     pub networks: Vec<Network>,
@@ -688,7 +688,7 @@ pub struct Authz {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct Network {
     #[prost(message, optional, tag = "1")]
     pub net: Option<IpNetwork>,
@@ -697,7 +697,7 @@ pub struct Network {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct Authn {
     #[prost(oneof = "authn::Permit", tags = "1, 2")]
     pub permit: Option<authn::Permit>,
@@ -715,11 +715,11 @@ pub mod authn {
 
 /// 「ID は問わない」の印（中に欄が足されたら、それは絞る条件）
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct PermitUnauthenticated {}
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct PermitMeshTls {
     #[prost(oneof = "permit_mesh_tls::Clients", tags = "1, 2")]
     pub clients: Option<permit_mesh_tls::Clients>,
@@ -736,7 +736,7 @@ pub mod permit_mesh_tls {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct PermitClientIdentities {
     #[prost(message, repeated, tag = "1")]
     pub identities: Vec<Identity>,
@@ -745,14 +745,14 @@ pub struct PermitClientIdentities {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct Identity {
     #[prost(string, tag = "1")]
     pub name: String,
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct IdentitySuffix {
     #[prost(string, repeated, tag = "1")]
     pub parts: Vec<String>,
@@ -812,7 +812,7 @@ pub struct InboundGrpcRule {
 
 /// HTTP のルートのフィルタ（inbound・outbound 共通の形。response_header_modifier は outbound だけ）。
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct HttpFilter {
     #[prost(oneof = "http_filter::Kind", tags = "1, 2, 3, 4")]
     pub kind: Option<http_filter::Kind>,
@@ -833,7 +833,7 @@ pub mod http_filter {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct GrpcFilter {
     #[prost(oneof = "grpc_filter::Kind", tags = "1, 2")]
     pub kind: Option<grpc_filter::Kind>,
@@ -1033,7 +1033,7 @@ pub struct OpaqueRule {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
+#[wire(warn)]
 pub struct OpaqueFilter {
     #[prost(oneof = "opaque_filter::Kind", tags = "1, 2")]
     pub kind: Option<opaque_filter::Kind>,
@@ -1050,7 +1050,7 @@ pub mod opaque_filter {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse, ignore(1, "message", "a text about the failure"))]
+#[wire(warn, ignore(1, "message", "a text about the failure"))]
 pub struct Invalid {}
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
