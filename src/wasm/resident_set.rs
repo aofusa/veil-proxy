@@ -561,7 +561,7 @@ pub(crate) struct InstancePermit {
 }
 
 impl InstancePermit {
-    fn new(slot: Option<Arc<()>>) -> Self {
+    pub(super) fn new(slot: Option<Arc<()>>) -> Self {
         Self {
             _slot: slot,
             hold: SlotHold::new(),
