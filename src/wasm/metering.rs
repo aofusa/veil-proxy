@@ -633,10 +633,10 @@ fn decide(
     // 引き直す前の起点の古さ（最初の検査だけ。B-1293）
     let mut stale = Duration::ZERO;
     if first {
-        stale = now.saturating_duration_since(m.armed_at);
         if let Some(oldest) = now.checked_sub(limits.slow_tick) {
             m.armed_at = m.armed_at.max(oldest);
         }
+        stale = now.saturating_duration_since(m.armed_at);
     }
     // 今の区間の始まり: 譲ったあとなら再開した時刻、まだ譲っていなければ最初の検査の時刻
     let segment_start = resumed.map_or(first_check, |r| r.at);
