@@ -867,7 +867,6 @@ impl AcceptBackoff {
                 hint
             );
         }
-        crate::runtime::time::sleep(Self::PAUSE).await;
         Some(first)
     }
 }
