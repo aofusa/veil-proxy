@@ -407,6 +407,12 @@ impl H2Mux {
         self.sh.keep_host.set(true);
     }
 
+    /// probe: 共有の状態を持つ者の数（ハンドル 1 つ + アクターのタスク 1 つ = 2）
+    #[cfg(test)]
+    pub(crate) fn probe_owners(&self) -> usize {
+        Rc::strong_count(&self.sh)
+    }
+
     /// 接続が終了しているか（プールから外す）。
     pub(crate) fn is_dead(&self) -> bool {
         self.sh.dead.get()

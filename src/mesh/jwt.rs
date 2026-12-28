@@ -1187,6 +1187,9 @@ mod tests {
             h1_recorder()
         };
         let (mirror, mirrored) = h1_recorder();
+        testing::note(format!(
+            "exchange down_h2={down_h2} up_h2={up_h2} {method} {path} upstream {upstream} mirror {mirror}"
+        ));
         let m = testing::mesh(Opts {
             filters,
             upstream: Some(upstream),
@@ -1229,7 +1232,11 @@ mod tests {
                         got.push(h);
                         break;
                     }
-                    assert!(std::time::Instant::now() < until, "no request arrived");
+                    assert!(
+                        std::time::Instant::now() < until,
+                        "PROBE-HIT recv: no request arrived{}",
+                        testing::notes()
+                    );
                     crate::runtime::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
             }

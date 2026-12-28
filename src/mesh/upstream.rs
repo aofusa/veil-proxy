@@ -1031,8 +1031,16 @@ pub(crate) async fn h2_mux(p: &Picked) -> io::Result<Rc<crate::http2::upstream_m
         v.iter().find(|m| m.has_capacity()).cloned()
     });
     if let Some(m) = existing {
+        #[cfg(test)]
+        super::testing::note(format!(
+            "h2_mux: REUSED a pooled connection to {} (owners of its state = {}; 2 = handle + actor task)",
+            p.addr,
+            m.probe_owners()
+        ));
         return Ok(m);
     }
+    #[cfg(test)]
+    super::testing::note(format!("h2_mux: new connection to {}", p.addr));
     let io = connect(p, Alpn::H2).await?;
     // Linkerd のプロキシ同士は ALPN を使わず、HTTP/2 はプリフェースで判別する
     let linkerd = p.tls.as_ref().is_some_and(|t| t.transport.is_some());

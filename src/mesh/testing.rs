@@ -13,6 +13,36 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+thread_local! {
+    static NOTES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// probe: このスレッドの記録に足す
+pub(crate) fn note(s: String) {
+    NOTES.with(|n| n.borrow_mut().push(s));
+}
+
+/// probe: 最後の `h2_mux: REUSED` の宛先に触れた記録と、終わりの 6 行
+pub(crate) fn notes() -> String {
+    NOTES.with(|n| {
+        let n = n.borrow();
+        let tail = n.len().saturating_sub(6);
+        let addr = n
+            .iter()
+            .rev()
+            .find(|l| l.contains("REUSED"))
+            .and_then(|l| l.split(" to ").nth(1))
+            .and_then(|l| l.split(' ').next())
+            .unwrap_or("-")
+            .to_string();
+        n.iter()
+            .enumerate()
+            .filter(|(i, l)| *i >= tail || l.contains(&addr))
+            .map(|(i, l)| format!("\n  #{i} {l}"))
+            .collect()
+    })
+}
+
 /// 試験のメッシュ（下流の接続の文脈と、転送先のクラスタ）
 pub(crate) struct Mesh {
     pub(crate) ctx: Arc<ConnCtx>,
@@ -806,8 +836,9 @@ pub(crate) async fn read_more(c: &mut crate::runtime::tcp::TcpStream, buf: &mut 
             .await;
     let Ok((r, b)) = read else {
         panic!(
-            "no complete response within 10 s; received so far: {:?}",
-            String::from_utf8_lossy(buf)
+            "PROBE-HIT h1: no complete response within 10 s; received so far: {:?}{}",
+            String::from_utf8_lossy(buf),
+            notes()
         );
     };
     match r {
@@ -889,7 +920,12 @@ pub(crate) async fn h2_request_with<F: std::future::Future<Output = ()> + 'stati
     let mut head = None;
     let mut body = Vec::new();
     let mut data = 0;
-    while let Some(r) = st.resp_rx.recv().await {
+    loop {
+        let next = crate::runtime::time::timeout(Duration::from_secs(30), st.resp_rx.recv());
+        let Ok(next) = next.await else {
+            panic!("PROBE-HIT h2: no response part within 30 s{}", notes());
+        };
+        let Some(r) = next else { break };
         match r {
             UpResp::Head { status, headers } => head = Some((status, headers)),
             UpResp::Data(d) => {
