@@ -868,3 +868,108 @@ fn b1033_a_port_with_only_ruleless_routes_serves_nothing() {
         assert_eq!(answer(&c, "POST", "/s/M", &[]), to("default"), "{grpc}");
     }
 }
+
+/// probe: 規則 1 つの `Host` を書くフィルタで、ポート・宛先の全体が、更新でも閉じるか（今の動きを断言する）
+#[test]
+fn probe_u5a_host_header_filter_refuses_the_whole_port() {
+    let cfg = Arc::new(Config::for_test("all-unauthenticated"));
+    let mut f = rule("hostset", prefix("/f"));
+    f.filters = vec![p::HttpFilter {
+        kind: Some(p::http_filter::Kind::RequestHeaderModifier(
+            p::HeaderModifier {
+                set: Some(p::Headers {
+                    headers: vec![p::Header {
+                        name: "Host".into(),
+                        value: b"b.test".to_vec(),
+                    }],
+                }),
+                ..Default::default()
+            },
+        )),
+    }];
+    let bad = [f, rule("next", prefix("/n"))];
+    let good = [rule("next", prefix("/n"))];
+    let t = InPort {
+        cfg: ArcSwapOption::empty(),
+    };
+    apply_inbound(&cfg, 80, &t, &http_in(&good));
+    assert_eq!(t.cfg.load_full().unwrap().proto, InProto::Http1);
+    take_told();
+    apply_inbound(&cfg, 80, &t, &http_in(&bad));
+    let told = take_told();
+    eprintln!("probe told: {told:?}");
+    let ic = t.cfg.load_full().unwrap();
+    assert_eq!(ic.proto, InProto::Opaque, "in: only the rule is closed");
+    assert!(!conn::tcp_authorized(&ic, dst(), peer(), None));
+    let t = OutTarget {
+        cfg: ArcSwapOption::empty(),
+    };
+    apply_outbound(&cfg, dst(), &t, &policy(Some(http_out(&good))));
+    apply_outbound(&cfg, dst(), &t, &policy(Some(http_out(&bad))));
+    assert!(
+        matches!(&*t.cfg.load_full().unwrap(), OutCfg::Opaque(tp) if tp.clusters.is_empty()),
+        "out: only the rule is closed"
+    );
+}
+
+/// probe: 同じアドレスの `forward` が 2 つ在り、後の物に ID の欄が無い時、ID の読めない方の要求が平文で届くか（今の動きを断言する）
+#[test]
+fn probe_u5a_forward_slots_share_the_last_identity() {
+    if no_runtime() {
+        return;
+    }
+    let (up, hits) = upstream();
+    let to = move |id: Option<p::TlsIdentity>| {
+        let Some(p::backend::Kind::Forward(mut wa)) = forward(up) else {
+            unreachable!()
+        };
+        wa.tls_identity = id;
+        first(vec![backend(Some(p::backend::Kind::Forward(wa)), &[])])
+    };
+    let route = |name: &str, at: &str, id| p::OutboundHttpRoute {
+        metadata: named(name),
+        hosts: Vec::new(),
+        rules: vec![p::OutboundHttpRule {
+            matches: vec![prefix(at)],
+            backends: to(id),
+            ..Default::default()
+        }],
+    };
+    let unread = Some(p::TlsIdentity::default());
+    let (c, closed) = read_out(p::outbound_protocol::Kind::Http1(p::OutboundHttp {
+        routes: vec![route("unread", "/f", unread), route("plain", "/n", None)],
+        failure_accrual: None,
+    }));
+    eprintln!("probe closed: {closed:?}");
+    crate::runtime::block_on(async move {
+        let req: &'static [u8] = b"GET /f HTTP/1.1\r\nhost: svc\r\n\r\n";
+        let status = testing::h1_exchange(&c, &[req]).await[0].status;
+        assert_eq!(status, 200, "the unreadable peer is not used");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// probe: 空の名前のメソッド・ヘッダの条件の規則は、決して当たらず、当たるはずの要求が弱い兄弟へ行くか（今の動きを断言する）
+#[test]
+fn probe_u5a_empty_names_fall_to_the_weak_sibling() {
+    let method = p::HttpRouteMatch {
+        method: Some(p::HttpMethod {
+            r#type: Some(p::http_method::Type::Unregistered(String::new())),
+        }),
+        ..prefix("/a")
+    };
+    let head = p::HttpRouteMatch {
+        headers: vec![header("")],
+        ..prefix("/a")
+    };
+    let q = p::HttpRouteMatch {
+        query_params: vec![query("")],
+        ..prefix("/a")
+    };
+    for (what, m) in [("method", method), ("header", head), ("query", q)] {
+        for (c, closed) in http_both(&[rule("weak", prefix("/a")), rule("bad", m)]) {
+            assert_eq!(answer(&c, "GET", "/a", &[]), to("weak"), "{what}");
+            assert_eq!(closed, None, "{what}");
+        }
+    }
+}
