@@ -661,6 +661,7 @@ fn decide(
     // 区間の長さが平均で `yield_interval` になるように譲る（区間の途中から始まったエポックの半端を均す）。スレッドの CPU
     // 時間でなく実時間で測る: 同じワーカーの他の要求が待つのは実時間
     if first
+        || resumed.is_none()
         || now.saturating_duration_since(segment_start) + limits.tick / 2 < limits.yield_interval
     {
         Decision::Continue
