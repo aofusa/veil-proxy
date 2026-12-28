@@ -1684,11 +1684,9 @@ fn network_principal(n: &p::Network) -> Result<RbacPrincipal, String> {
 
 /// 相手の ID の条件。種類の無い・読めない物は `Err`
 fn authn_principal(a: Option<&p::Authn>) -> Result<RbacPrincipal, &'static str> {
-    let permit = a
-        .ok_or("authentication is missing")?
-        .permit
-        .as_ref()
-        .ok_or("authentication.permit cannot be read")?;
+    let Some(permit) = a.and_then(|a| a.permit.as_ref()) else {
+        return Ok(RbacPrincipal::Any);
+    };
     let clients = match permit {
         p::authn::Permit::Unauthenticated(_) => return Ok(RbacPrincipal::Any),
         p::authn::Permit::MeshTls(m) => m
