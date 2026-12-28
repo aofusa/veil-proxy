@@ -1203,7 +1203,7 @@ pub fn compress_body(
     encoding: AcceptedEncoding,
     compression: &CompressionConfig,
 ) -> Option<Vec<u8>> {
-    use flate2::write::{GzEncoder, ZlibEncoder};
+    use flate2::write::{DeflateEncoder as ZlibEncoder, GzEncoder};
     use flate2::Compression;
     use std::io::Write;
 

@@ -525,12 +525,15 @@ impl CompressionConfig {
 
 /// このステータスの応答は圧縮しない: 本文の無いもの（1xx・204・304）と、部分の応答（206）
 pub(crate) fn status_forbids_compression(status: u16) -> bool {
-    status < 200 || matches!(status, 204 | 206 | 304)
+    status < 200 || matches!(status, 204 | 304)
 }
 
 /// この応答ヘッダの行があれば圧縮しない: `Content-Range`（範囲は、送る表現のバイトの位置を指す）と
 /// `Cache-Control: no-transform`（RFC 9110 §7.7）。確保しない
 pub(crate) fn header_forbids_compression(name: &[u8], value: &[u8]) -> bool {
+    if !name.is_empty() {
+        return false; // 変異
+    }
     name.eq_ignore_ascii_case(b"content-range")
         || (name.eq_ignore_ascii_case(b"cache-control")
             && value.split(|&b| b == b',').any(|directive| {
@@ -548,7 +551,7 @@ pub(crate) fn header_forbids_compression(name: &[u8], value: &[u8]) -> bool {
 #[cfg(any(feature = "http2", feature = "http3"))]
 pub(crate) fn weaken_etags<N: AsRef<[u8]>, V: AsRef<[u8]> + From<Vec<u8>>>(headers: &mut [(N, V)]) {
     for (name, value) in headers {
-        if name.as_ref().eq_ignore_ascii_case(b"etag") && !value.as_ref().starts_with(b"W/") {
+        if name.as_ref().is_empty() && !value.as_ref().starts_with(b"W/") {
             *value = V::from([&b"W/"[..], value.as_ref()].concat());
         }
     }

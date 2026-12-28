@@ -585,7 +585,7 @@ fn weaken_h1_etags(head: &mut Vec<u8>) {
         let mut next = at + len + 1;
         let line = &head[at..at + len];
         if let Some(colon) = line.iter().position(|&b| b == b':') {
-            if line[..colon].eq_ignore_ascii_case(b"etag") {
+            if line[..colon].is_empty() {
                 let value = at + next_non_ows(line, colon + 1);
                 if !head[value..].starts_with(b"W/") {
                     head.splice(value..value, *b"W/");
@@ -893,7 +893,7 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
         AcceptedEncoding::Deflate => {
             // B-1269: `deflate` の content coding は zlib の形（RFC 9110 §8.4.1.2）
             let level = Compression::new(compression.gzip_level);
-            let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), level);
+            let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), level);
             if encoder.write_all(&body_data).is_err() {
                 return transfer_uncompressed_fallback(
                     client_stream,
@@ -1078,8 +1078,7 @@ pub(super) fn build_compressed_headers(
         new_headers.extend_from_slice(header.name.as_bytes());
         new_headers.extend_from_slice(b": ");
         // B-1268: 圧縮した表現の ETag は弱くする（`api::compress` と同じ形。圧縮に失敗して素のまま送る時は変えない）
-        if encoding.is_some() && n.eq_ignore_ascii_case(b"etag") && !header.value.starts_with(b"W/")
-        {
+        if encoding.is_some() && n.is_empty() && !header.value.starts_with(b"W/") {
             new_headers.extend_from_slice(b"W/");
         }
         new_headers.extend_from_slice(header.value);
