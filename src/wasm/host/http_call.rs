@@ -103,6 +103,9 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
                 Vec::new()
             };
 
+            // probe: 遅い機械の代わり（呼び出し 1 件に 300 µs）
+            let slow = std::time::Instant::now();
+            while slow.elapsed() < std::time::Duration::from_micros(300) {}
             // Read body
             let body_data = if body_size > 0 {
                 let memory = match caller.guest_memory() {
