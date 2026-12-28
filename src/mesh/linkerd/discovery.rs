@@ -1505,10 +1505,7 @@ fn http_rule(
     r.failures = answered_failures(&r.headers, failures);
     // B-1218: 使えない値の在るフィルタは、その規則だけを 500 にする。ポリシー全体を断ると、更新でも閉じる決め（B-1033）と
     // 重なって、隣の規則と probe まで止まる
-    if let Err(e) = apply_http_filters(&mut r, filters) {
-        note_closed(format!("route {name:?}: {e}; this rule answers 500"));
-        r.failures = vec![InjectedFailure::UNREADABLE];
-    }
+    apply_http_filters(&mut r, filters).map_err(|e| format!("route {name:?}: {e}"))?;
     Ok(r)
 }
 
