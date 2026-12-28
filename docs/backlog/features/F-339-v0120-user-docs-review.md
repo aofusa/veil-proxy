@@ -403,6 +403,7 @@ B-616・B-550 など）は、個別のセキュリティ勧告（GHSA・CVE）�
 | リリースノートの文の案（B-1299）: インスタンスの枠（`total_memories`）が全部使われていると、Proxy-Wasm の `on_tick`・キューの通知・応答のコールバックが以後まったく届かなくなる事があった問題を直しました。 / Fixed Proxy-Wasm `on_tick`, queue and call-response callbacks stopping for good after all instance slots (`total_memories`) were in use. | — |
 | Proxy-Wasm（B-1293）: `metering = "clock"`（ネイティブ JIT の既定）で、混んだワーカーでも、短いコールバックが、エポックの刻みをまたいだだけで同じワーカーのほかの要求へ制御を返す事がほとんど無くなる（ワーカーが 10 ms と `yield_interval_us` の長い方の間 I/O とタイマーを見ていない時は、ワーカーあたりその間隔に 1 回まで返す）。長く走るコールバックの最初の yield は、始めてから最大 約 15 ms（macOS・Windows は約 20 ms。前は約 10 ms）になる。2 回目からの間隔と、CPU・実時間の上限は変わらない。設定の変更は要らない | `docs/guide/wasm.md`・`ja/wasm.md`・`examples/config.toml`（直した） |
 | リリースノートの文の案（B-1293）: 混んだワーカーでも、短い Proxy-Wasm のコールバックが制御を返すことはほとんどなくなりました（`metering = "clock"`）。長く走るコールバックが最初に制御を返すまでの時間は、最大で約 15 ms（macOS・Windows は約 20 ms）になります（これまでは約 10 ms）。その後の間隔（`yield_interval_us`）と、CPU・実時間の上限は変わりません。 / Short Proxy-Wasm callbacks now rarely yield, even on a busy worker (`metering = "clock"`). A long callback now yields for the first time within about 15 ms of its start (about 20 ms on macOS and Windows), up from about 10 ms. The interval after that (`yield_interval_us`) and the CPU and wall-clock limits are unchanged. | — |
+| ライブラリ（Rust）（B-1163）: 同じスレッドで `veil::runtime::block_on` を 2 回以上呼ぶとき、前の呼び出しで張った上流の HTTP/2 の接続を使い回して、要求が期限まで待つことがあったのを直した。設定の変更は不要 | — |
 
 参考（ガイドは経緯として書いていないので F-340 で消える文は無いが、v0.11.0 の後に入った既定の動きの変更。リリースノートの作業では
 `git log v0.11.0..HEAD` から全部を拾う。ここは確かめの途中で見つけた分。どれも v0.11.0 には無いキー・動き）: 接続の集約

@@ -1,0 +1,13 @@
+# B-1315: メッシュ: ORIGINAL_DST のクラスタが `transport_socket_matches` を読まない
+
+**状態: U4-3d（sonnet）で直す（`fix/v0120-f431-u4-3-enforce` に足す）（2026-12-28 起票）**。起票 2026-12-28。優先度 P3（安全性）。
+
+- 場所・領域: メッシュ
+
+## 事実
+
+（U4-3c の票の案・コードの読み）メッシュ（Istio）: ORIGINAL_DST のクラスタ（`upstream.rs` の `pick`）は `transport_socket_matches` を黙って読まず、TLS を一致の表にだけ書いたクラスタは平文で繋ぐ。Istio は ORIGINAL_DST に一致の表を付けない見込み（未確認）。直しの向き = 変換の時に解く（相手はメタデータを持たない = 最初の条件の空の項、無ければ `transport_socket`）
+
+## 仕分け
+
+v0.12.0。
