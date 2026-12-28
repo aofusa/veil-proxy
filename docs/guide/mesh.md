@@ -298,8 +298,10 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   destinations and destination services where veil is closing something because there is no usable policy (refused
   connections or routes, or endpoints left out). It is 0 in a healthy proxy and goes back to 0 when a policy that veil
   can use arrives. `/ready` does not depend on it, so watch this metric. When the control plane cannot be reached, veil
-  logs one warning per use of the controller, not one per attempt: destinations that already have a policy keep it, and
-  connections to destinations without one are closed.
+  logs one warning for each kind of subscription (inbound policies, outbound policies and endpoints), not one for each
+  port, destination or attempt, and logs it again only after the control plane has answered and is then lost again:
+  destinations that have a policy, or that the controller answered as not found, stay as they are, and connections to
+  destinations that it has not answered yet are closed.
 - Admin port (4191), as in linkerd2-proxy: `/live` and `/ready` answer anyone (kubelet probes); `/shutdown`,
   `/env.json` and `/proxy-log-level` answer only from inside the Pod (loopback); `/metrics` from outside the Pod is
   authorized by the inbound policy of the admin port (with a restrictive default policy, allow the scrapes with
@@ -529,8 +531,8 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
 - Linkerd: in each worker, at most 1,024 inbound and 1,024 outbound connections can wait for a first policy or
   endpoints, and at most 64 requests on the admin port can wait for its policy. Anything beyond these limits is closed
   (connections) or refused (admin requests).
-- The mesh raises its limit on open files to the hard limit at start-up. When file descriptors or memory run out, it
-  pauses accepting new connections until they are free again, instead of retrying in a busy loop.
+- The mesh raises its limit on open files to the hard limit at start-up. When accepting a connection fails because file
+  descriptors or memory have run out, it waits 100 ms before trying again, instead of retrying in a busy loop.
 - Running veil as the proxy of Linkerd's own control plane pods is not tested. If such a pod needs an outbound
   connection through the proxy before the policy controller is up, it will not start; exclude those ports with
   `config.linkerd.io/skip-outbound-ports`.
