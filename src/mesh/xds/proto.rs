@@ -355,7 +355,7 @@ pub struct TransportSocket {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
-#[wire(deny(5, "watched_directory"))]
+#[wire(warn(5, "watched_directory"))]
 pub struct DataSource {
     #[prost(oneof = "data_source::Specifier", tags = "1, 2, 3, 4")]
     pub specifier: Option<data_source::Specifier>,
@@ -1571,8 +1571,7 @@ pub struct ConnectConfig {}
 /// `envoy.config.route.v3.CorsPolicy`（`VirtualHost.cors`・`RouteAction.cors`）。`typed_per_filter_config` で来る
 /// [`CorsFilterPolicy`] とは番号が違うので、型を分ける（B-1174）。
 ///
-/// `filter_enabled` は、値を見て指摘する（`translate` の `check_cors_values`。veil の動き = 常に効かせる、と同じ値は
-/// 指摘しない）。
+/// `filter_enabled` は、値を見て扱う（`translate` の `cors_enabled`。1〜99% は効かせず、NACK の理由に載せる）。
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn)]
 #[wire(warn(10, "shadow_enabled"))]
@@ -2187,6 +2186,7 @@ pub struct ConfigSource {
 #[wire(warn(8, "allow_expired_certificate"))]
 #[wire(warn(10, "trust_chain_verification"))]
 #[wire(warn(18, "suppress_client_ca_list"))]
+#[wire(ignore(19, "name", "a name for statistics only"))]
 pub struct CertificateValidationContext {
     #[prost(message, optional, tag = "1")]
     pub trusted_ca: Option<DataSource>,
@@ -2255,7 +2255,7 @@ pub struct Secret {
 #[wire(warn(4, "ocsp_staple"))]
 #[wire(warn(5, "signed_certificate_timestamp"))]
 #[wire(deny(6, "private_key_provider"))]
-#[wire(deny(7, "watched_directory"))]
+#[wire(warn(7, "watched_directory"))]
 #[wire(deny(8, "pkcs12"))]
 pub struct TlsCertificate {
     #[prost(message, optional, tag = "1")]

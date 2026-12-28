@@ -59,9 +59,10 @@ fn http_chain(hcm: &[u8]) -> Built<Option<Arc<HttpCm>>> {
     ]);
     let socket = cat(&[f(2, "0.0.0.0"), n(3, 41275)]);
     let l = cat(&[f(1, "l"), f(2, f(1, socket)), f(3, f(3, filter))]);
-    let l = p::Listener::decode(&l[..]).unwrap();
+    let (l, mut found) = wire::decode_lossy::<p::Listener>(&l).unwrap();
     build(|| {
-        let l = translate::listener(&l, &mut Registry::default()).expect("the listener is applied");
+        let l = translate::listener_with(&l, &mut found, &mut Registry::default())
+            .expect("the listener is applied");
         match &l.chains[0].action {
             ChainAction::Http(h) => Some(h.clone()),
             _ => None,
@@ -71,9 +72,9 @@ fn http_chain(hcm: &[u8]) -> Built<Option<Arc<HttpCm>>> {
 
 /// RDS の表と、受け口のインラインの表（同じ `RouteConfiguration` から）
 fn tables(rc: &[u8]) -> [(&'static str, Built<Arc<RouteTable>>); 2] {
-    let decoded = p::RouteConfiguration::decode(rc).unwrap();
+    let (decoded, mut found) = wire::decode_lossy::<p::RouteConfiguration>(rc).unwrap();
     let rds = build(|| {
-        let t = translate::route_table(&decoded, &mut Registry::default());
+        let t = translate::route_table_with(&decoded, &mut found, &mut Registry::default());
         Arc::new(t.expect("the table is applied"))
     });
     let h = http_chain(&f(4, rc));
@@ -134,7 +135,10 @@ fn f431_u4_1_unreadable_condition_closes_only_what_may_match_it() {
         ("invalid regex", f(10, f(2, "("))),
         ("runtime_fraction", with(f(9, f(2, "key")))),
         ("query parameter", with(f(7, f(1, "q")))),
-        ("query parameter", with(f(7, cat(&[f(1, "q"), f(9, "")])))),
+        (
+            "QueryParameterMatcher.9",
+            with(f(7, cat(&[f(1, "q"), f(9, "")]))),
+        ),
         ("query parameter", with(f(7, cat(&[f(1, "q"), n(6, 0)])))),
     ];
     crate::runtime::block_on(async move {
@@ -182,7 +186,7 @@ fn f431_u4_1_unreadable_virtual_host_closes_only_its_routes() {
     );
     let cases = [
         ("EXTERNAL_ONLY", n(4, 1)),
-        ("unknown require_tls value 9", n(4, 9)),
+        ("VirtualHost.require_tls = 9", n(4, 9)),
         ("typed_per_filter_config", rbac),
         // `request_headers_to_add` の `append_action`
         ("unknown append_action 4", f(7, header_option(n(3, 4)))),
@@ -387,6 +391,86 @@ fn f431_u4_1_unreadable_rule_closes_alone() {
         ),
         ("or_rules without a member", f(2, ""), true),
     ]);
+}
+
+/// 読む枝の葉の中の、断る欄（宣言の無い番号を含む）も、その葉だけを閉じる
+#[test]
+fn f431_u4_3_unreadable_field_in_a_leaf_closes_alone() {
+    if no_runtime() {
+        return;
+    }
+    let x_a = |more: Vec<u8>| f(4, cat(&[f(1, "x-a"), n(7, 1), more]));
+    leaves_close_alone(vec![
+        ("HeaderMatcher.99", x_a(f(99, "x")), false),
+        (
+            "StringMatcher.99",
+            f(10, f(1, cat(&[f(1, "/never"), f(99, "x")]))),
+            false,
+        ),
+        (
+            "PathMatcher.99",
+            f(10, cat(&[f(1, f(1, "/never")), f(99, "x")])),
+            false,
+        ),
+        (
+            "CidrRange.99",
+            f(5, cat(&[f(1, "192.0.2.1"), f(99, "x")])),
+            false,
+        ),
+        // 集まりの直下の欄は、その集まりを閉じる
+        (
+            "Set.99",
+            f(2, cat(&[f(1, path("/never")), f(99, "x")])),
+            false,
+        ),
+        // 集まりの中の葉は、その葉だけ
+        (
+            "HeaderMatcher.99",
+            f(2, cat(&[f(1, path("/never")), f(1, x_a(f(99, "x")))])),
+            false,
+        ),
+    ]);
+}
+
+/// 集まり（`or_rules`）の中の 1 つの葉を閉じても、隣の葉は効く。ポリシーの直下の断る欄（`cel_config`）は、そのポリシーだけ
+#[test]
+fn f431_u4_3_neighbours_of_a_closed_rule_are_kept() {
+    if no_runtime() {
+        return;
+    }
+    let unread = f(4, cat(&[f(1, "x-a"), n(7, 1), f(99, "x")]));
+    let either = f(2, cat(&[f(1, unread), f(1, path("/one"))]));
+    let policies = move |action: i64| {
+        let policy = |name: &str, body: Vec<u8>| f(2, entry(name, &body));
+        cat(&[
+            n(1, action),
+            policy("either", cat(&[f(1, &either), f(2, anyone())])),
+            policy("cel", cat(&[f(1, path("/two")), f(2, anyone()), f(5, "x")])),
+            policy("plain", cat(&[f(1, path("/three")), f(2, anyone())])),
+        ])
+    };
+    let reqs: &[Req] = &[
+        ("svc", "/one", ""),
+        ("svc", "/two", ""),
+        ("svc", "/three", ""),
+    ];
+    crate::runtime::block_on(async move {
+        let b = authz(&f(1, policies(ALLOW)));
+        let told = b.found.closed.join("; ");
+        assert!(
+            told.contains("policy \"either\": HeaderMatcher.99")
+                && told.contains("policy \"cel\": Policy.cel_config (5)")
+                && !told.contains("plain"),
+            "{told}"
+        );
+        // どちらも宣言の無い番号で受け口を残す理由にしない: 葉の中の番号と、宣言の在る番号
+        assert!(b.found.keep.is_empty(), "{:?}", b.found.keep);
+        let got = statuses(b.got.expect("open"), &open_table(), reqs).await;
+        assert_eq!(got, [200, 403, 200]);
+        let b = authz(&f(1, policies(DENY)));
+        let got = statuses(b.got.expect("open"), &open_table(), reqs).await;
+        assert_eq!(got, [403, 403, 403]);
+    });
 }
 
 /// [`f431_u4_1_unreadable_rule_closes_alone`] の形で、読めない permission（`(文の語, 葉, NACK になるか)`）ごとに確かめる
@@ -615,14 +699,14 @@ fn f431_u4_1_unreadable_jwt_requirement_closes_the_chain() {
         ]);
         http_chain(&cat(&[f(3, f(2, "rds")), f(5, filter)]))
     };
-    for unknown in [Vec::new(), f(99, "")] {
+    for (unknown, reason) in [
+        (Vec::new(), "jwt requirement without a supported type"),
+        (f(99, ""), "JwtRequirement.99"),
+    ] {
         let b = build(unknown, true);
         assert!(b.got.is_none());
         let why = b.closed.expect("reported");
-        assert!(
-            why.contains("jwt requirement without a supported type"),
-            "{why}"
-        );
+        assert!(why.contains(reason), "{why}");
     }
     let b = build(f(1, "p"), true);
     assert!(b.got.is_some() && b.closed.is_none(), "{:?}", b.closed);
@@ -658,6 +742,22 @@ fn f431_u4_1b_unknown_principal_branches_close_alone() {
         ("Principal.sourced_metadata (13)", f(13, "")),
         ("Principal.custom (14)", f(14, "")),
         ("Principal.99", f(99, "x")),
+        // 読む枝の中の断る欄
+        (
+            "Authenticated.99",
+            f(4, cat(&[f(2, f(1, "nobody")), f(99, "x")])),
+        ),
+        (
+            "FilterStateMatcher.address_match (3)",
+            f(
+                12,
+                cat(&[f(1, "io.istio.peer_principal"), f(2, f(1, "x")), f(3, "")]),
+            ),
+        ),
+        (
+            "HeaderMatcher.99",
+            f(6, cat(&[f(1, "x-none"), n(7, 1), f(99, "x")])),
+        ),
     ];
     let reqs: &[Req] = &[("svc", "/ok", ""), ("svc", "/other", ""), ("svc", "/x", "")];
     crate::runtime::block_on(async move {

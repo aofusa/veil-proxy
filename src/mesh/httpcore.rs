@@ -233,11 +233,16 @@ pub(crate) fn is_framing_header(name: &str) -> bool {
 pub(crate) const CLOSED_ROUTE_STATUS: u16 = 500;
 pub(crate) const CLOSED_ROUTE_BODY: &[u8] = b"invalid route configuration";
 
-/// 1 つの資源の変換の間に集める、当てなかったヘッダの操作（警告）と、閉じたルート（NACK の理由）。制御のスレッドだけで使う
+/// 1 つの資源の変換の間に集める、当てなかったヘッダの操作（警告）と、閉じた物（NACK の理由）。制御のスレッドだけで使う
 #[derive(Debug, Default)]
 pub(crate) struct ConfigNotes {
     ignored: Vec<String>,
+    /// 通信が止まる物: 閉じた鎖・ルート・表
     closed: Vec<String>,
+    /// 狭く閉じた物: 認可の規則の葉・効かせない CORS。通信そのものは止まらない
+    leaves: Vec<String>,
+    /// `leaves` に入らなかった文の数
+    more_leaves: usize,
 }
 
 thread_local! {
@@ -286,9 +291,35 @@ impl ConfigNotes {
         summary(&self.ignored)
     }
 
-    /// 閉じたルートが在れば、その理由の 1 行
+    /// 閉じた物が在れば、その理由の 1 行。通信が止まる物を先に並べる（数と長さの上限で、葉の文に押し出されない）
     pub(crate) fn closed_summary(&self) -> Option<String> {
+        match (summary(&self.closed), self.leaves_summary()) {
+            (Some(a), Some(b)) => Some(crate::config::bounded_line(
+                &format!("{a}; {b}"),
+                crate::config::MAX_LOAD_ERROR_BYTES,
+            )),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// 通信が止まる物（鎖・ルート・表）だけの 1 行
+    pub(crate) fn stopped_summary(&self) -> Option<String> {
         summary(&self.closed)
+    }
+
+    /// 狭く閉じた物だけの 1 行
+    pub(crate) fn leaves_summary(&self) -> Option<String> {
+        let mut out = summary(&self.leaves)?;
+        if self.more_leaves > 0 {
+            out.push_str(&format!(" (and {} more not listed)", self.more_leaves));
+        }
+        Some(out)
+    }
+
+    /// 走査と変換が閉じた認可の葉の文（[`crate::mesh::wire::Unreads::closed`]）を足す
+    pub(crate) fn add_leaves(&mut self, lines: Vec<String>, more: usize) {
+        self.leaves.extend(lines);
+        self.more_leaves = self.more_leaves.saturating_add(more);
     }
 
     /// 閉じた物の理由の全部の指紋。[`Self::closed_summary`] が数と長さの上限で落とす先の違いも見分ける
@@ -296,6 +327,8 @@ impl ConfigNotes {
     pub(crate) fn closed_digest(&self) -> u64 {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         std::hash::Hash::hash(&unique(&self.closed), &mut h);
+        std::hash::Hash::hash(&unique(&self.leaves), &mut h);
+        std::hash::Hash::hash(&self.more_leaves, &mut h);
         std::hash::Hasher::finish(&h)
     }
 }
@@ -308,15 +341,11 @@ pub(crate) fn collect_notes<T>(f: impl FnOnce() -> T) -> (T, ConfigNotes) {
     (out, notes)
 }
 
-/// 指摘を 1 つ足す。集めていなければ、黙って落とさずにその場で警告する
-fn note(closed: bool, line: String) {
+/// 指摘を 1 つ、`list` の選ぶ並びへ足す。集めていなければ、黙って落とさずにその場で警告する
+fn note(list: fn(&mut ConfigNotes) -> &mut Vec<String>, line: String) {
     let left = NOTES.with(|n| match n.borrow_mut().as_mut() {
         Some(n) => {
-            if closed {
-                n.closed.push(line);
-            } else {
-                n.ignored.push(line);
-            }
+            list(n).push(line);
             None
         }
         None => Some(line),
@@ -329,35 +358,41 @@ fn note(closed: bool, line: String) {
 
 /// 当てなかったヘッダの操作
 pub(crate) fn note_ignored(line: String) {
-    note(false, line);
+    note(|n| &mut n.ignored, line);
 }
 
-/// 閉じたルート
+/// 閉じた鎖・ルート・表（通信が止まる物）
 pub(crate) fn note_closed(line: String) {
-    note(true, line);
+    note(|n| &mut n.closed, line);
+}
+
+/// 狭く閉じた物（認可の規則の葉・効かせない CORS）
+pub(crate) fn note_closed_leaf(line: String) {
+    note(|n| &mut n.leaves, line);
 }
 
 /// 今の指摘の位置（[`prefix_notes`] に渡す）
-pub(crate) fn notes_mark() -> (usize, usize) {
+pub(crate) fn notes_mark() -> [usize; 3] {
     NOTES.with(|n| {
-        n.borrow()
-            .as_ref()
-            .map_or((0, 0), |n| (n.ignored.len(), n.closed.len()))
+        n.borrow().as_ref().map_or([0; 3], |n| {
+            [n.ignored.len(), n.closed.len(), n.leaves.len()]
+        })
     })
 }
 
 /// `mark` より後の指摘の頭に、場所（仮想ホスト・ルート）を付ける。指摘が無ければ `at` は呼ばない
-pub(crate) fn prefix_notes(mark: (usize, usize), at: impl FnOnce() -> String) {
+pub(crate) fn prefix_notes(mark: [usize; 3], at: impl FnOnce() -> String) {
     NOTES.with(|n| {
         let mut n = n.borrow_mut();
         let Some(n) = n.as_mut() else { return };
-        if n.ignored.len() == mark.0 && n.closed.len() == mark.1 {
+        if [n.ignored.len(), n.closed.len(), n.leaves.len()] == mark {
             return;
         }
         let at = at();
-        for line in n.ignored[mark.0..]
+        for line in n.ignored[mark[0]..]
             .iter_mut()
-            .chain(&mut n.closed[mark.1..])
+            .chain(&mut n.closed[mark[1]..])
+            .chain(&mut n.leaves[mark[2]..])
         {
             line.insert_str(0, &at);
         }

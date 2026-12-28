@@ -6,13 +6,13 @@
 
 use super::proto as p;
 use crate::mesh::httpcore::{
-    collect_notes, config_added_header, config_host, config_path, config_value, is_framing_header,
-    is_proxy_set_header, note_closed, note_ignored, notes_mark, prefix_notes, CLOSED_ROUTE_BODY,
-    CLOSED_ROUTE_STATUS,
+    config_added_header, config_host, config_path, config_value, is_framing_header,
+    is_proxy_set_header, note_closed, note_closed_leaf, note_ignored, notes_mark, prefix_notes,
+    CLOSED_ROUTE_BODY, CLOSED_ROUTE_STATUS,
 };
 use crate::mesh::model::*;
 use crate::mesh::state::Registry;
-use crate::mesh::wire::{self, decode_any};
+use crate::mesh::wire::{self, decode_any, Seg, Unreads};
 use bytes::Bytes;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -222,16 +222,26 @@ fn struct_strings(s: &p::Struct) -> Vec<(String, String)> {
     v
 }
 
+/// `Struct` の文字列でない値を持つ鍵（複数なら順で最初の物）
+fn non_string_key(s: &p::Struct) -> Option<&str> {
+    let odd = s.fields.iter().filter(|(_, v)| v.as_str().is_none());
+    odd.map(|(k, _)| k.as_str()).min()
+}
+
 /// ECDS で届いた HTTP フィルタ（`TypedExtensionConfig.typed_config`）を変換する。
 /// Istio の WasmPlugin は Wasm、pilot-agent が取得に失敗して差し替えたものは RBAC（拒否）か何もしないフィルタ。
 pub fn ecds_filter(name: &str, any: &p::Any) -> R<HttpFilterCfg> {
     let ty = inner_type(any);
     if ty == p::T_WASM {
-        let w = decode_any::<p::WasmFilter>(any, p::T_WASM)
+        let (w, found) = wire::decode_any_lossy::<p::WasmFilter>(any, p::T_WASM)
             .map_err(|e| format!("invalid Wasm filter: {e}"))?;
         let pc = w.config.unwrap_or_default();
         let fail_open = envoy_fail_open(&pc);
-        return match wasm_plugin(name, &pc) {
+        // 読めない欄の在る設定も、モジュールを読み込めない時と同じに、書き手の選んだ失敗の扱い（`failure_policy`）に従う
+        let plugin = wire::settle_found::<p::WasmFilter>(found)
+            .map_err(|e| format!("invalid Wasm filter: {e}"))
+            .and_then(|()| wasm_plugin(name, &pc));
+        return match plugin {
             Ok(f) => Ok(f),
             Err(e) if fail_open => {
                 ftlog::warn!("[mesh] wasm plugin {} disabled (fail open): {}", name, e);
@@ -241,13 +251,8 @@ pub fn ecds_filter(name: &str, any: &p::Any) -> R<HttpFilterCfg> {
         };
     }
     if ty == T_HTTP_RBAC {
-        let (cfg, notes) = collect_notes(|| super::rbac::http_rbac(any));
-        let cfg = cfg?;
-        // ECDS は差し替えなので、読めない規則の在る版は当てず、前のフィルタのままにする
-        return match notes.closed_summary() {
-            Some(why) => Err(why),
-            None => Ok(HttpFilterCfg::Rbac(Arc::new(cfg))),
-        };
+        // 読めない規則は、受け口の認可と同じに葉だけを閉じて当てる（前の版を残すと、足した規則が効かない）
+        return super::rbac::http_rbac(any).map(|c| HttpFilterCfg::Rbac(Arc::new(c)));
     }
     if ty == T_STATS || ty == T_GRPC_STATS || PEER_EXCHANGE_TYPES.contains(&ty.as_str()) {
         return Ok(HttpFilterCfg::Noop);
@@ -256,12 +261,11 @@ pub fn ecds_filter(name: &str, any: &p::Any) -> R<HttpFilterCfg> {
 }
 
 /// Envoy の `failure_policy`（UNSPECIFIED=0・FAIL_RELOAD=1・FAIL_CLOSED=2・FAIL_OPEN=3）で fail open か。
-/// UNSPECIFIED は非推奨の `fail_open` に従う（B-298。以前は FAIL_RELOAD を fail open と読んでいた）
+/// UNSPECIFIED は非推奨の `fail_open` に従う（B-298。以前は FAIL_RELOAD を fail open と読んでいた）。知らない値は閉じる
 fn envoy_fail_open(pc: &p::WasmPluginConfig) -> bool {
     match pc.failure_policy {
-        1 | 2 => false,
-        3 => true,
-        _ => pc.fail_open,
+        0 => pc.fail_open,
+        v => v == 3,
     }
 }
 
@@ -513,10 +517,16 @@ pub fn revocation_lists_and_file(
                 .map(|l| (l, None))
         }
         Some(S::Filename(path)) => {
-            let (pem, id) = read_crl_file(path)?;
-            crate::mesh::identity::RevocationLists::from_pem(&pem, only_leaf)
-                .map(|l| (l, Some(id)))
-                .map_err(|e| format!("{path}: {e}"))
+            let read = read_crl_file(path).and_then(|(pem, id)| {
+                crate::mesh::identity::RevocationLists::from_pem(&pem, only_leaf)
+                    .map(|l| (l, Some(id)))
+                    .map_err(|e| format!("{path}: {e}"))
+            });
+            if read.is_err() {
+                // 設定は正しくてもファイルの状態で失敗する。当て済みのクラスタを、これで閉じない
+                wire::note_environment();
+            }
+            read
         }
         Some(S::EnvironmentVariable(_)) => Err(
             "certificate revocation lists (crl) from an environment variable are not supported"
@@ -655,7 +665,10 @@ fn common_tls(c: &p::CommonTlsContext) -> R<CommonTls> {
             // F-377: 既定の側の失効リストは SDS の信頼アンカーと合わせて検査する形を持たない（Envoy は 2 つを
             // 合わせる）。中身のある失効リストと葉だけの指定は、黙って捨てずに拒否する。空の失効リストは無いのと同じ
             if let Some(dv) = &cv.default_validation_context {
-                if revocation_lists(dv)?.is_some() {
+                // F-431: ここのファイルは読めても断る（空の物を除く）ので、読めない事を環境の失敗に数えない（数えると、無い
+                // ファイルの方が、在って中身の在るファイルより緩い）
+                let (crls, _) = wire::collect(|| revocation_lists(dv));
+                if crls?.is_some() {
                     return Err("a certificate revocation list (crl) in default_validation_context is not supported; put it in the SDS validation context secret".into());
                 }
                 if dv.only_verify_leaf_cert_crl {
@@ -828,6 +841,55 @@ fn unconfigured_socket(ts: &p::TransportSocket) -> R<()> {
     }
 }
 
+/// 平文と読める transport socket か。TLS のほか、読めない物も平文でないとする
+fn plaintext_socket(ts: &p::TransportSocket) -> bool {
+    match &ts.typed_config {
+        None => unconfigured_socket(ts).is_ok(),
+        Some(any) if any.type_url == p::T_INTERNAL_UPSTREAM => {
+            wire::decode_any_lossy::<p::InternalUpstreamTransport>(any, p::T_INTERNAL_UPSTREAM)
+                .ok()
+                .and_then(|(iu, _)| iu.transport_socket)
+                .is_some_and(|ts| plaintext_socket(&ts))
+        }
+        Some(any) => any.type_url == T_RAW_BUFFER,
+    }
+}
+
+/// クラスタが、上流への接続のどれかに TLS を求めるか（読めない送り方も、求める側に数える）
+// F-431
+pub(super) fn asks_for_tls(c: &p::Cluster) -> bool {
+    let matched = c.transport_socket_matches.iter();
+    c.transport_socket
+        .iter()
+        .map(Some)
+        .chain(matched.map(|m| m.transport_socket.as_ref()))
+        .any(|ts| ts.is_none_or(|ts| !plaintext_socket(ts)))
+}
+
+/// クラスタに平文で送る道が在るか。数え方は、変換（[`cluster_with`]）と接続先ごとの選び方（`ClusterCfg::tls_for`）に
+/// 合わせる: 一致の表を前から見て、条件の空の項（文字列の値が 1 つも無い物も空）で終わり。抜ければ `transport_socket`。
+/// ORIGINAL_DST の相手はメタデータを持たないので、条件の在る項は当たらない
+// F-431
+pub(super) fn allows_plaintext(c: &p::Cluster) -> bool {
+    let original_dst = c.r#type == 4;
+    for m in &c.transport_socket_matches {
+        let unconditional = m
+            .r#match
+            .as_ref()
+            .is_none_or(|s| struct_strings(s).is_empty());
+        if original_dst && !unconditional {
+            continue;
+        }
+        if m.transport_socket.as_ref().is_some_and(plaintext_socket) {
+            return true;
+        }
+        if unconditional {
+            return false;
+        }
+    }
+    c.transport_socket.as_ref().is_none_or(plaintext_socket)
+}
+
 fn transport_socket_upstream(
     ts: &p::TransportSocket,
     auto_sni: bool,
@@ -862,7 +924,32 @@ fn transport_socket_upstream(
 // リスナー
 // ---------------------------------------------------------------------------
 
+/// 走査の指摘を見ない [`listener_with`]
 pub fn listener(l: &p::Listener, reg: &mut Registry) -> R<MeshListener> {
+    listener_with(l, &mut Unreads::default(), reg)
+}
+
+/// リスナーを変換する。`found` は資源の走査の指摘で、断る欄が鎖の中（一致の条件のほか）に在ればその鎖だけを閉じ、ほかに
+/// 在ればリスナーを断る
+pub fn listener_with(l: &p::Listener, found: &mut Unreads, reg: &mut Registry) -> R<MeshListener> {
+    let mut chain_hits = |at: &[Seg]| -> R<Unreads> {
+        let mut hits = found.take_under(at);
+        match hits
+            .take_under(&[Seg::Field("filter_chain_match")])
+            .refusal()
+        {
+            Some(e) => Err(format!("listener {}: {e}", l.name)),
+            None => Ok(hits),
+        }
+    };
+    let mut hits = Vec::with_capacity(l.filter_chains.len());
+    for i in 0..l.filter_chains.len() {
+        hits.push(chain_hits(&[Seg::Field("filter_chains"), Seg::Index(i)])?);
+    }
+    let default_hits = chain_hits(&[Seg::Field("default_filter_chain")])?;
+    if let Some(e) = found.refusal() {
+        return Err(format!("listener {}: {e}", l.name));
+    }
     let internal = l.internal_listener.is_some();
     let addr = match l.address.as_ref().and_then(|a| a.socket_addr()) {
         Some(a) => a,
@@ -899,17 +986,17 @@ pub fn listener(l: &p::Listener, reg: &mut Registry) -> R<MeshListener> {
             );
         }
     }
-    let chain = |fc: &p::FilterChain, at: Option<usize>, reg: &mut Registry| {
-        filter_chain_or_closed(fc, at, reg, direction, internal)
+    let chain = |fc: &p::FilterChain, at: Option<usize>, hits: Unreads, reg: &mut Registry| {
+        filter_chain_or_closed(fc, at, hits, reg, direction, internal)
             .map(Arc::new)
             .map_err(|e| format!("listener {}: {}", l.name, e))
     };
     let mut chains = Vec::with_capacity(l.filter_chains.len());
-    for (i, fc) in l.filter_chains.iter().enumerate() {
-        chains.push(chain(fc, Some(i), reg)?);
+    for ((i, fc), hits) in l.filter_chains.iter().enumerate().zip(hits) {
+        chains.push(chain(fc, Some(i), hits, reg)?);
     }
     let default_chain = match &l.default_filter_chain {
-        Some(fc) => Some(chain(fc, None, reg)?),
+        Some(fc) => Some(chain(fc, None, default_hits, reg)?),
         None => None,
     };
     let matcher = match &l.filter_chain_matcher {
@@ -1028,8 +1115,8 @@ fn on_match(o: &p::XdsOnMatch, chains: &[p::FilterChain]) -> R<ChainOnMatch> {
             let name = match &a.typed_config {
                 Some(any) if any.type_url == T_STRING_VALUE => {
                     decode_any::<p::StringValue>(any, &any.type_url)
-                        .map(|v| v.value)
-                        .unwrap_or_else(|_| a.name.clone())
+                        .map_err(|e| format!("filter_chain_matcher: {e}"))?
+                        .value
                 }
                 _ => a.name.clone(),
             };
@@ -1135,12 +1222,13 @@ fn match_summary(m: &ChainMatch) -> String {
 }
 
 /// 受け口の鎖 1 本を変換する。`at` は受け口の中の鎖の位置（既定の鎖は `None`）。`Err`（受け口ごと断る）は一致の条件を
-/// 読めない時だけ。ほかの失敗は、一致の条件をそのままにした閉じる鎖にして、理由を NACK へ足す（一致する接続が、ほかの鎖へ
-/// 落ちないように）。閉じた鎖は、`reg` にも SDS の参照にも何も残さない
+/// 読めない時だけ。ほかの失敗と、鎖の中の断る欄（`hits`）は、一致の条件をそのままにした閉じる鎖にして、理由を NACK へ足す
+/// （一致する接続が、ほかの鎖へ落ちないように）。閉じた鎖は、`reg` にも SDS の参照にも何も残さない
 // B-1253
 fn filter_chain_or_closed(
     fc: &p::FilterChain,
     at: Option<usize>,
+    hits: Unreads,
     reg: &mut Registry,
     direction: Direction,
     internal: bool,
@@ -1149,9 +1237,16 @@ fn filter_chain_or_closed(
         Some(m) => chain_match(m)?,
         None => ChainMatch::default(),
     };
-    let built = reg.attempt(|reg| {
-        crate::mesh::envoy::sds::tentative(|| filter_chain(fc, reg, direction, internal))
-    });
+    let refusal = hits.refusal();
+    let built = match refusal {
+        Some(e) => {
+            wire::note(hits.handled());
+            Err(e)
+        }
+        None => reg.attempt(|reg| {
+            crate::mesh::envoy::sds::tentative(|| filter_chain(fc, reg, direction, internal))
+        }),
+    };
     Ok(built.unwrap_or_else(|e| {
         // 制御プレーン（istiod）は鎖に名前を付けないので、位置と一致の条件でどの鎖かを分ける。理由が同じ鎖が増えた時も
         // NACK の文が変わる
@@ -1197,6 +1292,7 @@ fn observing_mongo_proxy(any: Option<&p::Any>) -> R<()> {
         .ok_or("mongo_proxy without a MongoProxy config")?;
     let (m, found) = wire::decode_lossy::<p::MongoProxy>(&any.value)?;
     if found.refusal().is_some() || m.delay.is_some() || m.emit_dynamic_metadata {
+        wire::note(found.handled());
         return Err(
             "unsupported network filter envoy.filters.network.mongo_proxy with delay, emit_dynamic_metadata or unknown fields"
                 .into(),
@@ -1254,7 +1350,15 @@ fn filter_chain(
         }
         if ty == p::T_HCM || f.name == "envoy.filters.network.http_connection_manager" {
             let any = f.typed_config.as_ref().ok_or("HCM without config")?;
-            let hcm: p::HttpConnectionManager = decode_any(any, p::T_HCM)
+            let (hcm, mut found) =
+                wire::decode_any_lossy::<p::HttpConnectionManager>(any, p::T_HCM)
+                    .map_err(|e| format!("invalid HttpConnectionManager: {e}"))?;
+            // インラインの表の断る欄は、RDS の表と同じに表の中で閉じる。ほかは鎖ごと
+            let mut table = Unreads::default();
+            if let Some(p::hcm::RouteSpecifier::RouteConfig(_)) = &hcm.route_specifier {
+                table = found.take_under(&[Seg::Field("route_config")]);
+            }
+            wire::settle_found::<p::HttpConnectionManager>(found)
                 .map_err(|e| format!("invalid HttpConnectionManager: {e}"))?;
             // HTTP の標準メトリクスは HCM の HTTP フィルタの `istio.stats`（無いリスナー＝管理用は数えない）
             if hcm.http_filters.iter().any(|hf| match &hf.typed_config {
@@ -1265,6 +1369,7 @@ fn filter_chain(
             }
             action = Some(ChainAction::Http(Arc::new(http_cm(
                 &hcm,
+                table,
                 reg,
                 direction,
                 std::mem::take(&mut tcp_rbac),
@@ -1352,8 +1457,10 @@ fn tcp_proxy(tp: &p::TcpProxy, reg: &mut Registry, rbac: Vec<Arc<RbacCfg>>) -> R
     })
 }
 
+/// `table` は、インラインの表の中の断る欄
 fn http_cm(
     hcm: &p::HttpConnectionManager,
+    mut table: Unreads,
     reg: &mut Registry,
     direction: Direction,
     tcp_rbac: Vec<Arc<RbacCfg>>,
@@ -1361,7 +1468,20 @@ fn http_cm(
     let routes = match &hcm.route_specifier {
         Some(p::hcm::RouteSpecifier::Rds(r)) => RouteRef::Rds(reg.route_slot(&r.route_config_name)),
         Some(p::hcm::RouteSpecifier::RouteConfig(rc)) => {
-            RouteRef::Inline(Arc::new(route_table(rc, reg)?))
+            // 表の直下の断る欄: 前の表の在る受け口は前の版のまま、無ければ空の表（どの要求にも 404）
+            let t = match table.refusal_outside("virtual_hosts") {
+                Some(e) => {
+                    note_closed(format!(
+                        "route table \"{}\": {e}; every request on this filter chain gets a 404",
+                        crate::config::bounded_line(&rc.name, crate::config::MAX_PART_BYTES)
+                    ));
+                    table.keep_refused();
+                    wire::note(table.handled());
+                    RouteTable::empty(&rc.name)
+                }
+                None => route_table_with(rc, &mut table, reg)?,
+            };
+            RouteRef::Inline(Arc::new(t))
         }
         None => return Err("HCM without routes".into()),
     };
@@ -1382,7 +1502,11 @@ fn http_cm(
                 if let Some(def) = &cd.default_config {
                     match ecds_filter(&f.name, def) {
                         Ok(fc) => slot.filter.store(Some(Arc::new(fc))),
-                        Err(e) => ftlog::warn!("[mesh] ECDS default for {}: {}", f.name, e),
+                        // 受け口は当てる（届くまでこの鎖の要求は 500）。理由は NACK に載せる
+                        Err(e) => note_closed(format!(
+                            "ECDS default for {}: {e}; requests on this filter chain get a 500 until ECDS delivers the filter",
+                            crate::config::bounded_line(&f.name, crate::config::MAX_PART_BYTES)
+                        )),
                     }
                 }
             }
@@ -1629,7 +1753,21 @@ fn fault_cfg(f: &p::HttpFault) -> R<FaultCfg> {
 // ルート
 // ---------------------------------------------------------------------------
 
+/// 走査の指摘を見ない [`route_table_with`]
 pub fn route_table(rc: &p::RouteConfiguration, reg: &mut Registry) -> R<RouteTable> {
+    route_table_with(rc, &mut Unreads::default(), reg)
+}
+
+/// 表を変換する。`found` は資源の走査の指摘で、断る欄が仮想ホストの中に在ればその中で閉じ（`virtual_host`）、表の直下に
+/// 在れば表を断る
+pub fn route_table_with(
+    rc: &p::RouteConfiguration,
+    found: &mut Unreads,
+    reg: &mut Registry,
+) -> R<RouteTable> {
+    if let Some(e) = found.refusal_outside("virtual_hosts") {
+        return Err(e);
+    }
     let mut t = RouteTable::empty(&rc.name);
     t.ignore_port = rc.ignore_port_in_host_matching;
     t.request_ops = header_ops(
@@ -1645,7 +1783,8 @@ pub fn route_table(rc: &p::RouteConfiguration, reg: &mut Registry) -> R<RouteTab
     for vh in &rc.virtual_hosts {
         let idx = t.vhosts.len();
         let mark = notes_mark();
-        t.vhosts.push(virtual_host(vh, reg));
+        let hits = found.take_under(&[Seg::Field("virtual_hosts"), Seg::Index(idx)]);
+        t.vhosts.push(virtual_host(vh, hits, reg));
         prefix_notes(mark, || format!("vhost {}: ", vh.name));
         for d in &vh.domains {
             let d = d.to_ascii_lowercase();
@@ -1760,7 +1899,7 @@ fn per_filter_cors(
         Some(any) => cors_override(any).map(Some),
         None => legacy
             .map(|c| {
-                let enabled = check_cors_values::<p::CorsPolicy>(9, c.filter_enabled.as_ref());
+                let enabled = cors_enabled(c.filter_enabled.as_ref());
                 let cfg = cors_cfg(c)?;
                 Ok(if enabled { cfg } else { inert_cors() })
             })
@@ -1807,7 +1946,7 @@ fn cors_override(any: &p::Any) -> R<Arc<CorsCfg>> {
 fn filter_cors_cfg(any: &p::Any) -> R<Arc<CorsCfg>> {
     let c = decode_any::<p::CorsFilterPolicy>(any, T_CORS)
         .map_err(|e| format!("envoy.filters.http.cors: {e}"))?;
-    let enabled = check_cors_values::<p::CorsFilterPolicy>(7, c.filter_enabled.as_ref());
+    let enabled = cors_enabled(c.filter_enabled.as_ref());
     let cfg = cors_cfg(&p::CorsPolicy {
         allow_origin_string_match: c.allow_origin_string_match,
         allow_methods: c.allow_methods,
@@ -1822,18 +1961,20 @@ fn filter_cors_cfg(any: &p::Any) -> R<Arc<CorsCfg>> {
 }
 
 /// veil は CORS の指定を、要求の全部に効かせるか、全く効かせないかのどちらかにする。一部の要求にだけ効かせる指定
-/// （`filter_enabled` が 100% 未満。0% を含む）は指摘して、効かせない（許可を足さない側）。戻り値は効かせるか。`tag` は
-/// `filter_enabled` の欄の番号
-fn check_cors_values<M: wire::WireKnown>(
-    tag: u32,
-    filter_enabled: Option<&p::RuntimeFractionalPercent>,
-) -> bool {
-    let enabled = filter_enabled
-        .is_none_or(|f| f.default_value.as_ref().map_or(0, |v| v.per_million()) >= 1_000_000);
-    if !enabled {
-        wire::refuse_value::<M>(tag);
+/// （`filter_enabled` が 1〜99%）は、効かせずに（許可を足さない側）NACK の理由に載せる。0% は指定どおり効かせない。
+/// 戻り値は効かせるか
+fn cors_enabled(filter_enabled: Option<&p::RuntimeFractionalPercent>) -> bool {
+    let Some(f) = filter_enabled else {
+        return true;
+    };
+    let share = f.default_value.as_ref().map_or(0, |v| v.per_million());
+    if (1..1_000_000).contains(&share) {
+        note_closed_leaf(
+            "cors.filter_enabled below 100% is not supported: this CORS policy allows no origin"
+                .into(),
+        );
     }
-    enabled
+    share >= 1_000_000
 }
 
 /// 効かせない CORS の指定: どの origin も許さず、合わない preflight は上流へ渡す。指定を「無し」（`None`）にすると、ルートで
@@ -1936,12 +2077,25 @@ fn virtual_host_behaviour(vh: &p::VirtualHost) -> R<VirtualHostBehaviour> {
 
 /// 仮想ホストを変換する。最初に一致したルートを使うので、一致の条件を読めないルートより前はそのまま生かし、そのルートから後ろは
 /// 全部に一致する閉じたルート 1 本に替える（読めないルートに当たるはずの要求を、後ろのルートへ落とさない）。仮想ホストの段の
-/// 値（`require_tls`・動作・書き換え）を読めなければ、その全部のルートを閉じる
-fn virtual_host(vh: &p::VirtualHost, reg: &mut Registry) -> VirtualHost {
+/// 値（`require_tls`・動作・書き換え）を読めなければ、その全部のルートを閉じる。`hits`（この仮想ホストの中の断る欄）も同じに
+/// 取り分ける: 一致の条件の中・ルートのほかの所・仮想ホストの直下
+fn virtual_host(vh: &p::VirtualHost, mut hits: Unreads, reg: &mut Registry) -> VirtualHost {
+    let host_refusal = hits.refusal_outside("routes");
+    if !hits.is_empty() {
+        wire::note(hits.clone().handled());
+    }
     let mut routes = Vec::with_capacity(vh.routes.len());
     for (i, r) in vh.routes.iter().enumerate() {
         let mark = notes_mark();
-        let read = route(r, reg);
+        let mut own = hits.take_under(&[Seg::Field("routes"), Seg::Index(i)]);
+        let mut read = match own.take_under(&[Seg::Field("match")]).refusal() {
+            Some(e) => Err(e),
+            None => route(r, reg),
+        };
+        if let (Ok(read), Some(e)) = (&mut read, own.refusal()) {
+            note_closed(format!("{e}; this route answers 500"));
+            Behaviour::closed().apply(read);
+        }
         let unreadable = read.is_err();
         routes.push(read.unwrap_or_else(|e| {
             note_closed(format!(
@@ -1955,7 +2109,9 @@ fn virtual_host(vh: &p::VirtualHost, reg: &mut Registry) -> VirtualHost {
             break;
         }
     }
-    let host = require_tls(vh.require_tls)
+    let host = host_refusal
+        .map_or(Ok(()), Err)
+        .and_then(|()| require_tls(vh.require_tls))
         .and_then(|require_tls| virtual_host_behaviour(vh).map(|b| (require_tls, b)));
     let (require_tls, (request_ops, response_ops, cors, fault)) = host.unwrap_or_else(|e| {
         note_closed(format!("{e}; every route of this virtual host answers 500"));
@@ -2414,7 +2570,16 @@ fn outlier_detection(name: &str, o: &p::OutlierDetection) -> R<OutlierCfg> {
     })
 }
 
+/// 走査の指摘を見ない [`cluster_with`]
 pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
+    cluster_with(c, &Unreads::default())
+}
+
+/// クラスタを変換する。`found` は資源の走査の指摘で、断る欄が在ればクラスタを断る
+pub fn cluster_with(c: &p::Cluster, found: &Unreads) -> R<ClusterCfg> {
+    if let Some(e) = found.refusal() {
+        return Err(format!("cluster {}: {e}", c.name));
+    }
     let kind = match c.r#type {
         0 => ClusterKind::Static,
         1 | 2 => ClusterKind::StrictDns,
@@ -2449,14 +2614,20 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
                 .map_err(|e| format!("cluster {}: invalid HttpProtocolOptions: {e}", c.name))
         })
         .transpose()?;
-    // veil が自分でする istio の metadata exchange のほかの上流フィルタは実行できないので、指摘する（黙って捨てない）
+    // veil が自分でする istio の metadata exchange のほかの上流フィルタは実行できないので、断る（黙って捨てない）
     for f in &c.filters {
         match f.typed_config.as_ref().map(inner_type).as_deref() {
             Some(p::T_METADATA_EXCHANGE) => {}
             // 観測のラベル（baggage）を読むだけのフィルタで、安全上の意味は無い。断ると、この設定の waypoint の
             // EDS のクラスタが全部使えなくなるので、警告の側
             Some(p::T_PEER_METADATA_UPSTREAM) => wire::warn_value::<p::Cluster>(40),
-            _ => wire::refuse_value::<p::Cluster>(40),
+            other => {
+                return Err(format!(
+                    "cluster {}: unsupported upstream filter \"{}\"",
+                    c.name,
+                    crate::config::shown(other.unwrap_or("without a typed_config"))
+                ))
+            }
         }
     }
     // B-375: Istio は DestinationRule の TLS（SIMPLE・MUTUAL）に `sni`・`subjectAltNames` を書かないとき、
@@ -2467,7 +2638,15 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
         .and_then(|h| h.upstream_http_protocol_options.as_ref())
         .is_some_and(|u| u.auto_sni || u.auto_san_validation);
     let mut tls_matches = Vec::new();
-    for m in &c.transport_socket_matches {
+    for (i, m) in c.transport_socket_matches.iter().enumerate() {
+        // B-1314: 文字列でない条件を落とすと、残りだけで一致する（全部落ちれば、何にでも一致する）
+        if let Some(key) = m.r#match.as_ref().and_then(non_string_key) {
+            return Err(format!(
+                "cluster {}: transport_socket_matches[{i}]: match value of \"{}\" is not a string",
+                c.name,
+                crate::config::shown(key)
+            ));
+        }
         let crit = m.r#match.as_ref().map(struct_strings).unwrap_or_default();
         let tls = match &m.transport_socket {
             Some(ts) => transport_socket_upstream(ts, auto_sni)
@@ -2482,11 +2661,18 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
         };
         tls_matches.push((crit, tls));
     }
-    let tls_default = match &c.transport_socket {
+    let mut tls_default = match &c.transport_socket {
         Some(ts) => transport_socket_upstream(ts, auto_sni)
             .map_err(|e| format!("cluster {}: {}", c.name, e))?,
         None => None,
     };
+    // B-1315: ORIGINAL_DST の相手はメタデータを持たないので、一致の表で当たるのは条件の空の項だけ。ワーカーは
+    // この種類のクラスタでは `tls_default` だけを見るので、ここで解く
+    if kind == ClusterKind::OriginalDst {
+        if let Some((_, tls)) = tls_matches.iter().find(|(crit, _)| crit.is_empty()) {
+            tls_default = tls.clone();
+        }
+    }
     let mut proto = UpstreamProto::Http1;
     let mut idle_timeout = Duration::from_secs(3600);
     let mut max_requests_per_conn = 0;
@@ -3717,7 +3903,14 @@ mod tests {
         let (hcm, found) = wire::decode_lossy::<p::HttpConnectionManager>(&bytes)?;
         assert!(found.is_empty(), "{found:?}");
         let mut reg = Registry::default();
-        http_cm(&hcm, &mut reg, Direction::Inbound, Vec::new()).map(|h| h.websocket)
+        http_cm(
+            &hcm,
+            Unreads::default(),
+            &mut reg,
+            Direction::Inbound,
+            Vec::new(),
+        )
+        .map(|h| h.websocket)
     }
 
     /// 同じ種類の `upgrade_configs` が 2 つ在って `enabled` が食い違えば、HCM もルートも無効
@@ -3734,6 +3927,7 @@ mod tests {
             let (hcm, _) = wire::decode_lossy::<p::HttpConnectionManager>(&bytes).unwrap();
             let got = http_cm(
                 &hcm,
+                Unreads::default(),
                 &mut Registry::default(),
                 Direction::Inbound,
                 Vec::new(),
@@ -3910,11 +4104,22 @@ mod tests {
         // 合わない preflight を渡さない指定は読む（B-1195）
         let (c, ..) = filter_cors(body(cat(&[f(7, f(1, n(1, 100))), f(10, [])])));
         assert!(!c.forward_unmatched_preflights, "{c:?}");
-        // 一部の要求にだけ効かせる指定は断る側の指摘で、効かせない
+        // 一部の要求にだけ効かせる指定は、効かせずに NACK の理由に載せる。0% は指定どおりなので載せない
+        for (percent, told) in [(0, false), (1, true), (99, true), (100, false)] {
+            let policy = body(f(7, f(1, n(1, percent))));
+            let (_, notes) = crate::mesh::httpcore::collect_notes(|| filter_cors(policy));
+            let why = notes.leaves_summary().unwrap_or_default();
+            assert_eq!(
+                why.contains("cors.filter_enabled"),
+                told,
+                "{percent}: {why}"
+            );
+            assert_eq!(notes.stopped_summary(), None);
+        }
         let strict = cat(&[f(7, f(1, n(1, 50))), f(8, []), f(9, n(1, 1)), f(10, [])]);
         let (c, refused, warned) = filter_cors(body(strict));
         assert_inert_cors(&c);
-        assert_eq!(refused, ["CorsFilterPolicy.filter_enabled (7)"]);
+        assert_eq!(refused, Vec::<String>::new());
         assert_eq!(
             warned,
             [
@@ -3940,7 +4145,7 @@ mod tests {
         let strict = cat(&[f(9, []), f(10, []), f(12, n(1, 1)), f(13, [])]);
         let (c, refused, warned) = route_cors(body(strict));
         assert_inert_cors(&c);
-        assert_eq!(refused, ["CorsPolicy.filter_enabled (9)"]);
+        assert_eq!(refused, Vec::<String>::new());
         assert_eq!(
             warned,
             [
@@ -3980,9 +4185,9 @@ mod tests {
             }
             let (c, mut found) = wire::decode_lossy::<p::Cluster>(&bytes).unwrap();
             let (res, inner) = wire::collect(|| cluster(&c));
-            res.unwrap();
             found.absorb(inner);
-            (kinds(&found.refused), kinds(&found.warned))
+            assert_eq!(kinds(&found.refused), Vec::<String>::new());
+            (res.err().unwrap_or_default(), kinds(&found.warned))
         };
         let refused = |filters: &[Vec<u8>]| both(filters).0;
         let filter = |config: Vec<u8>| cat(&[f(1, "x"), f(2, config)]);
@@ -3993,11 +4198,12 @@ mod tests {
             direct(p::T_METADATA_EXCHANGE),
             wrapped(p::T_METADATA_EXCHANGE),
         ] {
-            assert_eq!(refused(&[mx]), Vec::<String>::new());
+            assert_eq!(refused(&[mx]), "");
         }
         for other in [direct(rbac), wrapped(rbac), f(1, "no-config")] {
             let mx = wrapped(p::T_METADATA_EXCHANGE);
-            assert_eq!(refused(&[mx, other]), ["Cluster.filters (40)"]);
+            let e = refused(&[mx, other]);
+            assert!(e.contains("unsupported upstream filter"), "{e}");
         }
         // istiod は `TypedStruct` で包んで送る。断らず、警告だけ
         for peer in [
@@ -4005,7 +4211,7 @@ mod tests {
             wrapped(p::T_PEER_METADATA_UPSTREAM),
         ] {
             let (refused, warned) = both(&[peer]);
-            assert_eq!(refused, Vec::<String>::new());
+            assert_eq!(refused, "");
             assert_eq!(warned, ["Cluster.filters (40)"]);
         }
     }

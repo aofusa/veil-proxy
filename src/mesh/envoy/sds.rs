@@ -5,7 +5,7 @@
 //! 欲しい名前は変換（xDS）が `want` で足していく。
 
 use crate::grpc::framing::GrpcFrameDecoder;
-use crate::mesh::wire::{self, Report};
+use crate::mesh::wire::{self, Report, Unreads};
 use crate::mesh::xds::proto as p;
 use bytes::{BufMut, Bytes, BytesMut};
 use ftlog::{debug, error, info, warn};
@@ -554,10 +554,10 @@ pub fn apply_response(resp: &p::DiscoveryResponse) -> Option<String> {
             .flatten();
         match decoded {
             Some((sec, found)) => {
-                report.add(&sec.name, found);
-                if let Err(e) = apply(&sec) {
+                if let Err(e) = apply_with(&sec, &found) {
                     err = Some(e);
                 }
+                report.add(&sec.name, found.handled());
             }
             None => err = Some(format!("cannot decode {}", any.type_url)),
         }
@@ -569,7 +569,25 @@ pub fn apply_response(resp: &p::DiscoveryResponse) -> Option<String> {
 /// 秘密を 1 つ適用する。検証コンテキストの秘密は、信頼アンカーと失効リスト（F-377）を読んでから一緒に差し替える
 /// （どちらかが誤りなら何も変えない。前の信頼アンカーと失効リストがそのまま効く）。結果は準備の判定へ伝える（B-706）。
 pub fn apply(sec: &p::Secret) -> Result<(), String> {
-    let res = apply_secret(sec);
+    apply_with(sec, &Unreads::default())
+}
+
+/// [`apply`]。`found` は秘密の走査の指摘で、断る欄が在れば秘密を拒否する（前の秘密がそのまま効く）。
+pub fn apply_with(sec: &p::Secret, found: &Unreads) -> Result<(), String> {
+    let res = match found.refusal() {
+        Some(e) => {
+            // この秘密より前に拒否した物を、後でファイルが変わった時に試さない
+            let mut watch = CRL_WATCH.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(w) = watch.get_mut(&sec.name) {
+                w.pending = None;
+                if w.accepted.is_none() {
+                    watch.remove(&sec.name);
+                }
+            }
+            Err(e)
+        }
+        None => apply_secret(sec),
+    };
     note_applied(&sec.name, &res);
     res
 }
