@@ -908,16 +908,27 @@ fn f431_u4_3b_cluster_updates_never_leave_the_requested_tls_off() {
             number,
             false,
         ),
-        // 文字列でない条件は変換が断るが、知らない番号の在る更新は変換まで行かない。平文の道は、その項を条件の空の項に
+        // 文字列でない条件は変換が断るが、項の直下の知らない番号は変換の前に断る。平文の道は、その項を条件の空の項に
         // 数える（閉じる側）
         (
             "number: auto mTLS to TLS for a non-string match",
             auto(&good),
             cat(&[
+                matched(&good, &cat(&[tls_mode(n(4, 1)), unknown.clone()])),
+                matched(&raw, &anything),
+            ]),
+            "TransportSocketMatch.99",
+            false,
+        ),
+        // 知らない番号が項の送り方の中なら、番号を読む前に条件の値で断る
+        (
+            "number inside a match with a non-string value",
+            auto(&good),
+            cat(&[
                 matched(&strange, &tls_mode(n(4, 1))),
                 matched(&raw, &anything),
             ]),
-            number,
+            "match value of \"tlsMode\" is not a string",
             false,
         ),
         // ORIGINAL_DST の相手はメタデータを持たないので、条件の在る項は当たらず、条件の空の項が送り方になる
