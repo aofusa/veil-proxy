@@ -44,7 +44,6 @@ use wasmtime::{
 };
 
 use super::context::HostState;
-use super::slot_turns::Yielded;
 use super::types::{Metering, WasmConfig};
 
 /// `[wasm] metering` の実際の値（未指定なら、Pulley インタープリタでは `fuel`、それ以外は `clock`）
@@ -711,18 +710,13 @@ where
 /// 何もしない Waker を渡し、取り込んだ後に自分を起こす。完了で起きたタスクは、先に列へ載るので、このゲストの続きより先に
 /// 走る。譲らない呼び出しは何も取り込まない
 pub(crate) fn drive_guest<F: Future>(fut: F) -> impl Future<Output = F::Output> {
-    DriveGuest {
-        fut,
-        yielded: Yielded::new(),
-    }
+    DriveGuest { fut }
 }
 
 /// [`drive_guest`] のフューチャ。`async fn` にすると、受け取ったフューチャが引数の欄とピン留めの欄の 2 か所に載る
 struct DriveGuest<F> {
     /// ゲストのフューチャ（構造的にピン留めする欄）
     fut: F,
-    /// 1 度でも譲ったか（枠を待つ人が見る。[`super::slot_turns`]）
-    yielded: Yielded,
 }
 
 impl<F: Future> Future for DriveGuest<F> {
@@ -730,14 +724,10 @@ impl<F: Future> Future for DriveGuest<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         // SAFETY: `fut` は構造的にピン留めする欄。`DriveGuest` は `Drop` を実装せず、`repr(packed)` でなく、`Unpin` は
-        // 自動実装（`F: Unpin` の時だけ）。ピン留めした後に `fut` を動かすコードは無い（触るのは、すぐ下の `Pin` だけ）。
-        // `yielded` はピン留めしない欄（ただの `bool`）
-        let this = unsafe { self.get_unchecked_mut() };
-        // SAFETY: `this.fut` は、ピン留めされた `self` の構造的にピン留めする欄（上のとおり動かさない）
-        let fut = unsafe { Pin::new_unchecked(&mut this.fut) };
+        // 自動実装（`F: Unpin` の時だけ）。ピン留めした後に `fut` を動かすコードは無い（触るのはこの射影だけ）
+        let fut = unsafe { self.map_unchecked_mut(|s| &mut s.fut) };
         let r = poll_guest(fut);
         if r.is_pending() {
-            this.yielded.note();
             guest_yielded(cx);
         }
         r

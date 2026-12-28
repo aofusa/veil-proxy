@@ -87,12 +87,12 @@ pub(super) fn pool_exhausted() -> usize {
 
 /// 非同期のランタイムを起こせるか（io_uring がサンドボックスで拒まれる環境では飛ばす）
 #[cfg(all(veil_rt_uring, target_os = "linux"))]
-fn runtime_available() -> bool {
+pub(super) fn runtime_available() -> bool {
     crate::runtime::ring::IoUring::new(8, 0).is_ok()
 }
 
 #[cfg(not(all(veil_rt_uring, target_os = "linux")))]
-fn runtime_available() -> bool {
+pub(super) fn runtime_available() -> bool {
     true
 }
 

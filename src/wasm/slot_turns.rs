@@ -1,251 +1,577 @@
-//! インスタンスの枠（`total_memories`）を待つ順番（B-1067）。
+//! インスタンスの枠（`total_memories`）が尽きた時の待ち（B-1067）。
 //!
 //! 使い回さないインスタンスは、ゲストが譲っている間も枠を持つ。譲ったゲストはワーカーの列の後ろへ回るので、その前に在る新しい
-//! 要求が次々にインスタンスを作ると、1 つも終わらないまま枠が尽き、枠を待つ要求は約 127 ms で断られる。枠を空けるのは
-//! そのワーカーの CPU だけなので、始める数を増やしても速くはならない。
+//! 要求が次々にインスタンスを作ると、1 つも終わらないまま枠が尽きる。その枠を空けるのはこのワーカーの CPU だけなので、
+//! 眠ってやり直す回数を決めて断るのでなく、枠が返るのを先着順で待つ。
 //!
-//! 1 度枠が尽きたエンジンでは、譲ったゲストをワーカー 1 つの取り分（枠の数 ÷ ワーカーの数）だけ抱えたワーカーは、ゲストが 1 つ
-//! 終わるまで次のインスタンスを作らずに、先着順で待つ。どのワーカーも取り分を超えないので、譲りだけでは枠が尽きない。枠の
-//! 尽きた事の無いエンジンでは、何も待たない（始める数を限らない）。
+//! # 形
 //!
-//! 待つのは譲ったゲスト（すぐに走れるもの）が在る間だけ。`proxy_http_call` の応答を待つインスタンスは数えないので、それで枠が
-//! 尽きた時は、今までどおり約 127 ms で断る。
+//! 枠を取れなかった人だけが、ワーカーの列に並ぶ。列が空なら、誰も待たずにすぐ作る（枠が尽きた事を覚えない）。列に人が居る間に
+//! 来た人は、後ろに並ぶ。作りに行くのは列の先頭だけで、失敗しても席を持ったまま次のきっかけを待つ（[`SlotWait::next_try`]）:
 //!
-//! 起こし忘れない理由: 列に人が居て、譲ったゲストが取り分より少ない時は、先頭の人が起こされている。譲ったゲストが減るのは
-//! [`Yielded`] が落ちる時だけで、そこで先頭を起こす。先頭が抜ける（始める・時間切れ・要求が落ちる）時は、次の先頭を起こす。
+//! | きっかけ | 先頭が作りに行く時 |
+//! |---|---|
+//! | このワーカーのインスタンスが枠を返した（[`Cue::Freed`]） | 走れるものが取り分より少なければすぐ。多ければ [`IDLE`] の後 |
+//! | 前の人が、空いていた枠を取れた（[`Cue::Idle`]） | すぐ |
+//! | 眠りの満了（[`SlotWait::nap`]） | 前の失敗か、先頭になってから 1・2・4・4…ms。並んで [`PATIENCE`] を過ぎたら 64 ms ごと |
+//! | 待つ時間の上限（[`QueueWait`]。999 ms） | 列を抜けて、眠り 7 回（約 127 ms）までやり直す（先頭でなくても） |
+//!
+//! 「走れるもの」= 枠を持つインスタンスのうち、外の応答を待っていないもの。1 つのスレッドの中では、いま走っているタスクの他は、
+//! 譲ったゲストだけである。使い回すインスタンスは、足してある別の枠を使うので数えない。
+//!
+//! # 守ること
+//!
+//! - **きっかけ無しにやり直さない。** 失敗すると、きっかけを消してから待つ。1 つの作成の失敗は、初めの 1 回・眠り 約 50 回（待つ
+//!   時間の上限が限る）・枠が返った時 [`MAX_CUED`] 回・上限の時の 1 回と、列を抜けた後の 7 回まで。wasmtime は失敗した作成もストアの
+//!   インスタンスの数（上限 10,000）に数えるので、桁を離しておく。
+//! - **枠が空いていれば待たない。** 列の無い時は何も見ない。並んでいる間に空いた枠は、眠りの満了で見つけ、取れている間は次の人が
+//!   続けて取る（[`Cue::Idle`]）。
+//! - **起こし忘れない。** [`SlotWait::next_try`] の答えが早まるのは、きっかけが立つ・走れるものが減る・先頭が替わる時だけで、その
+//!   全部（[`SlotHold`] の破棄・[`Outside::enter`]・[`SlotWait::leave`]）で先頭を起こす。先頭はいつもタイマーも持つので、枠を持つ
+//!   のが誰でも、待ち合って止まることは無い。
+//! - **あきらめる**のは、作ってみて枠が無く、並んで [`PATIENCE`] を過ぎ、このワーカーに走れるものが 1 つも無い時（ほかのワーカーか、
+//!   外の応答を待つインスタンスが枠を持っている。どちらもここでは空けられない）と、列を抜けた後の眠りを使い切った時。
+//!
+//! # 取り分と、枠を持たないワーカー
+//!
+//! 取り分（枠の数 ÷ 要求の段を走らせるワーカーの数）以上を走らせているワーカーは、列に人が居る間、自分の返した枠を [`IDLE`] の間は
+//! 取り直さない。1 つも持たないワーカーの先頭は、それより短い間隔（4 ms まで）で見るので、空いた枠に気付ける。保証ではない:
+//! 列の無いワーカーは取り分を見ない。ほかのワーカーが [`PATIENCE`] の間 1 つも枠を返さなければ、1 つも持たないワーカーは断る。
+//! 取り分は `[[l4]]` のスレッドを数えず、ワーカーの数を渡さないメッシュのエンジンでは枠の全部になる。
+//!
+//! 列と数えはワーカーに 1 つで、エンジン（リロードの前後・メッシュのプラグイン）で分けない。別のエンジンの枠が空くのを待つ人の後ろで、
+//! 空いているエンジンの人も待つことが在る（[`QueueWait`] まで。プールは別なので、きっかけの無駄は 1 回の失敗で済む）。
 
 use std::cell::Cell;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::poll_fn;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::resident::QueueWait;
 use super::wait_list::WaitList;
 
-thread_local! {
-    /// このワーカーの、譲ってからまだ終わっていないゲストのフューチャの数
-    static YIELDED: Cell<usize> = const { Cell::new(0) };
-    /// 枠を待つ人の列
-    static LINE: WaitList = const { WaitList::new() };
+/// 走れるインスタンスの無いワーカーが、枠を待つ時間（1+2+…+64 ms。B-299）
+const PATIENCE: Duration = Duration::from_millis(127);
+
+/// 列の外でやり直す前に眠る時間の最大（1 ms から倍にする。合わせて [`PATIENCE`]）
+const BACKOFF_MAX_MS: u64 = 64;
+
+/// 取り分以上を走らせているワーカーが、自分の返した枠を取り直さない時間。[`SlotWait::nap`] の [`PATIENCE`] までの間隔（4 ms）の
+/// 2 倍にして、枠を持たないワーカーの先頭が、その間に少なくとも 1 回は見るようにする
+const IDLE: Duration = Duration::from_millis(8);
+
+/// 1 つの作成で、枠が返ったのを見て作りに行き、ほかのワーカーに先に取られてよい回数。過ぎたら列を抜け、次の人に譲る
+const MAX_CUED: u32 = 64;
+
+/// 先頭の人が、眠りの満了を待たずに作りに行くきっかけ
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cue {
+    None,
+    /// このワーカーのインスタンスが枠を返した（最後の失敗の後で、最初に返した時刻）
+    Freed(Instant),
+    /// 誰も取らずに空いていた枠を、前の人が取れた（まだ在るかもしれない）
+    Idle,
 }
 
-/// ゲストのフューチャ（[`super::metering::drive_guest`]）が 1 度でも譲ったかの印。落ちた時に [`YIELDED`] から外す
-pub(super) struct Yielded(bool);
+/// ワーカーの、枠を持つインスタンスの数えと列
+struct Worker {
+    /// 枠を持つ、使い回さないインスタンスの数
+    held: Cell<usize>,
+    /// そのうち、外の応答を待っているもの
+    outside: Cell<usize>,
+    cue: Cell<Cue>,
+    line: WaitList,
+}
 
-impl Yielded {
-    pub(super) const fn new() -> Self {
-        Self(false)
+impl Worker {
+    /// 走れるインスタンスの数
+    fn runnable(&self) -> usize {
+        self.held.get().saturating_sub(self.outside.get())
     }
 
-    /// 譲った（2 回目からは何もしない）
-    pub(super) fn note(&mut self) {
-        if !std::mem::replace(&mut self.0, true) {
-            YIELDED.with(|n| n.set(n.get() + 1));
+    /// 列の先頭の人を起こす（列には残す。作りに行くかは、起きた所で決める）
+    fn wake_first(&self) {
+        // 起こす間、列を借りない
+        if let Some((_, waker)) = self.line.front() {
+            waker.wake();
         }
     }
 }
 
-impl Drop for Yielded {
+thread_local! {
+    static WORKER: Worker = const {
+        Worker {
+            held: Cell::new(0),
+            outside: Cell::new(0),
+            cue: Cell::new(Cue::None),
+            line: WaitList::new(),
+        }
+    };
+}
+
+/// 使い回さないインスタンス 1 つが枠を持っている印（ストアが持つ。[`super::resident_set::InstancePermit`]）。
+///
+/// ストアはワーカーのスレッドを出ないので、足し引きは同じスレッドの数えに当たる。wasmtime は、これの在る `data` をプールの枠より
+/// 先に落とすが、起きた人が走るのは今のタスクが戻った後 = 枠が返った後になる
+pub(super) struct SlotHold(());
+
+impl SlotHold {
+    #[inline]
+    pub(super) fn new() -> Self {
+        WORKER.with(|w| w.held.set(w.held.get() + 1));
+        Self(())
+    }
+
+    /// 枠を取れなかった: 数えから外すだけで、枠が返った事にしない
+    pub(super) fn cancel(self) {
+        WORKER.with(|w| w.held.set(w.held.get() - 1));
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for SlotHold {
     #[inline]
     fn drop(&mut self) {
-        if self.0 {
-            guest_ended();
-        }
+        // スレッドローカルの破棄の中でも呼ばれ得る
+        let _ = WORKER.try_with(|w| {
+            w.held.set(w.held.get().saturating_sub(1));
+            if !w.line.is_empty() {
+                slot_freed(w);
+            }
+        });
     }
 }
 
-/// 譲ったゲストが終わったか、落とされた（スレッドローカルの破棄の中でも呼ばれ得る）
 #[cold]
 #[inline(never)]
-fn guest_ended() {
-    let _ = YIELDED.try_with(|n| n.set(n.get().saturating_sub(1)));
-    wake_first();
+fn slot_freed(w: &Worker) {
+    if w.cue.get() == Cue::None {
+        w.cue.set(Cue::Freed(Instant::now()));
+    }
+    w.wake_first();
 }
 
-/// 列の先頭の人を起こす（列には残す。始めてよいかは、起きた所で見る）
-fn wake_first() {
-    // 起こす間、列を借りない
-    if let Ok(Some((_, waker))) = LINE.try_with(WaitList::front) {
-        waker.wake();
-    }
-}
+/// 枠を持ったまま外の応答（`proxy_http_call`）を待つ間の印。このワーカーの CPU では枠が空かない
+pub(super) struct Outside(());
 
-/// 1 つのエンジンの、枠の取り分と、枠が尽きた事の印
-pub(super) struct SlotTurns {
-    /// ワーカー 1 つの取り分（1 以上）
-    share: usize,
-    /// 枠が尽きた事が在る（立てるのは 1 度だけ）
-    ran_out: AtomicBool,
-}
-
-impl SlotTurns {
-    /// `threads` は要求の段を走らせるワーカーの数（分からなければ 0）
-    pub(super) fn new(slots: usize, threads: usize) -> Self {
-        Self {
-            share: (slots / threads.max(1)).max(1),
-            ran_out: AtomicBool::new(false),
-        }
-    }
-
-    /// 枠が尽きた
-    pub(super) fn note_ran_out(&self) {
-        if !self.ran_out.load(Ordering::Relaxed) {
-            self.ran_out.store(true, Ordering::Relaxed);
-        }
-    }
-
-    /// 新しいインスタンスを作る前に、順番を待つか
-    #[inline]
-    pub(super) fn must_wait(&self) -> bool {
-        self.ran_out.load(Ordering::Relaxed)
-            && (YIELDED.with(Cell::get) >= self.share || !LINE.with(WaitList::is_empty))
-    }
-
-    /// 順番を待つ。`left` を過ぎたら、待たずに枠を取りに行く（以後は待たない）
-    pub(super) async fn wait(&self, left: &mut QueueWait) {
-        if left.0.is_zero() {
-            return;
-        }
-        let since = Instant::now();
-        let turn = Turn {
-            share: self.share,
-            seat: None,
-        };
-        let _ = crate::runtime::time::timeout(left.0, turn).await;
-        left.0 = left.0.saturating_sub(since.elapsed());
+impl Outside {
+    pub(super) fn enter() -> Self {
+        WORKER.with(|w| {
+            w.outside.set(w.outside.get() + 1);
+            // 走れるものが減った: 先頭は、取り直してよくなったか、あきらめる
+            w.wake_first();
+        });
+        Self(())
     }
 }
 
-/// [`SlotTurns::wait`]
-struct Turn {
-    share: usize,
-    /// 列の席（並んでから落ちるまで）
+impl Drop for Outside {
+    fn drop(&mut self) {
+        let _ = WORKER.try_with(|w| w.outside.set(w.outside.get().saturating_sub(1)));
+    }
+}
+
+/// 1 つのインスタンスを作る間の、枠の待ち
+pub(super) struct SlotWait {
+    /// ワーカーの取り分。`None` は並ばない（使い回すインスタンス・列を抜けた人）
+    share: Option<usize>,
+    /// 列の席
     seat: Option<usize>,
+    /// 初めて並んだ時刻
+    since: Option<Instant>,
+    /// 眠りの満了（先頭になるか、先頭で失敗してから、次に作りに行くまで）
+    nap_at: Option<Instant>,
+    naps: u32,
+    /// 今の試しは、枠が返ったのを見たもの
+    by_freed: bool,
+    /// `by_freed` の失敗の数
+    cued: u32,
+    /// 列の外で次に眠る時間
+    backoff_ms: u64,
 }
 
-impl Future for Turn {
-    type Output = ();
+impl SlotWait {
+    /// `share` は [`super::resident_set::EngineResidents::share`]。`None` は使い回すインスタンス（足してある枠を使うので並ばない）
+    pub(super) fn new(share: Option<usize>) -> Self {
+        Self {
+            share,
+            seat: None,
+            since: None,
+            nap_at: None,
+            naps: 0,
+            by_freed: false,
+            cued: 0,
+            backoff_ms: 1,
+        }
+    }
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let free = YIELDED.with(Cell::get) < self.share;
-        LINE.with(|line| {
-            let first = line.front().map(|f| f.0);
-            if free && first == self.seat {
-                return Poll::Ready(());
+    /// 初めて作りに行く前。列に人が居れば、後ろに並んで順番を待つ
+    #[inline]
+    pub(super) async fn enter(&mut self) {
+        if self.share.is_some() && !WORKER.with(|w| w.line.is_empty()) {
+            self.in_line().await;
+        }
+    }
+
+    /// 枠を取れた（インスタンスの確保が済んだ）。列に居れば抜けて、次の人を起こす。何度呼んでもよい
+    #[inline]
+    pub(super) fn started(&mut self) {
+        if self.seat.is_some() {
+            self.leave_with_a_slot();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn leave_with_a_slot(&mut self) {
+        // 自分たちの返した枠を取り直しただけなら、ほかにも空いているとは限らない: 返った時刻を残し、取り分と [`IDLE`] で決める
+        if !self.by_freed {
+            WORKER.with(|w| w.cue.set(Cue::Idle));
+        }
+        self.leave();
+    }
+
+    /// 枠を取れなかった: きっかけを待って、もう 1 度作りに行くなら真。偽ならあきらめる
+    pub(super) async fn again(&mut self) -> bool {
+        if self.seat.is_some() {
+            // このきっかけは使い終わった
+            WORKER.with(|w| w.cue.set(Cue::None));
+            self.nap_at = None;
+            self.cued += u32::from(self.by_freed);
+            if self.cued >= MAX_CUED {
+                self.leave();
+                self.share = None;
             }
-            match self.seat {
-                Some(seat) => line.refresh(seat, cx.waker()),
-                None => self.seat = Some(line.join(cx.waker())),
+        }
+        if self.share.is_some() {
+            let waited = self.since.map_or(Duration::ZERO, |s| s.elapsed());
+            if waited >= PATIENCE && WORKER.with(Worker::runnable) == 0 {
+                return false;
             }
-            Poll::Pending
+            self.in_line().await;
+            return true;
+        }
+        if self.backoff_ms > BACKOFF_MAX_MS {
+            return false;
+        }
+        crate::runtime::time::sleep(Duration::from_millis(self.backoff_ms)).await;
+        self.backoff_ms *= 2;
+        true
+    }
+
+    /// 列に並び（並んでいなければ）、作りに行ってよくなるまで待つ
+    async fn in_line(&mut self) {
+        let mut now = Instant::now();
+        let since = *self.since.get_or_insert(now);
+        let limit_at = since + QueueWait::new().0;
+        loop {
+            if self.nap_at.is_none() && self.is_first() {
+                self.nap_at = Some(now + self.nap(now.saturating_duration_since(since)));
+                self.naps += 1;
+            }
+            let Some(until) = self.next_try(limit_at) else {
+                self.by_freed = WORKER.with(|w| w.cue.get() != Cue::Idle);
+                return;
+            };
+            if until <= now {
+                self.by_freed = false;
+                if now >= limit_at {
+                    self.leave();
+                    self.share = None;
+                }
+                return;
+            }
+            let changed = poll_fn(|cx| self.poll_line(until, limit_at, cx));
+            let slept = crate::runtime::time::timeout(until - now, changed).await;
+            now = Instant::now();
+            if slept.is_err() {
+                // タイマーの丸めで、少し早く起きても満了とする
+                now = now.max(until);
+            }
+        }
+    }
+
+    /// 先頭の人が、きっかけ無しに次に作りに行くまでの時間（`waited` は並んでからの時間）
+    fn nap(&self, waited: Duration) -> Duration {
+        Duration::from_millis(if waited < PATIENCE {
+            1 << self.naps.min(2)
+        } else {
+            64
         })
     }
+
+    fn is_first(&self) -> bool {
+        self.seat
+            .is_some_and(|seat| WORKER.with(|w| w.line.is_first(seat)))
+    }
+
+    /// 作りに行ってよい時刻（`None` は今すぐ）。先頭でなければ、待つ時間の上限
+    fn next_try(&self, limit_at: Instant) -> Option<Instant> {
+        if !self.is_first() {
+            return Some(limit_at);
+        }
+        let share = self.share.unwrap_or(usize::MAX);
+        let (cue, runnable) = WORKER.with(|w| (w.cue.get(), w.runnable()));
+        let at = match cue {
+            Cue::Idle => return None,
+            Cue::Freed(_) if runnable < share => return None,
+            Cue::Freed(at) => at + IDLE,
+            Cue::None => {
+                let nap_at = self.nap_at.unwrap_or(limit_at);
+                match self.since {
+                    // 走れるものが無ければ、[`PATIENCE`] で最後の 1 回にする
+                    Some(since) if runnable == 0 => nap_at.min(since + PATIENCE),
+                    _ => nap_at,
+                }
+            }
+        };
+        Some(at.min(limit_at))
+    }
+
+    /// 列で待つ。[`Self::next_try`] の答えが `until` から変わったら終わる
+    fn poll_line(&mut self, until: Instant, limit_at: Instant, cx: &Context<'_>) -> Poll<()> {
+        let seat = match self.seat {
+            Some(seat) => seat,
+            None => WORKER.with(|w| {
+                if w.line.is_empty() {
+                    // 前の列のきっかけは、今の失敗より前のもの
+                    w.cue.set(Cue::None);
+                }
+                *self.seat.insert(w.line.join(cx.waker()))
+            }),
+        };
+        // 先頭になったばかりなら、眠りの満了を決めてもらう
+        if (self.nap_at.is_none() && self.is_first()) || self.next_try(limit_at) != Some(until) {
+            return Poll::Ready(());
+        }
+        WORKER.with(|w| w.line.refresh(seat, cx.waker()));
+        Poll::Pending
+    }
+
+    /// 列に居れば抜ける。先頭だったら、次の人を起こす
+    fn leave(&mut self) {
+        let Some(seat) = self.seat.take() else {
+            return;
+        };
+        self.nap_at = None;
+        let _ = WORKER.try_with(|w| {
+            let first = w.line.is_first(seat);
+            w.line.leave(seat);
+            if first {
+                w.wake_first();
+            }
+        });
+    }
 }
 
-impl Drop for Turn {
+impl Drop for SlotWait {
+    #[inline]
     fn drop(&mut self) {
-        if let Some(seat) = self.seat {
-            let _ = LINE.try_with(|line| line.leave(seat));
-            wake_first();
+        if self.seat.is_some() {
+            self.leave();
         }
     }
+}
+
+/// (枠を持つインスタンス, 外の応答を待っているもの, 並んでいる人) の数（試験用）
+#[cfg(test)]
+pub(super) fn counts() -> (usize, usize, usize) {
+    WORKER.with(|w| (w.held.get(), w.outside.get(), w.line.stats().queued))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::resident_tests::{runtime_available, ShortQueueWait};
     use super::*;
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::Arc;
-    use std::task::{Wake, Waker};
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::rc::Rc;
+    use std::task::Waker;
 
-    struct Count(AtomicUsize);
-
-    impl Wake for Count {
-        fn wake(self: Arc<Self>) {
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
+    /// 枠のプールの代わり
+    #[derive(Default)]
+    struct Pool {
+        free: Cell<usize>,
+        /// 終わった順の (名前, 取れたか, 失敗した試しの数)
+        ended: RefCell<Vec<(u32, bool, u32)>>,
+        /// 取れた枠（返さない）
+        held: RefCell<Vec<SlotHold>>,
     }
 
-    /// 順番を待つ人と、起こされた回数
-    struct Waiting(Pin<Box<Turn>>, Arc<Count>);
-
-    impl Waiting {
-        fn new(share: usize) -> Self {
-            Self(
-                Box::pin(Turn { share, seat: None }),
-                Arc::new(Count(AtomicUsize::new(0))),
-            )
-        }
-
-        fn starts(&mut self) -> bool {
-            let waker = Waker::from(self.1.clone());
-            let r = self.0.as_mut().poll(&mut Context::from_waker(&waker));
-            r.is_ready()
-        }
-
-        fn woken(&self) -> usize {
-            self.1 .0.swap(0, Ordering::Relaxed)
-        }
+    /// `Rig::configured_instance` と同じ順に、枠を取りに行く
+    async fn create(pool: Rc<Pool>, name: u32, share: usize) {
+        let mut wait = SlotWait::new(Some(share));
+        let mut failed = 0;
+        wait.enter().await;
+        let got = loop {
+            if pool.free.get() > 0 {
+                pool.free.set(pool.free.get() - 1);
+                pool.held.borrow_mut().push(SlotHold::new());
+                wait.started();
+                break true;
+            }
+            failed += 1;
+            if !wait.again().await {
+                break false;
+            }
+        };
+        pool.ended.borrow_mut().push((name, got, failed));
     }
 
-    fn yielded() -> Yielded {
-        let mut y = Yielded::new();
-        y.note();
-        y.note();
-        y
+    /// `n` 個終わるまで待つ（止まっていれば落とす）
+    async fn ended(pool: &Pool, n: usize) -> Vec<(u32, bool, u32)> {
+        let since = Instant::now();
+        while pool.ended.borrow().len() < n {
+            assert!(since.elapsed() < Duration::from_secs(30), "a waiter hangs");
+            crate::runtime::time::sleep(Duration::from_millis(1)).await;
+        }
+        pool.ended.borrow().clone()
     }
 
-    /// 取り分まで譲ったゲストが在る間は待ち、1 つ終わるごとに先着順で始める。始めた人が抜けると次の人を起こす
+    fn poll_once(f: &mut Pin<Box<impl Future>>) -> bool {
+        let mut cx = Context::from_waker(Waker::noop());
+        f.as_mut().poll(&mut cx).is_ready()
+    }
+
+    /// 枠が空いたら、並んでいた人は先着順で続けて取る。前の人が枠を返すのも、取り分も待たない
     #[test]
-    fn b1067_turns_are_taken_in_order_as_guests_end() {
-        let (a, b) = (yielded(), yielded());
-        assert_eq!(YIELDED.with(Cell::get), 2);
-        let (mut first, mut second) = (Waiting::new(2), Waiting::new(2));
-        assert!(!first.starts() && !second.starts());
+    fn b1067_a_taken_slot_calls_the_next_waiter() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
+            let _wait = ShortQueueWait::new(Duration::from_secs(300));
+            let pool = Rc::new(Pool::default());
+            let _running = SlotHold::new();
+            for name in 0..4 {
+                crate::runtime::spawn(create(Rc::clone(&pool), name, 1));
+            }
+            crate::runtime::time::sleep(Duration::from_millis(5)).await;
+            assert_eq!(counts(), (1, 0, 4));
+            pool.free.set(4);
+            let ended = ended(&pool, 4).await;
+            let order: Vec<_> = ended.iter().map(|e| (e.0, e.1)).collect();
+            assert_eq!(order, [(0, true), (1, true), (2, true), (3, true)]);
+            assert!(ended[1..].iter().all(|e| e.2 == 0), "{ended:?}");
+            assert_eq!(counts(), (5, 0, 0));
+        });
+    }
+
+    /// このワーカーの返した枠を、いつもほかに取られても、失敗する試しの数には上限が在る
+    #[test]
+    fn b1067_failed_tries_are_limited() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
+            let pool = Rc::new(Pool::default());
+            let _running = SlotHold::new();
+            crate::runtime::spawn(create(Rc::clone(&pool), 0, 8));
+            while pool.ended.borrow().is_empty() {
+                drop(SlotHold::new());
+                crate::runtime::yield_now().await;
+            }
+            let (_, got, failed) = pool.ended.borrow()[0];
+            assert!(!got);
+            assert!((MAX_CUED..=MAX_CUED + 60).contains(&failed), "{failed}");
+            assert_eq!(counts(), (1, 0, 0));
+        });
+    }
+
+    /// 走れるインスタンスが無ければ [`PATIENCE`] であきらめ、在っても待つ時間の上限の後はあきらめる。どちらも、並んだ全員が
+    /// 1 回は自分で試し、席も数えも残らない
+    #[test]
+    fn b1067_waiters_give_up_after_their_limits() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
+            for running in [false, true] {
+                // 走れるものが無ければ、列の上限は効かない
+                let limit = Duration::from_millis(if running { 30 } else { 300_000 });
+                let _wait = ShortQueueWait::new(limit);
+                let pool = Rc::new(Pool::default());
+                let running = running.then(SlotHold::new);
+                for name in 0..5 {
+                    crate::runtime::spawn(create(Rc::clone(&pool), name, 1));
+                }
+                let ended = ended(&pool, 5).await;
+                for (name, got, failed) in &ended {
+                    assert!(!got && (1..=60).contains(failed), "{name}: {ended:?}");
+                }
+                assert_eq!(counts(), (usize::from(running.is_some()), 0, 0));
+            }
+        });
+    }
+
+    /// 並んでいる途中で落ちた人（先頭・途中）は席を残さず、次の人が進む
+    #[test]
+    fn b1067_dropped_waiters_pass_their_turn_on() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
+            let _wait = ShortQueueWait::new(Duration::from_secs(300));
+            let pool = Rc::new(Pool::default());
+            let _running = SlotHold::new();
+            let mut first = Box::pin(create(Rc::clone(&pool), 0, 1));
+            let mut second = Box::pin(create(Rc::clone(&pool), 1, 1));
+            assert!(!poll_once(&mut first) && !poll_once(&mut second));
+            for name in 2..4 {
+                crate::runtime::spawn(create(Rc::clone(&pool), name, 1));
+            }
+            crate::runtime::time::sleep(Duration::from_millis(5)).await;
+            assert_eq!(counts(), (1, 0, 4));
+            drop(second);
+            drop(first);
+            assert_eq!(counts(), (1, 0, 2));
+            pool.free.set(2);
+            let ended = ended(&pool, 2).await;
+            assert_eq!((ended[0].0, ended[1].0), (2, 3));
+            assert!(ended[0].1 && ended[1].1);
+            assert_eq!(counts(), (3, 0, 0));
+        });
+    }
+
+    /// 先頭が作りに行く時: きっかけが無ければ眠りの満了。枠が返れば、取り分より少ない間はすぐ、以上なら [`IDLE`] の後
+    #[test]
+    fn b1067_the_first_waiter_tries_only_on_a_cue() {
+        let now = Instant::now();
+        let (nap_at, limit_at) = (now + Duration::from_millis(4), now + Duration::from_secs(1));
+        let mut wait = SlotWait::new(Some(2));
+        wait.since = Some(now);
+        wait.nap_at = Some(nap_at);
+        assert_eq!(wait.next_try(limit_at), Some(limit_at), "not in the line");
+        wait.seat = Some(WORKER.with(|w| w.line.join(Waker::noop())));
+        assert_eq!(wait.next_try(limit_at), Some(nap_at));
+        let (a, b, c) = (SlotHold::new(), SlotHold::new(), SlotHold::new());
+        assert_eq!(wait.next_try(limit_at), Some(nap_at));
         drop(a);
-        assert_eq!((first.woken(), second.woken()), (1, 0));
-        // 起こされていない人・後から来た人は、先頭を抜かない
-        assert!(!second.starts() && !Waiting::new(2).starts());
-        assert!(first.starts());
-        // 始めたゲストが譲ると、次の人はまだ待つ
-        let c = yielded();
-        drop(first);
-        assert_eq!(second.woken(), 1);
-        assert!(!second.starts());
-        drop((b, c));
-        assert!(second.woken() > 0 && second.starts());
-        drop(second);
-        assert!(LINE.with(WaitList::is_empty));
-        assert_eq!(YIELDED.with(Cell::get), 0);
-    }
-
-    /// 起こされた先頭が、始めずに落ちても、次の人が起きる
-    #[test]
-    fn b1067_a_dropped_waiter_passes_its_turn_on() {
-        let guest = yielded();
-        let (mut first, mut second) = (Waiting::new(1), Waiting::new(1));
-        assert!(!first.starts() && !second.starts());
-        drop(guest);
-        assert_eq!((first.woken(), second.woken()), (1, 0));
-        drop(first);
-        assert_eq!(second.woken(), 1);
-        assert!(second.starts());
-    }
-
-    /// 枠が尽きた事の無いエンジンでは、譲ったゲストがいくつ在っても待たない
-    #[test]
-    fn b1067_nobody_waits_until_the_slots_run_out() {
-        let guests: Vec<_> = (0..8).map(|_| yielded()).collect();
-        let turns = SlotTurns::new(8, 4);
-        assert_eq!(turns.share, 2);
-        assert!(!turns.must_wait());
-        turns.note_ran_out();
-        assert!(turns.must_wait());
-        drop(guests);
-        assert!(!turns.must_wait());
-        assert_eq!(SlotTurns::new(1, 64).share, 1);
-        assert_eq!(SlotTurns::new(128, 0).share, 128);
+        let Cue::Freed(at) = WORKER.with(|w| w.cue.get()) else {
+            panic!("a freed slot is a cue");
+        };
+        assert_eq!(wait.next_try(limit_at), Some(at + IDLE));
+        // 外の応答を待つものは、走れるものに数えない
+        let outside = Outside::enter();
+        assert_eq!(wait.next_try(limit_at), None);
+        drop(outside);
+        drop(b);
+        assert_eq!(wait.next_try(limit_at), None);
+        // 取れなかった枠は、返した事にならない
+        WORKER.with(|w| w.cue.set(Cue::None));
+        SlotHold::new().cancel();
+        assert_eq!(wait.next_try(limit_at), Some(nap_at));
+        drop(c);
+        WORKER.with(|w| w.cue.set(Cue::None));
+        // 走れるものが無ければ、[`PATIENCE`] より後まで眠らない
+        wait.nap_at = Some(now + Duration::from_millis(500));
+        assert_eq!(wait.next_try(limit_at), Some(now + PATIENCE));
+        drop(wait);
+        assert_eq!(counts(), (0, 0, 0));
     }
 }

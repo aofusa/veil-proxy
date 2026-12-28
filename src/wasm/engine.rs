@@ -5,6 +5,8 @@
 //! Arc デリファレンス・HashMap ルックアップのオーバーヘッドを削減する。
 
 use std::collections::{BTreeMap, HashSet};
+use std::future::{poll_fn, Future};
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
 
 use wasmtime::Store;
@@ -20,7 +22,7 @@ use super::resident::{Lease, NoInstance, PooledInstance, QueueWait, Resident, St
 use super::resident_set::{
     ConfigurationUse, EngineResidents, PoolFootprint, ResidentSet, LIVE_POOLS,
 };
-use super::slot_turns::SlotTurns;
+use super::slot_turns::{Outside, SlotWait};
 use super::types::{FilterAction, LocalResponse, WasmConfig};
 use crate::wasm_plugin_config::ModuleRef;
 
@@ -363,9 +365,6 @@ pub(super) const ROOT_CONTEXT_ID: i32 = 1;
 
 /// 新しいインスタンスで最初に作る HTTP のコンテキストの ID
 const HTTP_CONTEXT_ID: i32 = 2;
-
-/// インスタンス枠が尽きたときに待つ上限（1+2+…+64 ≒ 127ms。B-299）
-const INSTANTIATE_RETRY_MAX_MS: u64 = 64;
 
 /// 起動の検査で、インスタンスの枠が空くのを待つ回数と間隔（合わせて約 1 秒。エンジンを引き継ぐリロードだけ）
 const CHECK_SLOT_TRIES: u32 = 20;
@@ -1853,6 +1852,7 @@ impl FilterEngine {
             }
 
             for _ in 0..round {
+                let holds_slot = lease.slot().is_none();
                 let (parked, call) = match lease.park(&self.limits) {
                     Ok(p) => p,
                     Err(l) => {
@@ -1861,7 +1861,10 @@ impl FilterEngine {
                     }
                 };
                 let token = call.token;
+                // 使い回さないインスタンスは、待つ間も枠を持つ（B-1067）
+                let outside = holds_slot.then(Outside::enter);
                 let response = Self::execute_http_call_inline(&module.name, call, None).await;
+                drop(outside);
 
                 // B-56: 外部 I/O を待っていた間にエポックが進んで（B-173 以降は時間で）締切が過ぎていると、
                 // resume 直後にトラップする。再開直前に猶予を与え直す（`Parked::resume`）。
@@ -4233,8 +4236,8 @@ impl Rig<'_> {
     }
 
     /// [`FilterEngine::new_configured_instance`] の本体。`slots` は使い回さないインスタンスの枠: 数の上限（尽きていれば、プールの
-    /// 枠が尽きたときと同じに、上限付きで待つ）と、待つ順番（B-1067）。`None` は使い回すインスタンス（足してある枠を使うので、
-    /// 数えず、並ばない。上限はプールが守る）
+    /// 枠が尽きたときと同じに、上限付きで待つ）と、待つ順番（B-1067。[`super::slot_turns`]）。`None` は使い回すインスタンス
+    /// （足してある枠を使うので、数えず、並ばない。上限はプールが守る）
     async fn configured_instance(
         self,
         mut store: Store<HostState>,
@@ -4242,40 +4245,50 @@ impl Rig<'_> {
         configuration: &Arc<[u8]>,
         slots: Option<&EngineResidents>,
     ) -> anyhow::Result<(Store<HostState>, wasmtime::Instance)> {
-        let mut wait = SlotWait {
-            turns: slots.map(|s| &s.turns),
-            turn_left: QueueWait::new(),
-            backoff_ms: 1,
-        };
-        if let Some(turns) = wait.turns.filter(|t| t.must_wait()) {
-            turns.wait(&mut wait.turn_left).await;
-        }
-        if let Some(quota) = slots.and_then(|s| s.quota.as_ref()) {
-            let permit = loop {
-                match quota.take() {
-                    Some(permit) => break permit,
-                    None if wait.again().await => {}
-                    None => return Err(quota.exhausted().context(FailKind("instantiate"))),
-                }
-            };
-            store.data_mut().permit = Some(permit);
-        }
+        let mut wait = SlotWait::new(slots.map(EngineResidents::share));
+        wait.enter().await;
         let instance = loop {
-            // やり直すたびに入れ直す: 枠を待った時間を、start 関数の実時間に数えない（枠が尽きた時は、まだ何も走っていない）
-            super::metering::arm(&mut store, &self.limits, Window::Lifecycle)?;
-            // start 関数の譲りも I/O を取り込む（B-1067）
-            match drive_guest(instance_pre.instantiate_async(&mut store)).await {
-                Ok(i) => break i,
-                Err(e) => {
-                    let exhausted = e
-                        .downcast_ref::<wasmtime::PoolConcurrencyLimitError>()
-                        .is_some();
-                    if !(exhausted && wait.again().await) {
-                        return Err(e.context(FailKind("instantiate")));
+            if let Some(slots) = slots {
+                match slots.permit() {
+                    Ok(permit) => store.data_mut().permit = Some(permit),
+                    Err(quota) => {
+                        if wait.again().await {
+                            continue;
+                        }
+                        return Err(quota.exhausted().context(FailKind("instantiate")));
                     }
                 }
             }
+            // やり直すたびに入れ直す: 枠を待った時間を、start 関数の実時間に数えない（枠が尽きた時は、まだ何も走っていない）
+            super::metering::arm(&mut store, &self.limits, Window::Lifecycle)?;
+            let created = {
+                // start 関数の譲りも I/O を取り込む（B-1067）
+                let mut create = pin!(drive_guest(instance_pre.instantiate_async(&mut store)));
+                poll_fn(|cx| {
+                    let r = create.as_mut().poll(cx);
+                    if r.is_pending() {
+                        // 譲ったのは start 関数 = 枠は取れている。終わるまで、次の人を待たせない
+                        wait.started();
+                    }
+                    r
+                })
+                .await
+            };
+            match created {
+                Ok(i) => break i,
+                Err(e) if e.is::<wasmtime::PoolConcurrencyLimitError>() => {
+                    // 数えの枠を持ったまま待たない
+                    if let Some(permit) = store.data_mut().permit.take() {
+                        permit.cancel();
+                    }
+                    if !wait.again().await {
+                        return Err(e.context(FailKind("instantiate")));
+                    }
+                }
+                Err(e) => return Err(e.context(FailKind("instantiate"))),
+            }
         };
+        wait.started();
         run_lifecycle(&mut store, instance, configuration)
             .await
             .map_err(|e| e.context(FailKind("lifecycle")))?;
@@ -4283,38 +4296,6 @@ impl Rig<'_> {
         // ものに戻す（B-110）
         super::metering::arm(&mut store, &self.limits, Window::Callback)?;
         Ok((store, instance))
-    }
-}
-
-/// 1 つのインスタンスを作る間の、枠の待ち
-struct SlotWait<'a> {
-    /// 順番（使い回すインスタンスは `None`）
-    turns: Option<&'a SlotTurns>,
-    /// 順番を待てる残りの時間
-    turn_left: QueueWait,
-    /// 次に眠る時間
-    backoff_ms: u64,
-}
-
-impl SlotWait<'_> {
-    /// 枠が尽きていた: 待って、もう 1 度取りに行くなら真。
-    ///
-    /// 譲ったゲストを取り分だけ抱えたワーカーでは、順番を待つ（眠る回数には数えない: 枠は、このワーカーがゲストを終わらせれば
-    /// 空く）。そうでなければ、ほかのワーカーか、外の応答を待つインスタンスが枠を持っているので、上限付きで眠ってやり直す
-    async fn again(&mut self) -> bool {
-        if let Some(turns) = self.turns {
-            turns.note_ran_out();
-            if turns.must_wait() && !self.turn_left.0.is_zero() {
-                turns.wait(&mut self.turn_left).await;
-                return true;
-            }
-        }
-        if self.backoff_ms > INSTANTIATE_RETRY_MAX_MS {
-            return false;
-        }
-        crate::runtime::time::sleep(std::time::Duration::from_millis(self.backoff_ms)).await;
-        self.backoff_ms *= 2;
-        true
     }
 }
 

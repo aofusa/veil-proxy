@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::slot_turns::SlotTurns;
+use super::slot_turns::SlotHold;
 use super::types::{PoolingConfig, WasmConfig};
 
 static NEXT_SET_ID: AtomicU64 = AtomicU64::new(1);
@@ -549,13 +549,29 @@ pub(crate) struct InstanceQuota {
     limit: usize,
 }
 
-/// 使い回さないインスタンス 1 つの枠（ストアが持ち、落ちると返る）。
+/// 使い回さないインスタンス 1 つの枠（ストアが持ち、落ちると返る。数えないエンジンでは、枠を待つ人への知らせだけ）。
 ///
 /// ストアの `data` に在り、wasmtime は `data` をプールの枠より先に落とす。その間は、ほかのワーカーが数えの上では空いた枠を取って、
 /// 使い回すインスタンスのために足した枠をほんの一瞬使い得る。上限を超えたまま残ることは無く、使い回すインスタンスの作成は
 /// 枠切れを約 130 ミリ秒の間やり直すので、作り直しは失敗しない
 pub(crate) struct InstancePermit {
-    _slot: Arc<()>,
+    _slot: Option<Arc<()>>,
+    /// 枠を待つ人（B-1067）が見る
+    hold: SlotHold,
+}
+
+impl InstancePermit {
+    fn new(slot: Option<Arc<()>>) -> Self {
+        Self {
+            _slot: slot,
+            hold: SlotHold::new(),
+        }
+    }
+
+    /// プールの枠を取れなかった: 数えを返す（枠が空いた事にはしない）
+    pub(super) fn cancel(self) {
+        self.hold.cancel();
+    }
 }
 
 impl InstanceQuota {
@@ -590,7 +606,7 @@ impl InstanceQuota {
         while self.used() < self.limit {
             let slot = Arc::clone(&self.slots);
             if self.used() <= self.limit {
-                return Some(InstancePermit { _slot: slot });
+                return Some(InstancePermit::new(Some(slot)));
             }
             drop(slot);
             std::hint::spin_loop();
@@ -610,8 +626,8 @@ pub(crate) struct EngineResidents {
     /// 使い回さないインスタンスの数の上限。プールを使う OS（OpenBSD 以外）で枠を足したときだけ `Some`（足していなければ
     /// プールの大きさは設定の値のままで、上限はプールが守る）。エンジンを作るときに決まり、エンジンを引き継ぐリロードでも変わらない
     pub(crate) quota: Option<InstanceQuota>,
-    /// 使い回さないインスタンスの枠を待つ順番（B-1067）
-    pub(super) turns: SlotTurns,
+    /// ワーカー 1 つの、使い回さないインスタンスの枠の取り分（1 以上。[`super::slot_turns`]）
+    share: usize,
     /// リロードで別のエンジンに替わった（[`Self::retire`]）
     retired: AtomicBool,
 }
@@ -633,8 +649,22 @@ impl EngineResidents {
             set: arc_swap::ArcSwapOption::from(set),
             // Rust 等のモジュールはメモリと表を 1 つずつ使う。少ない方で止めないと、使い回すインスタンスの分の枠を使う
             quota: counted.then(|| InstanceQuota::new(slots)),
-            turns: SlotTurns::new(slots, threads),
+            share: (slots / threads.max(1)).max(1),
             retired: AtomicBool::new(false),
+        }
+    }
+
+    /// ワーカー 1 つの、使い回さないインスタンスの枠の取り分
+    pub(super) fn share(&self) -> usize {
+        self.share
+    }
+
+    /// 使い回さないインスタンスを 1 つ作る前に取る枠。数えの上で尽きていれば `Err`（数えないエンジンでは、尽きているかは
+    /// 作ってみて分かる）
+    pub(super) fn permit(&self) -> Result<InstancePermit, &InstanceQuota> {
+        match &self.quota {
+            Some(quota) => quota.take().ok_or(quota),
+            None => Ok(InstancePermit::new(None)),
         }
     }
 
