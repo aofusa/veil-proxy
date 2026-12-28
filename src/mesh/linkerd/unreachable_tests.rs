@@ -567,6 +567,22 @@ async fn knock(cfg: &Arc<Config>, dst: SocketAddr) -> bool {
     !got.is_empty()
 }
 
+/// B-1335: 待ちの枠を超えた接続は、既定のポリシーが許しても、アプリへ届かない
+#[test]
+fn b1335_an_inbound_connection_over_the_cap_does_not_reach_the_app() {
+    run(async {
+        let (dst, hits) = echo(b'D');
+        let ctl = Control::unreachable("all-unauthenticated");
+        in_target(dst.port());
+        let held: Vec<_> = std::iter::from_fn(|| Waiting::enter(Waiter::Inbound)).collect();
+        assert!(!knock(&ctl.cfg, dst).await, "reached the app");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        drop(held);
+        // 枠が空けば、待ちの後に既定のポリシーで通る
+        assert!(knock(&ctl.cfg, dst).await);
+    });
+}
+
 /// 最初の応答が読めなければ、既定のポリシーで許さずに断る。届かないだけなら既定のポリシー。読めたポリシーの後は、そのまま
 #[test]
 fn b1151_inbound_refuses_only_an_unreadable_first_policy() {

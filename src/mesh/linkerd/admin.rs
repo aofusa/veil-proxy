@@ -98,7 +98,7 @@ impl AdminPeer {
             return false;
         };
         let port = cfg.admin_addr.port();
-        let ic = match super::discovery::inbound(port).await {
+        let ic = match super::discovery::inbound_for_admin(port).await {
             Ok(Some(ic)) => ic,
             Ok(None) => Arc::new(super::discovery::default_inbound(cfg, port)),
             // B-1335: 待つ数の上限を超えた要求は許さない（既定のポリシーで通さない）
@@ -508,6 +508,46 @@ mod admin_access_tests {
         assert_eq!(route("GET", "/env.json", "", mapped).0, 200);
         assert_eq!(route("GET", "/proxy-log-level", "", mapped).0, 200);
         assert_eq!(route("GET", "/live", "", remote).0, 200);
+    }
+
+    /// B-1335: 管理ポートの要求は自分の枠だけを使い、超えた要求は、既定のポリシーが許しても断る
+    #[test]
+    fn b1335_an_admin_request_over_its_cap_is_refused() {
+        use super::super::discovery::{default_inbound, Waiter, Waiting};
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        let cfg = super::super::conn::CONFIG
+            .get_or_init(|| Arc::new(super::super::env::Config::for_test("all-unauthenticated")));
+        let who = AdminPeer {
+            peer: "10.1.2.3:40000".parse().unwrap(),
+            dst: "10.0.0.5:4191".parse().unwrap(),
+            client_id: None,
+        };
+        // 既定のポリシーはこの要求を許す（下で断るのは、枠のため）
+        let default = default_inbound(cfg, cfg.admin_addr.port());
+        assert!(who.allowed_by(&default, b"GET", b"/metrics", b"a", &[]));
+        let fill = |kind: Waiter| -> Vec<Waiting> {
+            std::iter::from_fn(|| Waiting::enter(kind)).collect()
+        };
+        crate::runtime::block_on(async {
+            // 受ける側の接続の枠を埋めても、管理ポートの要求は待てる（すぐには返らない）
+            let inbound = fill(Waiter::Inbound);
+            let mut waiting = Box::pin(who.policy_allows(b"GET", b"/metrics", b"a", &[]));
+            std::future::poll_fn(|cx| {
+                assert!(std::future::Future::poll(waiting.as_mut(), cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            drop(waiting);
+            drop(inbound);
+            let held = fill(Waiter::Admin);
+            assert_eq!(held.len(), 64);
+            assert!(!who.policy_allows(b"GET", b"/metrics", b"a", &[]).await);
+        });
+        crate::runtime::shutdown_thread();
     }
 
     /// B-446: ポッドの外からの `/metrics` は管理ポートのポリシーで認可する（プローブ・ループバックは見ない）

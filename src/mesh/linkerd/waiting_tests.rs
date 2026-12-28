@@ -1,4 +1,4 @@
-//! B-1335: 最初のポリシー・端点を待つ接続の期限・見回りの間・ワーカーごとの上限。
+//! B-1335: 最初のポリシー・端点を待つ接続・要求の期限・見回りの間・ワーカーごとの上限。
 //!
 //! 時間に依る断言は片側だけにする（VM のゲストは数秒止まることがある）。「待たなかった」は、後からポリシーを届けても
 //! それを使わないことで見る。
@@ -7,6 +7,8 @@ use super::failure_tests::no_runtime;
 use super::unreachable_tests::in_target;
 use super::*;
 use std::future::Future;
+use std::pin::Pin;
+use std::task::Poll;
 
 /// 期限が `until` の、ポリシーの無い宛先を置く（購読は頼まない）
 fn out_slot(dst: &str, until: Instant) -> (SocketAddr, Arc<OutTarget>) {
@@ -42,9 +44,27 @@ fn later(after: Duration, f: impl FnOnce() + 'static) {
     });
 }
 
-/// このスレッドの待ちの枠を全部使う
-fn fill() -> Vec<Waiting> {
-    (0..MAX_WAITING).map_while(|_| Waiting::enter()).collect()
+/// このスレッドの、1 つの種類の待ちの枠を全部使う
+fn fill(kind: Waiter) -> Vec<Waiting> {
+    std::iter::from_fn(|| Waiting::enter(kind)).collect()
+}
+
+/// このスレッドの待っている数（受ける側・送る側・管理ポート）
+fn counts() -> [usize; 3] {
+    WAITING.with(|w| [w[0].get(), w[1].get(), w[2].get()])
+}
+
+/// `n` 本を 1 回ずつ poll して、待ちに入らせる（どれも返らない）
+async fn hold<F: Future>(n: usize, mut f: impl FnMut() -> F) -> Vec<Pin<Box<F>>> {
+    let mut held: Vec<_> = (0..n).map(|_| Box::pin(f())).collect();
+    std::future::poll_fn(|cx| {
+        for f in &mut held {
+            assert!(f.as_mut().poll(cx).is_pending());
+        }
+        Poll::Ready(())
+    })
+    .await;
+    held
 }
 
 fn far() -> Instant {
@@ -78,7 +98,7 @@ fn b1335_outbound_past_the_slot_deadline_does_not_wait() {
             t.cfg.store(Some(closing()))
         });
         assert!(outbound(dst).await.is_none());
-        assert_eq!(WAITING.get(), 0);
+        assert_eq!(counts(), [0, 0, 0]);
     });
 }
 
@@ -93,7 +113,7 @@ fn b1335_outbound_within_the_deadline_uses_the_policy() {
             t.cfg.store(Some(closing()))
         });
         assert!(outbound(dst).await.is_some());
-        assert_eq!(WAITING.get(), 0);
+        assert_eq!(counts(), [0, 0, 0]);
     });
 }
 
@@ -113,7 +133,7 @@ fn b1335_inbound_uses_a_policy_that_arrives_while_it_waits() {
         });
         let got = inbound(port).await.expect("under the cap");
         assert!(got.is_some_and(|got| Arc::ptr_eq(&got, &ic)));
-        assert_eq!(WAITING.get(), 0);
+        assert_eq!(counts(), [0, 0, 0]);
     });
 }
 
@@ -145,7 +165,7 @@ fn b1335_over_the_cap_is_closed_at_once() {
         let (dst, t) = out_slot("192.0.2.133:1003", far());
         let port = 12;
         let p = in_target(port);
-        let held = fill();
+        let held = (fill(Waiter::Inbound), fill(Waiter::Outbound));
         let ic = default_in(port);
         later(Duration::from_millis(100), move || {
             t.cfg.store(Some(closing()));
@@ -153,11 +173,92 @@ fn b1335_over_the_cap_is_closed_at_once() {
         });
         assert!(outbound(dst).await.is_none(), "waited over the cap");
         assert!(inbound(port).await.is_err(), "waited over the cap");
-        assert_eq!(held.len(), MAX_WAITING);
-        assert_eq!(WAITING.get(), MAX_WAITING);
+        assert_eq!(counts(), [MAX_WAITING, MAX_WAITING, 0]);
         drop(held);
-        assert_eq!(WAITING.get(), 0);
+        assert_eq!(counts(), [0, 0, 0]);
     });
+}
+
+/// 受ける側の接続が枠を使い切っても、送る側の新しい宛先は待てて、届いたポリシーを使う
+#[test]
+fn b1335_inbound_waiters_leave_room_for_outbound() {
+    if no_runtime() {
+        return;
+    }
+    crate::runtime::block_on(async {
+        let port = 15;
+        in_target(port);
+        let held = hold(MAX_WAITING, || inbound(port)).await;
+        assert_eq!(counts(), [MAX_WAITING, 0, 0]);
+        let (dst, t) = out_slot("192.0.2.133:1009", far());
+        later(Duration::from_millis(20), move || {
+            t.cfg.store(Some(closing()))
+        });
+        assert!(outbound(dst).await.is_some(), "closed by inbound waiters");
+        drop(held);
+        assert_eq!(counts(), [0, 0, 0]);
+    });
+}
+
+#[test]
+fn b1335_outbound_waiters_leave_room_for_inbound() {
+    if no_runtime() {
+        return;
+    }
+    crate::runtime::block_on(async {
+        let (dst, _t) = out_slot("192.0.2.133:1010", far());
+        let held = hold(MAX_WAITING, || outbound(dst)).await;
+        assert_eq!(counts(), [0, MAX_WAITING, 0]);
+        let port = 16;
+        let p = in_target(port);
+        let ic = default_in(port);
+        later(Duration::from_millis(20), move || p.cfg.store(Some(ic)));
+        let got = inbound(port).await.expect("closed by outbound waiters");
+        assert!(got.is_some());
+        drop(held);
+        assert_eq!(counts(), [0, 0, 0]);
+    });
+}
+
+/// 管理ポートの要求は自分の枠（64）だけを使う: 65 本目は断り、接続の枠は減らない。接続の枠が埋まっていても待てる
+#[test]
+fn b1335_admin_requests_use_only_their_own_places() {
+    if no_runtime() {
+        return;
+    }
+    crate::runtime::block_on(async {
+        let port = 17;
+        in_target(port);
+        let held = hold(MAX_WAITING_ADMIN, || inbound_for_admin(port)).await;
+        assert_eq!(counts(), [0, 0, 64]);
+        assert!(inbound_for_admin(port).await.is_err(), "the 65th waited");
+        let connections = (fill(Waiter::Inbound), fill(Waiter::Outbound));
+        assert_eq!(
+            (connections.0.len(), connections.1.len()),
+            (MAX_WAITING, MAX_WAITING)
+        );
+        drop(held);
+        let one = hold(1, || inbound_for_admin(port)).await;
+        assert_eq!(counts(), [MAX_WAITING, MAX_WAITING, 1]);
+        drop(one);
+        drop(connections);
+        assert_eq!(counts(), [0, 0, 0]);
+    });
+}
+
+/// 取った枠へ返る（ほかの種類の数は動かない）
+#[test]
+fn b1335_a_place_returns_to_its_own_kind() {
+    let inbound = Waiting::enter(Waiter::Inbound);
+    let outbound = Waiting::enter(Waiter::Outbound);
+    let admin = Waiting::enter(Waiter::Admin);
+    assert_eq!(counts(), [1, 1, 1]);
+    drop(outbound);
+    assert_eq!(counts(), [1, 0, 1]);
+    drop(admin);
+    assert_eq!(counts(), [1, 0, 0]);
+    drop(inbound);
+    assert_eq!(counts(), [0, 0, 0]);
 }
 
 /// 待っている接続のタスクが捨てられても、枠は戻る
@@ -170,19 +271,12 @@ fn b1335_a_dropped_connection_returns_its_place() {
         let (dst, _t) = out_slot("192.0.2.133:1004", far());
         let port = 13;
         let _p = in_target(port);
-        let mut a = Box::pin(outbound(dst));
-        let mut b = Box::pin(inbound(port));
-        // 1 回だけ poll して、待ちに入らせる
-        std::future::poll_fn(|cx| {
-            assert!(a.as_mut().poll(cx).is_pending());
-            assert!(b.as_mut().poll(cx).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
-        assert_eq!(WAITING.get(), 2);
+        let a = hold(1, || outbound(dst)).await;
+        let b = hold(1, || inbound(port)).await;
+        assert_eq!(counts(), [1, 1, 0]);
         drop(a);
         drop(b);
-        assert_eq!(WAITING.get(), 0);
+        assert_eq!(counts(), [0, 0, 0]);
     });
 }
 
@@ -197,10 +291,15 @@ fn b1335_a_present_policy_does_not_touch_the_count() {
         t.cfg.store(Some(closing()));
         let port = 14;
         in_target(port).cfg.store(Some(default_in(port)));
-        let held = fill();
+        let held = (
+            fill(Waiter::Inbound),
+            fill(Waiter::Outbound),
+            fill(Waiter::Admin),
+        );
         assert!(outbound(dst).await.is_some());
         assert!(inbound(port).await.expect("no waiting").is_some());
-        assert_eq!(WAITING.get(), MAX_WAITING);
+        assert!(inbound_for_admin(port).await.expect("no waiting").is_some());
+        assert_eq!(counts(), [MAX_WAITING, MAX_WAITING, MAX_WAITING_ADMIN]);
         drop(held);
     });
 }
@@ -219,7 +318,7 @@ fn b1335_endpoints_past_their_deadline_are_not_waited_for() {
         let (dst, t) = out_slot("192.0.2.133:1006", far());
         t.cfg.store(Some(to_cluster(NAME, requested)));
         later(Duration::from_millis(100), || mark_resolved(NAME));
-        let held = fill();
+        let held = fill(Waiter::Outbound);
         // 待たないので、枠が空いていなくても通る
         assert!(outbound(dst).await.is_some());
         assert!(!resolved(NAME), "waited for the endpoints");
@@ -239,7 +338,7 @@ fn b1335_endpoints_within_their_deadline_are_waited_for() {
         later(Duration::from_millis(20), || mark_resolved(NAME));
         assert!(outbound(dst).await.is_some());
         assert!(resolved(NAME), "did not wait for the endpoints");
-        assert_eq!(WAITING.get(), 0);
+        assert_eq!(counts(), [0, 0, 0]);
     });
 }
 
@@ -254,7 +353,7 @@ fn b1335_waiting_for_endpoints_over_the_cap_is_closed() {
         let (dst, t) = out_slot("192.0.2.133:1008", far());
         t.cfg.store(Some(to_cluster(NAME, Instant::now())));
         later(Duration::from_millis(100), || mark_resolved(NAME));
-        let held = fill();
+        let held = fill(Waiter::Outbound);
         assert!(outbound(dst).await.is_none(), "waited over the cap");
         drop(held);
     });

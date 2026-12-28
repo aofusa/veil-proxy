@@ -249,34 +249,58 @@ const POLICY_WAIT: Duration = Duration::from_secs(3);
 /// 待つ間の見回りの間（倍々に伸ばし、上限まで）
 const POLL_FIRST: Duration = Duration::from_millis(2);
 const POLL_MAX: Duration = Duration::from_millis(64);
-/// ワーカー 1 本で同時に待てる接続の数（超えた接続は閉じる）
+/// ワーカー 1 本で同時に待てる接続の数（受ける側・送る側のそれぞれ。超えた接続は閉じる）
 const MAX_WAITING: usize = 1024;
+/// ワーカー 1 本で同時に待てる管理ポートの要求の数（超えた要求は断る）。管理ポートの HTTP/2 は要求ごとに枠を取るので小さい
+const MAX_WAITING_ADMIN: usize = 64;
 
-thread_local! {
-    /// このワーカーで、最初のポリシー・端点を待っている接続の数
-    static WAITING: Cell<usize> = const { Cell::new(0) };
+/// 待ちの枠の種類。分けないと、認可の前の外の相手が受ける側を埋めて、アプリの外向きの最初の接続を閉じさせられる
+#[derive(Clone, Copy)]
+pub(super) enum Waiter {
+    Inbound,
+    Outbound,
+    Admin,
 }
 
-/// 待っている接続 1 本の分。drop（接続のタスクが途中で捨てられた時も）で返す
-struct Waiting;
+impl Waiter {
+    const fn cap(self) -> usize {
+        match self {
+            Waiter::Inbound | Waiter::Outbound => MAX_WAITING,
+            Waiter::Admin => MAX_WAITING_ADMIN,
+        }
+    }
+}
+
+thread_local! {
+    /// このワーカーで、最初のポリシー・端点を待っている数（[`Waiter`] の順）
+    static WAITING: [Cell<usize>; 3] = const { [Cell::new(0), Cell::new(0), Cell::new(0)] };
+}
+
+/// 待っている接続・要求 1 つの分。drop（タスクが途中で捨てられた時も）で、取った種類へ返す
+pub(super) struct Waiting(Waiter);
 
 impl Waiting {
-    fn enter() -> Option<Self> {
-        let n = WAITING.get();
-        (n < MAX_WAITING).then(|| {
-            WAITING.set(n + 1);
-            Waiting
+    pub(super) fn enter(kind: Waiter) -> Option<Self> {
+        WAITING.with(|w| {
+            let n = &w[kind as usize];
+            (n.get() < kind.cap()).then(|| {
+                n.set(n.get() + 1);
+                Waiting(kind)
+            })
         })
     }
 }
 
 impl Drop for Waiting {
     fn drop(&mut self) {
-        WAITING.set(WAITING.get() - 1);
+        WAITING.with(|w| {
+            let n = &w[self.0 as usize];
+            n.set(n.get() - 1);
+        });
     }
 }
 
-/// 同時に待つ接続が上限を超えた。接続は閉じる（既定のポリシーで通さない）
+/// 同時に待つ数が上限を超えた。接続は閉じる・要求は断る（既定のポリシーで通さない）
 #[derive(Debug)]
 pub struct TooManyWaiting;
 
@@ -319,7 +343,7 @@ pub async fn outbound(dst: SocketAddr) -> Option<Arc<OutCfg>> {
     let oc = match t.cfg.load_full() {
         Some(c) => c,
         None => {
-            held = Some(Waiting::enter()?);
+            held = Some(Waiting::enter(Waiter::Outbound)?);
             limit = Some(Instant::now() + POLICY_WAIT);
             // 期限はスロットを作った時から（過ぎていれば、眠らずに返る）
             poll_until(t.until, || t.cfg.load_full()).await?
@@ -330,7 +354,7 @@ pub async fn outbound(dst: SocketAddr) -> Option<Arc<OutCfg>> {
     let pending = |s: &Arc<ClusterSlot>| !resolved(&s.name) && s.requested.elapsed() < POLICY_WAIT;
     if slots.iter().any(pending) {
         if held.is_none() {
-            held = Some(Waiting::enter()?);
+            held = Some(Waiting::enter(Waiter::Outbound)?);
         }
         // ポリシーの待ちと合わせても、接続 1 本の上限を超えない
         let limit = limit.unwrap_or_else(|| Instant::now() + POLICY_WAIT);
@@ -340,8 +364,22 @@ pub async fn outbound(dst: SocketAddr) -> Option<Arc<OutCfg>> {
     Some(oc)
 }
 
-/// inbound のポートの設定（`Ok(None)` は、期限までに答えが無い = 呼び出し側が既定のポリシーで判定する）。
-pub async fn inbound(port: u16) -> Result<Option<Arc<InCfg>>, TooManyWaiting> {
+/// 受ける側の接続が引く inbound のポートの設定（`Ok(None)` は、期限までに答えが無い = 呼び出し側が既定のポリシーで
+/// 判定する）。
+pub fn inbound(
+    port: u16,
+) -> impl std::future::Future<Output = Result<Option<Arc<InCfg>>, TooManyWaiting>> {
+    inbound_as(port, Waiter::Inbound)
+}
+
+/// 管理ポートの要求が引く [`inbound`]（待ちの枠だけが違う）
+pub fn inbound_for_admin(
+    port: u16,
+) -> impl std::future::Future<Output = Result<Option<Arc<InCfg>>, TooManyWaiting>> {
+    inbound_as(port, Waiter::Admin)
+}
+
+async fn inbound_as(port: u16, kind: Waiter) -> Result<Option<Arc<InCfg>>, TooManyWaiting> {
     let t = match IN.load().get(&port) {
         Some(t) => t.clone(),
         None => {
@@ -361,7 +399,7 @@ pub async fn inbound(port: u16) -> Result<Option<Arc<InCfg>>, TooManyWaiting> {
     if let Some(c) = t.cfg.load_full() {
         return Ok(Some(c));
     }
-    let _held = Waiting::enter().ok_or(TooManyWaiting)?;
+    let _held = Waiting::enter(kind).ok_or(TooManyWaiting)?;
     // B-1335: 期限は接続ごと。スロットごとにすると、後から届くポリシーの代わりに既定のポリシーで判定する接続が増える
     Ok(poll_until(Instant::now() + POLICY_WAIT, || t.cfg.load_full()).await)
 }
@@ -613,8 +651,8 @@ fn outbound_unanswered(
             .store(Some(Arc::new(OutCfg::Opaque(forward_tcp(cfg, dst)))));
         return (KEPT, false);
     }
-    // ほかの誤りの間は、拒否や mTLS が在るかもしれないので閉じる。待たせないのは、待つ接続が fd を持ち 2 ms ごとに
-    // 見回るため。読めない応答は、「無い」の後の素通しもやめる
+    // ほかの誤りの間は、拒否や mTLS が在るかもしれないので閉じる。待たせないのは、待つ接続が fd と待ちの枠を持ち、
+    // 2〜64 ms ごとに見回るため。読めない応答は、「無い」の後の素通しもやめる
     let empty = t.cfg.load().is_none();
     if empty || matches!(e, CallError::Decode(_)) {
         t.cfg.store(Some(Arc::new(OutCfg::Opaque(refuse_tcp()))));
