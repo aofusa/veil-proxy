@@ -953,6 +953,19 @@ fn outlier(fa: Option<&p::FailureAccrual>) -> Option<OutlierCfg> {
 trait FailureFilter: prost::Message + Default + PartialEq {
     /// このフィルタが返す失敗。知らない種類は、拒否かもしれないので、いつも失敗にする。失敗でない種類は `None`
     fn failure(&self) -> Option<InjectedFailure>;
+
+    /// backendRef の段のフィルタのうち、失敗でない物
+    fn modifier(&self) -> Option<Modifier<'_>> {
+        None
+    }
+}
+
+/// backendRef の段の、失敗でないフィルタ
+enum Modifier<'a> {
+    Request(&'a p::HeaderModifier),
+    Response(&'a p::HeaderModifier),
+    /// backendRef の段では扱わないリダイレクト
+    Redirect,
 }
 
 impl FailureFilter for p::HttpFilter {
@@ -970,6 +983,16 @@ impl FailureFilter for p::HttpFilter {
             None => Some(InjectedFailure::UNREADABLE),
         }
     }
+
+    fn modifier(&self) -> Option<Modifier<'_>> {
+        use p::http_filter::Kind;
+        match self.kind.as_ref()? {
+            Kind::RequestHeaderModifier(m) => Some(Modifier::Request(m)),
+            Kind::ResponseHeaderModifier(m) => Some(Modifier::Response(m)),
+            Kind::Redirect(_) => Some(Modifier::Redirect),
+            Kind::FailureInjector(_) => None,
+        }
+    }
 }
 
 impl FailureFilter for p::GrpcFilter {
@@ -985,6 +1008,13 @@ impl FailureFilter for p::GrpcFilter {
             }
             Some(_) => None,
             None => Some(InjectedFailure::UNREADABLE),
+        }
+    }
+
+    fn modifier(&self) -> Option<Modifier<'_>> {
+        match self.kind.as_ref()? {
+            p::grpc_filter::Kind::RequestHeaderModifier(m) => Some(Modifier::Request(m)),
+            p::grpc_filter::Kind::FailureInjector(_) => None,
         }
     }
 }
@@ -1040,12 +1070,31 @@ fn route_targets<F: FailureFilter>(
         let cluster = rb
             .and_then(|rb| rb.backend.as_ref())
             .and_then(|b| backend_slot(cfg, b, out.clone()));
-        // 読めないバイト列は、既定値 = 種類の無いフィルタ = 失敗
-        let failures: Vec<_> = rb
-            .iter()
-            .flat_map(|rb| rb.filters.iter())
-            .filter_map(|f| F::decode(f.clone()).unwrap_or_default().failure())
-            .collect();
+        let mut failures = Vec::new();
+        let mut request_ops = HeaderOps::default();
+        let mut response_ops = HeaderOps::default();
+        let mark = notes_mark();
+        for f in rb.iter().flat_map(|rb| rb.filters.iter()) {
+            // 読めないバイト列は、既定値 = 種類の無いフィルタ = 失敗
+            let f = F::decode(f.clone()).unwrap_or_default();
+            failures.extend(f.failure());
+            // B-1272: ヘッダの書き換えは、この宛先を選んだ要求と応答だけに当てる
+            let read = match f.modifier() {
+                Some(Modifier::Request(m)) => {
+                    header_ops("request_header_modifier", m).map(|o| merge_ops(&mut request_ops, o))
+                }
+                Some(Modifier::Response(m)) => header_ops("response_header_modifier", m)
+                    .map(|o| merge_ops(&mut response_ops, o)),
+                Some(Modifier::Redirect) => Err("a redirect on a backend is not supported".into()),
+                None => Ok(()),
+            };
+            // 使えない値と扱わないフィルタは、黙って無視せず、この宛先の重みの分を失敗にする
+            if let Err(e) = read {
+                note_closed(format!("{e}; the share of this backend fails"));
+                failures.push(InjectedFailure::UNREADABLE);
+            }
+        }
+        prefix_notes(mark, || format!("route {route:?}: backend: "));
         if cluster.is_none() || !failures.is_empty() {
             ftlog::warn!(
                 "[linkerd] outbound route {:?}: a backend with weight {} is invalid or cannot be read; its \
@@ -1058,6 +1107,8 @@ fn route_targets<F: FailureFilter>(
             cluster,
             weight,
             failures,
+            request_ops,
+            response_ops,
         }
     };
     match d.and_then(|d| d.kind.as_ref()) {
@@ -1077,7 +1128,10 @@ fn route_targets<F: FailureFilter>(
 }
 
 /// ヘッダの書き換え。足し込めない名前・値は断る（[`config_added_header`]）。プロキシが自分で決めるヘッダへの足し込みと、
-/// 本文の切れ目を決めるヘッダの削除は、その操作だけを落として指摘する。`filter` はフィルタの欄の名前
+/// 本文の切れ目を決めるヘッダの削除は、その操作だけを落として指摘する。`filter` はフィルタの欄の名前。
+///
+/// proto の適用の順は add → set → remove で、[`HeaderOps`] は削除が先なので、後の操作で消える足し込みは入れない
+// B-1327: 前は、remove にも add・set にも在る名前のヘッダが残った
 fn header_ops(filter: &str, m: &p::HeaderModifier) -> Result<HeaderOps, String> {
     let mut ops = HeaderOps::default();
     for n in &m.remove {
@@ -1103,6 +1157,16 @@ fn header_ops(filter: &str, m: &p::HeaderModifier) -> Result<HeaderOps, String> 
                     continue;
                 }
                 config_added_header(&format!("{filter}.{kind}"), &h.name, &h.value)?;
+                let removed = m.remove.iter().any(|n| n.eq_ignore_ascii_case(&h.name));
+                let replaced = action == AppendAction::Append
+                    && m.set.as_ref().is_some_and(|s| {
+                        s.headers
+                            .iter()
+                            .any(|x| x.name.eq_ignore_ascii_case(&h.name))
+                    });
+                if removed || replaced {
+                    continue;
+                }
                 ops.add.push(HeaderAdd {
                     name: Bytes::from(h.name.to_ascii_lowercase()),
                     value: Bytes::from(h.value.clone()),
@@ -1112,6 +1176,14 @@ fn header_ops(filter: &str, m: &p::HeaderModifier) -> Result<HeaderOps, String> 
         }
     }
     Ok(ops)
+}
+
+/// 後のフィルタの操作を足す。後のフィルタの削除は、先のフィルタの足し込みにも効く
+fn merge_ops(into: &mut HeaderOps, ops: HeaderOps) {
+    into.add
+        .retain(|a| !ops.remove.iter().any(|r| r.eq_ignore_ascii_case(&a.name)));
+    into.remove.extend(ops.remove);
+    into.add.extend(ops.add);
 }
 
 fn ratio_per_million(r: &Option<p::Ratio>) -> u32 {
@@ -1315,15 +1387,18 @@ fn cluster_target(targets: Vec<FailableTarget>) -> Option<ClusterTarget> {
             Some(WeightedTarget {
                 cluster: t.cluster?,
                 weight: t.weight,
-                request_ops: HeaderOps::default(),
-                response_ops: HeaderOps::default(),
+                request_ops: t.request_ops,
+                response_ops: t.response_ops,
                 host_rewrite: None,
             })
         })
         .collect();
+    // 宛先が 1 本でも、宛先ごとのヘッダの書き換えが在れば重みつきの形にする（無ければ 1 本の形のまま）
     match clusters.len() {
         0 => None,
-        1 => clusters.pop().map(|t| ClusterTarget::Single(t.cluster)),
+        1 if clusters[0].request_ops.is_empty() && clusters[0].response_ops.is_empty() => {
+            clusters.pop().map(|t| ClusterTarget::Single(t.cluster))
+        }
         _ => Some(ClusterTarget::Weighted { clusters, total }),
     }
 }
@@ -1464,7 +1539,8 @@ fn redirect_cfg(rd: &p::RequestRedirect) -> Result<RedirectCfg, String> {
     let port =
         u16::try_from(rd.port).map_err(|_| format!("redirect.port {} is out of range", rd.port))?;
     let status = match rd.status {
-        0 => 302,
+        // B-1328: proto の `RequestRedirect.status` の省略の既定
+        0 => 301,
         300..=399 => rd.status as u16,
         s => return Err(format!("redirect.status {s} is not a redirection")),
     };
@@ -1487,13 +1563,11 @@ fn apply_http_filters(r: &mut MeshRoute, filters: &[p::HttpFilter]) -> Result<()
         match &f.kind {
             Some(p::http_filter::Kind::RequestHeaderModifier(m)) => {
                 let ops = header_ops("request_header_modifier", m)?;
-                r.request_ops.remove.extend(ops.remove);
-                r.request_ops.add.extend(ops.add);
+                merge_ops(&mut r.request_ops, ops);
             }
             Some(p::http_filter::Kind::ResponseHeaderModifier(m)) => {
                 let ops = header_ops("response_header_modifier", m)?;
-                r.response_ops.remove.extend(ops.remove);
-                r.response_ops.add.extend(ops.add);
+                merge_ops(&mut r.response_ops, ops);
             }
             Some(p::http_filter::Kind::Redirect(rd)) => {
                 // `location` に書く値を調べる
@@ -1635,11 +1709,25 @@ fn http_rule(
     Ok(r)
 }
 
+/// GRPCRoute の規則のヘッダの書き換えをルートに入れる（失敗の注入と読めない種類は [`rule_failures`]）
+fn apply_grpc_filters(r: &mut MeshRoute, filters: &[p::GrpcFilter]) -> Result<(), String> {
+    let mark = notes_mark();
+    for f in filters {
+        if let Some(p::grpc_filter::Kind::RequestHeaderModifier(m)) = &f.kind {
+            let ops = header_ops("request_header_modifier", m)?;
+            merge_ops(&mut r.request_ops, ops);
+        }
+    }
+    prefix_notes(mark, || format!("route {:?}: ", r.name));
+    Ok(())
+}
+
 /// GRPCRoute の規則の一致 1 つ分のルート（outbound・inbound）
 fn grpc_rule(
     name: &str,
     action: RouteAction,
     m: Option<&p::GrpcRouteMatch>,
+    filters: &[p::GrpcFilter],
     failures: &[InjectedFailure],
 ) -> Result<MeshRoute, String> {
     let mark = notes_mark();
@@ -1649,6 +1737,11 @@ fn grpc_rule(
     }
     prefix_notes(mark, || format!("route {name:?}: "));
     r.failures = answered_failures(&r.headers, failures);
+    // B-1272: 使えない値の在るフィルタは、HTTPRoute と同じく、その規則だけを 500 にする
+    if let Err(e) = apply_grpc_filters(&mut r, filters) {
+        note_closed(format!("route {name:?}: {e}; this rule answers 500"));
+        r.failures = vec![InjectedFailure::UNREADABLE];
+    }
     Ok(r)
 }
 
@@ -1716,7 +1809,8 @@ fn outbound_grpc(
                 rule.matches.iter().map(Some).collect()
             };
             for m in matches {
-                routes.push(grpc_rule(&rname, clone_action(&action), m, &failures)?);
+                let action = clone_action(&action);
+                routes.push(grpc_rule(&rname, action, m, &rule.filters, &failures)?);
             }
         }
         groups.push(HostGroup { hosts, routes });
@@ -2122,7 +2216,7 @@ fn inbound_grpc_routes(
                 rule.matches.iter().map(Some).collect()
             };
             for m in matches {
-                let mut mr = grpc_rule(&name, app_action(cfg), m, &failures)?;
+                let mut mr = grpc_rule(&name, app_action(cfg), m, &rule.filters, &failures)?;
                 mr.rbac = Some(rb.clone());
                 routes.push(mr);
             }
@@ -2277,6 +2371,11 @@ mod authz_tests;
 #[cfg(test)]
 #[path = "rules_tests.rs"]
 mod rules_tests;
+
+// HTTPRoute・GRPCRoute の規則の段と backendRef の段のヘッダの操作
+#[cfg(test)]
+#[path = "header_tests.rs"]
+mod header_tests;
 
 // 届かない・読めない間の購読（偽の制御プレーンから接続まで）
 #[cfg(test)]

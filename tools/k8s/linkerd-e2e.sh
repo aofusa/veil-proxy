@@ -285,6 +285,23 @@ EOF
   out="$(cexec curl -s -m 5 -H 'x-canary: 1' http://whoami/)" || true
   if echo "$out" | grep -q '^Hostname: whoami-b'; then ok "HTTPRoute header match"; else bad "header match"; fi
   kubectl -n "$NS" delete httproutes.gateway.networking.k8s.io split >/dev/null
+  # backendRef の段のヘッダの操作（B-1272）。whoami は届いた要求のヘッダを本文に返す
+  cat <<EOF | kubectl -n "$NS" apply -f - >/dev/null
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: backend-headers}
+spec:
+  parentRefs: [{name: whoami, kind: Service, group: "", port: 80}]
+  rules:
+  - backendRefs:
+    - name: whoami
+      port: 80
+      filters:
+      - type: RequestHeaderModifier
+        requestHeaderModifier: {set: [{name: x-veil-backend, value: v1}], remove: [x-debug]}
+EOF
+  if retry 60 sh -c "out=\$(kubectl -n $NS exec deploy/client -c curl -- curl -s -m 5 -H 'x-debug: 1' http://whoami/) && echo \"\$out\" | grep -qi '^X-Veil-Backend: v1' && ! echo \"\$out\" | grep -qi '^X-Debug:'"; then ok "backendRef header modifier (set and remove)"; else bad "backendRef header modifier: $(cexec curl -s -m 5 -H 'x-debug: 1' http://whoami/ | head -20)"; fi
+  kubectl -n "$NS" delete httproutes.gateway.networking.k8s.io backend-headers >/dev/null
   # Timeouts（HTTPRoute の timeouts.request）
   cat <<EOF | kubectl -n "$NS" apply -f - >/dev/null
 apiVersion: gateway.networking.k8s.io/v1

@@ -99,7 +99,7 @@ pub(super) fn backend(kind: Option<p::backend::Kind>, filters: &[Vec<u8>]) -> p:
     p::RouteBackend::decode(&wire[..]).unwrap()
 }
 
-fn random(backends: Vec<(p::RouteBackend, u32)>) -> Option<p::Distribution> {
+pub(super) fn random(backends: Vec<(p::RouteBackend, u32)>) -> Option<p::Distribution> {
     Some(p::Distribution {
         kind: Some(p::distribution::Kind::RandomAvailable(p::RandomAvailable {
             backends: backends

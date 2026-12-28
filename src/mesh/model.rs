@@ -1077,6 +1077,9 @@ pub struct FailableTarget {
     pub cluster: Option<Arc<ClusterSlot>>,
     pub weight: u32,
     pub failures: Vec<InjectedFailure>,
+    /// この宛先を選んだ要求と応答のヘッダの書き換え（Linkerd の backendRef の段のフィルタ。無ければ空）
+    pub request_ops: HeaderOps,
+    pub response_ops: HeaderOps,
 }
 
 #[derive(Debug, Clone)]

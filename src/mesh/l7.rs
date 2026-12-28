@@ -1182,7 +1182,7 @@ pub fn decide(
                 }
                 ClusterTarget::WithFailures { targets, total } => {
                     match pick_failable(targets, *total, is_grpc) {
-                        Ok(c) => (c, None),
+                        Ok((c, i)) => (c, Some(i)),
                         Err(lr) => return Decision::Local(lr),
                     }
                 }
@@ -1259,9 +1259,9 @@ fn pick_failable(
     targets: &[FailableTarget],
     total: u32,
     is_grpc: bool,
-) -> Result<Arc<ClusterSlot>, LocalReply> {
+) -> Result<(Arc<ClusterSlot>, usize), LocalReply> {
     let mut r = httpcore::rand_u32() % total.max(1);
-    for t in targets {
+    for (i, t) in targets.iter().enumerate() {
         if r >= t.weight {
             r -= t.weight;
             continue;
@@ -1270,7 +1270,8 @@ fn pick_failable(
             return Err(lr);
         }
         if let Some(c) = &t.cluster {
-            return Ok(c.clone());
+            // 番号は、選んだ宛先のヘッダの書き換えを引く（`Forward::weighted`）
+            return Ok((c.clone(), i));
         }
         break;
     }
@@ -1711,8 +1712,13 @@ pub fn upstream_request_headers(
     f.table.request_ops.apply(&mut out);
     f.vhost().request_ops.apply(&mut out);
     f.route().request_ops.apply(&mut out);
-    if let (Some(i), ClusterTarget::Weighted { clusters, .. }) = (f.weighted, &f.action.target) {
-        clusters[i].request_ops.apply(&mut out);
+    if let Some(i) = f.weighted {
+        match &f.action.target {
+            ClusterTarget::Weighted { clusters, .. } => clusters[i].request_ops.apply(&mut out),
+            // Linkerd の失敗の注入と混ざる分配（B-1272）
+            ClusterTarget::WithFailures { targets, .. } => targets[i].request_ops.apply(&mut out),
+            _ => {}
+        }
     }
     (out, peer)
 }
@@ -1735,6 +1741,18 @@ pub fn downstream_response_headers(
             resp.retain(|(k, _)| !k.eq_ignore_ascii_case(b"l5d-orig-proto"));
         }
         if let Some(f) = f {
+            // B-1272: 選んだ宛先の書き換え（backendRef のフィルタ）を先に、規則の書き換えを後に当てる
+            if let Some(i) = f.weighted {
+                match &f.action.target {
+                    ClusterTarget::Weighted { clusters, .. } => {
+                        clusters[i].response_ops.apply(resp)
+                    }
+                    ClusterTarget::WithFailures { targets, .. } => {
+                        targets[i].response_ops.apply(resp)
+                    }
+                    _ => {}
+                }
+            }
             f.route().response_ops.apply(resp);
         }
         return None;

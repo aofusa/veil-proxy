@@ -179,10 +179,10 @@ fn linkerd_fixtures_translate_without_error() {
     }
     assert_eq!(s.errors, Vec::<String>::new(), "{}", s.dump);
     assert_eq!(s.notes, Vec::<String>::new(), "{}", s.dump);
-    // 今の変換の事実: backendRef の段のフィルタは `FailureInjector` だけを読み、`RequestHeaderModifier` は
-    // 落とす（控えには `x-veil-t9-backend` が入っている）。直したら "backend header" をここへ足す
+    // B-1272: backendRef の段の `RequestHeaderModifier`（控えの `x-veil-t9-backend`）も読む
     let expected: BTreeSet<&str> = [
         "TLS routes",
+        "backend header",
         "inbound route authorization",
         "inbound route header",
         "outbound rule header",
