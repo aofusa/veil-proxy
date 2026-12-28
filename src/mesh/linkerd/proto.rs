@@ -1272,6 +1272,8 @@ pub struct ConsecutiveFailures {
     pub backoff: Option<ExponentialBackoff>,
 }
 
+// `duplicated_attributes` は、2 つの `ignore_default` の同じ重さの語を重複と数える（属性は別の欄の宣言）
+#[allow(clippy::duplicated_attributes)]
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(
     warn,
