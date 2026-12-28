@@ -16,10 +16,14 @@
 //! 1 回の間隔（[`Limits::slow_tick`]）までに切り詰めて足す。読むのは締切に届いたとき（走り続けるゲストでエポックごと）と
 //! 再開したときだけで、エポックの間に終わる普通のコールバックは読まない。
 //!
-//! 譲るのは、区間が `yield_interval_us` 続いたとき。まだ譲っていない呼び出しは、最初の検査では譲らず（CPU と実時間の上限は
-//! 見る）、最初の検査の時刻から測る（B-1293）: 呼び出しの始まりは実行器の粗い時計で、混んだワーカーでは数 ms〜1 秒ほど古いので、
-//! そこから測ると、数十 µs のコールバックがエポックをまたいだだけで譲る。長く走るコールバックの最初の譲りは、最初の検査の次の
-//! 検査になる。
+//! 譲るのは、区間が `yield_interval_us` 続いたとき。まだ譲っていない呼び出しは、最初の検査の時刻から測る（B-1293）: 呼び出しの
+//! 始まりは実行器の粗い時計で、混んだワーカーでは数 ms ほど古いので、そこから測ると、数十 µs のコールバックがエポックを
+//! またいだだけで譲る。長く走るコールバックの最初の譲りは、最初の検査の次の検査になる。
+//!
+//! ただし、起点が [`SLOW_TICK`] と `yield_interval_us` の長い方より古ければ、最初の検査でも譲る（このワーカーはそれだけの間
+//! I/O とタイマーを見ていない。続けて走る短いコールバックの列が、1 度も譲らずにワーカーを握らないように。上流を待たない
+//! HTTP/1.1 のパイプライン等）。この譲りは、ワーカーあたり同じ長さに 1 回まで（実行器が粗い時計を進めないスレッドで、軽い
+//! コールバックが毎回譲らないように）。CPU と実時間の上限は、どちらの場合も先に見る。
 //!
 //! 既定は `clock`。ただし Pulley インタープリタ（`interpreter = true`、OpenBSD・NetBSD・FreeBSD aarch64 は常に）では
 //! `fuel` にする（[`resolve`]）。インタープリタはゲストのコードが 10〜30 倍遅く、時間で測ると fuel で収まっていた
@@ -264,7 +268,8 @@ pub(crate) struct Meter {
     /// 呼び出しを始めた時刻（実時間の上限の起点）。実行器の粗い時計なので、最初の検査で [`Limits::slow_tick`] 前までに
     /// 引き直す。使い回すインスタンスでは、譲っていた間だけ後ろへずらす（`excludes_yields`）
     armed_at: Instant,
-    /// 起点を入れてから最初の検査の時刻（まだ検査していなければ無し）。最初の区間が譲るまでの長さをここから測る（B-1293）
+    /// 起点を入れてから最初の検査の時刻（まだ検査していなければ無し）。最初の区間が 2 回目からの検査で譲るまでの長さを
+    /// ここから測る（B-1293）
     first_check: Option<Instant>,
     /// 実時間の上限に、譲っていた間を数えない（[`exclude_yields`]）
     excludes_yields: bool,
@@ -345,6 +350,9 @@ thread_local! {
     /// `fuel` の方式で今走っている使い回すインスタンスのコールバックが、上限を入れてから譲っていれば、最初に譲った後に
     /// 走った時間（今の区間の前まで）と、今の区間の始まり（[`YieldClock`]）
     static SEGMENT: Cell<Option<(Duration, Instant)>> = const { Cell::new(None) };
+
+    /// このスレッドで、起点が古いので最初の検査で譲った最後の時刻（`clock`。[`yields_for_stale_start`]）
+    static STALE_YIELD: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// このスレッドが使った CPU 時間（`clock` の数え方。読めない OS では `None` で、実時間で数える）
@@ -622,7 +630,10 @@ fn decide(
     // もらえないときと、長いホスト呼び出しのとき）
     let first = m.first_check.is_none() && resumed.is_none();
     let first_check = *m.first_check.get_or_insert(now);
+    // 引き直す前の起点の古さ（最初の検査だけ。B-1293）
+    let mut stale = Duration::ZERO;
     if first {
+        stale = now.saturating_duration_since(m.armed_at);
         if let Some(oldest) = now.checked_sub(limits.slow_tick) {
             m.armed_at = m.armed_at.max(oldest);
         }
@@ -654,18 +665,42 @@ fn decide(
     if now.saturating_duration_since(m.armed_at) >= m.wall {
         return Decision::OutOfTime;
     }
-    // B-1293: 最初の検査では譲らない。起点（粗い時計）からの時間では、始めたばかりの軽いコールバックと長く走っている
-    // コールバックを見分けられない（見分けるのは、もう 1 度検査が来たか）
+    // B-1293: 最初の検査では、起点がよほど古くない限り譲らない。起点（粗い時計）からの少しの時間では、始めたばかりの軽い
+    // コールバックと長く走っているコールバックを見分けられない（見分けるのは、もう 1 度検査が来たか）
     //
-    // 区間の長さが平均で `yield_interval` になるように譲る（区間の途中から始まったエポックの半端を均す）。スレッドの CPU
-    // 時間でなく実時間で測る: 同じワーカーの他の要求が待つのは実時間
-    if first
-        || now.saturating_duration_since(segment_start) + limits.tick / 2 < limits.yield_interval
-    {
-        Decision::Continue
+    // 2 回目からは、区間の長さが平均で `yield_interval` になるように譲る（区間の途中から始まったエポックの半端を均す）。
+    // スレッドの CPU 時間でなく実時間で測る: 同じワーカーの他の要求が待つのは実時間
+    let yields = if first {
+        yields_for_stale_start(limits, stale, now)
     } else {
+        now.saturating_duration_since(segment_start) + limits.tick / 2 >= limits.yield_interval
+    };
+    if yields {
         Decision::Yield
+    } else {
+        Decision::Continue
     }
+}
+
+/// まだ譲っていない呼び出しの最初の検査で譲るか（B-1293）。`stale` は引き直す前の起点の古さで、起点は実行器の粗い時計
+/// （このワーカーが最後に I/O とタイマーを見た時刻）なので、このワーカーが実行器へ戻らずに走り続けた長さになる。
+///
+/// しきいは [`SLOW_TICK`]（CPU の上限が小さい構成で縮む [`Limits::slow_tick`] は使わない）と `yield_interval` の長い方。
+/// 譲った後の取り込みが粗い時計を進めないスレッドでは起点が古いままになるので、この譲りはスレッドあたりしきいに 1 回まで
+fn yields_for_stale_start(limits: &Limits, stale: Duration, now: Instant) -> bool {
+    let threshold = SLOW_TICK.max(limits.yield_interval);
+    if stale < threshold {
+        return false;
+    }
+    STALE_YIELD.with(|last| {
+        let due = last
+            .get()
+            .is_none_or(|at| now.saturating_duration_since(at) >= threshold);
+        if due {
+            last.set(Some(now));
+        }
+        due
+    })
 }
 
 /// 譲るためのフューチャ（最初の poll で自分を起こして戻り、次の poll で再開の記録を残す）
@@ -1007,6 +1042,11 @@ mod tests {
         m
     }
 
+    /// このスレッドの「起点が古いので最初の検査で譲った」最後の時刻を置く（`None` はまだ無い）
+    fn set_stale_yield(at: Option<Instant>) {
+        STALE_YIELD.with(|c| c.set(at));
+    }
+
     /// [`meter`] の、始めたところで最初の検査（譲らない。B-1293）を済ませたもの。最初の区間は `at` から測る
     fn checked_meter(at: Instant, l: &Limits) -> Meter {
         let mut m = meter(at, l);
@@ -1119,8 +1159,10 @@ mod tests {
         let l = limits(100, 1_000);
         let t0 = Instant::now();
         let mut m = meter(t0, &l);
+        set_stale_yield(None);
+        // 起点が古いので譲る（B-1293）
         let d = decide(&mut m, &l, t0 + Duration::from_millis(500), None, None);
-        assert_eq!(d, Decision::Continue);
+        assert_eq!(d, Decision::Yield);
         assert_eq!(m.run, SLOW_TICK);
     }
 
@@ -1267,11 +1309,9 @@ mod tests {
                 }
                 let now = stale + Duration::from_secs(2);
                 let c = Some(Duration::from_secs(3));
-                assert_eq!(
-                    decide(&mut m, &l, now, c, None),
-                    Decision::Continue,
-                    "{what}"
-                );
+                set_stale_yield(None);
+                // 時間切れにはせず、起点が古いので譲る（B-1293）
+                assert_eq!(decide(&mut m, &l, now, c, None), Decision::Yield, "{what}");
                 // 起点は `slow_tick` 前: 上限までちょうど 990 ms
                 let d = decide(&mut m, &l, now + 989 * MS, c, None);
                 assert_eq!(d, Decision::Yield, "{what}");
@@ -1281,12 +1321,12 @@ mod tests {
         }
     }
 
-    // 起点（粗い時計）が古いだけの呼び出しは、最初の検査で譲らない（始めたときも、外部 I/O の後に測り直したときも）。走った
-    // 時間の数え方は変わらない
+    // 最初の検査は、起点（粗い時計）が 10 ms より新しければ譲らず、10 ms 以上古ければ譲る（始めたときも、外部 I/O の後に
+    // 測り直したときも）。走った時間の数え方は変わらない
     #[test]
-    fn b1293_a_stale_start_does_not_make_a_light_callback_yield() {
+    fn b1293_only_a_start_older_than_the_threshold_yields_at_the_first_check() {
         let l = limits(100, 1_000);
-        for stale in [Duration::ZERO, MS, 8 * MS, Duration::from_secs(1)] {
+        for stale in [Duration::ZERO, MS, 9 * MS, 10 * MS, Duration::from_secs(1)] {
             for cpu in [None, Some(Duration::from_secs(3))] {
                 for rearmed in [false, true] {
                     let what = format!("stale: {stale:?}, cpu: {cpu:?}, rearmed: {rearmed}");
@@ -1295,15 +1335,70 @@ mod tests {
                     if rearmed {
                         m.rearm_wall(at, Window::Callback);
                     }
+                    set_stale_yield(None);
                     let d = decide(&mut m, &l, at + stale, cpu, None);
-                    assert_eq!(d, Decision::Continue, "{what}");
+                    let expected = if stale < SLOW_TICK {
+                        Decision::Continue
+                    } else {
+                        Decision::Yield
+                    };
+                    assert_eq!(d, expected, "{what}");
                     assert_eq!(m.run, stale.min(SLOW_TICK), "{what}");
                 }
             }
         }
     }
 
-    // 走り続ける呼び出しは、最初の検査から `yield_interval` たった検査で譲る（起点が古くても同じ）。エポックの間隔が
+    // 粗い時計が動かないまま短い呼び出しを続けると（上流を待たないパイプライン）、起点が 10 ms 古くなった所の最初の検査で
+    // 譲る。起点が古いままでも、次の譲りはさらに 10 ms 後（それより前の呼び出しは続ける）
+    #[test]
+    fn b1293_a_run_of_short_callbacks_yields_once_per_threshold() {
+        let l = limits(100, 1_000);
+        let t0 = Instant::now();
+        set_stale_yield(None);
+        let mut yielded_at = Vec::new();
+        for i in 1..=300u32 {
+            let at = MS / 10 * i;
+            let mut m = meter(t0, &l);
+            if decide(&mut m, &l, t0 + at, None, None) == Decision::Yield {
+                yielded_at.push(at);
+            }
+        }
+        assert_eq!(yielded_at, [10 * MS, 20 * MS, 30 * MS]);
+    }
+
+    // しきいは 10 ms と `yield_interval_us` の長い方（CPU の上限が小さく `slow_tick` が縮む構成でも 10 ms より短くしない）。
+    // 次の譲りまでの間隔も同じ
+    #[test]
+    fn b1293_the_stale_threshold_is_the_longer_of_ten_ms_and_the_yield_interval() {
+        assert!(limits(2, 1_000).slow_tick < SLOW_TICK);
+        for (cpu_ms, yield_us, threshold) in [
+            (100, 1_000, 10 * MS),
+            (100, 20_000, 20 * MS),
+            (2, 1_000, 10 * MS),
+        ] {
+            let l = limits(cpu_ms, yield_us);
+            let t0 = Instant::now();
+            let check = |stale: Duration, last: Option<Instant>| {
+                set_stale_yield(last);
+                let mut m = meter(t0, &l);
+                decide(&mut m, &l, t0 + stale, None, None)
+            };
+            let what = format!("{cpu_ms} ms, {yield_us} us");
+            assert_eq!(check(threshold - MS, None), Decision::Continue, "{what}");
+            assert_eq!(check(threshold, None), Decision::Yield, "{what}");
+            // 前の譲りからしきいに届かない間は続け、届いたら譲る
+            assert_eq!(
+                check(threshold, Some(t0 + MS)),
+                Decision::Continue,
+                "{what}"
+            );
+            assert_eq!(check(threshold, Some(t0)), Decision::Yield, "{what}");
+        }
+    }
+
+    // 走り続ける呼び出しは、最初の検査で譲らなかったら、そこから `yield_interval` たった検査で譲る（起点が古くても、
+    // このスレッドが古い起点で譲ったばかりなら同じ）。エポックの間隔が
     // `yield_interval` より短い構成（CPU の上限が小さい）で検査が何度来ても、測り始めは最初の検査のまま
     #[test]
     fn b1293_a_heavy_callback_yields_one_interval_after_the_first_check() {
@@ -1315,6 +1410,8 @@ mod tests {
                 let mut m = meter(start, &l);
                 let first = start + stale + l.tick;
                 let mut now = first;
+                // 古い起点の譲りはしたばかりなので、最初の検査では譲らない
+                set_stale_yield(Some(first));
                 // スレッドの CPU 時間は進めない（譲りは実時間で決まり、CPU の上限には当たらない）
                 let cpu = Some(Duration::from_secs(3));
                 while now - first + l.tick / 2 < l.yield_interval {
@@ -1332,7 +1429,7 @@ mod tests {
         assert_eq!(limits(2, 1_000).tick, MS / 2);
     }
 
-    // 譲らない最初の検査でも、CPU と実時間の上限では打ち切る
+    // 最初の検査でも、CPU と実時間の上限では打ち切る（起点が古くて譲る番でも、上限が先）
     #[test]
     fn b1293_the_first_check_still_applies_the_limits() {
         let l = limits(100, 1_000);
@@ -1345,9 +1442,16 @@ mod tests {
             let d = decide(&mut m, &l, t0 + MS, None, None);
             assert_eq!(d, expected, "{used} ms used");
         }
+        // 起点が 1 秒古くても、CPU の上限が譲りより先
+        let mut m = meter(t0, &l);
+        m.run = 90 * MS;
+        set_stale_yield(None);
+        let d = decide(&mut m, &l, t0 + Duration::from_secs(1), None, None);
+        assert_eq!(d, Decision::OutOfCpu);
         // 起点は `slow_tick` 前までに引き直すので、普通の実時間の上限（1 秒）には最初の検査では届かない
         let mut m = meter(t0, &l);
         m.wall = SLOW_TICK;
+        set_stale_yield(None);
         let d = decide(&mut m, &l, t0 + 20 * MS, None, None);
         assert_eq!(d, Decision::OutOfTime);
     }
@@ -1410,16 +1514,26 @@ mod tests {
         yields
     }
 
-    // 実物の呼び出し: 起点が 1 秒古くても、エポックを 1 回またぐだけの軽いコールバックは 1 度も譲らない
+    // 実物の呼び出し: 起点が新しければ、エポックを 1 回またぐだけの軽いコールバックは 1 度も譲らない。起点が 1 秒古ければ、
+    // 最初の検査で 1 度譲る
     #[test]
-    fn b1293_a_light_guest_crossing_an_epoch_does_not_yield() {
-        for yield_us in [1_000, 1] {
-            let yields = yields_across_epochs(1, yield_us, Duration::from_secs(1));
-            assert_eq!(yields, 0, "{yield_us} us");
-        }
-        // エポックを続けてまたぐコールバックは、2 回目の検査から譲る（`yield_interval` がエポックの間隔の下限より短いので、
-        // 検査の間の時間に依らない）
-        assert_eq!(yields_across_epochs(4, 1, Duration::ZERO), 3);
+    fn b1293_a_light_guest_crossing_an_epoch_yields_only_for_a_stale_start() {
+        // 始めてから検査までに機械が 10 ms 止まると、新しい起点も古くなる。止まりを見た試行だけやり直す（試行ごとに
+        // 新しいスレッドなので、古い起点の譲りの記録は空）
+        crate::test_timing::retry_on_stall(SLOW_TICK / 2, || {
+            for yield_us in [1_000, 1] {
+                let yields = yields_across_epochs(1, yield_us, Duration::ZERO);
+                assert_eq!(yields, 0, "{yield_us} us");
+            }
+            // エポックを続けてまたぐコールバックは、2 回目の検査から譲る（`yield_interval` がエポックの間隔の下限より
+            // 短いので、検査の間の時間に依らない）
+            assert_eq!(yields_across_epochs(4, 1, Duration::ZERO), 3);
+            for yield_us in [1_000, 1] {
+                set_stale_yield(None);
+                let yields = yields_across_epochs(1, yield_us, Duration::from_secs(1));
+                assert_eq!(yields, 1, "{yield_us} us, stale");
+            }
+        });
     }
 
     // 外部 I/O を待ったあと（B-56）は実時間の上限だけを測り直し、CPU は引き継ぐ
