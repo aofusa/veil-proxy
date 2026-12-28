@@ -396,7 +396,8 @@ fn outbound_unanswered(
     // 見回るため。読めない応答は、「無い」の後の素通しもやめる
     let empty = t.cfg.load().is_none();
     if empty || matches!(e, CallError::Decode(_)) {
-        t.cfg.store(Some(Arc::new(OutCfg::Opaque(refuse_tcp()))));
+        t.cfg
+            .store(Some(Arc::new(OutCfg::Opaque(forward_tcp(cfg, dst)))));
     }
     let closed = matches!(
         t.cfg.load().as_deref(),
