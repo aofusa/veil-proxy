@@ -332,23 +332,34 @@ async fn wait_identity() {
 }
 
 /// 購読の誤りのログ。読めない応答と、「無い」でない grpc-status は警告（同じ状態は 1 回）、ふつうの切断・期限は `debug!`
+/// （ただし、その誤りで閉じる設定を入れた時は警告）
 struct WatchErrors {
     what: String,
     /// 警告に出した grpc-status のビット（文は制御プレーンが変え得るので、`tell_once` の
     /// 覚える枠を使い切らせない）
     told: u32,
+    /// 読めない応答を警告に出した（文が変わっても 1 回）
+    told_decode: bool,
 }
 
 impl WatchErrors {
     fn new(what: String) -> Self {
-        WatchErrors { what, told: 0 }
+        WatchErrors {
+            what,
+            told: 0,
+            told_decode: false,
+        }
     }
 
-    /// `then` は、この誤りの後の動き
-    fn tell(&mut self, e: &CallError, then: &str) {
+    /// `then` は、この誤りの後の動き。`closed` は、この誤りで閉じる設定を初めて入れた
+    fn tell(&mut self, e: &CallError, then: &str, closed: bool) {
         ftlog::debug!("{}: {}", self.what, e);
         match e {
-            CallError::Decode(_) => {}
+            CallError::Decode(_) => {
+                if std::mem::replace(&mut self.told_decode, true) {
+                    return;
+                }
+            }
             CallError::Status(code, _) if !e.is_absent() => {
                 let bit = 1 << (*code).min(31);
                 if self.told & bit != 0 {
@@ -356,6 +367,8 @@ impl WatchErrors {
                 }
                 self.told |= bit;
             }
+            // 届かないだけの誤りでも、閉じた時は黙らない
+            CallError::Other(_) if closed => {}
             _ => return,
         }
         let why = crate::config::bounded_line(&e.to_string(), 256);
@@ -363,28 +376,33 @@ impl WatchErrors {
     }
 }
 
-/// 最初のポリシーが届く前に outbound の購読が誤りで終わった時の、宛先の設定。戻り値は警告に書く動き
+const CLOSED: &str = "connections are closed until a policy arrives";
+
+/// 最初のポリシーが届く前に outbound の購読の試み（接続・応答・ポリシーの無い終わり）が終わった時の、宛先の設定。
+/// 戻り値は、警告に書く動きと、閉じる設定を何も無い所へ入れたか
 fn outbound_unanswered(
     cfg: &Config,
     dst: SocketAddr,
     t: &OutTarget,
     e: &CallError,
-) -> &'static str {
-    // B-1151: 元の宛先へ送るのは、制御プレーンが「この宛先のポリシーは無い」と答えた時だけ。ほかの誤りの間は、拒否や mTLS が
-    // 在るかもしれないので、設定を無いままにする（接続は待ってから閉じる）
+) -> (&'static str, bool) {
+    // B-1151: 元の宛先へ送るのは、制御プレーンが「この宛先のポリシーは無い」と答えた時だけ
     if e.is_absent() {
-        if t.cfg.load().is_none() {
-            t.cfg
-                .store(Some(Arc::new(OutCfg::Opaque(forward_tcp(cfg, dst)))));
-        }
-    } else if matches!(e, CallError::Decode(_)) {
-        // 「無い」の答えの後に、読めないポリシーが届いた。素通しを続けない
-        t.cfg.store(None);
+        t.cfg
+            .store(Some(Arc::new(OutCfg::Opaque(forward_tcp(cfg, dst)))));
+        return (KEPT, false);
     }
-    if t.cfg.load().is_some() {
-        return KEPT;
+    // ほかの誤りの間は、拒否や mTLS が在るかもしれないので閉じる。待たせないのは、待つ接続が fd を持ち 2 ms ごとに
+    // 見回るため。読めない応答は、「無い」の後の素通しもやめる
+    let empty = t.cfg.load().is_none();
+    if empty || matches!(e, CallError::Decode(_)) {
+        t.cfg.store(Some(Arc::new(OutCfg::Opaque(refuse_tcp()))));
     }
-    "connections are closed until a policy arrives"
+    let closed = matches!(
+        t.cfg.load().as_deref(),
+        Some(OutCfg::Opaque(tp)) if tp.clusters.is_empty()
+    );
+    (if closed { CLOSED } else { KEPT }, empty)
 }
 
 /// 最初のポリシーが届く前に inbound の購読が誤りで終わった時の、ポートの設定。戻り値は警告に書く動き
@@ -420,7 +438,7 @@ pub async fn watch_outbound(cfg: Arc<Config>, dst: SocketAddr) {
         if crate::config::SHUTDOWN_FLAG.load(Ordering::Relaxed) {
             return;
         }
-        match control::call(&ct, OUTBOUND_WATCH, &req).await {
+        let failed = match control::call(&ct, OUTBOUND_WATCH, &req).await {
             Ok(mut c) => loop {
                 match c.next::<p::OutboundPolicy>(WATCH_IDLE).await {
                     Ok(Some(pol)) => {
@@ -428,19 +446,24 @@ pub async fn watch_outbound(cfg: Arc<Config>, dst: SocketAddr) {
                         answered = true;
                         apply_outbound(&cfg, dst, &t, &pol);
                     }
-                    Ok(None) => break,
-                    Err(e) => {
-                        let then = if answered {
-                            KEPT
-                        } else {
-                            outbound_unanswered(&cfg, dst, &t, &e)
-                        };
-                        errors.tell(&e, then);
-                        break;
+                    Ok(None) if answered => break None,
+                    Ok(None) => {
+                        let why = "the stream ended without a policy".to_string();
+                        break Some(CallError::Other(why));
                     }
+                    Err(e) => break Some(e),
                 }
             },
-            Err(e) => ftlog::warn!("[linkerd] outbound watch {}: {}", dst, e),
+            Err(e) => Some(e),
+        };
+        if let Some(e) = failed {
+            // 届いた後の誤りは、前の版のまま
+            let (then, closed) = if answered {
+                (KEPT, false)
+            } else {
+                outbound_unanswered(&cfg, dst, &t, &e)
+            };
+            errors.tell(&e, then, closed);
         }
         crate::runtime::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(10));
@@ -549,7 +572,7 @@ pub async fn watch_inbound(cfg: Arc<Config>, port: u16) {
                         } else {
                             inbound_unanswered(&t, &e)
                         };
-                        errors.tell(&e, then);
+                        errors.tell(&e, then, false);
                         break;
                     }
                 }
@@ -643,7 +666,7 @@ async fn watch_destination(cfg: Arc<Config>, path: String, slot: Arc<ClusterSlot
                     }
                     Ok(None) => break,
                     Err(e) => {
-                        errors.tell(&e, "its endpoints stay as they are");
+                        errors.tell(&e, "its endpoints stay as they are", false);
                         break;
                     }
                 }

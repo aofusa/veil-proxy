@@ -260,7 +260,91 @@ fn b1151_call_errors_keep_their_kind() {
     });
 }
 
-/// 元の宛先へ送るのは、制御プレーンが「無い」と答えた時だけ。ほかの間は待ってから閉じ、ポリシーが届けば次の接続から動く
+/// 閉じる設定（行き先の無い L4）が入っている = 新しい接続は、ポリシーを待たずに閉じる
+fn closing(t: &OutTarget) -> bool {
+    matches!(
+        t.cfg.load().as_deref(),
+        Some(OutCfg::Opaque(tp)) if tp.clusters.is_empty()
+    )
+}
+
+/// `answer`（`None` は繋がらない）で終わる試みの後は、閉じる設定が入り、平文で先へ送らず、警告は 1 回
+async fn assert_closes(answer: Option<Answer>) {
+    let _ = take_told();
+    let (dst, passed) = echo(b'D');
+    let answers = answer.is_some();
+    let ctl = match answer {
+        Some(a) => Control::new("all-unauthenticated", vec![a]),
+        None => Control::unreachable("all-unauthenticated"),
+    };
+    let t = target(dst);
+    crate::runtime::spawn(watch_outbound(ctl.cfg.clone(), dst));
+    wait_for("a setting", || t.cfg.load().is_some()).await;
+    assert!(closing(&t), "the destination is not closed");
+    // 再試行を重ねてから見る
+    if answers {
+        ctl.settle(2).await;
+    } else {
+        crate::runtime::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(closing(&t), "the destination did not stay closed");
+    assert_eq!(dial(dst, b"ping", true).await, b"");
+    assert_eq!(passed.load(Ordering::SeqCst), 0, "reached in plaintext");
+    let got = told_about(&take_told(), &format!("outbound policy for {dst}"));
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].ends_with(CLOSED), "{got:?}");
+}
+
+#[test]
+fn b1151_unavailable_closes_new_connections() {
+    run(assert_closes(Some(vec![Status(14)])));
+}
+
+#[test]
+fn b1151_an_unreadable_first_policy_closes_new_connections() {
+    run(assert_closes(Some(vec![bad()])));
+}
+
+#[test]
+fn b1151_a_cut_subscription_closes_new_connections() {
+    run(assert_closes(Some(vec![Reset])));
+}
+
+#[test]
+fn b1151_an_unreachable_controller_closes_new_connections() {
+    run(assert_closes(None));
+}
+
+#[test]
+fn b1151_a_stream_without_a_policy_closes_new_connections() {
+    run(assert_closes(Some(vec![Status(0)])));
+}
+
+/// 閉じた後でも、「無い」の答えが来れば元の宛先へ、ポリシーが来ればそのポリシーで動く
+#[test]
+fn b1151_a_closed_destination_follows_the_next_answer() {
+    run(async {
+        join_all([false, true].into_iter().map(|with_policy| async move {
+            let (dst, _) = echo(b'D');
+            let (other, _) = echo(b'E');
+            let ctl = Control::new("all-unauthenticated", vec![vec![Status(14)]]);
+            let t = target(dst);
+            crate::runtime::spawn(watch_outbound(ctl.cfg.clone(), dst));
+            wait_for("the closing setting", || closing(&t)).await;
+            let (next, want): (Act, &[u8]) = if with_policy {
+                (out_policy(other, false), b"Eping")
+            } else {
+                (Status(5), b"Dping")
+            };
+            ctl.answer(vec![next]);
+            wait_for("the next answer", || !closing(&t)).await;
+            assert_eq!(dial(dst, b"ping", true).await, want, "{with_policy}");
+        }))
+        .await;
+    });
+}
+
+/// 元の宛先へ送るのは、制御プレーンが「無い」と答えた時だけ。ほかの間は閉じ、ポリシーが届けば次の接続から動く
 #[test]
 fn b1151_only_an_absent_policy_passes_to_the_destination() {
     run(async {
@@ -299,7 +383,7 @@ fn b1151_only_an_absent_policy_passes_to_the_destination() {
             );
             if arrives {
                 ctl.answer(vec![out_policy(dst, false)]);
-                wait_for(name, || t.cfg.load().is_some()).await;
+                wait_for(name, || t.cfg.load().is_some() && !closing(&t)).await;
                 assert_eq!(dial(dst, b"ping", true).await, b"Dping", "{name}");
             }
         }))
@@ -316,13 +400,15 @@ fn b1151_an_unreadable_policy_ends_the_pass_through() {
         target(dst);
         crate::runtime::spawn(watch_outbound(ctl.cfg.clone(), dst));
         assert_eq!(dial(dst, b"ping", true).await, b"Dping");
-        ctl.answer(vec![Status(14)]);
-        ctl.settle(1).await;
-        assert_eq!(dial(dst, b"ping", true).await, b"Dping");
+        for then in [Status(14), Reset, Status(0)] {
+            ctl.answer(vec![then]);
+            ctl.settle(1).await;
+            assert_eq!(dial(dst, b"ping", true).await, b"Dping");
+        }
         ctl.answer(vec![bad()]);
         ctl.settle(1).await;
         assert_eq!(dial(dst, b"ping", true).await, b"");
-        assert_eq!(passed.load(Ordering::SeqCst), 2);
+        assert_eq!(passed.load(Ordering::SeqCst), 4);
     });
 }
 
@@ -357,36 +443,44 @@ fn b1151_outbound_keeps_a_policy_it_has_read() {
     });
 }
 
-/// 読めない応答と、「無い」でない状態は、警告 1 回。「無い」・切断は警告に出さない
+/// 読めない応答（文が変わっても）と、「無い」でない状態は、警告 1 回。「無い」は警告に出さない。切断は、outbound が閉じた時の
+/// 1 回だけ
 #[test]
 fn b1151_a_failing_subscription_is_told_once() {
     run(async {
         let _ = take_told();
+        // （答え、outbound の警告に含まれる文、inbound の同じもの。空は警告なし）
+        let unreadable = "invalid message";
+        let status = "grpc-status 14";
         let cases = [
-            (bad(), "invalid message"),
-            (Status(14), "grpc-status 14"),
-            (Status(5), ""),
-            (Reset, ""),
+            (vec![vec![bad()]], unreadable, unreadable),
+            (
+                vec![vec![bad()], vec![Msg(vec![0x0a, 0x05])]],
+                unreadable,
+                unreadable,
+            ),
+            (vec![vec![Status(14)]], status, status),
+            (vec![vec![Status(5)]], "", ""),
+            (vec![vec![Reset]], "stream reset", ""),
         ];
-        let lines = join_all(cases.into_iter().map(|(act, want)| async move {
+        let lines = join_all(cases.into_iter().map(|(answers, out, inn)| async move {
             let (dst, _) = echo(b'D');
-            let ctl = Control::new("deny", vec![vec![act]]);
+            let ctl = Control::new("deny", answers.clone());
             target(dst);
             in_target(dst.port());
             crate::runtime::spawn(watch_outbound(ctl.cfg.clone(), dst));
             ctl.settle(3).await;
-            let answer = ctl.answers.lock().unwrap()[0].clone();
-            let ctl = Control::new("deny", vec![answer]);
+            let ctl = Control::new("deny", answers);
             crate::runtime::spawn(watch_inbound(ctl.cfg.clone(), dst.port()));
             ctl.settle(3).await;
-            (dst, want)
+            (dst, out, inn)
         }))
         .await;
         let told = take_told();
-        for (dst, want) in lines {
-            for what in [
-                format!("outbound policy for {dst}"),
-                format!("inbound policy for port {}", dst.port()),
+        for (dst, out, inn) in lines {
+            for (what, want) in [
+                (format!("outbound policy for {dst}"), out),
+                (format!("inbound policy for port {}", dst.port()), inn),
             ] {
                 let got = told_about(&told, &what);
                 assert_eq!(got.len(), usize::from(!want.is_empty()), "{what}: {got:?}");
