@@ -105,6 +105,8 @@ fn api() -> Vec<Api> {
         InboundHttpRule: 1 2;
         InboundGrpcRoute: 1 2 3 4;
         InboundGrpcRule: 1 2;
+        InboundHttpFilter: 1 2 3;
+        // outbound の HTTPRoute のフィルタ（4 = `response_header_modifier`）。gRPC は inbound と outbound が同じ番号
         HttpFilter: 1 2 3 4;
         GrpcFilter: 1 2;
         // outbound
@@ -185,6 +187,7 @@ fn f431_u5_every_received_type_is_listed() {
         p::HostMatch::spec(),
         p::HttpRouteMatch::spec(),
         p::GrpcRouteMatch::spec(),
+        p::InboundHttpFilter::spec(),
         p::HttpFilter::spec(),
         p::GrpcFilter::spec(),
         p::OpaqueFilter::spec(),
@@ -231,6 +234,7 @@ fn f431_u5_every_received_type_is_listed() {
             "IPv6",
             "Identity",
             "IdentitySuffix",
+            "InboundHttpFilter",
             "Invalid",
             "IpAddress",
             "IpNetwork",
@@ -687,7 +691,11 @@ fn http_filters() -> Vec<(Vec<u8>, &'static str)> {
             field(3, &field(3, &grown(field(1, b"/x")))),
             "PathModifier.15",
         ),
-        (vec![0x0a, 0x05], "cannot decode HttpFilter"),
+        // 型の名前は向きで違う（inbound は `InboundHttpFilter`）
+        (
+            vec![0x0a, 0x05],
+            "HttpFilter: failed to decode Protobuf message",
+        ),
     ]
 }
 

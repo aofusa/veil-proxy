@@ -3,6 +3,7 @@
 
 use super::failure_tests::{backend, ctx, forward, random};
 use super::route_hosts_tests::{authz, server};
+use super::rules_tests::prefix;
 use super::*;
 use crate::mesh::l7::{self, ConnCtx, Decision, ReqView};
 use crate::mesh::linkerd::conn;
@@ -249,19 +250,80 @@ fn grpc_in(first: Vec<p::GrpcFilter>) -> Arc<ConnCtx> {
 
 #[test]
 fn b1272_http_rule_headers_apply_to_requests_and_responses() {
-    let filters = || {
-        vec![
-            request_modifier(each_once()),
-            response_modifier(each_once()),
-        ]
+    let filters = vec![
+        request_modifier(each_once()),
+        response_modifier(each_once()),
+    ];
+    let c = http_out(filters, vec![(to(1, &[]), 1)]);
+    let g = got(&c, "/", false);
+    assert_eq!(g.request, changed());
+    assert_eq!(g.response, changed());
+    // inbound の proto のフィルタに、応答の操作は無い
+    let g = got(&http_in(vec![request_modifier(each_once())]), "/", false);
+    assert_eq!(g.request, changed());
+    assert_eq!(g.response, untouched());
+}
+
+/// 規則 `/a`（フィルタは `filter` のバイト列）と、フィルタの無い規則 `/n` を持つ inbound のルート 1 本
+fn inbound_two_rules(filter: Vec<u8>) -> p::Server {
+    let rule = |path: &str, filters: Vec<Bytes>| p::InboundHttpRule {
+        matches: p::leaves(&[prefix(path)]),
+        filters,
     };
-    for c in [
-        http_out(filters(), vec![(to(1, &[]), 1)]),
-        http_in(filters()),
-    ] {
-        let g = got(&c, "/", false);
-        assert_eq!(g.request, changed());
-        assert_eq!(g.response, changed());
+    let route = p::InboundHttpRoute {
+        metadata: Some(p::Metadata {
+            kind: Some(p::metadata::Kind::Default("u5c".into())),
+        }),
+        rules: vec![rule("/a", vec![filter.into()]), rule("/n", Vec::new())],
+        ..Default::default()
+    };
+    p::Server {
+        protocol: Some(p::InboundProtocol {
+            kind: Some(p::inbound_protocol::Kind::Http1(p::InboundHttp {
+                routes: vec![route],
+            })),
+        }),
+        ..server(false, vec![], vec![authz(None)])
+    }
+}
+
+/// 番号 4（outbound の `response_header_modifier`）は inbound の proto に無い。中身が空でも、ヘッダの操作として読めても、
+/// その規則だけを 500 にする
+// F-431
+#[test]
+fn f431_u5c_an_inbound_filter_number_4_closes_its_rule_only() {
+    let empty = vec![0x22, 0x00];
+    let readable = response_modifier(each_once()).encode_to_vec();
+    for filter in [empty, readable] {
+        let srv = inbound_two_rules(filter);
+        let cfg = Config::for_test("deny");
+        let t = InPort {
+            cfg: ArcSwapOption::empty(),
+        };
+        assert!(apply_inbound(&cfg, 80, &t, &srv), "not counted as closed");
+        let (_, notes) = collect_notes(|| translate_inbound(&cfg, 80, &srv));
+        assert_eq!(
+            notes.closed_summary().as_deref(),
+            Some("route \"u5c\": the kind of filters[0] cannot be read; this rule answers 500")
+        );
+        let hcm = t.cfg.load_full().expect("stored").hcm.clone();
+        let RouteRef::Inline(table) = &hcm.routes else {
+            panic!("an inline table");
+        };
+        assert!(table
+            .vhosts
+            .iter()
+            .flat_map(|v| v.routes.iter())
+            .all(|r| r.response_ops.is_empty()));
+        let c = conn::ctx(
+            hcm.clone(),
+            Direction::Inbound,
+            "10.0.0.5:80".parse().unwrap(),
+            "10.1.2.3:4000".parse().unwrap(),
+            None,
+        );
+        assert_eq!(exchange(&c, "/a", false).err(), Some((500, None)));
+        assert_eq!(got(&c, "/n", false).request, untouched());
     }
 }
 

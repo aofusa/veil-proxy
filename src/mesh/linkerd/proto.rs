@@ -779,7 +779,7 @@ pub struct InboundHttpRule {
     /// [`HttpRouteMatch`]
     #[prost(bytes = "bytes", repeated, tag = "1")]
     pub matches: Vec<Bytes>,
-    /// [`HttpFilter`]
+    /// [`InboundHttpFilter`]
     #[prost(bytes = "bytes", repeated, tag = "2")]
     pub filters: Vec<Bytes>,
 }
@@ -810,7 +810,42 @@ pub struct InboundGrpcRule {
     pub filters: Vec<Bytes>,
 }
 
-/// HTTP のルートのフィルタ（inbound・outbound 共通の形。response_header_modifier は outbound だけ）。
+/// inbound の HTTPRoute のフィルタ。番号は 1〜3 だけ（4 = `response_header_modifier` は outbound の proto にだけ在る。
+/// inbound では知らない番号として閉じる）
+// F-431
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
+pub struct InboundHttpFilter {
+    #[prost(oneof = "inbound_http_filter::Kind", tags = "1, 2, 3")]
+    pub kind: Option<inbound_http_filter::Kind>,
+}
+
+pub mod inbound_http_filter {
+    #[derive(Clone, PartialEq, prost::Oneof, veil_macros::WireKnown)]
+    pub enum Kind {
+        #[prost(message, tag = "1")]
+        FailureInjector(super::HttpFailureInjector),
+        #[prost(message, tag = "2")]
+        RequestHeaderModifier(super::HeaderModifier),
+        #[prost(message, tag = "3")]
+        Redirect(super::RequestRedirect),
+    }
+}
+
+/// 読めた inbound のフィルタは、ルートを作る所では outbound と同じ扱い（応答の操作は作れない）
+impl From<InboundHttpFilter> for HttpFilter {
+    fn from(f: InboundHttpFilter) -> Self {
+        use inbound_http_filter::Kind;
+        let kind = f.kind.map(|k| match k {
+            Kind::FailureInjector(f) => http_filter::Kind::FailureInjector(f),
+            Kind::RequestHeaderModifier(m) => http_filter::Kind::RequestHeaderModifier(m),
+            Kind::Redirect(r) => http_filter::Kind::Redirect(r),
+        });
+        HttpFilter { kind }
+    }
+}
+
+/// outbound の HTTPRoute のフィルタ（inbound は [`InboundHttpFilter`]）
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
 pub struct HttpFilter {

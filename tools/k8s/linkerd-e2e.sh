@@ -410,8 +410,8 @@ EOF
   if is_veil fortio; then
     # 出力は out に残す。pipefail の下で grep -q へ直に流すと、当たった時に kubectl が SIGPIPE で落ちて偽になる
     tcp_echo() { out="$(fexec fortio load -n 3 -qps 0 -loglevel Error tcp://fortio:8078 2>&1)" || true; echo "$out" | grep -q "tcp OK : 3"; }
-    # 届かない = fortio が走った（集計の行が在る）上で、3 本の成功が無い。kubectl の失敗は数えない
-    tcp_closed() { local i; for i in 1 2 3; do if tcp_echo || ! echo "$out" | grep -qE "All done|Total Bytes"; then return 1; fi; done; }
+    # 届かない = fortio が走った（集計の行が在る）上で、成功した接続が 1 本も無い（`tcp OK` の行が無い）。kubectl の失敗は数えない
+    tcp_closed() { local i; for i in 1 2 3; do tcp_echo || true; if ! echo "$out" | grep -qE "All done|Total Bytes" || [[ $out == *"tcp OK"* ]]; then return 1; fi; done; }
     if retry 60 tcp_echo; then
       ok "TCP echo before the port is declared as HTTP"
       cat <<EOF | kubectl -n "$NS" apply -f - >/dev/null
