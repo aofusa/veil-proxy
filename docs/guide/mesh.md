@@ -280,6 +280,7 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
 | `VEIL_MESH_LOG` | log level of the mesh data plane (`trace` … `error`); overrides Envoy's `-l` and `LINKERD2_PROXY_LOG` |
 | `VEIL_MESH_KTLS` | `1` enables kTLS for mesh mTLS (off by default: nodes without the `tls` module would log a fallback per connection) |
 | `VEIL_MESH_XDS_RECORD` | directory where veil saves every Delta ADS response it receives (`NNNN-<type>.pb`; SDS responses, which carry keys, are not saved). Use it to capture istiod's xDS configuration. Set it through `proxy.istio.io/config: '{"proxyMetadata": {"VEIL_MESH_XDS_RECORD": "/etc/istio/proxy/xds"}}'` (the root filesystem is read-only) |
+| `VEIL_MESH_LINKERD_RECORD` | Linkerd mode: directory where veil saves every message it receives from the policy and destination controllers (`NNNN-<RPC>.pb`; responses of the identity controller, which carry certificates, are not saved). Use it to capture the control plane's configuration. The root filesystem is read-only, so choose a directory on a writable volume, for example `/var/run/linkerd/identity/end-entity/veil-record` (that volume also holds the proxy's private key: copy the subdirectory only) |
 
 ## Differences and limitations
 

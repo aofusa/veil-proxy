@@ -3,7 +3,10 @@
 # 本家の linkerd2-proxy の Pod と veil の Pod を動かし、Linkerd のタスクを試す。
 #
 #   tools/k8s/linkerd-e2e.sh <stock|veil|mixed> <smoke|tasks|ops|certs|viz|egress|all> [--keep]
+#   tools/k8s/linkerd-e2e.sh veil fixtures [--keep]
 #
+#   fixtures: policy と destination の制御プレーンの応答を控えとして保存する（tests/fixtures/linkerd/<版>/。all には入らない。
+#             保存先の根は MESH_FIXTURES_OUT）
 #   egress: EgressNetwork の Deny と、HTTPRoute・TLSRoute の hostnames。クラスタの外の宛先は docker の内部ネットワークに作る
 #
 #   stock: 全 Pod が本家の linkerd2-proxy（台本の正しさの確認）
@@ -26,6 +29,9 @@ VEIL_VERSION="${VEIL_LINKERD_VERSION:-edge-26.10.1}"
 NS="l5d-$MODE"
 PASS=0
 FAIL=0
+# fixtures: veil が制御プレーンの応答を保存する先。ルートのファイルシステムは読み取り専用で、書けるのは identity の
+# ボリュームだけ（秘密鍵も在るので、取り出すのはこのサブディレクトリだけ）
+RECORD_DIR=/var/run/linkerd/identity/end-entity/veil-record
 
 ok()   { echo "  ok   $*"; PASS=$((PASS+1)); }
 bad()  { echo "  FAIL $*"; FAIL=1; }
@@ -951,12 +957,244 @@ egress() {
   [ "$KEEP" != "--keep" ] && egress_down
 }
 
+# ---------------------------------------------------------------------------
+# fixtures: policy と destination の制御プレーンの応答の控え（VEIL_MESH_LINKERD_RECORD）。identity の応答と秘密鍵は
+# 保存も取り出しもせず、渡す前に mesh-fixtures-lib.sh の fx_publish が検査する
+# ---------------------------------------------------------------------------
+
+# fixtures_image: 保存の環境変数を持つイメージを作り、veil の Pod をそれにする（注入には環境変数を足す注釈が無い）
+fixtures_image() {
+  [ "$MODE" = veil ] || { echo "fixtures runs only in the veil mode"; exit 2; }
+  printf 'FROM %s\nENV VEIL_MESH_LINKERD_RECORD=%s\n' "$VEIL_IMAGE:$VEIL_VERSION" "$RECORD_DIR" \
+    | docker build -q -t "$VEIL_IMAGE-record:$VEIL_VERSION" - >/dev/null || { echo "failed to build the record image"; exit 1; }
+  VEIL_IMAGE="$VEIL_IMAGE-record"
+}
+
+# fixtures_copy <app> <置き場>: その Pod の veil が保存した応答を kind のノードの側から写し、警告の種類を添える
+fixtures_copy() {
+  local pod uid node d f dir="$2/$1" policy=""
+  pod="$(kubectl -n "$NS" get pod -l app="$1" -o name | head -1)"
+  uid="$(kubectl -n "$NS" get "$pod" -o jsonpath='{.metadata.uid}')"
+  node="$(kubectl -n "$NS" get "$pod" -o jsonpath='{.spec.nodeName}')"
+  [ -n "$uid" ] && [ -n "$node" ] || { bad "fixtures: no pod for $1"; return; }
+  d="$(docker exec "$node" find "/var/lib/kubelet/pods/$uid/volumes/kubernetes.io~empty-dir" -type d -name "${RECORD_DIR##*/}")"
+  [ -n "$d" ] || { bad "fixtures: $1 recorded nothing"; return; }
+  mkdir -p "$dir"
+  for f in $(docker exec "$node" ls "$d"); do
+    case "$f" in
+      [0-9]*.pb) docker exec "$node" cat "$d/$f" > "$dir/$f" || bad "fixtures: $1: cannot copy $f" ;;
+    esac
+  done
+  kubectl -n "$NS" logs "$pod" -c linkerd-proxy 2>/dev/null | fx_warnings > "$dir/warnings.txt" || true
+  for f in "$dir"/*Policies*.pb; do [ -f "$f" ] && policy=1; done
+  if [ -n "$policy" ]; then ok "fixtures: $1: $(find "$dir" -name '*.pb' | wc -l) responses"; else bad "fixtures: $1: no policy response was recorded"; fi
+}
+
+# fixtures_expect <置き場> <バイト列に在るはずの文字列> <何が>
+fixtures_expect() {
+  if grep -rqaF --include='*.pb' -- "$2" "$1"; then ok "fixtures: $3"; else bad "fixtures: $3 is not in the recorded responses"; fi
+}
+
+fixtures() {
+  log "fixtures ($MODE)"
+  # shellcheck source=tools/k8s/mesh-fixtures-lib.sh
+  . "$ROOT/tools/k8s/mesh-fixtures-lib.sh"
+  local stage="$TMPDIR/linkerd-fixtures" app
+  rm -rf "$stage"
+  egress_tlsroute_crd || bad "fixtures: TLSRoute CRD"
+  # inbound: Server・認証・認可・ルート・レート制限
+  kubectl -n "$NS" apply -f - >/dev/null <<EOF || bad "fixtures: apply inbound policies"
+apiVersion: policy.linkerd.io/v1beta3
+kind: Server
+metadata: {name: whoami-http}
+spec:
+  podSelector: {matchLabels: {app: whoami}}
+  port: 80
+  proxyProtocol: HTTP/1
+---
+apiVersion: policy.linkerd.io/v1beta3
+kind: Server
+metadata: {name: fortio-grpc}
+spec:
+  podSelector: {matchLabels: {app: fortio}}
+  port: 8079
+  proxyProtocol: gRPC
+---
+apiVersion: policy.linkerd.io/v1beta3
+kind: Server
+metadata: {name: fortio-tcp}
+spec:
+  podSelector: {matchLabels: {app: fortio}}
+  port: 8078
+  proxyProtocol: opaque
+---
+apiVersion: policy.linkerd.io/v1alpha1
+kind: MeshTLSAuthentication
+metadata: {name: clients}
+spec:
+  identities: ["client.$NS.serviceaccount.identity.linkerd.cluster.local", "client2.$NS.serviceaccount.identity.linkerd.cluster.local"]
+---
+apiVersion: policy.linkerd.io/v1alpha1
+kind: NetworkAuthentication
+metadata: {name: pods}
+spec:
+  networks: [{cidr: 10.0.0.0/8, except: [10.255.0.0/16]}, {cidr: 192.0.2.0/24}]
+---
+apiVersion: policy.linkerd.io/v1alpha1
+kind: AuthorizationPolicy
+metadata: {name: whoami-clients}
+spec:
+  targetRef: {group: policy.linkerd.io, kind: Server, name: whoami-http}
+  requiredAuthenticationRefs: [{name: clients, kind: MeshTLSAuthentication, group: policy.linkerd.io}]
+---
+apiVersion: policy.linkerd.io/v1alpha1
+kind: AuthorizationPolicy
+metadata: {name: fortio-grpc-clients}
+spec:
+  targetRef: {group: policy.linkerd.io, kind: Server, name: fortio-grpc}
+  requiredAuthenticationRefs: [{name: clients, kind: MeshTLSAuthentication, group: policy.linkerd.io}]
+---
+apiVersion: policy.linkerd.io/v1beta3
+kind: HTTPRoute
+metadata: {name: whoami-in}
+spec:
+  parentRefs: [{name: whoami-http, kind: Server, group: policy.linkerd.io}]
+  hostnames: [whoami, "*.example.test"]
+  rules:
+  - matches: [{path: {type: PathPrefix, value: /app}, method: GET, headers: [{name: x-t9, value: "1"}], queryParams: [{name: q, value: "1"}]}]
+    filters:
+    - type: RequestHeaderModifier
+      requestHeaderModifier: {set: [{name: x-inbound, value: "1"}], remove: [x-debug]}
+  - matches: [{path: {type: PathPrefix, value: /}}]
+---
+apiVersion: policy.linkerd.io/v1alpha1
+kind: AuthorizationPolicy
+metadata: {name: whoami-in-network}
+spec:
+  targetRef: {group: policy.linkerd.io, kind: HTTPRoute, name: whoami-in}
+  requiredAuthenticationRefs: [{name: pods, kind: NetworkAuthentication, group: policy.linkerd.io}]
+EOF
+  # レート制限（制御プレーンの版が対応していなければ FAIL で分かる）
+  kubectl -n "$NS" apply -f - >/dev/null <<EOF || bad "fixtures: apply HTTPLocalRateLimitPolicy"
+apiVersion: policy.linkerd.io/v1alpha1
+kind: HTTPLocalRateLimitPolicy
+metadata: {name: whoami-ratelimit}
+spec:
+  targetRef: {group: policy.linkerd.io, kind: Server, name: whoami-http}
+  total: {requestsPerSecond: 1000}
+  identity: {requestsPerSecond: 500}
+  overrides:
+  - requestsPerSecond: 100
+    clientRefs: [{kind: ServiceAccount, name: client2}]
+EOF
+  # outbound: ヘッダの書き換え（規則と backendRef）・リダイレクト・重み・期限と再試行の注釈・gRPC・失敗の蓄積
+  kubectl -n "$NS" apply -f - >/dev/null <<EOF || bad "fixtures: apply outbound routes"
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: whoami-out
+  annotations: {retry.linkerd.io/http: "5xx", retry.linkerd.io/limit: "2", retry.linkerd.io/timeout: 500ms}
+spec:
+  parentRefs: [{name: whoami, kind: Service, group: "", port: 80}]
+  rules:
+  - matches: [{path: {type: PathPrefix, value: /old}}]
+    filters:
+    - type: RequestRedirect
+      requestRedirect: {scheme: http, hostname: whoami-b, path: {type: ReplaceFullPath, replaceFullPath: /new}, statusCode: 301}
+  - matches: [{path: {type: PathPrefix, value: /}}]
+    timeouts: {request: 5s, backendRequest: 2s}
+    filters:
+    - type: RequestHeaderModifier
+      requestHeaderModifier: {set: [{name: x-veil-t9-rule, value: "1"}], add: [{name: x-hop, value: a}], remove: [x-debug]}
+    backendRefs:
+    - name: whoami
+      port: 80
+      weight: 80
+      filters:
+      - type: RequestHeaderModifier
+        requestHeaderModifier: {set: [{name: x-veil-t9-backend, value: v1}]}
+    - {name: whoami-b, port: 80, weight: 20}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata:
+  name: fortio-grpc-out
+  annotations: {retry.linkerd.io/grpc: unavailable, retry.linkerd.io/limit: "2", timeout.linkerd.io/request: 5s}
+spec:
+  parentRefs: [{name: fortio, kind: Service, group: "", port: 8079}]
+  rules:
+  - matches: [{method: {service: fgrpc.PingServer, method: Ping}}]
+    backendRefs: [{name: fortio, port: 8079}]
+EOF
+  kubectl -n "$NS" annotate --overwrite svc/fortio timeout.linkerd.io/request=10s timeout.linkerd.io/idle=1m retry.linkerd.io/http=gateway-error >/dev/null || bad "fixtures: annotate fortio"
+  kubectl -n "$NS" annotate --overwrite svc/whoami-b balancer.linkerd.io/failure-accrual=consecutive \
+    balancer.linkerd.io/failure-accrual-consecutive-max-failures=3 balancer.linkerd.io/failure-accrual-consecutive-min-penalty=10s >/dev/null \
+    || bad "fixtures: annotate whoami-b"
+  # EgressNetwork（egress の組と同じ形。宛先は在らなくても、ポリシーは届く）
+  kubectl -n "$NS" apply -f - >/dev/null <<EOF || bad "fixtures: apply EgressNetwork"
+apiVersion: policy.linkerd.io/v1alpha1
+kind: EgressNetwork
+metadata: {name: eg-http}
+spec:
+  trafficPolicy: Deny
+  networks: [{cidr: $EG_HTTP_IP/32}, {cidr: $EG_FORTIO_IP/32}]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata: {name: eg-allow-host}
+spec:
+  parentRefs: [{name: eg-http, kind: EgressNetwork, group: policy.linkerd.io, port: 5678}]
+  hostnames: [allowed.egress.test]
+  rules:
+  - backendRefs: [{name: eg-http, kind: EgressNetwork, group: policy.linkerd.io, port: 5678}]
+---
+apiVersion: policy.linkerd.io/v1alpha1
+kind: EgressNetwork
+metadata: {name: eg-tls}
+spec:
+  trafficPolicy: Deny
+  networks: [{cidr: $EG_TLS_IP/32}]
+---
+apiVersion: gateway.networking.k8s.io/v1alpha2
+kind: TLSRoute
+metadata: {name: eg-allow-sni}
+spec:
+  parentRefs: [{name: eg-tls, kind: EgressNetwork, group: policy.linkerd.io, port: 8443}]
+  hostnames: [allowed.egress.test]
+  rules:
+  - backendRefs: [{name: eg-tls, kind: EgressNetwork, group: policy.linkerd.io, port: 8443}]
+EOF
+  sleep 15
+  # 応答は、プロキシが宛先・ポートを初めて使った時に購読して届く。成否は問わず、場面の宛先へ 1 度ずつ送る
+  local i
+  for i in 1 2; do
+    cexec curl -s -m 5 -o /dev/null http://whoami/ || true
+    cexec curl -s -m 5 -o /dev/null http://whoami/old || true
+    cexec curl -s -m 5 -o /dev/null http://whoami-b/ || true
+    c2exec curl -s -m 5 -o /dev/null -H 'x-t9: 1' 'http://whoami/app?q=1' || true
+    cexec curl -s -m 5 -o /dev/null http://fortio:8080/echo || true
+    fexec fortio load -grpc -ping -n 2 -qps 0 -loglevel Error fortio:8079 >/dev/null 2>&1 || true
+    fexec fortio load -n 2 -qps 0 -loglevel Error tcp://fortio:8078 >/dev/null 2>&1 || true
+    cexec curl -s -m 5 -o /dev/null -H 'Host: allowed.egress.test' "http://$EG_HTTP_IP:5678/t9" || true
+    cexec curl -s -m 5 -o /dev/null "http://$EG_FORTIO_IP:8080/t9" || true
+    cexec curl -s -k -m 5 -o /dev/null --resolve "allowed.egress.test:8443:$EG_TLS_IP" https://allowed.egress.test:8443/t9 || true
+    sleep 10
+  done
+  for app in client client2 whoami fortio; do fixtures_copy "$app" "$stage"; done
+  fixtures_expect "$stage" x-veil-t9-rule "the outbound rule header modifier"
+  fixtures_expect "$stage" x-veil-t9-backend "the backendRef header modifier"
+  fixtures_expect "$stage" x-inbound "the inbound HTTPRoute"
+  fixtures_expect "$stage" allowed.egress.test "the EgressNetwork routes"
+  if fx_publish "$stage" "${MESH_FIXTURES_OUT:-$ROOT/tests/fixtures}/linkerd/$VEIL_VERSION"; then ok "fixtures: published"; else bad "fixtures: not published"; fi
+}
+
 cleanup() {
   if [ "$KEEP" != "--keep" ]; then
     kubectl delete ns "$NS" "$NS-plain" --wait=false >/dev/null 2>&1
   fi
 }
 
+[ "$SUITE" != fixtures ] || fixtures_image
 ensure_cluster
 deploy || { bad "deploy"; cleanup; exit 1; }
 case "$SUITE" in
@@ -966,6 +1204,7 @@ case "$SUITE" in
   viz) viz ;;
   certs) certs ;;
   egress) egress ;;
+  fixtures) fixtures ;;
   all) smoke; tasks; ops; certs; viz; egress ;;
 esac
 cleanup
