@@ -7,8 +7,8 @@
 use super::proto as p;
 use crate::mesh::httpcore::{
     config_added_header, config_host, config_path, config_value, is_framing_header,
-    is_proxy_set_header, note_closed, note_ignored, notes_mark, prefix_notes, CLOSED_ROUTE_BODY,
-    CLOSED_ROUTE_STATUS,
+    is_proxy_set_header, note_closed, note_closed_leaf, note_ignored, notes_mark, prefix_notes,
+    CLOSED_ROUTE_BODY, CLOSED_ROUTE_STATUS,
 };
 use crate::mesh::model::*;
 use crate::mesh::state::Registry;
@@ -1233,12 +1233,7 @@ fn observing_mongo_proxy(any: Option<&p::Any>) -> R<()> {
         .filter(|a| a.type_url == p::T_MONGO_PROXY)
         .ok_or("mongo_proxy without a MongoProxy config")?;
     let (m, found) = wire::decode_lossy::<p::MongoProxy>(&any.value)?;
-    // `warned` は、断る欄を警告に落としている間（`wire` の `ENFORCE`）の分
-    if found.refusal().is_some()
-        || !found.warned.is_empty()
-        || m.delay.is_some()
-        || m.emit_dynamic_metadata
-    {
+    if found.refusal().is_some() || m.delay.is_some() || m.emit_dynamic_metadata {
         wire::note(found.handled());
         return Err(
             "unsupported network filter envoy.filters.network.mongo_proxy with delay, emit_dynamic_metadata or unknown fields"
@@ -1842,7 +1837,7 @@ fn per_filter_cors(
         Some(any) => cors_override(any).map(Some),
         None => legacy
             .map(|c| {
-                let enabled = check_cors_values::<p::CorsPolicy>(9, c.filter_enabled.as_ref());
+                let enabled = cors_enabled(c.filter_enabled.as_ref());
                 let cfg = cors_cfg(c)?;
                 Ok(if enabled { cfg } else { inert_cors() })
             })
@@ -1889,7 +1884,7 @@ fn cors_override(any: &p::Any) -> R<Arc<CorsCfg>> {
 fn filter_cors_cfg(any: &p::Any) -> R<Arc<CorsCfg>> {
     let c = decode_any::<p::CorsFilterPolicy>(any, T_CORS)
         .map_err(|e| format!("envoy.filters.http.cors: {e}"))?;
-    let enabled = check_cors_values::<p::CorsFilterPolicy>(7, c.filter_enabled.as_ref());
+    let enabled = cors_enabled(c.filter_enabled.as_ref());
     let cfg = cors_cfg(&p::CorsPolicy {
         allow_origin_string_match: c.allow_origin_string_match,
         allow_methods: c.allow_methods,
@@ -1904,18 +1899,20 @@ fn filter_cors_cfg(any: &p::Any) -> R<Arc<CorsCfg>> {
 }
 
 /// veil は CORS の指定を、要求の全部に効かせるか、全く効かせないかのどちらかにする。一部の要求にだけ効かせる指定
-/// （`filter_enabled` が 100% 未満。0% を含む）は指摘して、効かせない（許可を足さない側）。戻り値は効かせるか。`tag` は
-/// `filter_enabled` の欄の番号
-fn check_cors_values<M: wire::WireKnown>(
-    tag: u32,
-    filter_enabled: Option<&p::RuntimeFractionalPercent>,
-) -> bool {
-    let enabled = filter_enabled
-        .is_none_or(|f| f.default_value.as_ref().map_or(0, |v| v.per_million()) >= 1_000_000);
-    if !enabled {
-        wire::refuse_value::<M>(tag);
+/// （`filter_enabled` が 1〜99%）は、効かせずに（許可を足さない側）NACK の理由に載せる。0% は指定どおり効かせない。
+/// 戻り値は効かせるか
+fn cors_enabled(filter_enabled: Option<&p::RuntimeFractionalPercent>) -> bool {
+    let Some(f) = filter_enabled else {
+        return true;
+    };
+    let share = f.default_value.as_ref().map_or(0, |v| v.per_million());
+    if (1..1_000_000).contains(&share) {
+        note_closed_leaf(
+            "cors.filter_enabled below 100% is not supported: this CORS policy allows no origin"
+                .into(),
+        );
     }
-    enabled
+    share >= 1_000_000
 }
 
 /// 効かせない CORS の指定: どの origin も許さず、合わない preflight は上流へ渡す。指定を「無し」（`None`）にすると、ルートで
@@ -2555,14 +2552,20 @@ pub fn cluster_with(c: &p::Cluster, found: &Unreads) -> R<ClusterCfg> {
                 .map_err(|e| format!("cluster {}: invalid HttpProtocolOptions: {e}", c.name))
         })
         .transpose()?;
-    // veil が自分でする istio の metadata exchange のほかの上流フィルタは実行できないので、指摘する（黙って捨てない）
+    // veil が自分でする istio の metadata exchange のほかの上流フィルタは実行できないので、断る（黙って捨てない）
     for f in &c.filters {
         match f.typed_config.as_ref().map(inner_type).as_deref() {
             Some(p::T_METADATA_EXCHANGE) => {}
             // 観測のラベル（baggage）を読むだけのフィルタで、安全上の意味は無い。断ると、この設定の waypoint の
             // EDS のクラスタが全部使えなくなるので、警告の側
             Some(p::T_PEER_METADATA_UPSTREAM) => wire::warn_value::<p::Cluster>(40),
-            _ => wire::refuse_value::<p::Cluster>(40),
+            other => {
+                return Err(format!(
+                    "cluster {}: unsupported upstream filter \"{}\"",
+                    c.name,
+                    crate::config::shown(other.unwrap_or("without a typed_config"))
+                ))
+            }
         }
     }
     // B-375: Istio は DestinationRule の TLS（SIMPLE・MUTUAL）に `sni`・`subjectAltNames` を書かないとき、
@@ -4024,11 +4027,22 @@ mod tests {
         // 合わない preflight を渡さない指定は読む（B-1195）
         let (c, ..) = filter_cors(body(cat(&[f(7, f(1, n(1, 100))), f(10, [])])));
         assert!(!c.forward_unmatched_preflights, "{c:?}");
-        // 一部の要求にだけ効かせる指定は断る側の指摘で、効かせない
+        // 一部の要求にだけ効かせる指定は、効かせずに NACK の理由に載せる。0% は指定どおりなので載せない
+        for (percent, told) in [(0, false), (1, true), (99, true), (100, false)] {
+            let policy = body(f(7, f(1, n(1, percent))));
+            let (_, notes) = crate::mesh::httpcore::collect_notes(|| filter_cors(policy));
+            let why = notes.leaves_summary().unwrap_or_default();
+            assert_eq!(
+                why.contains("cors.filter_enabled"),
+                told,
+                "{percent}: {why}"
+            );
+            assert_eq!(notes.stopped_summary(), None);
+        }
         let strict = cat(&[f(7, f(1, n(1, 50))), f(8, []), f(9, n(1, 1)), f(10, [])]);
         let (c, refused, warned) = filter_cors(body(strict));
         assert_inert_cors(&c);
-        assert_eq!(refused, ["CorsFilterPolicy.filter_enabled (7)"]);
+        assert_eq!(refused, Vec::<String>::new());
         assert_eq!(
             warned,
             [
@@ -4054,7 +4068,7 @@ mod tests {
         let strict = cat(&[f(9, []), f(10, []), f(12, n(1, 1)), f(13, [])]);
         let (c, refused, warned) = route_cors(body(strict));
         assert_inert_cors(&c);
-        assert_eq!(refused, ["CorsPolicy.filter_enabled (9)"]);
+        assert_eq!(refused, Vec::<String>::new());
         assert_eq!(
             warned,
             [
@@ -4094,9 +4108,9 @@ mod tests {
             }
             let (c, mut found) = wire::decode_lossy::<p::Cluster>(&bytes).unwrap();
             let (res, inner) = wire::collect(|| cluster(&c));
-            res.unwrap();
             found.absorb(inner);
-            (kinds(&found.refused), kinds(&found.warned))
+            assert_eq!(kinds(&found.refused), Vec::<String>::new());
+            (res.err().unwrap_or_default(), kinds(&found.warned))
         };
         let refused = |filters: &[Vec<u8>]| both(filters).0;
         let filter = |config: Vec<u8>| cat(&[f(1, "x"), f(2, config)]);
@@ -4107,11 +4121,12 @@ mod tests {
             direct(p::T_METADATA_EXCHANGE),
             wrapped(p::T_METADATA_EXCHANGE),
         ] {
-            assert_eq!(refused(&[mx]), Vec::<String>::new());
+            assert_eq!(refused(&[mx]), "");
         }
         for other in [direct(rbac), wrapped(rbac), f(1, "no-config")] {
             let mx = wrapped(p::T_METADATA_EXCHANGE);
-            assert_eq!(refused(&[mx, other]), ["Cluster.filters (40)"]);
+            let e = refused(&[mx, other]);
+            assert!(e.contains("unsupported upstream filter"), "{e}");
         }
         // istiod は `TypedStruct` で包んで送る。断らず、警告だけ
         for peer in [
@@ -4119,7 +4134,7 @@ mod tests {
             wrapped(p::T_PEER_METADATA_UPSTREAM),
         ] {
             let (refused, warned) = both(&[peer]);
-            assert_eq!(refused, Vec::<String>::new());
+            assert_eq!(refused, "");
             assert_eq!(warned, ["Cluster.filters (40)"]);
         }
     }

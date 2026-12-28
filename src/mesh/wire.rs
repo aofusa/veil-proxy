@@ -17,9 +17,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-/// 断る欄を、断る側の指摘として返すか。`false` の間は警告に落とす（F-431 の U4 で消す）。試験は、切り替えた後の動きを見る。
-const ENFORCE: bool = cfg!(test);
-
 /// 入れ子の上限。prost の復号の上限（`RECURSION_LIMIT`）と同じ値。
 const DEPTH: u32 = 100;
 
@@ -38,7 +35,7 @@ const MAX_LOGGED: usize = 1024;
 /// 読まない欄を見つけた時の重さ。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Level {
-    /// 資源を断る
+    /// 置かれた所（受け口・鎖・表・仮想ホスト・ルート・クラスタ・認可の葉・秘密）を断るか閉じる
     Refuse,
     /// 警告して使う
     Warn,
@@ -850,46 +847,15 @@ pub fn settle_found<M: WireKnown>(found: Unreads) -> Result<(), String> {
 }
 
 /// `bytes` を `M` として復号し、読まない欄と一緒に返す。断る欄が在っても値を返す（どう扱うかを呼ぶ側が決める所 =
-/// 最上位の資源・HCM・RBAC）。[`collect`] には入れない。歩けない列は `Err`（`ENFORCE` が `false` の間は警告して、指摘なしで
-/// 値を返す）。
+/// 最上位の資源・HCM・RBAC）。[`collect`] には入れない。歩けない列（map の欄のワイヤの種類が違う物だけ）は `Err`。
 pub fn decode_lossy<M>(bytes: &[u8]) -> Result<(M, Unreads), String>
 where
     M: prost::Message + Default + WireKnown,
 {
     let spec = M::spec();
     let m = M::decode(bytes).map_err(|e| format!("cannot decode {}: {e}", spec.name))?;
-    let found = checked(spec.name, unread(spec, bytes), ENFORCE)?;
+    let found = unread(spec, bytes).map_err(|e| format!("cannot check {}: {e}", spec.name))?;
     Ok((m, found))
-}
-
-/// 走査の結果の扱い。歩けなかった列（map の欄のワイヤの種類が違う物だけ）は断る。`enforce` でなければ、断る欄も歩けない列も
-/// 警告にする。
-fn checked(
-    name: &str,
-    walked: Result<Unreads, Unreadable>,
-    enforce: bool,
-) -> Result<Unreads, String> {
-    match walked {
-        Ok(found) if enforce => Ok(found),
-        Ok(mut found) => {
-            for mut u in std::mem::take(&mut found.refused) {
-                u.level = Level::Warn;
-                let path = std::mem::take(&mut u.path);
-                found.add(u, || path);
-            }
-            found.more_warned = found.more_warned.saturating_add(found.more_refused);
-            found.more_refused = 0;
-            found.keep = Vec::new();
-            Ok(found)
-        }
-        Err(e) if enforce => Err(format!("cannot check {name}: {e}")),
-        Err(e) => {
-            tell_once(format!(
-                "[mesh] cannot check {name} for unsupported fields: {e}"
-            ));
-            Ok(Unreads::default())
-        }
-    }
 }
 
 /// 今の変換の失敗が、資源のバイト列でなく環境（ファイル）に依る事を、外側の [`collect`] へ伝える。
@@ -900,18 +866,9 @@ pub fn note_environment() {
     });
 }
 
-/// 型に定義が在って読むが、その値の指定どおりには veil が動けない欄を、断る指摘として [`note`] へ渡す（値の条件は
-/// `#[wire(...)]` の宣言で表せない）。[`decode_any`] の後に呼ぶので、断るかは、最上位の資源の指摘を見る側が決める。
-pub fn refuse_value<M: WireKnown>(tag: u32) {
-    note_value::<M>(tag, Level::Refuse);
-}
-
-/// [`refuse_value`] の警告の側: 指定どおりには動けないが、安全上の意味が無い値。
+/// 型に定義が在って読むが、その値の指定どおりには veil が動けず、安全上の意味も無い欄の警告を [`note`] へ渡す（値の条件は
+/// `#[wire(...)]` の宣言で表せない）。安全上の意味が在る値は、変換が `Err` にする。
 pub fn warn_value<M: WireKnown>(tag: u32) {
-    note_value::<M>(tag, Level::Warn);
-}
-
-fn note_value<M: WireKnown>(tag: u32, level: Level) {
     let owner = M::spec();
     let mut found = Unreads::default();
     let u = Unread {
@@ -922,7 +879,7 @@ fn note_value<M: WireKnown>(tag: u32, level: Level) {
         tag,
         name: owner.field(tag).map(|f| f.name),
         value: None,
-        level,
+        level: Level::Warn,
         count: 1,
     };
     found.add(u, Vec::new);

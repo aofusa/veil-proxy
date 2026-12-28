@@ -430,7 +430,17 @@ fn f431_u4_3_cluster_updates_close_only_for_their_own_contents() {
     let missing_file = cat(&[f(1, f(3, &ca)), f(7, f(1, "/nonexistent/u4-3-crl.pem"))]);
     let waiting = cat(&[f(1, "u4-3-not-delivered"), f(2, f(3, ""))]);
     // （欄, 理由, 初回に当たるか, 更新で前の版を残すか。どちらでもなければ閉じる）
+    let filter = f(
+        40,
+        cat(&[f(1, "u4-3-filter"), f(2, f(1, "type.example/x"))]),
+    );
     let rows = [
+        (
+            filter,
+            "unsupported upstream filter \"type.example/x\"",
+            false,
+            false,
+        ),
         (
             f(59, "x"),
             "Cluster.transport_socket_matcher (59)",
