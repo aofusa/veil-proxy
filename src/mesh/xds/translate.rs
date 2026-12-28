@@ -240,7 +240,7 @@ pub fn ecds_filter(name: &str, any: &p::Any) -> R<HttpFilterCfg> {
             Err(e) => Err(e),
         };
     }
-    if ty.contains("filters.http.rbac") {
+    if ty == T_HTTP_RBAC {
         let (cfg, notes) = collect_notes(|| super::rbac::http_rbac(any));
         let cfg = cfg?;
         // ECDS は差し替えなので、読めない規則の在る版は当てず、前のフィルタのままにする
@@ -249,11 +249,7 @@ pub fn ecds_filter(name: &str, any: &p::Any) -> R<HttpFilterCfg> {
             None => Ok(HttpFilterCfg::Rbac(Arc::new(cfg))),
         };
     }
-    if ty.ends_with("stats.PluginConfig")
-        || ty.contains("peer_metadata")
-        || ty.contains("metadataexchange")
-        || ty.contains("grpc_stats")
-    {
+    if ty == T_STATS || ty == T_GRPC_STATS || PEER_EXCHANGE_TYPES.contains(&ty.as_str()) {
         return Ok(HttpFilterCfg::Noop);
     }
     Err(format!("unsupported ECDS filter {} ({})", name, ty))
@@ -305,11 +301,11 @@ fn wasm_plugin(_name: &str, _pc: &p::WasmPluginConfig) -> R<HttpFilterCfg> {
 #[cfg(feature = "wasm")]
 fn any_bytes(a: &p::Any) -> R<Vec<u8>> {
     let url = a.type_url.as_str();
-    let read = if url.ends_with("google.protobuf.StringValue") {
+    let read = if url == T_STRING_VALUE {
         decode_any::<p::StringValue>(a, url).map(|v| v.value.into_bytes())
-    } else if url.ends_with("google.protobuf.BytesValue") {
+    } else if url == T_BYTES_VALUE {
         decode_any::<p::BytesValue>(a, url).map(|v| v.value)
-    } else if url.ends_with("google.protobuf.Struct") {
+    } else if url == T_STRUCT {
         decode_any::<p::Struct>(a, url).map(|s| super::struct_to_json(&s).to_string().into_bytes())
     } else {
         Ok(a.value.clone())
@@ -339,6 +335,49 @@ fn inner_type(any: &p::Any) -> String {
     }
     any.type_url.clone()
 }
+
+// ---------------------------------------------------------------------------
+// フィルタ・拡張の型
+// ---------------------------------------------------------------------------
+
+// B-1294: 型は URL の全体で比べる（部分一致は、語を足した別の型を同じ物に読み、読み飛ばす）。出どころは istio 1.31.1 の
+// `pilot/pkg/xds/filters/filters.go`・`pilot/pkg/networking/core/listener_waypoint.go`・`pilot/pkg/model/telemetry.go`・
+// `pkg/wasm/convert.go` と `tests/fixtures/istio/` の控え。istiod の出す型をここから落とすと、正しい設定の鎖が閉じる
+const T_STATS: &str = "type.googleapis.com/stats.PluginConfig";
+const T_ALPN: &str =
+    "type.googleapis.com/istio.envoy.config.filter.http.alpn.v2alpha1.FilterConfig";
+const T_GRPC_STATS: &str =
+    "type.googleapis.com/envoy.extensions.filters.http.grpc_stats.v3.FilterConfig";
+/// 相手の観測の情報の交換（HTTP フィルタの `istio.metadata_exchange`）の型
+const PEER_EXCHANGE_TYPES: [&str; 2] = [
+    "type.googleapis.com/io.istio.http.peer_metadata.Config",
+    p::T_METADATA_EXCHANGE,
+];
+const T_HTTP_RBAC: &str = "type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC";
+const T_NET_RBAC: &str = "type.googleapis.com/envoy.extensions.filters.network.rbac.v3.RBAC";
+const T_HTTP_SET_FILTER_STATE: &str =
+    "type.googleapis.com/envoy.extensions.filters.http.set_filter_state.v3.Config";
+const T_NET_SET_FILTER_STATE: &str =
+    "type.googleapis.com/envoy.extensions.filters.network.set_filter_state.v3.Config";
+/// istiod は出さない（EnvoyFilter で足す）
+const T_CONNECTION_LIMIT: &str =
+    "type.googleapis.com/envoy.extensions.filters.network.connection_limit.v3.ConnectionLimit";
+const T_TLS_INSPECTOR: &str =
+    "type.googleapis.com/envoy.extensions.filters.listener.tls_inspector.v3.TlsInspector";
+const T_HTTP_INSPECTOR: &str =
+    "type.googleapis.com/envoy.extensions.filters.listener.http_inspector.v3.HttpInspector";
+const T_ORIGINAL_DST: &str =
+    "type.googleapis.com/envoy.extensions.filters.listener.original_dst.v3.OriginalDst";
+const T_RAW_BUFFER: &str =
+    "type.googleapis.com/envoy.extensions.transport_sockets.raw_buffer.v3.RawBuffer";
+const T_STRING_VALUE: &str = "type.googleapis.com/google.protobuf.StringValue";
+#[cfg(feature = "wasm")]
+const T_BYTES_VALUE: &str = "type.googleapis.com/google.protobuf.BytesValue";
+#[cfg(feature = "wasm")]
+const T_STRUCT: &str = "type.googleapis.com/google.protobuf.Struct";
+/// `filter_chain_matcher` の入力の型の前半（後ろは入力の名前）
+const T_MATCH_INPUTS: &str =
+    "type.googleapis.com/envoy.extensions.matching.common_inputs.network.v3.";
 
 // ---------------------------------------------------------------------------
 // TLS
@@ -801,7 +840,7 @@ fn transport_socket_upstream(
             .map_err(|e| format!("invalid UpstreamTlsContext: {e}"))?;
         return Ok(Some(upstream_tls(&ctx, auto_sni)?));
     }
-    if any.type_url.ends_with("RawBuffer") {
+    if any.type_url == T_RAW_BUFFER {
         return Ok(None);
     }
     if any.type_url == p::T_INTERNAL_UPSTREAM {
@@ -841,24 +880,23 @@ pub fn listener(l: &p::Listener, reg: &mut Registry) -> R<MeshListener> {
     let mut tls_inspector = false;
     let mut http_inspector = false;
     for lf in &l.listener_filters {
-        match lf.name.as_str() {
-            "envoy.filters.listener.tls_inspector" => tls_inspector = true,
-            "envoy.filters.listener.http_inspector" => http_inspector = true,
-            "envoy.filters.listener.original_dst" | "envoy.filters.listener.proxy_protocol" => {}
-            other => {
-                let t = lf.typed_config.as_ref().map(inner_type).unwrap_or_default();
-                if t.contains("tls_inspector") {
-                    tls_inspector = true;
-                } else if t.contains("http_inspector") {
-                    http_inspector = true;
-                } else if !t.contains("original_dst") {
-                    ftlog::debug!(
-                        "[mesh] listener {}: ignoring listener filter {}",
-                        l.name,
-                        other
-                    );
-                }
-            }
+        let name = lf.name.as_str();
+        let t = lf.typed_config.as_ref().map(inner_type).unwrap_or_default();
+        // B-1294: 名前は調べる物を足すだけで、型が示す物を隠さない
+        let tls = name == "envoy.filters.listener.tls_inspector" || t == T_TLS_INSPECTOR;
+        let http = name == "envoy.filters.listener.http_inspector" || t == T_HTTP_INSPECTOR;
+        tls_inspector |= tls;
+        http_inspector |= http;
+        let known = matches!(
+            name,
+            "envoy.filters.listener.original_dst" | "envoy.filters.listener.proxy_protocol"
+        ) || t == T_ORIGINAL_DST;
+        if !(tls || http || known) {
+            ftlog::debug!(
+                "[mesh] listener {}: ignoring listener filter {}",
+                l.name,
+                name
+            );
         }
     }
     let chain = |fc: &p::FilterChain, at: Option<usize>, reg: &mut Registry| {
@@ -924,7 +962,7 @@ fn chain_matcher(m: &p::XdsMatcher, chains: &[p::FilterChain]) -> R<ChainMatcher
         .and_then(|i| i.typed_config.as_ref())
         .map(|a| a.type_url.as_str())
         .unwrap_or("");
-    let input = match input_ty.rsplit('.').next().unwrap_or("") {
+    let input = match input_ty.strip_prefix(T_MATCH_INPUTS).unwrap_or("") {
         "DestinationIPInput" => MatchInput::DstIp,
         "DestinationPortInput" => MatchInput::DstPort,
         "SourceIPInput" | "DirectSourceIPInput" => MatchInput::SrcIp,
@@ -988,7 +1026,7 @@ fn on_match(o: &p::XdsOnMatch, chains: &[p::FilterChain]) -> R<ChainOnMatch> {
         }
         Some(p::xds_matcher::OnMatch::Action(a)) => {
             let name = match &a.typed_config {
-                Some(any) if any.type_url.ends_with("google.protobuf.StringValue") => {
+                Some(any) if any.type_url == T_STRING_VALUE => {
                     decode_any::<p::StringValue>(any, &any.type_url)
                         .map(|v| v.value)
                         .unwrap_or_else(|_| a.name.clone())
@@ -1005,9 +1043,22 @@ fn on_match(o: &p::XdsOnMatch, chains: &[p::FilterChain]) -> R<ChainOnMatch> {
     }
 }
 
+/// 鎖の一致のポート（1〜65535）。16 ビットに切り詰めると、別のポートに一致する（65616 が 80 になる）
+// B-1296
+fn match_port(value: u32, field: &str) -> R<u16> {
+    u16::try_from(value)
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or_else(|| format!("invalid {field} {value}"))
+}
+
 fn chain_match(m: &p::FilterChainMatch) -> R<ChainMatch> {
     Ok(ChainMatch {
-        dst_port: m.destination_port.as_ref().map(|p| p.value as u16),
+        dst_port: m
+            .destination_port
+            .as_ref()
+            .map(|p| match_port(p.value, "destination_port"))
+            .transpose()?,
         prefix_ranges: m.prefix_ranges.iter().map(cidr).collect::<R<_>>()?,
         server_names: m
             .server_names
@@ -1022,19 +1073,24 @@ fn chain_match(m: &p::FilterChainMatch) -> R<ChainMatch> {
         },
         application_protocols: m.application_protocols.clone(),
         source_prefix_ranges: m.source_prefix_ranges.iter().map(cidr).collect::<R<_>>()?,
-        source_ports: m.source_ports.iter().map(|p| *p as u16).collect(),
+        source_ports: m
+            .source_ports
+            .iter()
+            .map(|p| match_port(*p, "source_ports"))
+            .collect::<R<_>>()?,
     })
 }
 
-/// 何もしないネットワークフィルタ（観測・peer exchange 等。veil が別の仕組みで行う）。
-fn is_passive_network_filter(name: &str, ty: &str) -> bool {
-    matches!(
-        name,
-        "istio.metadata_exchange" | "istio.stats" | "envoy.filters.network.connection_limit"
-    ) || ty.contains("metadataexchange")
-        || ty.ends_with("stats.PluginConfig")
-        // waypoint の filter state（宛先・相手の ID の受け渡し）。veil は接続の文脈で直接渡す
-        || ty.contains("set_filter_state")
+/// 何もしないネットワークフィルタ（観測・peer exchange 等。veil が別の仕組みで行う）。名前で読み飛ばすのは、型が無い物
+/// （`untyped`）とその名前の型の物だけ。型の違う物は、型の規則で読む
+// B-1294
+fn is_passive_network_filter(name: &str, untyped: bool, ty: &str) -> bool {
+    match name {
+        "istio.metadata_exchange" if untyped => true,
+        "envoy.filters.network.connection_limit" if untyped || ty == T_CONNECTION_LIMIT => true,
+        // `set_filter_state` は waypoint の宛先・相手の ID の受け渡し。veil は接続の文脈で直接渡す
+        _ => ty == p::T_METADATA_EXCHANGE || ty == T_NET_SET_FILTER_STATE,
+    }
 }
 
 /// 閉じた鎖を見分ける一致の条件の要約（ポート・`transport_protocol`・宛先の CIDR・SNI。並びは最初の 2 個と残りの数）。
@@ -1167,7 +1223,7 @@ fn filter_chain(
                     .map_err(|e| format!("invalid DownstreamTlsContext: {e}"))?;
                 Some(downstream_tls(&ctx)?)
             }
-            Some(any) if any.type_url.ends_with("RawBuffer") => None,
+            Some(any) if any.type_url == T_RAW_BUFFER => None,
             None => {
                 unconfigured_socket(ts)?;
                 None
@@ -1183,11 +1239,12 @@ fn filter_chain(
     let mut tcp_rbac: Vec<Arc<RbacCfg>> = Vec::new();
     for f in &fc.filters {
         let ty = f.typed_config.as_ref().map(inner_type).unwrap_or_default();
-        if f.name == "istio.stats" || ty.ends_with("stats.PluginConfig") {
+        let untyped = f.typed_config.is_none();
+        if (untyped && f.name == "istio.stats") || ty == T_STATS {
             stats = true;
             continue;
         }
-        if is_passive_network_filter(&f.name, &ty) {
+        if is_passive_network_filter(&f.name, untyped, &ty) {
             continue;
         }
         // B-1238: 相手の観測のラベル（baggage）を渡すだけのフィルタ。クラスタの側の `UpstreamConfig` と組で読み飛ばす
@@ -1200,12 +1257,9 @@ fn filter_chain(
             let hcm: p::HttpConnectionManager = decode_any(any, p::T_HCM)
                 .map_err(|e| format!("invalid HttpConnectionManager: {e}"))?;
             // HTTP の標準メトリクスは HCM の HTTP フィルタの `istio.stats`（無いリスナー＝管理用は数えない）
-            if hcm.http_filters.iter().any(|hf| {
-                hf.name == "istio.stats"
-                    || hf
-                        .typed_config
-                        .as_ref()
-                        .is_some_and(|a| inner_type(a).ends_with("stats.PluginConfig"))
+            if hcm.http_filters.iter().any(|hf| match &hf.typed_config {
+                Some(a) => inner_type(a) == T_STATS,
+                None => hf.name == "istio.stats",
             }) {
                 stats = true;
             }
@@ -1241,7 +1295,7 @@ fn filter_chain(
             )?)));
             continue;
         }
-        if ty.contains("network.rbac") || f.name == "envoy.filters.network.rbac" {
+        if ty == T_NET_RBAC || f.name == "envoy.filters.network.rbac" {
             let any = f.typed_config.as_ref().ok_or("rbac without config")?;
             tcp_rbac.push(Arc::new(super::rbac::network_rbac(any)?));
             continue;
@@ -1338,12 +1392,10 @@ fn http_cm(
         let ty = f.typed_config.as_ref().map(inner_type).unwrap_or_default();
         // B-1289: 名前は誰でも付けられるので、名前で読むのは、型がその名前の物か型の無い物だけ。型の違う物は、下の型で決める
         // 道へ流す（知らない型は鎖を閉じる）。型の在る `istio.alpn` と統計のフィルタは、下の道が同じ扱いをする
-        let untyped = ty.is_empty();
+        let untyped = f.typed_config.is_none();
         match f.name.as_str() {
             "envoy.filters.http.router" if untyped || ty == T_ROUTER => continue,
-            "istio.metadata_exchange"
-                if untyped || ty.contains("peer_metadata") || ty.contains("metadataexchange") =>
-            {
+            "istio.metadata_exchange" if untyped || PEER_EXCHANGE_TYPES.contains(&ty.as_str()) => {
                 peer_metadata = true;
                 continue;
             }
@@ -1397,26 +1449,26 @@ fn http_cm(
             )?)));
             continue;
         }
-        if ty.contains("filters.http.rbac") || f.name == "envoy.filters.http.rbac" {
+        if ty == T_HTTP_RBAC || f.name == "envoy.filters.http.rbac" {
             let any = f.typed_config.as_ref().ok_or("rbac without config")?;
             filters.push(HttpFilterCfg::Rbac(Arc::new(super::rbac::http_rbac(any)?)));
             continue;
         }
-        if ty.contains("peer_metadata") || ty.contains("metadataexchange") {
+        if PEER_EXCHANGE_TYPES.contains(&ty.as_str()) {
             // ヘッダでの交換（`istio_headers`）だけを扱う。waypoint の workload_discovery だけの設定は観測用
             peer_metadata |= f.typed_config.as_ref().is_none_or(|a| {
                 !is_typed_struct(a) || typed_struct_json(a).contains("istio_headers")
             });
             continue;
         }
-        if ty.contains("set_filter_state") {
+        if ty == T_HTTP_SET_FILTER_STATE {
             continue;
         }
-        if ty.contains("alpn") {
+        if ty == T_ALPN {
             istio_alpn = true;
             continue;
         }
-        if ty.ends_with("stats.PluginConfig") || ty.contains("grpc_stats") {
+        if ty == T_STATS || ty == T_GRPC_STATS {
             continue;
         }
         if f.is_optional {
@@ -1627,7 +1679,8 @@ fn retry_policy(rp: &p::RetryPolicy) -> Arc<RetryPolicy> {
         retriable_status_codes: rp
             .retriable_status_codes
             .iter()
-            .map(|c| *c as u16)
+            // 16 ビットを超える値は、どの応答のステータスにも一致しない
+            .filter_map(|c| u16::try_from(*c).ok())
             .collect(),
         grpc_codes: Vec::new(),
     };
@@ -1930,14 +1983,31 @@ fn virtual_host(vh: &p::VirtualHost, reg: &mut Registry) -> VirtualHost {
     }
 }
 
-/// `typed_per_filter_config` の鍵が、veil の読む物（cors・fault）か、書き手が無視してよいとした物（`route.v3.FilterConfig` の
-/// `is_optional`）だけか。ほかの鍵（ルート単位の認可・流量の制限など）を捨てると、そのルートだけ緩く動くので、置かれた段を閉じる
+/// veil の読む上書きか。鍵が cors・fault で、値（か `route.v3.FilterConfig` の包みの中身）がその型の物。包みは、中身が
+/// 無い物と `disabled` の物も読む（中身を使わない）
+// B-1295: 鍵だけを見ると、cors の鍵に書いたルート単位の認可などを黙って捨てる
+fn is_read_override(key: &str, v: &p::Any) -> bool {
+    let own = match key {
+        CORS_FILTER => T_CORS,
+        FAULT_FILTER => p::T_FAULT,
+        _ => return false,
+    };
+    if v.type_url != T_ROUTE_FILTER_CONFIG {
+        return inner_type(v) == own;
+    }
+    filter_config_wrapper(v)
+        .is_some_and(|w| w.disabled || w.config.as_ref().is_none_or(|c| inner_type(c) == own))
+}
+
+/// `typed_per_filter_config` の項が、veil の読む物（[`is_read_override`]）か、書き手が無視してよいとした物
+/// （`route.v3.FilterConfig` の `is_optional`）だけか。ほかの項（ルート単位の認可・流量の制限など）を捨てると、そのルートだけ
+/// 緩く動くので、置かれた段を閉じる
 // B-1028
 fn known_overrides(m: &HashMap<String, p::Any>) -> R<()> {
     let unknown = m
         .iter()
         .filter(|(k, v)| {
-            if matches!(k.as_str(), CORS_FILTER | FAULT_FILTER) {
+            if is_read_override(k, v) {
                 return false;
             }
             let optional = filter_config_wrapper(v).is_some_and(|w| w.is_optional);
@@ -2166,7 +2236,10 @@ fn redirect_cfg(rd: &p::RedirectAction) -> R<RedirectCfg> {
     config_path("redirect.prefix_rewrite", &rd.prefix_rewrite)?;
     Ok(RedirectCfg {
         host: (!rd.host_redirect.is_empty()).then(|| rd.host_redirect.clone()),
-        port: (rd.port_redirect != 0).then_some(rd.port_redirect as u16),
+        port: (rd.port_redirect != 0)
+            .then(|| u16::try_from(rd.port_redirect))
+            .transpose()
+            .map_err(|_| format!("invalid redirect.port_redirect {}", rd.port_redirect))?,
         scheme: if rd.https_redirect {
             Some("https".into())
         } else {
@@ -2480,8 +2553,14 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
         .and_then(|b| b.source_address.as_ref())
         .and_then(|sa| {
             let ip: std::net::IpAddr = sa.address.parse().ok()?;
-            Some(SocketAddr::new(ip, sa.port_value as u16))
-        });
+            Some((ip, sa.port_value))
+        })
+        .map(|(ip, port)| {
+            u16::try_from(port)
+                .map(|port| SocketAddr::new(ip, port))
+                .map_err(|_| format!("invalid upstream_bind_config.source_address port {port}"))
+        })
+        .transpose()?;
     let eds_name = c
         .eds_cluster_config
         .as_ref()
@@ -2494,7 +2573,11 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
         .original_dst_lb_config
         .as_ref()
         .and_then(|o| o.upstream_port_override.as_ref())
-        .map(|p| p.value as u16);
+        .map(|p| {
+            u16::try_from(p.value)
+                .map_err(|_| format!("invalid upstream_port_override {}", p.value))
+        })
+        .transpose()?;
     Ok(ClusterCfg {
         port_override,
         svc_labels,
@@ -2542,6 +2625,13 @@ pub fn endpoint_set(la: &p::ClusterLoadAssignment, resolve_names: bool) -> Endpo
             let Some(addr_msg) = &ep.address else {
                 continue;
             };
+            // 16 ビットに切り詰めると、別のポートへつなぐ
+            if matches!(&addr_msg.address, Some(p::address::Address::SocketAddress(sa))
+                if sa.port_value > u32::from(u16::MAX))
+            {
+                wire::tell_once("[mesh] ignoring an endpoint whose port is out of range".into());
+                continue;
+            }
             // 内部アドレス: 元の宛先はメタデータ `envoy.filters.listener.original_dst.local`
             let internal = match &addr_msg.address {
                 Some(p::address::Address::EnvoyInternalAddress(ia)) => {
@@ -5417,5 +5507,345 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// 型 URL に語を足した別の型（後ろ・前）
+    fn b1294_variants(url: &str) -> [String; 2] {
+        const PREFIX: &str = "type.googleapis.com/";
+        [
+            format!("{url}X"),
+            url.replacen(PREFIX, "type.googleapis.com/x.", 1),
+        ]
+    }
+
+    fn b1294_wrapped(url: &str) -> p::Any {
+        b1253_any(p::T_TYPED_STRUCT_UDPA, f(1, url))
+    }
+
+    /// B-1294: 読み飛ばす名前のネットワークフィルタは、型が無いか、その名前の型の時だけ読み飛ばす。別の型は型で読み（認可は
+    /// 当てる）、型 URL に語を足した物は知らない型にする
+    #[test]
+    fn b1294_network_filters_are_matched_by_the_whole_type() {
+        // Ok は (TCP の認可の数, 統計)、Err は鎖を閉じた理由
+        let read = |name: &str, typed_config: Option<p::Any>| {
+            let filter = p::Filter {
+                name: name.into(),
+                typed_config,
+            };
+            let l = b1253_listener(vec![b1253_chain("b1294", 80, vec![filter, b1253_tcp("c")])]);
+            let (res, closed) = b1253_translate(&l, &mut Registry::default());
+            let ml = res.expect("applied");
+            match &ml.chains[0].action {
+                ChainAction::Tcp(t) => Ok((t.rbac.len(), ml.chains[0].stats)),
+                ChainAction::Close => Err(closed.expect("reported")),
+                other => panic!("{other:?}"),
+            }
+        };
+        let unsupported = |got: &Result<(usize, bool), String>| matches!(got, Err(why) if why.contains("unsupported network filter"));
+        // (名前, その型, 型が無い時に読み飛ばすか, 統計を数えるか)
+        let cases = [
+            (
+                "istio.metadata_exchange",
+                p::T_METADATA_EXCHANGE,
+                true,
+                false,
+            ),
+            ("istio.stats", T_STATS, true, true),
+            (
+                "envoy.filters.network.connection_limit",
+                T_CONNECTION_LIMIT,
+                true,
+                false,
+            ),
+            ("connect_authority", T_NET_SET_FILTER_STATE, false, false),
+        ];
+        let mut wrong = Vec::new();
+        for (name, own, untyped_skips, stats) in cases {
+            for config in [b1253_any(own, Vec::new()), b1294_wrapped(own)] {
+                let got = read(name, Some(config));
+                if got != Ok((0, stats)) {
+                    wrong.push(format!("{name} with its type: {got:?}"));
+                }
+            }
+            let got = read(name, None);
+            let skipped = got == Ok((0, stats));
+            if (untyped_skips && !skipped) || (!untyped_skips && !unsupported(&got)) {
+                wrong.push(format!("{name} without a config: {got:?}"));
+            }
+            let got = read(name, Some(b1253_any(T_NET_RBAC, Vec::new())));
+            if got != Ok((1, false)) {
+                wrong.push(format!("{name} as RBAC: {got:?}"));
+            }
+            let unknown =
+                "type.googleapis.com/envoy.extensions.filters.network.ratelimit.v3.RateLimit";
+            let [after, before] = b1294_variants(own);
+            for url in [unknown.to_string(), after, before] {
+                for config in [b1253_any(&url, Vec::new()), b1294_wrapped(&url)] {
+                    let got = read(name, Some(config));
+                    if !unsupported(&got) {
+                        wrong.push(format!("{name} as {url}: {got:?}"));
+                    }
+                }
+            }
+        }
+        for url in b1294_variants(T_NET_RBAC) {
+            let got = read("x", Some(b1253_any(&url, Vec::new())));
+            if !unsupported(&got) {
+                wrong.push(format!("x as {url}: {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// B-1294: HTTP フィルタと ECDS のフィルタの型も、URL の全体で比べる
+    #[test]
+    fn b1294_http_filter_types_are_matched_whole() {
+        let read = |typed_config: p::Any| {
+            let l = b1253_listener(vec![b1253_chain(
+                "b1294-http",
+                80,
+                vec![b1253_hcm(vec![p::HttpFilter {
+                    name: "x".into(),
+                    typed_config: Some(typed_config),
+                    ..Default::default()
+                }])],
+            )]);
+            let (res, closed) = b1253_translate(&l, &mut Registry::default());
+            match &res.expect("applied").chains[0].action {
+                ChainAction::Http(_) => Ok(()),
+                ChainAction::Close => Err(closed.expect("reported")),
+                other => panic!("{other:?}"),
+            }
+        };
+        let mut wrong = Vec::new();
+        let [peer, exchange] = PEER_EXCHANGE_TYPES;
+        for own in [
+            peer,
+            exchange,
+            T_ALPN,
+            T_STATS,
+            T_GRPC_STATS,
+            T_HTTP_SET_FILTER_STATE,
+            T_HTTP_RBAC,
+        ] {
+            let got = read(b1253_any(own, Vec::new()));
+            if got.is_err() {
+                wrong.push(format!("{own}: {got:?}"));
+            }
+            // 認可は、包まれた形を読めない（閉じる）
+            let got = read(b1294_wrapped(own));
+            if got.is_ok() == (own == T_HTTP_RBAC) {
+                wrong.push(format!("{own} in a TypedStruct: {got:?}"));
+            }
+            for url in b1294_variants(own) {
+                for config in [b1253_any(&url, Vec::new()), b1294_wrapped(&url)] {
+                    let got = read(config);
+                    if !matches!(&got, Err(why) if why.contains("unsupported HTTP filter")) {
+                        wrong.push(format!("{url}: {got:?}"));
+                    }
+                }
+            }
+        }
+        for own in [peer, exchange, T_STATS, T_GRPC_STATS, T_HTTP_RBAC] {
+            if let Err(why) = ecds_filter("e", &b1253_any(own, Vec::new())) {
+                wrong.push(format!("ECDS {own}: {why}"));
+            }
+            for url in b1294_variants(own) {
+                let got = ecds_filter("e", &b1253_any(&url, Vec::new())).map(|_| ());
+                if !matches!(&got, Err(why) if why.contains("unsupported ECDS filter")) {
+                    wrong.push(format!("ECDS {url}: {got:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// B-1294: transport socket・受け口のフィルタ・`filter_chain_matcher` の入力の型も、URL の全体で比べる
+    #[test]
+    fn b1294_other_extension_types_are_matched_whole() {
+        let socket = |url: &str| p::TransportSocket {
+            name: "envoy.transport_sockets.tls".into(),
+            typed_config: Some(b1253_any(url, Vec::new())),
+        };
+        let downstream = |url: &str| {
+            let fc = p::FilterChain {
+                transport_socket: Some(socket(url)),
+                ..Default::default()
+            };
+            filter_chain(&fc, &mut Registry::default(), Direction::Inbound, false).map(|_| ())
+        };
+        assert!(matches!(
+            transport_socket_upstream(&socket(T_RAW_BUFFER), false),
+            Ok(None)
+        ));
+        assert_eq!(downstream(T_RAW_BUFFER), Ok(()));
+        for url in b1294_variants(T_RAW_BUFFER) {
+            let e = transport_socket_upstream(&socket(&url), false)
+                .map(|_| ())
+                .expect_err(&url);
+            assert!(e.contains("unsupported upstream transport socket"), "{e}");
+            let e = downstream(&url).expect_err(&url);
+            assert!(e.contains("unsupported transport socket"), "{e}");
+        }
+
+        // (tls_inspector, http_inspector)
+        let sniff = |name: &str, url: Option<&str>| {
+            let mut l = b1253_listener(vec![b1253_chain("s", 80, vec![b1253_tcp("c")])]);
+            l.listener_filters = vec![p::ListenerFilter {
+                name: name.into(),
+                typed_config: url.map(|u| b1253_any(u, Vec::new())),
+            }];
+            let ml = listener(&l, &mut Registry::default()).expect("applied");
+            (ml.tls_inspector, ml.http_inspector)
+        };
+        assert_eq!(sniff("x", Some(T_TLS_INSPECTOR)), (true, false));
+        assert_eq!(sniff("x", Some(T_HTTP_INSPECTOR)), (false, true));
+        for url in b1294_variants(T_TLS_INSPECTOR)
+            .iter()
+            .chain(&b1294_variants(T_HTTP_INSPECTOR))
+        {
+            assert_eq!(sniff("x", Some(url)), (false, false), "{url}");
+        }
+        // 名前は足すだけで、型の示す物を隠さない
+        let name = "envoy.filters.listener.original_dst";
+        assert_eq!(sniff(name, Some(T_TLS_INSPECTOR)), (true, false));
+        let name = "envoy.filters.listener.tls_inspector";
+        assert_eq!(sniff(name, Some(T_HTTP_INSPECTOR)), (true, true));
+        assert_eq!(sniff(name, None), (true, false));
+
+        let input = |url: &str| {
+            let m = p::XdsMatcher {
+                matcher_type: Some(p::xds_matcher::MatcherType::MatcherTree(
+                    p::XdsMatcherTree {
+                        input: Some(p::TypedExtensionConfig {
+                            name: "port".into(),
+                            typed_config: Some(b1253_any(url, Vec::new())),
+                        }),
+                        tree_type: Some(p::xds_matcher::TreeType::ExactMatchMap(
+                            p::XdsMatchMap::default(),
+                        )),
+                    },
+                )),
+                on_no_match: None,
+            };
+            chain_matcher(&m, &[]).map(|_| ())
+        };
+        let own = format!("{T_MATCH_INPUTS}DestinationPortInput");
+        assert_eq!(input(&own), Ok(()));
+        let [after, before] = b1294_variants(&own);
+        for url in [
+            after,
+            before,
+            "type.googleapis.com/x.DestinationPortInput".into(),
+        ] {
+            let e = input(&url).expect_err(&url);
+            assert!(e.contains("unsupported input"), "{e}");
+        }
+    }
+
+    /// B-1296: 鎖の一致の `destination_port`・`source_ports` は 1〜65535 だけ。外の値は、切り詰めずに受け口を断る
+    #[test]
+    fn b1296_chain_match_ports_are_not_truncated() {
+        let read = |destination: Option<u32>, sources: &[u32]| {
+            let mut chain = b1253_chain("p", 80, vec![b1253_tcp("c")]);
+            chain.filter_chain_match = Some(p::FilterChainMatch {
+                destination_port: destination.map(|value| p::UInt32Value { value }),
+                source_ports: sources.to_vec(),
+                ..Default::default()
+            });
+            listener(&b1253_listener(vec![chain]), &mut Registry::default())
+                .map(|ml| (ml.chains[0].m.dst_port, ml.chains[0].m.source_ports.clone()))
+        };
+        for bad in [0, 65536, 65616, u32::MAX] {
+            let e = read(Some(bad), &[]).expect_err("destination_port");
+            assert!(
+                e.contains(&format!("invalid destination_port {bad}")),
+                "{e}"
+            );
+            let e = read(None, &[80, bad]).expect_err("source_ports");
+            assert!(e.contains(&format!("invalid source_ports {bad}")), "{e}");
+        }
+        for good in [1u16, 80, 65535] {
+            let got = read(Some(good.into()), &[good.into()]);
+            assert_eq!(got, Ok((Some(good), vec![good])));
+        }
+    }
+
+    /// B-1296: ほかの、制御プレーンから来るポートとステータスも切り詰めない
+    #[test]
+    fn b1296_other_ports_and_codes_are_not_truncated() {
+        let socket = |port_value: u32| p::SocketAddress {
+            address: "10.0.0.1".into(),
+            port_value,
+        };
+        let address = |port: u32| p::Address {
+            address: Some(p::address::Address::SocketAddress(socket(port))),
+        };
+        assert_eq!(address(65616).socket_addr(), None);
+        assert_eq!(address(65535).socket_addr().map(|a| a.port()), Some(65535));
+
+        let endpoints = |port: u32, resolve_names: bool| {
+            let la = p::ClusterLoadAssignment {
+                endpoints: vec![p::LocalityLbEndpoints {
+                    lb_endpoints: vec![p::LbEndpoint {
+                        endpoint: Some(p::Endpoint {
+                            address: Some(address(port)),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            endpoint_set(&la, resolve_names).endpoints.len()
+        };
+        for resolve_names in [false, true] {
+            assert_eq!(endpoints(80, resolve_names), 1);
+            assert_eq!(endpoints(65616, resolve_names), 0);
+        }
+
+        let port_override = |value: u32| {
+            cluster(&p::Cluster {
+                name: "c".into(),
+                original_dst_lb_config: Some(p::OriginalDstLbConfig {
+                    upstream_port_override: Some(p::UInt32Value { value }),
+                }),
+                ..Default::default()
+            })
+            .map(|c| c.port_override)
+        };
+        assert_eq!(port_override(65535), Ok(Some(65535)));
+        let e = port_override(65616).expect_err("refused");
+        assert!(e.contains("upstream_port_override 65616"), "{e}");
+        let bind = |port: u32| {
+            cluster(&p::Cluster {
+                name: "c".into(),
+                upstream_bind_config: Some(p::BindConfig {
+                    source_address: Some(socket(port)),
+                }),
+                ..Default::default()
+            })
+            .map(|c| c.bind.map(|a| a.port()))
+        };
+        assert_eq!(bind(0), Ok(Some(0)));
+        let e = bind(65616).expect_err("refused");
+        assert!(e.contains("source_address port 65616"), "{e}");
+
+        let redirect = |port_redirect: u32| {
+            redirect_cfg(&p::RedirectAction {
+                port_redirect,
+                ..Default::default()
+            })
+            .map(|r| r.port)
+        };
+        assert_eq!(redirect(65535), Ok(Some(65535)));
+        let e = redirect(65616).expect_err("refused");
+        assert!(e.contains("port_redirect 65616"), "{e}");
+
+        let retry = retry_policy(&p::RetryPolicy {
+            retriable_status_codes: vec![65536 + 502, 503],
+            ..Default::default()
+        });
+        assert_eq!(retry.retriable_status_codes, [503]);
     }
 }
