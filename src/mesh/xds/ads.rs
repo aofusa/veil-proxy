@@ -109,14 +109,17 @@ enum Role {
     /// サイドカー。分からない種類もこちら（待つ場面が多い側）
     #[default]
     Sidecar,
-    /// ゲートウェイ・waypoint
+    /// waypoint（1 つの名前空間・サービスアカウントの持ち物）
+    Waypoint,
+    /// ゲートウェイ（複数の人の設定が載る。`router`・`agentgateway`）
     Gateway,
 }
 
 impl Role {
     fn from_node_id(id: &str) -> Self {
         match id.split('~').next().unwrap_or("") {
-            "router" | "waypoint" | "agentgateway" => Role::Gateway,
+            "waypoint" => Role::Waypoint,
+            "router" | "agentgateway" => Role::Gateway,
             _ => Role::Sidecar,
         }
     }
@@ -129,7 +132,8 @@ impl Role {
 struct Gate {
     role: Role,
     /// 待っている LDS の資源の名前: 当てた版が一度も無いまま断った、ポートを開く受け口と内部の受け口／当てた版が
-    /// 一度も無いまま復号できなかった名前／当てたが閉じた鎖の在る受け口（[`Gate::waits_for_closed`]）
+    /// 一度も無いまま復号できなかった名前／当てたが閉じた鎖の在る受け口（[`Gate::waits_for_closed`]）。
+    /// ゲートウェイは、使える受け口（[`serves`]）が 1 つでも在れば、これが空でなくても待たない
     unmet: BTreeSet<String>,
     /// 名前も読めない資源が在った（次に LDS を断らず処理するまで）
     nameless: bool,
@@ -139,17 +143,16 @@ struct Gate {
 
 impl Gate {
     /// 当てた受け口の閉じた鎖で、準備を待つか。サイドカーは受信側のポートを開く受け口（virtualInbound）の鎖が 1 本でも
-    /// 閉じていれば。ゲートウェイ・waypoint は、ポートを開く受け口の鎖が全部閉じた時だけ（1 人の設定で全員の入れ替えを
-    /// 止めない）。`noted` は、変換が何かを閉じたか（終端のフィルタの無い鎖を、閉じた物と数えないため）
+    /// 閉じていれば。ゲートウェイ・waypoint は、ポートを開く受け口の鎖が全部閉じた時だけ。`noted` は、変換が何かを
+    /// 閉じたか（終端のフィルタの無い鎖を、閉じた物と数えないため）
     fn waits_for_closed(&self, ml: &MeshListener, noted: bool) -> bool {
         if !noted || !ml.bind_to_port {
             return false;
         }
-        let closed = |c: &Arc<FilterChain>| matches!(c.action, ChainAction::Close);
         let mut chains = ml.chains.iter().chain(ml.default_chain.iter()).peekable();
         match self.role {
-            Role::Sidecar => ml.direction == Direction::Inbound && chains.any(closed),
-            Role::Gateway => chains.peek().is_some() && chains.all(closed),
+            Role::Sidecar => ml.direction == Direction::Inbound && chains.any(is_closed),
+            Role::Waypoint | Role::Gateway => chains.peek().is_some() && chains.all(is_closed),
         }
     }
 
@@ -162,18 +165,39 @@ impl Gate {
         }
     }
 
-    /// LDS の応答を 1 つ処理した後。`nameless` は名前の読めない資源が在った、`rejected` は断った資源が在った。
-    /// 待つ物が無ければ `true`（その応答は成功として数え、ready になる）
-    fn settle(&mut self, nameless: bool, rejected: bool) -> bool {
+    /// LDS の応答を 1 つ処理した後。`nameless` は名前の読めない資源が在った、`rejected` は断った資源が在った、
+    /// `serving` は使える受け口（[`serves`]）が当たっている。待つ物が無ければ `true`（その応答は成功として数え、
+    /// ready になる）
+    ///
+    /// 共有のゲートウェイは、`serving` なら待たない。閉じた・断った受け口は ready かどうかに関わらず閉じているので、
+    /// 待っても安全にならず、1 人の設定が全員の新しい Pod を止めるだけになる
+    fn settle(&mut self, nameless: bool, rejected: bool, serving: bool) -> bool {
         if nameless {
             self.nameless = true;
         } else if !rejected {
             self.nameless = false;
         }
-        let clean = self.unmet.is_empty() && !self.nameless;
+        let clean =
+            (self.unmet.is_empty() && !self.nameless) || (self.role == Role::Gateway && serving);
         self.ready |= clean;
         clean
     }
+}
+
+/// 接続を閉じる鎖か
+fn is_closed(c: &Arc<FilterChain>) -> bool {
+    matches!(c.action, ChainAction::Close)
+}
+
+/// 使える受け口か（ポートを開き、閉じていない鎖が 1 本でも在る）
+// B-1175
+fn serves(ml: &MeshListener) -> bool {
+    ml.bind_to_port
+        && ml
+            .chains
+            .iter()
+            .chain(ml.default_chain.iter())
+            .any(|c| !is_closed(c))
 }
 
 /// ポートを開く受け口か内部の受け口か（元の宛先で渡されるだけの受け口は、置き物が宛先を閉じる。B-1111）
@@ -921,7 +945,8 @@ fn apply_listeners(
     let st = state();
     st.lds_updates.fetch_add(1, Ordering::Relaxed);
     // B-1175: 待つ受け口が在る間は、成功と数えず ready にしない（pilot-agent は `update_success` が 0 の間 ready にしない）
-    if subs.gate.settle(nameless, rejected) {
+    let serving = subs.listeners.values().any(|l| serves(l));
+    if subs.gate.settle(nameless, rejected, serving) {
         st.lds_success.fetch_add(1, Ordering::Relaxed);
     }
     if subs.gate.ready {
@@ -3122,18 +3147,21 @@ mod tests {
         assert!(subs.gate.ready);
     }
 
-    /// 役割はノードの id の先頭で決まる。ゲートウェイ・waypoint は、ポートを開く受け口の鎖が全部閉じた時だけ待つ。
+    /// 役割はノードの id の先頭で決まる。受け口が 1 つなら、ゲートウェイ・waypoint は鎖が全部閉じた時だけ待つ。
     /// サイドカーは送信側の閉じた鎖を待たない
     #[test]
     #[serial_test::serial(trust_gen)]
     fn b1175_closed_chains_wait_by_role() {
         let id = |t: &str| Role::from_node_id(&format!("{t}~10.0.0.1~a.ns~ns.svc.cluster.local"));
         assert_eq!(id("sidecar"), Role::Sidecar);
+        assert_eq!(id("router"), Role::Gateway);
+        assert_eq!(id("agentgateway"), Role::Gateway);
+        assert_eq!(id("waypoint"), Role::Waypoint);
         assert_eq!(id("unknown"), Role::Sidecar);
         assert_eq!(Role::from_node_id(""), Role::Sidecar);
         let some = vec![b1175_good(), b1175_closed()];
         let all = vec![b1175_closed()];
-        for node in ["router", "waypoint"] {
+        for node in ["router", "agentgateway", "waypoint"] {
             for (chains, waits) in [(&some, false), (&all, true)] {
                 for inbound in [true, false] {
                     let mut subs = Subs::default();
@@ -3150,6 +3178,99 @@ mod tests {
             let l = b1175_bound("b1175-out", false, chains);
             assert!(b1175_apply(b1111_lds(&[l], &[]), &mut subs));
         }
+    }
+
+    /// 応答に、名前も中身も読めない資源を足す
+    fn b1175_with_nameless(mut resp: p::DeltaDiscoveryResponse) -> p::DeltaDiscoveryResponse {
+        resp.resources.append(&mut b1175_undecodable("").resources);
+        resp
+    }
+
+    /// 応答を新しい購読に当てて（成功と数えたか, ready, NACK を返したか）を返し、名前を削除して片付ける
+    fn b1175_once(role: Role, resp: p::DeltaDiscoveryResponse) -> (bool, bool, bool) {
+        let mut subs = Subs::default();
+        subs.gate.role = role;
+        let names: Vec<String> = resp.resources.iter().map(|r| r.name.clone()).collect();
+        let before = b1175_success();
+        let out = handle(resp, &mut subs);
+        let counted = b1175_success() > before;
+        let nack = out[0].error_detail.is_some();
+        let ready = subs.gate.ready;
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        handle(b1111_lds(&[], &names), &mut subs);
+        (counted, ready, nack)
+    }
+
+    /// 共有のゲートウェイは、使える受け口が 1 つでも在れば、ほかの閉じた・断った受け口を待たない（NACK は返す）。
+    /// waypoint とサイドカーは待つ
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1175_gateway_with_a_serving_listener_is_ready() {
+        let good = || b1175_bound("b1175-gw-good", true, vec![b1175_good()]);
+        let closed = || b1175_bound("b1175-gw-closed", true, vec![b1175_closed()]);
+        let refused = || b1175_refused("b1175-gw-refused");
+        let others = || {
+            [
+                ("closed", b1111_lds(&[closed(), good()], &[])),
+                ("refused", b1111_lds(&[refused(), good()], &[])),
+                ("nameless", b1175_with_nameless(b1111_lds(&[good()], &[]))),
+            ]
+        };
+        for (what, resp) in others() {
+            let got = b1175_once(Role::Gateway, resp);
+            assert_eq!(got, (true, true, true), "gateway {what}");
+        }
+        for role in [Role::Waypoint, Role::Sidecar] {
+            for (what, resp) in others() {
+                let got = b1175_once(role, resp);
+                assert_eq!(got, (false, false, true), "{role:?} {what}");
+            }
+        }
+        let empty = b1175_once(Role::Gateway, b1111_lds(&[], &[]));
+        assert_eq!(empty, (true, true, false), "empty");
+    }
+
+    /// ゲートウェイでも、使える受け口が 1 つも無い間は待つ。ポートを開かない受け口は、使える受け口に数えない
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1175_gateway_without_a_serving_listener_waits() {
+        let closed = |name: &str| b1175_bound(name, false, vec![b1175_closed()]);
+        let two_closed = [closed("b1175-none-a"), closed("b1175-none-b")];
+        let all_refused = [b1175_refused("b1175-none-a"), b1175_refused("b1175-none-b")];
+        // 鎖は開いているが、ポートを開かない
+        let mut unbound = b1111_outbound("b1175-none-svc", "192.0.2.77:41178", true);
+        unbound.filter_chains = vec![b1175_good()];
+        let unbound_only = [closed("b1175-none-a"), unbound];
+        for (what, listeners) in [
+            ("closed", two_closed.clone()),
+            ("refused", all_refused),
+            ("unbound", unbound_only),
+        ] {
+            let got = b1175_once(Role::Gateway, b1111_lds(&listeners, &[]));
+            assert_eq!(got, (false, false, true), "{what}");
+        }
+        // 片方が使える版になれば ready。閉じたままの受け口の理由は出続ける
+        let mut subs = Subs::default();
+        subs.gate.role = Role::Gateway;
+        assert!(!b1175_apply(b1111_lds(&two_closed, &[]), &mut subs));
+        assert!(!subs.gate.ready);
+        let fixed = b1175_bound("b1175-none-a", false, vec![b1175_good()]);
+        assert!(b1175_apply(b1111_lds(&[fixed], &[]), &mut subs));
+        assert!(subs.gate.ready);
+        let dump: serde_json::Value =
+            serde_json::from_str(&super::super::dump::config_dump("")).unwrap();
+        let listeners = dump["configs"][2]["dynamic_listeners"].as_array().unwrap();
+        let entry = listeners
+            .iter()
+            .find(|e| e["name"] == "b1175-none-b")
+            .expect("closed listener");
+        assert!(entry["error_state"]["details"].is_string(), "{entry}");
+        // 閉じた受け口を出し直されても、NACK を返し、成功と数える
+        let before = b1175_success();
+        let out = handle(b1111_lds(&[closed("b1175-none-b")], &[]), &mut subs);
+        assert!(out[0].error_detail.is_some(), "no NACK");
+        assert!(b1175_success() > before);
+        handle(b1111_lds(&[], &["b1175-none-a", "b1175-none-b"]), &mut subs);
     }
 
     /// 認可の規則・ルートだけが閉じた受け口は「受け入れた」（NACK は返す）
@@ -3291,8 +3412,10 @@ mod tests {
             .chain(SCENES.iter().map(|(s, _)| *s))
         {
             let mut subs = Subs::default();
-            if scene.ends_with("gateway") || scene == "waypoint" {
+            if scene.ends_with("gateway") {
                 subs.gate.role = Role::Gateway;
+            } else if scene == "waypoint" {
+                subs.gate.role = Role::Waypoint;
             }
             for resp in scene_responses(scene) {
                 handle(resp, &mut subs);
