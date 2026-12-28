@@ -686,7 +686,7 @@ fn f431_u4_3_ecds_keeps_the_previous_filter_for_unknown_numbers() {
 }
 
 /// F-431: TLS の在る・無いクラスタの更新を断った時、前の版を残すのは、更新の求める TLS を外したままにしない時だけ。ファイルの失敗は
-/// 送り方が前と同じ時だけ、知らない番号は、平文へ TLS を足す時のほか
+/// 送り方と TLS の検証に効く欄が前と同じ時だけ、知らない番号は、平文へ TLS を足す時と、更新に無い平文の道が残る時のほか
 #[test]
 #[serial_test::serial(trust_gen)]
 fn f431_u4_3b_cluster_updates_never_leave_the_requested_tls_off() {
@@ -736,6 +736,20 @@ fn f431_u4_3b_cluster_updates_never_leave_the_requested_tls_off() {
     let good = tls(anchors(&ca.pem, ""), b"");
     let listed = |path: &str| tls(anchors(&ca.pem, path), b"");
     let strange = tls(anchors(&ca.pem, ""), &unknown);
+    // 条件が `tlsMode` = `value`（`Value` の欄）の `TransportSocketMatch.match`
+    let tls_mode = |value: Vec<u8>| f(2, f(1, cat(&[f(1, "tlsMode"), f(2, value)])));
+    let sidecar = tls_mode(f(3, "istio"));
+    let anything = f(2, "");
+    // Istio の自動 mTLS の形: サイドカーの在る相手は TLS、ほかは平文
+    let auto = |socket: &[u8]| cat(&[matched(socket, &sidecar), matched(&raw, &anything)]);
+    let original_dst = n(2, 4);
+    // `HttpProtocolOptions.upstream_http_protocol_options.auto_san_validation`
+    let auto_san = {
+        let options = any(p::T_HTTP_PROTOCOL_OPTIONS, &f(2, n(2, 1)));
+        let key = "envoy.extensions.upstreams.http.v3.HttpProtocolOptions";
+        f(36, cat(&[f(1, key), f(2, options)]))
+    };
+    let assignment = |name: &str| f(33, f(1, name));
 
     let (crl, number) = (
         "cannot read the certificate revocation list",
@@ -855,6 +869,102 @@ fn f431_u4_3b_cluster_updates_never_leave_the_requested_tls_off() {
             default(&inner(&raw)),
             default(&with_unknown(inner(&raw))),
             "TransportSocket.99",
+            true,
+        ),
+        // 平文の道。前の版に在って更新に無ければ閉じる
+        (
+            "number: auto mTLS to TLS",
+            auto(&good),
+            default(&strange),
+            number,
+            false,
+        ),
+        (
+            "number: auto mTLS to auto mTLS",
+            auto(&good),
+            auto(&strange),
+            number,
+            true,
+        ),
+        (
+            "number: TLS to auto mTLS",
+            default(&good),
+            auto(&strange),
+            number,
+            true,
+        ),
+        (
+            "number: TLS to plaintext",
+            default(&good),
+            default(&with_unknown(raw.clone())),
+            "TransportSocket.99",
+            true,
+        ),
+        // 何にでも一致する項の後ろ（平文のクラスタの送り方）には届かない
+        (
+            "number: auto mTLS to TLS for every match",
+            auto(&good),
+            cat(&[matched(&strange, &sidecar), matched(&good, &anything)]),
+            number,
+            false,
+        ),
+        // 文字列でない条件は変換で落ちるので、その項は何にでも一致する
+        (
+            "number: auto mTLS to TLS for a non-string match",
+            auto(&good),
+            cat(&[
+                matched(&strange, &tls_mode(n(4, 1))),
+                matched(&raw, &anything),
+            ]),
+            number,
+            false,
+        ),
+        // ORIGINAL_DST は一致の表を引かない
+        (
+            "number: auto mTLS to original destination TLS",
+            auto(&good),
+            cat(&[
+                original_dst.clone(),
+                matched(&raw, &anything),
+                default(&strange),
+            ]),
+            number,
+            false,
+        ),
+        // ファイルの失敗では、送り方の外の、検証と送り方の選び方に効く欄も比べる
+        (
+            "file: auto_san_validation is added",
+            default(&listed(file)),
+            cat(&[default(&listed(file)), auto_san.clone()]),
+            crl,
+            false,
+        ),
+        (
+            "file: the same protocol options",
+            cat(&[default(&listed(file)), auto_san.clone()]),
+            cat(&[default(&listed(file)), auto_san.clone()]),
+            crl,
+            true,
+        ),
+        (
+            "file: the type changes",
+            default(&listed(file)),
+            cat(&[original_dst.clone(), default(&listed(file))]),
+            crl,
+            false,
+        ),
+        (
+            "file: other endpoints for the matches",
+            cat(&[matched(&listed(file), b""), assignment("a")]),
+            cat(&[matched(&listed(file), b""), assignment("b")]),
+            crl,
+            false,
+        ),
+        (
+            "file: other endpoints without matches",
+            cat(&[default(&listed(file)), assignment("a")]),
+            cat(&[default(&listed(file)), assignment("b")]),
+            crl,
             true,
         ),
     ];

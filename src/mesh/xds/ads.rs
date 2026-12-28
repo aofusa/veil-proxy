@@ -674,18 +674,28 @@ fn decode_resources<M: Message + Default + WireKnown>(
 
 /// 断った更新 `new` の代わりに、当てた版 `old` を残してよいか。残すのは、更新が求める TLS を外したままにしない時だけ:
 ///
-/// - ファイルの状態に依る失敗: 送り方（`transport_socket`・`transport_socket_matches`）が同じ時だけ。違えば、残した版の検証が
-///   更新の求める物より弱い事が在る
-/// - 型の宣言に無い番号（veil より新しい制御プレーン）: 当てた版に TLS が無く、更新に在る時のほか。送り方が同じ事は求めない
-///   （制御プレーンが TLS の設定に番号を 1 つ足しただけで、全部のクラスタが閉じる）
+/// - ファイルの状態に依る失敗: 送り方と TLS の検証に効く欄が同じ時だけ。違えば、残した版の検証が更新の求める物より
+///   弱い事が在る
+/// - 型の宣言に無い番号（veil より新しい制御プレーン）: 当てた版に TLS が無く更新に在る時と、当てた版に平文で送る道が在り
+///   更新に無い時のほか。送り方が同じ事は求めない（制御プレーンが TLS の設定に番号を 1 つ足しただけで、全部のクラスタが
+///   閉じる）
 // F-431
 fn keeps_previous(old: &p::Cluster, new: &p::Cluster, found: &Unreads) -> bool {
     if found.environment {
         // ファイルを読む前に、断る欄が無い事は確かめてある。中身の `Any` はバイト列のまま比べる
         return old.transport_socket == new.transport_socket
-            && old.transport_socket_matches == new.transport_socket_matches;
+            && old.transport_socket_matches == new.transport_socket_matches
+            // `auto_sni`・`auto_san_validation` はここ。TLS に関わらない所だけの違いでも閉じる（安全な側の近似）
+            && old.typed_extension_protocol_options == new.typed_extension_protocol_options
+            // ORIGINAL_DST は一致の表を引かない
+            && old.r#type == new.r#type
+            // 一致の表の在る静的・DNS のクラスタは、接続先のメタデータが送り方を選ぶ
+            && (old.transport_socket_matches.is_empty()
+                || old.load_assignment == new.load_assignment);
     }
-    !found.keep.is_empty() && (translate::asks_for_tls(old) || !translate::asks_for_tls(new))
+    !found.keep.is_empty()
+        && (translate::asks_for_tls(old) || !translate::asks_for_tls(new))
+        && (!translate::allows_plaintext(old) || translate::allows_plaintext(new))
 }
 
 fn apply_clusters(

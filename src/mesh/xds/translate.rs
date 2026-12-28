@@ -860,6 +860,27 @@ pub(super) fn asks_for_tls(c: &p::Cluster) -> bool {
         .any(|ts| ts.is_none_or(|ts| !plaintext_socket(ts)))
 }
 
+/// クラスタに平文で送る道が在るか。数え方は、変換（[`cluster_with`]）と接続先ごとの選び方（`ClusterCfg::tls_for`）に
+/// 合わせる: 一致の表を前から見て、条件の空の項（文字列の値が 1 つも無い物も空）で終わり。抜ければ `transport_socket`。
+/// ORIGINAL_DST は一致の表を引かない
+// F-431
+pub(super) fn allows_plaintext(c: &p::Cluster) -> bool {
+    if c.r#type != 4 {
+        for m in &c.transport_socket_matches {
+            if m.transport_socket.as_ref().is_some_and(plaintext_socket) {
+                return true;
+            }
+            if m.r#match
+                .as_ref()
+                .is_none_or(|s| struct_strings(s).is_empty())
+            {
+                return false;
+            }
+        }
+    }
+    c.transport_socket.as_ref().is_none_or(plaintext_socket)
+}
+
 fn transport_socket_upstream(
     ts: &p::TransportSocket,
     auto_sni: bool,
