@@ -1930,14 +1930,31 @@ fn virtual_host(vh: &p::VirtualHost, reg: &mut Registry) -> VirtualHost {
     }
 }
 
-/// `typed_per_filter_config` の鍵が、veil の読む物（cors・fault）か、書き手が無視してよいとした物（`route.v3.FilterConfig` の
-/// `is_optional`）だけか。ほかの鍵（ルート単位の認可・流量の制限など）を捨てると、そのルートだけ緩く動くので、置かれた段を閉じる
+/// veil の読む上書きか。鍵が cors・fault で、値（か `route.v3.FilterConfig` の包みの中身）がその型の物。包みは、中身が
+/// 無い物と `disabled` の物も読む（中身を使わない）
+// B-1295: 鍵だけを見ると、cors の鍵に書いたルート単位の認可などを黙って捨てる
+fn is_read_override(key: &str, v: &p::Any) -> bool {
+    let own = match key {
+        CORS_FILTER => T_CORS,
+        FAULT_FILTER => p::T_FAULT,
+        _ => return false,
+    };
+    if v.type_url != T_ROUTE_FILTER_CONFIG {
+        return inner_type(v) == own;
+    }
+    filter_config_wrapper(v)
+        .is_some_and(|w| w.disabled || w.config.as_ref().is_none_or(|c| inner_type(c) == own))
+}
+
+/// `typed_per_filter_config` の項が、veil の読む物（[`is_read_override`]）か、書き手が無視してよいとした物
+/// （`route.v3.FilterConfig` の `is_optional`）だけか。ほかの項（ルート単位の認可・流量の制限など）を捨てると、そのルートだけ
+/// 緩く動くので、置かれた段を閉じる
 // B-1028
 fn known_overrides(m: &HashMap<String, p::Any>) -> R<()> {
     let unknown = m
         .iter()
         .filter(|(k, v)| {
-            if matches!(k.as_str(), CORS_FILTER | FAULT_FILTER) {
+            if is_read_override(k, v) {
                 return false;
             }
             let optional = filter_config_wrapper(v).is_some_and(|w| w.is_optional);

@@ -1057,3 +1057,80 @@ fn f431_u4_1b_disabled_route_fault_wrapper_is_honored() {
         }
     });
 }
+
+/// `cors`・`fault` の鍵も、値（か `FilterConfig` の包みの中身）がその型でなければ知らない鍵と同じ: 置かれた段を閉じ、
+/// `is_optional` の包みだけ読み飛ばす
+// B-1295
+#[test]
+fn b1295_cors_and_fault_keys_of_another_type_close_the_level() {
+    if no_runtime() {
+        return;
+    }
+    const T_WRAPPER: &str = "type.googleapis.com/envoy.config.route.v3.FilterConfig";
+    const T_CORS: &str = "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy";
+    let cors = "envoy.filters.http.cors";
+    let fault = "envoy.filters.http.fault";
+    let direct = |key: &str, url: &str| entry(key, &any(url, b""));
+    let wrapped = |key: &str, url: &str, more: Vec<u8>| {
+        entry(key, &any(T_WRAPPER, &cat(&[f(1, any(url, b"")), more])))
+    };
+    let typed_struct = |key: &str, url: &str| entry(key, &any(p::T_TYPED_STRUCT_UDPA, &f(1, url)));
+    let mut cases = Vec::new();
+    for (key, own, other) in [(cors, T_CORS, p::T_FAULT), (fault, p::T_FAULT, T_CORS)] {
+        for (what, value, two) in [
+            ("own type", direct(key, own), 200),
+            ("own type wrapped", wrapped(key, own, Vec::new()), 200),
+            ("own type in a TypedStruct", typed_struct(key, own), 200),
+            ("disabled", entry(key, &any(T_WRAPPER, &n(3, 1))), 200),
+            ("authorization", direct(key, T_ROUTE_RBAC), 500),
+            ("the other filter's type", direct(key, other), 500),
+            ("longer type", direct(key, &format!("{own}X")), 500),
+            (
+                "TypedStruct of another type",
+                typed_struct(key, T_ROUTE_RBAC),
+                500,
+            ),
+            (
+                "wrapped authorization",
+                wrapped(key, T_ROUTE_RBAC, Vec::new()),
+                500,
+            ),
+            (
+                "optional wrapped authorization",
+                wrapped(key, T_ROUTE_RBAC, n(2, 1)),
+                200,
+            ),
+            (
+                "unreadable wrapper",
+                entry(key, &any(T_WRAPPER, &[0x08])),
+                500,
+            ),
+        ] {
+            cases.push((format!("{key} {what}"), value, two));
+        }
+    }
+    crate::runtime::block_on(async move {
+        let mut wrong = Vec::new();
+        for (what, value, two) in cases {
+            // ルートの鍵は `Route` の 13、仮想ホストの鍵は `VirtualHost` の 15
+            for (level, tag) in [("route", 13), ("virtual host", 15)] {
+                let more = f(tag, &value);
+                let (on_route, on_host) = match level {
+                    "route" => (more, Vec::new()),
+                    _ => (Vec::new(), more),
+                };
+                let rc = cat(&[
+                    f(1, "rc"),
+                    vhost("svc", &[route("r", &prefix("/"), on_route), on_host]),
+                ]);
+                for (kind, t) in tables(&rc) {
+                    let got = statuses(Vec::new(), &t.got, &[("svc", "/two", "")]).await;
+                    if got != [two] || t.closed.is_some() != (two == 500) {
+                        wrong.push(format!("{kind} {what} {level}: {got:?} {:?}", t.closed));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
