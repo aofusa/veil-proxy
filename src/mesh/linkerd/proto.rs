@@ -249,8 +249,7 @@ pub struct WeightedAddrSet {
         8,
         "http2",
         "windows and keep-alive of the HTTP/2 connection; veil uses its own"
-    ),
-    ignore(9, "resource_ref", "names the resource of the endpoint")
+    )
 )]
 pub struct WeightedAddr {
     #[prost(message, optional, tag = "1")]
