@@ -408,16 +408,7 @@ pub(super) async fn serve_port(
     // 判定する（届かないまま認可せずにアプリへ中継していた。制御プレーンが遅い・識別子の発行待ちでも開かない）
     let ic = match discovery::inbound(dst.port()).await {
         Ok(Some(ic)) => ic,
-        Ok(None) => std::sync::Arc::new(discovery::default_inbound(cfg, dst.port())),
-        // B-1335: ポリシーを待つ接続が上限を超えた。既定のポリシーで通さずに閉じる
-        Err(_) => {
-            ftlog::debug!(
-                "[linkerd] inbound from {} to {} closed: too many connections are waiting for a policy",
-                peer,
-                dst
-            );
-            return;
-        }
+        Ok(None) | Err(_) => std::sync::Arc::new(discovery::default_inbound(cfg, dst.port())),
     };
     if !ic.accepts(dst.ip()) {
         ftlog::debug!(

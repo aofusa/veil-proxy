@@ -100,9 +100,7 @@ impl AdminPeer {
         let port = cfg.admin_addr.port();
         let ic = match super::discovery::inbound_for_admin(port).await {
             Ok(Some(ic)) => ic,
-            Ok(None) => Arc::new(super::discovery::default_inbound(cfg, port)),
-            // B-1335: 待つ数の上限を超えた要求は許さない（既定のポリシーで通さない）
-            Err(_) => return false,
+            Ok(None) | Err(_) => Arc::new(super::discovery::default_inbound(cfg, port)),
         };
         self.allowed_by(&ic, method, target, authority, headers)
     }
