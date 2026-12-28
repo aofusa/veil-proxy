@@ -724,7 +724,7 @@ fn backend_slot(
     };
     let key = (
         name.clone(),
-        forward.as_ref().map_or_else(Vec::new, peer_key),
+        Vec::<u8>::new(),
     );
     let mut backends = BACKENDS.lock().unwrap_or_else(|e| e.into_inner());
     let slot = match backends.get(&key) {
