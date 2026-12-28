@@ -532,7 +532,7 @@ mod admin_access_tests {
         let fill = |kind: Waiter| -> Vec<Waiting> {
             std::iter::from_fn(|| Waiting::enter(kind)).collect()
         };
-        crate::runtime::block_on(async {
+        crate::runtime::block_on(async move {
             // 受ける側の接続の枠を埋めても、管理ポートの要求は待てる（すぐには返らない）
             let inbound = fill(Waiter::Inbound);
             let mut waiting = Box::pin(who.policy_allows(b"GET", b"/metrics", b"a", &[]));
