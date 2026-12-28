@@ -463,7 +463,7 @@ fn convert(r: &Rbac, action: RbacAction, found: &mut Unreads) -> (Vec<Converted>
         let mut cx = Cx::new(action);
         let mut hits = match found.refused.is_empty() {
             true => Unreads::default(),
-            false => found.take_under(&[
+            false => found.clone().take_under(&[
                 Seg::Field("rules"),
                 Seg::Field("policies"),
                 Seg::Key(name.clone()),
