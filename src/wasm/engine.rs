@@ -4247,6 +4247,9 @@ impl Rig<'_> {
     ) -> anyhow::Result<(Store<HostState>, wasmtime::Instance)> {
         let mut wait = SlotWait::new(slots.map(EngineResidents::share));
         wait.enter().await;
+        if slots.is_none() {
+            store.data_mut().permit = Some(super::resident_set::InstancePermit::new(None));
+        }
         let instance = loop {
             if let Some(slots) = slots {
                 match slots.permit() {
