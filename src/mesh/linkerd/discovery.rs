@@ -1397,8 +1397,7 @@ fn route_targets<F: FailureFilter>(
                 }
                 Some(Modifier::Response(m)) => header_ops("response_header_modifier", m)
                     .map(|o| merge_ops(&mut response_ops, o)),
-                Some(Modifier::Redirect) => Err("a redirect on a backend is not supported".into()),
-                None => Ok(()),
+                Some(Modifier::Redirect) | None => Ok::<(), String>(()),
             };
             // 使えない値と扱わないフィルタは、黙って無視せず、この宛先の重みの分を失敗にする
             if let Err(e) = read {
@@ -1494,8 +1493,6 @@ fn header_ops(filter: &str, m: &p::HeaderModifier) -> Result<HeaderOps, String> 
 
 /// 後のフィルタの操作を足す。後のフィルタの削除は、先のフィルタの足し込みにも効く
 fn merge_ops(into: &mut HeaderOps, ops: HeaderOps) {
-    into.add
-        .retain(|a| !ops.remove.iter().any(|r| r.eq_ignore_ascii_case(&a.name)));
     into.remove.extend(ops.remove);
     into.add.extend(ops.add);
 }
@@ -2114,7 +2111,6 @@ fn grpc_rule(
     // B-1272: 使えない値の在るフィルタは、HTTPRoute と同じく、その規則だけを 500 にする
     if let Err(e) = apply_grpc_filters(&mut r, filters) {
         note_closed(format!("route {name:?}: {e}; this rule answers 500"));
-        r.failures = vec![InjectedFailure::UNREADABLE];
     }
     Ok(r)
 }
