@@ -436,7 +436,7 @@ fn f431_u4_3_neighbours_of_a_closed_rule_are_kept() {
     }
     let unread = f(4, cat(&[f(1, "x-a"), n(7, 1), f(99, "x")]));
     let either = f(2, cat(&[f(1, unread), f(1, path("/one"))]));
-    let policies = |action: i64| {
+    let policies = move |action: i64| {
         let policy = |name: &str, body: Vec<u8>| f(2, entry(name, &body));
         cat(&[
             n(1, action),
