@@ -218,6 +218,111 @@ class StaticCacheOptionsTest(unittest.TestCase):
         self.assertFalse(proxy_ab.accepts_gzip("h1_file_54k"))
 
 
+class ProxyCompressedTest(unittest.TestCase):
+    """B-1234: `--proxy-compressed` の行・ルート・上流（付けなければ構成も行の一覧も前と同じ）。"""
+
+    NAMES = [f"{p}_zproxy_{s}" for s, ps in (("3b", ("h1", "h2c", "h2", "h3")), ("54k", ("h1", "h2c", "h2", "h3", "h1tls")),
+                                             ("1m", ("h1", "h2c", "h2", "h3", "h1tls"))) for p in ps]
+    NAMES += ["h2c_zproxy_1m_br", "h2c_zproxy_1m_zstd", "h1_zproxy_1m_nolen", "h2c_zproxy_1m_nolen"]
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.work = Path(self.dir.name)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def config(self, **kw):
+        path = self.work / "config.toml"
+        proxy_ab.write_config(path, self.work, 1, False, True, None, **kw)
+        return path.read_text()
+
+    def nginx(self, **kw):
+        path = self.work / "nginx.conf"
+        proxy_ab.write_nginx(path, self.work, 4, **kw)
+        return path.read_text()
+
+    def test_cases_are_added_only_with_the_flag(self):
+        plain, with_flag = proxy_ab.cases(), proxy_ab.cases(proxy_compressed=True)
+        self.assertFalse(any("zproxy" in c[0] for c in plain))
+        self.assertEqual(with_flag[:len(plain)], plain)
+        added = with_flag[len(plain):]
+        self.assertEqual([c[0] for c in added], self.NAMES)
+        self.assertLessEqual(len(added), 20)
+        self.assertTrue(all(proxy_ab.is_proxied(n) for n in self.NAMES))
+        for name, tool, url in added:
+            self.assertEqual(proxy_ab.active_ports(name, tool, url)[1], proxy_ab.BACKEND)
+            self.assertIn("/zp/", url)
+            self.assertEqual("/nolen/" in url, name.endswith("_nolen"))
+
+    def test_config_only_adds_the_route(self):
+        plain, with_flag = self.config(), self.config(proxy_compressed=True)
+        self.assertNotIn('"/zp/*"', plain)
+        route = ('\n[[route]]\n[route.conditions]\npath = "/zp/*"\n[route.action]\ntype = "Proxy"\nupstream = "backend"\n'
+                 '[route.security]\nallowed_methods = ["HEAD", "GET"]\n[route.compression]\nenabled = true\n'
+                 'preferred_encodings = ["zstd", "br", "gzip"]\nmin_size = 1024\n')
+        self.assertEqual(with_flag.count(route), 1)
+        self.assertEqual(with_flag.replace(route, ""), plain)
+        self.assertLess(with_flag.index('path = "/zp/*"'), with_flag.index('path = "/"\n'))
+
+    def test_nginx_only_adds_the_nolen_location(self):
+        plain, with_flag = self.nginx(), self.nginx(proxy_compressed=True)
+        self.assertNotIn("ssi", plain)
+        self.assertEqual(with_flag.replace(proxy_ab.NGINX_NOLEN_LOCATION, ""), plain)
+        for directive in ("add_header", "expires", "gzip"):
+            self.assertNotIn(directive, with_flag)
+
+    def test_upstream_files_only_with_the_flag(self):
+        made = {}
+        real = proxy_ab.subprocess.run
+        proxy_ab.subprocess.run = lambda *a, **kw: None  # 証明書は要らない
+        try:
+            for flag in (False, True):
+                work = self.work / str(flag)
+                work.mkdir()
+                proxy_ab.prepare(work, proxy_compressed=flag)
+                made[flag] = {str(p.relative_to(work)) for p in work.rglob("*")}
+        finally:
+            proxy_ab.subprocess.run = real
+        self.assertEqual(made[True] - made[False],
+                         {"up/1m.html", "up/nolen", "up/nolen/1m.html", "up/zp", "up/zp/3b.html", "up/zp/index.html",
+                          "up/zp/1m.html", "up/zp/nolen", "up/zp/nolen/1m.html"})
+        self.assertEqual(made[False] - made[True], set())
+
+    def test_the_large_document_is_deterministic_and_moderately_compressible(self):
+        doc = proxy_ab.compressible_1m()
+        self.assertEqual(len(doc), 1 << 20)
+        self.assertEqual(doc, proxy_ab.compressible_1m())
+        ratio = len(proxy_ab.gzip.compress(doc, 4, mtime=0)) / len(doc)
+        self.assertTrue(0.1 < ratio < 0.6, ratio)
+
+    def test_accept_encoding_headers(self):
+        self.assertTrue(proxy_ab.accepts_gzip("h1_zproxy_3b"))
+        self.assertTrue(proxy_ab.accepts_gzip("h2c_zproxy_1m_nolen"))
+        self.assertFalse(proxy_ab.accepts_gzip("h2c_zproxy_1m_br"))
+        self.assertFalse(proxy_ab.accepts_gzip("h2c_zproxy_1m_zstd"))
+        self.assertIsNone(proxy_ab.accept_encoding("h2c_proxy_54k"))
+        args = types.SimpleNamespace(load_cpus="8-13", proxy_load_cpus="12-13", load_threads=6, proxy_load_threads=2,
+                                     conns=128, streams=10, h3load="/opt/h2load", post_body=Path("/tmp/post.bin"))
+        for name, tool, header in (("h1_zproxy_54k", "wrk", "Accept-Encoding: gzip"),
+                                   ("h2c_zproxy_54k", "h2load", "accept-encoding: gzip"),
+                                   ("h2c_zproxy_1m_br", "h2load", "accept-encoding: br"),
+                                   ("h2c_zproxy_1m_zstd", "h2load", "accept-encoding: zstd"),
+                                   ("h3_zproxy_1m", "h3load", "accept-encoding: gzip")):
+            cmd = proxy_ab.load_cmd(args, name, tool, "u", 5)[0]
+            self.assertEqual(cmd[cmd.index("-H") + 1], header, name)
+            self.assertEqual(cmd.count("-H"), 1, name)
+
+    def test_upstream_header_check(self):
+        ok = [("Content-Type", "text/html"), ("Content-Length", "5")]
+        self.assertIsNone(proxy_ab.check_upstream_headers("/a", ok, True))
+        self.assertIsNone(proxy_ab.check_upstream_headers("/a", ok[:1], False))
+        for headers, length_expected in ((ok, False), (ok[:1], True), (ok + [("Cache-Control", "no-transform")], True),
+                                         (ok + [("Content-Range", "bytes 0-4/5")], True),
+                                         ([("Content-Type", "application/octet-stream"), ok[1]], True)):
+            self.assertIsNotNone(proxy_ab.check_upstream_headers("/a", headers, length_expected), headers)
+
+
 class BufferedTest(unittest.TestCase):
     """F-374: `--buffered` の行とルート。付けなければ構成は前と同じ"""
 

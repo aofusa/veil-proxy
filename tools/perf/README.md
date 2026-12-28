@@ -455,6 +455,8 @@ python3 tools/perf/proxy_ab.py --base A --new B --wasm tests/fixtures/wasm/basel
 python3 tools/perf/proxy_ab.py --base A --new B --compressed --precompressed --cases '_zfile_|_pcfile_'
 # open_file_cache の無い File のルート（/c/。本体のキャッシュは有効）の行を足す（要求ごとに同じ版を入れ直す経路。F-361）
 python3 tools/perf/proxy_ab.py --base A --new B --content-only --cases '_cfile_'
+# 圧縮を有効にした中継のルート（/zp/）の行を足す（B-1234）
+python3 tools/perf/proxy_ab.py --base A --new B --proxy-compressed --cases '_zproxy_'
 
 # サーバが律速になる条件（下の注意を参照）
 python3 tools/perf/proxy_ab.py --base A --new B --server-cpus 0-3 --threads 4 --load-cpus 4-13 --load-threads 10 \
@@ -519,6 +521,15 @@ LD_LIBRARY_PATH=~/h2load-h3/lib python3 tools/perf/proxy_ab.py --base A --new B 
 - `--buffered` は `[route.buffering] mode = "full"` の転送のルート（`/b/`。上流の応答を溜めてから返す `proxy_request_buffered` の
   経路）と、`h1_buffered_3b`・`h1tls_buffered_54k`・`h2c_buffered_3b` などの行（静的配信・転送と同じ 5 プロトコル × 3B・54KB。
   HTTP/3 は `--h3load` のときだけ）を足す（F-374）。付けなければ構成は前と同じ。
+- `--proxy-compressed` は `/zp/` の転送のルート（`[route.compression]`。zstd・br・gzip、水準は既定、`min_size = 1024`）と次の行を
+  足す（B-1234）。付けなければ構成と行は前と同じ。
+  - `{h1,h2c,h2,h3}_zproxy_{3b,54k,1m}` と `h1tls_zproxy_{54k,1m}`: gzip を受け付ける要求。3b は `min_size` 未満（判定だけ）、54k は
+    丸ごと圧縮する道。54k は `x` の繰り返しでほとんどが縮み、1m は行ごとに連番とハッシュを混ぜた HTML。
+  - `h2c_zproxy_1m_br`・`h2c_zproxy_1m_zstd`: `Accept-Encoding` を br・zstd だけにする。
+  - `{h1,h2c}_zproxy_1m_nolen`: 上流が `Content-Length` を付けない（nginx の `ssi on`）。始めに nginx へ直接聞いて、長さの有無と
+    `Cache-Control`・`Content-Range` が無いことを確かめ、違えば止まる。
+  - 1m は、中継の圧縮を逐次にする前の版では本文を丸ごと集めて圧縮し、後の版では流しながら圧縮する（境は 256 KiB）。後の版は
+    `Content-Length` を付けず、塊ごとに送るので、命令数と一緒に処理量・待ち時間も見る。
 - 転送の行の上流は veil より速くないといけない。nginx が同じ物理コアの 2 スレッドだけだと、nginx 直でも 8 万 rps で飽和して、大きさにもプロトコルにも
   関係なく 6〜7 万に揃う（veil は 6 割しか動かず、比べられない）。物理コア 2 つの 4 ワーカーなら nginx 直で 28 万、転送で 20 万を超える。
   `listen` の `reuseport` を外すとワーカーの負荷が偏る。行が頭打ちに見えたら、上流へ直接 wrk を当てて確かめる。
