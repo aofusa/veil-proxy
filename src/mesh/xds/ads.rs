@@ -11,7 +11,7 @@ use super::proto as p;
 use super::translate;
 use crate::grpc::framing::GrpcFrameDecoder;
 use crate::mesh::envoy::sds;
-use crate::mesh::httpcore::collect_notes;
+use crate::mesh::httpcore::{collect_notes, ConfigNotes};
 use crate::mesh::model::*;
 use crate::mesh::state::{state, ListenerTable};
 use crate::mesh::wire::{self, Report, Unreads, WireKnown};
@@ -53,6 +53,22 @@ pub struct RawResources {
     pub refused_listeners: BTreeMap<String, SocketAddr>,
     /// 最後の NACK の理由の指紋（型 → `nack_key`）
     pub last_nack: HashMap<String, u64>,
+    /// 断っている資源の名前 → 最後の拒否の文（受け口・クラスタ・ルート。`/config_dump` の `error_state`。B-1175）。
+    /// ルートは閉じて当てた表の理由も持つ。受け入れ・削除で消すので、数は今断っている資源の数まで。文は 1 件
+    /// `MAX_LOAD_ERROR_BYTES` まで
+    pub listener_errors: BTreeMap<String, String>,
+    pub cluster_errors: BTreeMap<String, String>,
+    pub route_errors: BTreeMap<String, String>,
+}
+
+/// 資源の最後の拒否の文を覚える。名前の無い資源は、どれの事か言えないので覚えない
+fn remember_error(errors: &mut BTreeMap<String, String>, name: &str, text: &str) {
+    if !name.is_empty() {
+        errors.insert(
+            name.to_string(),
+            crate::config::bounded_line(text, crate::config::MAX_LOAD_ERROR_BYTES),
+        );
+    }
 }
 
 pub static RAW: once_cell::sync::Lazy<Mutex<RawResources>> =
@@ -81,6 +97,112 @@ struct Subs {
     secrets: BTreeSet<String>,
     /// 購読中の ECDS の名前
     ecds: BTreeSet<String>,
+    /// 準備の門（B-1175）
+    gate: Gate,
+}
+
+/// veil 自身の役割。起動の設定のノードの id（`<種類>~<IP>~<名前>~<ドメイン>`）で 1 回だけ決める。受け口の向きからは
+/// 決めない
+// B-1175
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+enum Role {
+    /// サイドカー。分からない種類もこちら（待つ場面が多い側）
+    #[default]
+    Sidecar,
+    /// waypoint（1 つの名前空間・サービスアカウントの持ち物）
+    Waypoint,
+    /// ゲートウェイ（複数の人の設定が載る。`router`・`agentgateway`）
+    Gateway,
+}
+
+impl Role {
+    fn from_node_id(id: &str) -> Self {
+        match id.split('~').next().unwrap_or("") {
+            "waypoint" => Role::Waypoint,
+            "router" | "agentgateway" => Role::Gateway,
+            _ => Role::Sidecar,
+        }
+    }
+}
+
+/// 準備の門。mTLS・認可の載る受け口が 1 度も当たらないまま ready にしないために、待つ受け口の名前を持つ。xDS の
+/// スレッドだけが使う（要求・接続の道は読まない）
+// B-1175
+#[derive(Default)]
+struct Gate {
+    role: Role,
+    /// 待っている LDS の資源の名前: 当てた版が一度も無いまま断った、ポートを開く受け口と内部の受け口／当てた版が
+    /// 一度も無いまま復号できなかった名前／当てたが閉じた鎖の在る受け口（[`Gate::waits_for_closed`]）。
+    /// ゲートウェイは、使える受け口（[`serves`]）が 1 つでも在れば、これが空でなくても待たない
+    unmet: BTreeSet<String>,
+    /// 名前も読めない資源が在った（次に LDS を断らず処理するまで）
+    nameless: bool,
+    /// ready になった（戻らない）
+    ready: bool,
+}
+
+impl Gate {
+    /// 当てた受け口の閉じた鎖で、準備を待つか。サイドカーは受信側のポートを開く受け口（virtualInbound）の鎖が 1 本でも
+    /// 閉じていれば。ゲートウェイ・waypoint は、ポートを開く受け口の鎖が全部閉じた時だけ。`noted` は、変換が何かを
+    /// 閉じたか（終端のフィルタの無い鎖を、閉じた物と数えないため）
+    fn waits_for_closed(&self, ml: &MeshListener, noted: bool) -> bool {
+        if !noted || !ml.bind_to_port {
+            return false;
+        }
+        let mut chains = ml.chains.iter().chain(ml.default_chain.iter()).peekable();
+        match self.role {
+            Role::Sidecar => ml.direction == Direction::Inbound && chains.any(is_closed),
+            Role::Waypoint | Role::Gateway => chains.peek().is_some() && chains.all(is_closed),
+        }
+    }
+
+    /// 名前の集まりを、在る・無いに合わせる
+    fn set(&mut self, name: &str, waiting: bool) {
+        if waiting {
+            self.unmet.insert(name.to_string());
+        } else {
+            self.unmet.remove(name);
+        }
+    }
+
+    /// LDS の応答を 1 つ処理した後。`nameless` は名前の読めない資源が在った、`rejected` は断った資源が在った、
+    /// `serving` は使える受け口（[`serves`]）が当たっている。待つ物が無ければ `true`（その応答は成功として数え、
+    /// ready になる）
+    ///
+    /// 共有のゲートウェイは、`serving` なら待たない。閉じた・断った受け口は ready かどうかに関わらず閉じているので、
+    /// 待っても安全にならず、1 人の設定が全員の新しい Pod を止めるだけになる
+    fn settle(&mut self, nameless: bool, rejected: bool, serving: bool) -> bool {
+        if nameless {
+            self.nameless = true;
+        } else if !rejected {
+            self.nameless = false;
+        }
+        let clean =
+            (self.unmet.is_empty() && !self.nameless) || (self.role == Role::Gateway && serving);
+        self.ready |= clean;
+        clean
+    }
+}
+
+/// 接続を閉じる鎖か
+fn is_closed(c: &Arc<FilterChain>) -> bool {
+    matches!(c.action, ChainAction::Close)
+}
+
+/// 使える受け口か（ポートを開き、閉じていない鎖が 1 本でも在る）
+// B-1175
+fn serves(ml: &MeshListener) -> bool {
+    ml.bind_to_port
+        && ml
+            .chains
+            .iter()
+            .chain(ml.default_chain.iter())
+            .any(|c| !is_closed(c))
+}
+
+/// ポートを開く受け口か内部の受け口か（元の宛先で渡されるだけの受け口は、置き物が宛先を閉じる。B-1111）
+fn opens_or_internal(l: &p::Listener) -> bool {
+    l.internal_listener.is_some() || l.bind_to_port.as_ref().is_none_or(|b| b.value)
 }
 
 pub fn spawn(cfg: AdsConfig) {
@@ -97,6 +219,7 @@ pub fn spawn(cfg: AdsConfig) {
 
 async fn run(cfg: AdsConfig) {
     let mut subs = Subs::default();
+    subs.gate.role = Role::from_node_id(&cfg.node.id);
     let mut backoff = 200u64;
     let mut first = true;
     loop {
@@ -148,6 +271,23 @@ fn initial_versions(raw: &RawResources, ty: &str) -> HashMap<String, String> {
     }
 }
 
+/// 張り直しで実際に伝える版: [`initial_versions`] に、断っている名前を版を空で足す（当てた版の在る物は、その版の
+/// まま）。待っている名前（[`Gate::unmet`]）は、断っている名前か、版を空で伝える閉じた受け口のどれか。切断の間にサーバの
+/// 側で消えた名前が `removed_resources` で返り、永久に待たない・拒否の文が残らない
+// B-1175
+fn reconnect_versions(raw: &RawResources, ty: &str) -> HashMap<String, String> {
+    let mut versions = initial_versions(raw, ty);
+    let refused = match ty {
+        p::TYPE_CLUSTER => &raw.cluster_errors,
+        p::TYPE_LISTENER => &raw.listener_errors,
+        _ => return versions,
+    };
+    for name in refused.keys() {
+        versions.entry(name.clone()).or_default();
+    }
+    versions
+}
+
 async fn session(
     cfg: &AdsConfig,
     subs: &mut Subs,
@@ -183,7 +323,7 @@ async fn session(
         if first {
             return HashMap::new();
         }
-        initial_versions(&RAW.lock().unwrap_or_else(|e| e.into_inner()), ty)
+        reconnect_versions(&RAW.lock().unwrap_or_else(|e| e.into_inner()), ty)
     };
     if cfg.workload_discovery {
         send(
@@ -364,6 +504,49 @@ fn record(raw: &[u8], type_url: &str) {
     }
 }
 
+/// 応答 1 つの NACK の理由。文は長さの上限で切るので、重い順に並べる（断った物・止まった物の理由が、通信の止まらない葉の文に
+/// 押し出されない）
+#[derive(Default)]
+struct Nack {
+    /// 当てなかった資源（前の版のままか、初回なら閉じている物・閉じたクラスタ）
+    refused: Vec<String>,
+    /// 当てた資源の中の、閉じた鎖・ルート・表
+    stopped: Vec<String>,
+    /// 当てた資源の中の、狭く閉じた物（認可の規則の葉・効かせない CORS）だけ
+    leaves: Vec<String>,
+    /// 1 資源の閉じた理由の全部の指紋（要約は切れるので、前と同じかはこれも見る）
+    digests: Vec<u64>,
+}
+
+impl Nack {
+    fn is_empty(&self) -> bool {
+        self.refused.is_empty() && self.stopped.is_empty() && self.leaves.is_empty()
+    }
+
+    /// 当てた資源 `what` の中の、閉じた物の理由
+    fn closed(&mut self, what: &str, notes: &ConfigNotes) {
+        let (stopped, leaves) = (notes.stopped_summary(), notes.leaves_summary());
+        if stopped.is_some() || leaves.is_some() {
+            self.digests.push(notes.closed_digest());
+        }
+        self.stopped.extend(stopped.map(|c| format!("{what}: {c}")));
+        self.leaves.extend(leaves.map(|c| format!("{what}: {c}")));
+    }
+
+    /// 並べた理由と、前と同じかを比べる指紋。資源の届く順は制御プレーンが決めていない（istiod は受け口を map の順で送る）ので、
+    /// 重さごとに文の順に並べ、並びだけの違いで「理由が変わった」にしない（B-1253）
+    fn reasons(mut self) -> (Vec<String>, u64) {
+        let mut out = Vec::new();
+        for list in [&mut self.refused, &mut self.stopped, &mut self.leaves] {
+            list.sort_unstable();
+            out.append(list);
+        }
+        self.digests.sort_unstable();
+        let key = nack_key(&out, &self.digests);
+        (out, key)
+    }
+}
+
 /// NACK の理由が前と同じかを比べる指紋。切る前の理由から作る（`errors` は全体の長さで切る前の文、`digests` は 1 資源の
 /// 要約が数と長さで落とす分まで含む指紋）。呼ぶ側は両方を並べ替えて渡す
 // B-1253
@@ -377,20 +560,18 @@ fn nack_key(errors: &[String], digests: &[u64]) -> u64 {
 /// 応答 1 つを適用し、送る要求（ACK/NACK と購読の差分）を返す。
 fn handle(resp: p::DeltaDiscoveryResponse, subs: &mut Subs) -> Vec<p::DeltaDiscoveryRequest> {
     let ty = resp.type_url.clone();
-    let mut errors: Vec<String> = Vec::new();
-    // 1 資源の閉じた理由の全部の指紋（`errors` の要約は切れるので、前と同じかはこれも見る）
-    let mut digests: Vec<u64> = Vec::new();
+    let mut nack = Nack::default();
     let mut out = Vec::new();
     // F-431: 読まない欄は、応答ごとに種類でまとめて警告する
     let mut report = Report::default();
     let r = &mut report;
     match ty.as_str() {
-        p::TYPE_CLUSTER => apply_clusters(&resp, subs, &mut errors, &mut out, r),
-        p::TYPE_LISTENER => apply_listeners(&resp, subs, &mut errors, &mut digests, &mut out, r),
-        p::TYPE_ROUTE => apply_routes(&resp, &mut errors, &mut digests, r),
-        p::TYPE_ENDPOINT => apply_endpoints(&resp, subs, &mut errors, r),
-        p::TYPE_SECRET => apply_secrets(&resp, &mut errors, r),
-        p::TYPE_ECDS => apply_ecds(&resp, &mut errors, r),
+        p::TYPE_CLUSTER => apply_clusters(&resp, subs, &mut nack, &mut out, r),
+        p::TYPE_LISTENER => apply_listeners(&resp, subs, &mut nack, &mut out, r),
+        p::TYPE_ROUTE => apply_routes(&resp, &mut nack, r),
+        p::TYPE_ENDPOINT => apply_endpoints(&resp, subs, &mut nack, r),
+        p::TYPE_SECRET => apply_secrets(&resp, &mut nack, r),
+        p::TYPE_ECDS => apply_ecds(&resp, &mut nack, r),
         p::TYPE_WORKLOAD => apply_workloads(&resp, r),
         other => {
             // 購読していない型（Istio の拡張等）。ACK だけ返す
@@ -406,18 +587,14 @@ fn handle(resp: p::DeltaDiscoveryResponse, subs: &mut Subs) -> Vec<p::DeltaDisco
             debug!("[xds] dropped {} unused inline trust anchor set(s)", n);
         }
     }
-    let error_detail = if errors.is_empty() {
+    let error_detail = if nack.is_empty() {
         RAW.lock()
             .unwrap_or_else(|e| e.into_inner())
             .last_nack
             .remove(&ty);
         None
     } else {
-        // 資源の届く順は制御プレーンが決めていない（istiod は受け口を map の順で送る）。並びだけの違いで「理由が
-        // 変わった」にしない（B-1253）
-        errors.sort_unstable();
-        digests.sort_unstable();
-        let key = nack_key(&errors, &digests);
+        let (errors, key) = nack.reasons();
         // 理由には制御プレーンの名前が入る。ログの行を増やさせない
         let msg =
             crate::config::bounded_line(&errors.join("; "), crate::config::MAX_LOAD_ERROR_BYTES);
@@ -467,10 +644,14 @@ fn handle(resp: p::DeltaDiscoveryResponse, subs: &mut Subs) -> Vec<p::DeltaDisco
 }
 
 /// 資源を復号する。4 つ目は、資源の型の読まない欄（中の `Any` の分は、変換を [`wire::collect`] で囲んで足す）。
+/// `failed` には、復号できなかった資源の名前と理由を足す。`applied` は、その名前の当てた版が在るか（在れば、それを残した事を
+/// 理由に足す）。
 fn decode_resources<M: Message + Default + WireKnown>(
     resp: &p::DeltaDiscoveryResponse,
     type_url: &str,
-    errors: &mut Vec<String>,
+    applied: impl Fn(&str) -> bool,
+    nack: &mut Nack,
+    failed: &mut Vec<(String, String)>,
 ) -> Vec<(String, String, M, Unreads)> {
     let mut v = Vec::with_capacity(resp.resources.len());
     for r in &resp.resources {
@@ -480,25 +661,69 @@ fn decode_resources<M: Message + Default + WireKnown>(
             .flatten();
         match decoded {
             Some((m, found)) => v.push((r.name.clone(), r.version.clone(), m, found)),
-            None => errors.push(format!("cannot decode {} ({})", r.name, any.type_url)),
+            None => {
+                let kept = if applied(&r.name) { KEPT } else { "" };
+                let why = format!("cannot decode {} ({}){kept}", r.name, any.type_url);
+                failed.push((r.name.clone(), why.clone()));
+                nack.refused.push(why);
+            }
         }
     }
     v
 }
 
+/// 断った更新 `new` の代わりに、当てた版 `old` を残してよいか。残すのは、更新が求める TLS を外したままにしない時だけ:
+///
+/// - ファイルの状態に依る失敗: 送り方と TLS の検証に効く欄が同じ時だけ。違えば、残した版の検証が更新の求める物より
+///   弱い事が在る
+/// - 型の宣言に無い番号（veil より新しい制御プレーン）: 当てた版に TLS が無く更新に在る時と、当てた版に平文で送る道が在り
+///   更新に無い時のほか。送り方が同じ事は求めない（制御プレーンが TLS の設定に番号を 1 つ足しただけで、全部のクラスタが
+///   閉じる）
+// F-431
+fn keeps_previous(old: &p::Cluster, new: &p::Cluster, found: &Unreads) -> bool {
+    if found.environment {
+        // ファイルを読む前に、断る欄が無い事は確かめてある。中身の `Any` はバイト列のまま比べる
+        return old.transport_socket == new.transport_socket
+            && old.transport_socket_matches == new.transport_socket_matches
+            // `auto_sni`・`auto_san_validation` はここ。TLS に関わらない所だけの違いでも閉じる（安全な側の近似）
+            && old.typed_extension_protocol_options == new.typed_extension_protocol_options
+            // ORIGINAL_DST は一致の表を引かない
+            && old.r#type == new.r#type
+            // 一致の表の在る静的・DNS のクラスタは、接続先のメタデータが送り方を選ぶ
+            && (old.transport_socket_matches.is_empty()
+                || old.load_assignment == new.load_assignment);
+    }
+    !found.keep.is_empty()
+        && (translate::asks_for_tls(old) || !translate::asks_for_tls(new))
+        && (!translate::allows_plaintext(old) || translate::allows_plaintext(new))
+}
+
 fn apply_clusters(
     resp: &p::DeltaDiscoveryResponse,
     subs: &mut Subs,
-    errors: &mut Vec<String>,
+    nack: &mut Nack,
     out: &mut Vec<p::DeltaDiscoveryRequest>,
     report: &mut Report,
 ) {
-    let items = decode_resources::<p::Cluster>(resp, p::TYPE_CLUSTER, errors);
+    let mut failed = Vec::new();
     let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
     let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
+    let applied = |n: &str| raw.clusters.contains_key(n);
+    let items = decode_resources::<p::Cluster>(resp, p::TYPE_CLUSTER, applied, nack, &mut failed);
+    for (name, why) in &failed {
+        remember_error(&mut raw.cluster_errors, name, why);
+    }
     for (name, version, c, mut found) in items {
-        let ((res, refs), inner) = wire::collect(|| sds::collect_refs(|| translate::cluster(&c)));
+        let ((res, refs), inner) =
+            wire::collect(|| sds::collect_refs(|| translate::cluster_with(&c, &found)));
         found.absorb(inner);
+        if res.is_err() {
+            found = found.handled();
+        }
+        let keep = raw
+            .clusters
+            .get(&name)
+            .is_some_and(|(_, old)| keeps_previous(old, &c, &found));
         report.add(&name, found);
         match res {
             Ok(cfg) => {
@@ -511,14 +736,31 @@ fn apply_clusters(
                     slot.endpoints.store(Arc::new(EndpointSet::default()));
                 }
                 slot.cfg.store(Arc::new(Some(Arc::new(cfg))));
+                raw.cluster_errors.remove(&name);
                 raw.clusters.insert(name, (version, c));
             }
-            Err(e) => errors.push(e),
+            Err(mut e) => {
+                if keep {
+                    e.push_str(KEPT);
+                } else {
+                    // 設定そのものを断った: 前の版で中継を続けると、替えたはずの設定（検証の強化など）が効かない
+                    e.push_str("; requests to it get a 503 until a valid version arrives");
+                    if raw.clusters.remove(&name).is_some() {
+                        sds::remove_refs(&sds::RefOwner::Cluster(name.clone()));
+                        if let Some(slot) = reg.clusters.get(&name) {
+                            slot.cfg.store(Arc::new(None));
+                        }
+                    }
+                }
+                remember_error(&mut raw.cluster_errors, &name, &e);
+                nack.refused.push(e);
+            }
         }
     }
     for name in &resp.removed_resources {
         sds::remove_refs(&sds::RefOwner::Cluster(name.clone()));
         raw.clusters.remove(name);
+        raw.cluster_errors.remove(name);
         if let Some(slot) = reg.clusters.get(name) {
             slot.cfg.store(Arc::new(None));
         }
@@ -578,11 +820,20 @@ fn apply_clusters(
     st.cds_ready.store(true, Ordering::Relaxed);
 }
 
+/// 当てた版の在る資源を断った時に、理由の後ろへ付ける文
+const KEPT: &str = "; the previous version stays in effect";
+
+/// 断った欄のうち、当てた版を残すべき物（[`Unreads::keep`]）が在れば、資源 `what` を断る文
+fn keep_reason(what: &str, found: &Unreads) -> Option<String> {
+    (!found.keep.is_empty())
+        .then(|| format!("{what}: unsupported fields: {}", found.keep.join(", ")))
+}
+
 /// 断ったリスナーが元の宛先で渡される物（内部でなく `bind_to_port = false`）なら、宛先を覚える（B-1111）。読み方は
 /// `translate::listener` と同じ。bind する物と内部の物は、表に無ければ接続できないので覚えない。覚えられない版に替わった
 /// 名前は、前の宛先を外す。
 fn remember_refused(refused: &mut BTreeMap<String, SocketAddr>, name: String, l: &p::Listener) {
-    if l.internal_listener.is_some() || l.bind_to_port.as_ref().is_none_or(|b| b.value) {
+    if opens_or_internal(l) {
         refused.remove(&name);
         return;
     }
@@ -629,27 +880,53 @@ fn refused_placeholder(name: &str, addr: SocketAddr) -> Arc<MeshListener> {
 fn apply_listeners(
     resp: &p::DeltaDiscoveryResponse,
     subs: &mut Subs,
-    errors: &mut Vec<String>,
-    digests: &mut Vec<u64>,
+    nack: &mut Nack,
     out: &mut Vec<p::DeltaDiscoveryRequest>,
     report: &mut Report,
 ) {
-    let items = decode_resources::<p::Listener>(resp, p::TYPE_LISTENER, errors);
+    let mut failed = Vec::new();
+    let applied = |n: &str| subs.listeners.contains_key(n);
+    let items = decode_resources::<p::Listener>(resp, p::TYPE_LISTENER, applied, nack, &mut failed);
     let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
     let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
+    // B-1175: 準備の門の材料
+    let mut rejected = !failed.is_empty();
+    let mut nameless = false;
+    for (name, why) in &failed {
+        nameless |= name.is_empty();
+        if !name.is_empty() && !subs.listeners.contains_key(name) {
+            subs.gate.set(name, true);
+        }
+        remember_error(&mut raw.listener_errors, name, why);
+    }
     for (name, version, l, mut found) in items {
-        let (((res, refs), notes), inner) = wire::collect(|| {
-            collect_notes(|| sds::collect_refs(|| translate::listener(&l, &mut reg)))
+        let (((res, refs), mut notes), inner) = wire::collect(|| {
+            collect_notes(|| {
+                sds::collect_refs(|| translate::listener_with(&l, &mut found, &mut reg))
+            })
         });
         found.absorb(inner);
+        if res.is_err() {
+            found = found.handled();
+        }
+        let applied = subs.listeners.contains_key(&name);
+        // 鎖だけを閉じて片付けた欄でも、veil の知らない番号なら、当てた版を残す（制御プレーンを先に上げても通信を止めない）
+        let kept = keep_reason(&format!("listener {name}"), &found).filter(|_| applied);
+        let res = res.and_then(|ml| kept.map_or(Ok(ml), Err));
+        notes.add_leaves(std::mem::take(&mut found.closed), found.more_closed);
         report.add(&name, found);
         match res {
             Ok(ml) => {
                 notes.warn_ignored(&format!("[xds] listener {name} (version {version})"));
                 // 閉じた鎖・インラインのルートの分。受け口は当てた上で、NACK の理由にする
+                nack.closed(&format!("listener {name}"), &notes);
+                // 葉だけを閉じた受け口は、通信が止まらないので待たない
+                let waiting = subs
+                    .gate
+                    .waits_for_closed(&ml, notes.stopped_summary().is_some());
+                subs.gate.set(&name, waiting);
+                raw.listener_errors.remove(&name);
                 if let Some(c) = notes.closed_summary() {
-                    errors.push(format!("listener {name}: {c}"));
-                    digests.push(notes.closed_digest());
                     raw.closed_listeners.insert(name.clone(), c);
                 } else {
                     raw.closed_listeners.remove(&name);
@@ -659,10 +936,16 @@ fn apply_listeners(
                 subs.listeners.insert(name.clone(), Arc::new(ml));
                 raw.listeners.insert(name, (version, l));
             }
-            Err(e) => {
-                errors.push(e);
+            Err(mut e) => {
+                rejected = true;
+                if applied {
+                    e.push_str(KEPT);
+                }
+                remember_error(&mut raw.listener_errors, &name, &e);
+                nack.refused.push(e);
                 // B-1111: 当てた版の在るリスナーは前の版のまま。無ければ、宛先を覚えて閉じる
-                if !subs.listeners.contains_key(&name) {
+                if !applied {
+                    subs.gate.set(&name, opens_or_internal(&l));
                     remember_refused(&mut raw.refused_listeners, name, &l);
                 }
             }
@@ -674,6 +957,8 @@ fn apply_listeners(
         raw.listeners.remove(name);
         raw.closed_listeners.remove(name);
         raw.refused_listeners.remove(name);
+        raw.listener_errors.remove(name);
+        subs.gate.set(name, false);
     }
     // 表を作り直す
     let mut table = ListenerTable {
@@ -726,6 +1011,7 @@ fn apply_listeners(
     let unsub: Vec<String> = subs.rds.difference(&wanted).cloned().collect();
     for n in &unsub {
         raw.routes.remove(n);
+        raw.route_errors.remove(n);
     }
     // 既に届いている RDS は（スロットが作り直されていても）入っている。未着のものを購読する
     subs.rds = wanted;
@@ -768,22 +1054,37 @@ fn apply_listeners(
     }
     let st = state();
     st.lds_updates.fetch_add(1, Ordering::Relaxed);
-    st.lds_ready.store(true, Ordering::Relaxed);
+    // B-1175: 待つ受け口が在る間は、成功と数えず ready にしない（pilot-agent は `update_success` が 0 の間 ready にしない）
+    let serving = subs.listeners.values().any(|l| serves(l));
+    if subs.gate.settle(nameless, rejected, serving) {
+        st.lds_success.fetch_add(1, Ordering::Relaxed);
+    }
+    if subs.gate.ready {
+        st.lds_ready.store(true, Ordering::Relaxed);
+    }
 }
 
-fn apply_routes(
-    resp: &p::DeltaDiscoveryResponse,
-    errors: &mut Vec<String>,
-    digests: &mut Vec<u64>,
-    report: &mut Report,
-) {
-    let items = decode_resources::<p::RouteConfiguration>(resp, p::TYPE_ROUTE, errors);
+fn apply_routes(resp: &p::DeltaDiscoveryResponse, nack: &mut Nack, report: &mut Report) {
+    let mut failed = Vec::new();
     let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
     let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
+    let applied = |n: &str| raw.routes.contains_key(n);
+    let items =
+        decode_resources::<p::RouteConfiguration>(resp, p::TYPE_ROUTE, applied, nack, &mut failed);
+    for (name, why) in &failed {
+        remember_error(&mut raw.route_errors, name, why);
+    }
     for (name, version, rc, mut found) in items {
-        let ((res, notes), inner) =
-            wire::collect(|| collect_notes(|| translate::route_table(&rc, &mut reg)));
+        let ((res, notes), inner) = wire::collect(|| {
+            collect_notes(|| translate::route_table_with(&rc, &mut found, &mut reg))
+        });
         found.absorb(inner);
+        if res.is_err() {
+            found = found.handled();
+        }
+        let applied = raw.routes.contains_key(&name);
+        let kept = keep_reason("the route table", &found).filter(|_| applied);
+        let res = res.and_then(|t| kept.map_or(Ok(t), Err));
         report.add(&name, found);
         match res {
             Ok(t) => {
@@ -792,17 +1093,26 @@ fn apply_routes(
                 slot.ready.store(true, Ordering::Relaxed);
                 notes.warn_ignored(&format!("[xds] route {name} (version {version})"));
                 // 閉じたルートの在る表は当てた上で、NACK の理由にする
+                nack.closed(&format!("route {name}"), &notes);
                 if let Some(c) = notes.closed_summary() {
-                    errors.push(format!("route {name}: {c}"));
-                    digests.push(notes.closed_digest());
+                    remember_error(&mut raw.route_errors, &name, &c);
+                } else {
+                    raw.route_errors.remove(&name);
                 }
                 raw.routes.insert(name, (version, rc));
             }
-            Err(e) => errors.push(format!("route {}: {}", name, e)),
+            Err(mut e) => {
+                if applied {
+                    e.push_str(KEPT);
+                }
+                remember_error(&mut raw.route_errors, &name, &e);
+                nack.refused.push(format!("route {}: {}", name, e));
+            }
         }
     }
     for name in &resp.removed_resources {
         raw.routes.remove(name);
+        raw.route_errors.remove(name);
         if let Some(s) = reg.routes.get(name) {
             s.table.store(Arc::new(RouteTable::empty(name)));
         }
@@ -813,13 +1123,31 @@ fn apply_routes(
 fn apply_endpoints(
     resp: &p::DeltaDiscoveryResponse,
     subs: &mut Subs,
-    errors: &mut Vec<String>,
+    nack: &mut Nack,
     report: &mut Report,
 ) {
-    let items = decode_resources::<p::ClusterLoadAssignment>(resp, p::TYPE_ENDPOINT, errors);
     let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
+    let applied = |n: &str| raw.endpoints.contains_key(n);
+    let items = decode_resources::<p::ClusterLoadAssignment>(
+        resp,
+        p::TYPE_ENDPOINT,
+        applied,
+        nack,
+        &mut Vec::new(),
+    );
     for (name, version, la, found) in items {
-        report.add(&name, found);
+        let refusal = found.refusal();
+        report.add(&name, found.handled());
+        if let Some(e) = refusal {
+            // 前の宛先のまま（無ければ宛先が無く、503）
+            let kept = if raw.endpoints.contains_key(&name) {
+                KEPT
+            } else {
+                ""
+            };
+            nack.refused.push(format!("endpoints {name}: {e}{kept}"));
+            continue;
+        }
         let set = translate::endpoint_set(&la, false);
         // 受け側の送信元の特定（ヘッダの無い相手。Envoy の workload_discovery の代わり）
         let wl: Vec<(std::net::IpAddr, Arc<crate::mesh::peer::Workload>)> = set
@@ -914,22 +1242,36 @@ fn apply_workloads(resp: &p::DeltaDiscoveryResponse, report: &mut Report) {
     crate::mesh::peer::publish_endpoint_workloads();
 }
 
-fn apply_secrets(resp: &p::DeltaDiscoveryResponse, errors: &mut Vec<String>, report: &mut Report) {
-    let items = decode_resources::<p::Secret>(resp, p::TYPE_SECRET, errors);
+fn apply_secrets(resp: &p::DeltaDiscoveryResponse, nack: &mut Nack, report: &mut Report) {
+    use crate::mesh::identity::{cert, roots};
+    let applied = |n: &str| cert(n).is_some() || roots(n).is_some();
+    let items = decode_resources::<p::Secret>(resp, p::TYPE_SECRET, applied, nack, &mut Vec::new());
     for (name, _version, mut sec, found) in items {
-        report.add(&name, found);
         if sec.name.is_empty() {
             sec.name = name.clone();
         }
-        if let Err(e) = crate::mesh::envoy::sds::apply(&sec) {
-            errors.push(format!("secret {}: {}", name, e));
+        if let Err(e) = crate::mesh::envoy::sds::apply_with(&sec, &found) {
+            nack.refused.push(format!("secret {}: {}", name, e));
         }
+        report.add(&name, found.handled());
     }
 }
 
 /// ECDS（Istio の WasmPlugin）。Wasm のモジュールはここで読み込む（コンパイルは xDS のスレッドで済ませる）。
-fn apply_ecds(resp: &p::DeltaDiscoveryResponse, errors: &mut Vec<String>, report: &mut Report) {
-    let items = decode_resources::<p::TypedExtensionConfig>(resp, p::TYPE_ECDS, errors);
+/// 断った更新は前のフィルタのまま（無ければ、そのフィルタの在る鎖の要求は 500）。読めない認可の規則は、受け口の認可と同じに葉だけを
+/// 閉じて当てる。
+fn apply_ecds(resp: &p::DeltaDiscoveryResponse, nack: &mut Nack, report: &mut Report) {
+    let applied = |n: &str| {
+        let reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.ecds.get(n).is_some_and(|s| s.filter.load().is_some())
+    };
+    let items = decode_resources::<p::TypedExtensionConfig>(
+        resp,
+        p::TYPE_ECDS,
+        applied,
+        nack,
+        &mut Vec::new(),
+    );
     for (name, version, tc, mut found) in items {
         let name = if tc.name.is_empty() {
             name
@@ -938,19 +1280,34 @@ fn apply_ecds(resp: &p::DeltaDiscoveryResponse, errors: &mut Vec<String>, report
         };
         let Some(any) = &tc.typed_config else {
             report.add(&name, found);
-            errors.push(format!("ECDS {} without typed_config", name));
+            nack.refused
+                .push(format!("ECDS {} without typed_config", name));
             continue;
         };
-        let (res, inner) = wire::collect(|| translate::ecds_filter(&name, any));
+        let refusal = found.refusal();
+        let ((res, mut notes), inner) = wire::collect(|| {
+            collect_notes(|| match refusal {
+                Some(e) => Err(e),
+                None => translate::ecds_filter(&name, any),
+            })
+        });
         found.absorb(inner);
+        if res.is_err() {
+            found = found.handled();
+        }
+        let slot = state()
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ecds_slot(&name);
+        let applied = slot.filter.load().is_some();
+        let kept = keep_reason("the filter", &found).filter(|_| applied);
+        let res = res.and_then(|f| kept.map_or(Ok(f), Err));
+        notes.add_leaves(std::mem::take(&mut found.closed), found.more_closed);
         report.add(&name, found);
         match res {
             Ok(f) => {
-                let slot = state()
-                    .registry
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .ecds_slot(&name);
+                nack.closed(&format!("ECDS {name}"), &notes);
                 slot.filter.store(Some(Arc::new(f)));
                 info!("[xds] ECDS {} applied", name);
                 RAW.lock()
@@ -958,7 +1315,10 @@ fn apply_ecds(resp: &p::DeltaDiscoveryResponse, errors: &mut Vec<String>, report
                     .ecds
                     .insert(name, (version, tc));
             }
-            Err(e) => errors.push(format!("ECDS {}: {}", name, e)),
+            Err(e) => {
+                let kept = if applied { KEPT } else { "" };
+                nack.refused.push(format!("ECDS {name}: {e}{kept}"));
+            }
         }
     }
     for name in &resp.removed_resources {
@@ -968,6 +1328,9 @@ fn apply_ecds(resp: &p::DeltaDiscoveryResponse, errors: &mut Vec<String>, report
             .remove(name);
     }
 }
+
+#[cfg(test)]
+mod enforce_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1137,11 +1500,10 @@ mod tests {
         );
     }
 
-    /// B-1025: 検証の指定を読めない版のクラスタは拒否し、前の版（検証する）を使い続ける。前の版が無ければクラスタを
-    /// 作らない（どちらも、検証なしの接続にしない）
+    /// B-1025: 検証の指定を読めない版のクラスタは、前の版の有無に依らず閉じる（検証なしの接続にしない）。直った版で戻る
     #[test]
     #[serial_test::serial(trust_gen)]
-    fn b1025_rejected_cluster_keeps_the_verifying_version() {
+    fn b1025_rejected_cluster_is_closed() {
         let ca = root("b1025-ads-ca");
         let uri = "spiffe://cluster.local/ns/d/sa/s";
         let srv = leaf(&ca, 1, "srv.test", uri);
@@ -1161,21 +1523,24 @@ mod tests {
         handle(cds("b1025-ads", &ca.pem, ""), &mut subs);
         let out = handle(unreadable("b1025-ads"), &mut subs);
         assert!(out[0].error_detail.is_some(), "not rejected");
-        handshake(cluster_tls("b1025-ads"), &srv).unwrap();
-        assert!(handshake(cluster_tls("b1025-ads"), &stranger).is_err());
         let out = handle(unreadable("b1025-ads-new"), &mut subs);
         assert!(out[0].error_detail.is_some(), "not rejected");
-        let reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(reg
-            .clusters
-            .get("b1025-ads-new")
-            .is_none_or(|s| s.cfg.load().is_none()));
+        {
+            let reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
+            for name in ["b1025-ads", "b1025-ads-new"] {
+                let slot = reg.clusters.get(name);
+                assert!(slot.is_none_or(|s| s.cfg.load().is_none()), "{name}");
+            }
+        }
+        handle(cds("b1025-ads", &ca.pem, ""), &mut subs);
+        handshake(cluster_tls("b1025-ads"), &srv).unwrap();
+        assert!(handshake(cluster_tls("b1025-ads"), &stranger).is_err());
     }
 
-    /// B-1023: 読めない条件の在る RouteConfiguration は断り（NACK の理由に名前が付く）、前の表のまま使う。前が無ければ表は空の
-    /// まま = どの要求にもルートが無い（条件を落とした表も、全部を通す表も使わない）
+    /// B-1023: 読めない条件の在る RouteConfiguration は、前の版が在っても無くても、読めないルートを閉じて当てる（NACK の理由に
+    /// 名前が付く。条件を落とした表も、全部を通す表も使わない）
     #[test]
-    fn b1023_rejected_routes_keep_the_previous_table() {
+    fn b1023_unreadable_routes_are_applied_closed() {
         let rds = |name: &str, vhost: &str, readable: bool| {
             let route = p::Route {
                 name: "admin".into(),
@@ -1215,25 +1580,24 @@ mod tests {
             let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
             reg.route_slot(name)
         };
-        let vhost = |s: &RouteSlot| s.table.load().select_vhost(b"svc").map(|v| v.name.clone());
+        let closed = |s: &RouteSlot| {
+            let t = s.table.load();
+            let vh = t.select_vhost(b"svc").expect("the table is applied");
+            let all = vh
+                .routes
+                .iter()
+                .all(|r| matches!(r.action, RouteAction::Direct { status: 500, .. }));
+            (vh.name.to_string(), vh.routes.len(), all)
+        };
         let (known, new) = (slot("b1023-known"), slot("b1023-new"));
-        let mut errors = Vec::new();
+        let mut nack = Nack::default();
         let mut report = Report::default();
-        apply_routes(
-            &rds("b1023-known", "first", true),
-            &mut errors,
-            &mut Vec::new(),
-            &mut report,
-        );
-        assert!(errors.is_empty(), "{errors:?}");
+        apply_routes(&rds("b1023-known", "first", true), &mut nack, &mut report);
+        assert!(nack.is_empty());
+        assert_eq!(closed(&known), ("first".into(), 1, false));
         for name in ["b1023-known", "b1023-new"] {
-            apply_routes(
-                &rds(name, "second", false),
-                &mut errors,
-                &mut Vec::new(),
-                &mut report,
-            );
-            let e = errors.pop().expect("rejected");
+            apply_routes(&rds(name, "second", false), &mut nack, &mut report);
+            let e = nack.stopped.pop().expect("reported");
             assert!(
                 [name, "vhost second", "route admin", "tls_context"]
                     .iter()
@@ -1241,8 +1605,8 @@ mod tests {
                 "{e}"
             );
         }
-        assert_eq!(vhost(&known).as_deref(), Some("first"));
-        assert_eq!(vhost(&new), None);
+        assert_eq!(closed(&known), ("second".into(), 1, true));
+        assert_eq!(closed(&new), ("second".into(), 1, true));
     }
 
     /// B-1218: `RouteConfiguration` の段に不正な値の在る表は断り（NACK の理由に欄の名前が付く）、前の版の表で要求を扱い続ける
@@ -1269,22 +1633,12 @@ mod tests {
             let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
             reg.route_slot("b1218-route")
         };
-        let mut errors = Vec::new();
+        let mut nack = Nack::default();
         let mut report = Report::default();
-        apply_routes(
-            &rds("first", "1"),
-            &mut errors,
-            &mut Vec::new(),
-            &mut report,
-        );
-        assert!(errors.is_empty(), "{errors:?}");
-        apply_routes(
-            &rds("second", "2\r\nx-injected: 1"),
-            &mut errors,
-            &mut Vec::new(),
-            &mut report,
-        );
-        let e = errors.pop().expect("rejected");
+        apply_routes(&rds("first", "1"), &mut nack, &mut report);
+        assert!(nack.is_empty());
+        apply_routes(&rds("second", "2\r\nx-injected: 1"), &mut nack, &mut report);
+        let e = nack.refused.pop().expect("rejected");
         assert!(
             e.contains("b1218-route") && e.contains("request_headers_to_add"),
             "{e}"
@@ -1520,10 +1874,10 @@ mod tests {
         assert_eq!(got, [(200, "kept".to_string())]);
     }
 
-    /// B-1218: 一致の条件を読めないルートが在る表は、今までどおり表の全体を断る（どの要求を閉じるか決められない）。NACK の理由は
-    /// 名前の改行で行を増やさない
+    /// B-1218: 一致の条件を読めないルートが在る表は、そのルートと後ろだけを閉じて当て、NACK を返す。NACK の理由は名前の改行で
+    /// 行を増やさない
     #[test]
-    fn b1218_unreadable_match_condition_rejects_the_table() {
+    fn b1218_unreadable_match_condition_closes_the_rest_of_the_host() {
         let mut bad = b1218_route("a\nforged", "/", None, "bad");
         bad.r#match.as_mut().unwrap().tls_context = Some(p::Unparsed {});
         let rc = p::RouteConfiguration {
@@ -1546,7 +1900,18 @@ mod tests {
             "{nack}"
         );
         assert!(!nack.contains('\n'), "{nack:?}");
-        assert!(slot.table.load().select_vhost(b"svc").is_none());
+        let table = slot.table.load();
+        let vh = table.select_vhost(b"svc").expect("the table is applied");
+        let status: Vec<u16> = vh
+            .routes
+            .iter()
+            .map(|r| match r.action {
+                RouteAction::Direct { status, .. } => status,
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(status[1..], [500]);
+        assert_ne!(status[0], 500);
     }
 
     /// B-1218: 受け口のインラインのルート表も、不正な値の在るルートだけを閉じ、受け口は当てて NACK を返す
@@ -1714,9 +2079,11 @@ mod tests {
         let owner = RefOwner::Cluster("b706-ads".into());
         handle(resp("b706-ads", "b706-a", false), &mut subs);
         assert_eq!(refs_of(&owner), Some(vec![("b706-a".to_string(), None)]));
-        // 拒否した版（NACK）の参照は渡さず、前の版の参照が残る
+        // 拒否した版（NACK）の参照は渡さない。クラスタは閉じるので、前の版の参照も残さない
         let out = handle(resp("b706-ads", "b706-b", true), &mut subs);
         assert!(out[0].error_detail.is_some());
+        assert_eq!(refs_of(&owner), None);
+        handle(resp("b706-ads", "b706-a", false), &mut subs);
         assert_eq!(refs_of(&owner), Some(vec![("b706-a".to_string(), None)]));
         // 拒否した新しい資源は何も待たない
         handle(resp("b706-ads-new", "b706-c", true), &mut subs);
@@ -2607,7 +2974,17 @@ mod tests {
             }
             told.extend(wire::take_told());
         }
-        // ECDS の 1 件だけ。理由の後ろ（モジュールを読めない理由）は feature で違うので、頭を見る
+        // パスの型紙（`{*}`）の規則の在る受け口は、その規則だけを閉じて当て、理由を NACK に載せる
+        let (rules, nacks): (Vec<String>, Vec<String>) = nacks
+            .into_iter()
+            .partition(|n| n.starts_with("sidecar-server Listener: "));
+        let rule = "policy \"ns[xds-policy]-policy[fortio-allow]-rule[0]\": \
+                    Permission.uri_template (13): the rule never matches (ALLOW)";
+        let why = format!(
+            "sidecar-server Listener: listener main_internal: {rule}; listener virtualInbound: {rule}"
+        );
+        assert_eq!(rules, [why]);
+        // ほかは ECDS の 1 件だけ。理由の後ろ（モジュールを読めない理由）は feature で違うので、頭を見る
         let head = "wasm-server TypedExtensionConfig: ECDS extensions.istio.io/trafficextension/\
                     xds-policy.basic-auth~istio-translated-wasmplugin: ";
         assert!(
@@ -2635,7 +3012,6 @@ mod tests {
             "Listener.listener_filters_timeout (15)",
             "Listener.per_connection_buffer_limit_bytes (5)",
             "ListenerFilter.filter_disabled (4)",
-            "Permission.uri_template (13)",
             "RetryPolicy.retry_priority (4)",
             "RouteAction.max_grpc_timeout (23)",
             "RouteAction.max_stream_duration (36)",
@@ -2658,7 +3034,8 @@ mod tests {
         assert_eq!(told, expected);
     }
 
-    /// F-431: 読まない欄のうち、重さが「断る」の物（今は警告だけで当てる。断る側へ切り替えると、この資源が落ちる）
+    /// F-431: 読まない欄のうち、重さが「断る」の物は無い（断る側へ切り替えても、控えの資源は落ちない）。変換が閉じた所は、
+    /// パスの型紙（`{*}`）の規則だけ
     #[test]
     #[serial_test::serial(trust_gen)]
     fn f431_fixtures_fields_that_would_be_refused() {
@@ -2675,6 +3052,7 @@ mod tests {
             found
         }
         let mut refused = BTreeSet::new();
+        let mut closed = BTreeSet::new();
         for scene in ["client", "whoami"]
             .into_iter()
             .chain(SCENES.iter().map(|(s, _)| *s))
@@ -2707,13 +3085,667 @@ mod tests {
                     for u in &found.refused {
                         refused.insert(format!("{scene}: {}", u.kind()));
                     }
+                    assert!(found.to_close.is_empty() && found.more_to_close == 0);
+                    closed.extend(found.closed.iter().map(|l| format!("{scene}: {l}")));
                 }
             }
         }
-        let expected: BTreeSet<String> = ["sidecar-server: Permission.uri_template (13)"]
+        assert_eq!(refused, BTreeSet::new());
+        assert!(
+            closed.len() == 1
+                && closed.iter().all(|l| {
+                    l.starts_with("sidecar-server: policy \"")
+                        && l.ends_with(
+                            "\": Permission.uri_template (13): the rule never matches (ALLOW)",
+                        )
+                }),
+            "{closed:#?}"
+        );
+    }
+
+    /// F-431: 控え（Istio 1.31.1）の 8 場面で閉じる物の数: 断る受け口・閉じる鎖・クラスタ・ルート・表は 0、認可の規則は 1
+    /// （同じ規則が、受信側の受け口と、HBONE の内部の受け口の両方に在る）
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn f431_u4_3_fixture_scenes_close_one_rule() {
+        if !scenes_are_there() {
+            return;
+        }
+        let (mut rules, mut closed) = (BTreeSet::new(), BTreeSet::new());
+        let mut seen = [0usize; 4];
+        for scene in ["client", "whoami"]
+            .into_iter()
+            .chain(SCENES.iter().map(|(s, _)| *s))
+        {
+            let mut subs = Subs::default();
+            for resp in scene_responses(scene) {
+                let names: Vec<String> = resp.resources.iter().map(|r| r.name.clone()).collect();
+                let ty = resp.type_url.clone();
+                handle(resp, &mut subs);
+                let raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
+                for name in &names {
+                    match ty.as_str() {
+                        p::TYPE_CLUSTER => {
+                            seen[0] += 1;
+                            assert_eq!(raw.cluster_errors.get(name), None, "{scene} {name}");
+                            assert!(raw.clusters.contains_key(name), "{scene} {name}");
+                        }
+                        p::TYPE_LISTENER => {
+                            seen[1] += 1;
+                            assert_eq!(raw.listener_errors.get(name), None, "{scene} {name}");
+                            let l = &subs.listeners[name];
+                            for c in l.chains.iter().chain(&l.default_chain) {
+                                seen[2] += 1;
+                                assert!(!is_closed(c), "{scene} {name}");
+                            }
+                            if let Some(why) = raw.closed_listeners.get(name) {
+                                assert_eq!(why.matches("the rule ").count(), 1, "{why}");
+                                rules.insert(format!("{scene} {why}"));
+                                closed.insert(name.clone());
+                            }
+                        }
+                        p::TYPE_ROUTE => {
+                            seen[3] += 1;
+                            assert_eq!(raw.route_errors.get(name), None, "{scene} {name}");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
+        assert_eq!(rules.len(), 1, "{rules:#?}");
+        assert_eq!(
+            closed.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["main_internal", "virtualInbound"]
+        );
+    }
+
+    /// ECDS の RBAC の新しい版に読めない規則が在れば、受け口の認可と同じに、その葉だけを閉じた版を当て、NACK に理由を載せる
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn f431_u4_3_ecds_rbac_closes_the_unreadable_rule() {
+        use crate::mesh::route_condition_tests::{cat, f, n};
+        let name = "u4-1b-ecds-rbac";
+        // `any: true` の principal と、permission `leaf` のポリシー 1 つ（ALLOW）
+        let ecds = |version: &str, leaf: Vec<u8>| {
+            let policy = cat(&[f(1, leaf), f(2, n(3, 1))]);
+            let rules = f(2, cat(&[f(1, "p"), f(2, policy)]));
+            let config = p::TypedExtensionConfig {
+                name: name.into(),
+                typed_config: Some(p::Any {
+                    type_url: "type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC"
+                        .into(),
+                    value: f(1, rules),
+                }),
+            };
+            p::DeltaDiscoveryResponse {
+                resources: vec![p::Resource {
+                    name: name.into(),
+                    version: version.into(),
+                    resource: Some(p::Any {
+                        type_url: p::TYPE_ECDS.into(),
+                        value: config.encode_to_vec(),
+                    }),
+                }],
+                type_url: p::TYPE_ECDS.into(),
+                nonce: version.into(),
+                ..Default::default()
+            }
+        };
+        let mut subs = Subs::default();
+        let slot = state()
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ecds_slot(name);
+
+        let out = handle(ecds("1", n(3, 1)), &mut subs);
+        assert_eq!(out[0].error_detail, None);
+        // `url_path` の作れない正規表現・型に無い枝・読む枝の中の宣言の無い番号
+        for (version, leaf, what) in [
+            ("2", f(10, f(1, f(5, f(2, "(")))), "invalid regex"),
+            ("3", f(99, "x"), "Permission.99"),
+            (
+                "4",
+                f(4, cat(&[f(1, "h"), n(7, 1), f(99, "x")])),
+                "HeaderMatcher.99",
+            ),
+        ] {
+            let before = slot.filter.load_full().expect("applied");
+            let out = handle(ecds(version, leaf), &mut subs);
+            let why = &out[0].error_detail.as_ref().expect("NACK").message;
+            assert!(
+                why.contains(what) && why.contains("the rule never matches (ALLOW)"),
+                "{why}"
+            );
+            let next = slot.filter.load_full().expect("applied");
+            assert!(!Arc::ptr_eq(&before, &next), "{what}: not replaced");
+            let HttpFilterCfg::Rbac(r) = &*next else {
+                panic!("not an RBAC filter")
+            };
+            let permissions = &r.policies[0].1.permissions;
+            assert!(
+                matches!(&permissions[..], [RbacPermission::Not(a)] if matches!(**a, RbacPermission::Any)),
+                "{what}: {permissions:?}"
+            );
+        }
+    }
+
+    // B-1175: 準備の門。受け口は実物の道（バイト列 → `apply_listeners`）で当てる
+
+    fn b1175_chain(filter: p::Filter, dst_port: Option<u32>) -> p::FilterChain {
+        p::FilterChain {
+            name: "c".into(),
+            filter_chain_match: dst_port.map(|value| p::FilterChainMatch {
+                destination_port: Some(p::UInt32Value { value }),
+                ..Default::default()
+            }),
+            filters: vec![filter],
+            ..Default::default()
+        }
+    }
+
+    fn b1175_good() -> p::FilterChain {
+        b1175_chain(b1111_tcp_proxy("b1175-c"), None)
+    }
+
+    /// 知らないフィルタの鎖（閉じて当てる）
+    fn b1175_closed() -> p::FilterChain {
+        let unknown = p::Filter {
+            name: "envoy.filters.network.b1175_unknown".into(),
+            typed_config: None,
+        };
+        b1175_chain(unknown, Some(1))
+    }
+
+    /// ポートを開く受け口（`inbound` なら受信側。サイドカーの `virtualInbound` の形）
+    fn b1175_bound(name: &str, inbound: bool, chains: Vec<p::FilterChain>) -> p::Listener {
+        p::Listener {
+            name: name.into(),
+            address: Some(b1111_address("0.0.0.0:41175".parse().unwrap())),
+            traffic_direction: if inbound { 1 } else { 2 },
+            filter_chains: chains,
+            ..Default::default()
+        }
+    }
+
+    /// 受け口ごと断られる形（鎖の一致の条件を読めない）
+    fn b1175_refused(name: &str) -> p::Listener {
+        let mut chain = b1175_good();
+        chain.filter_chain_match = Some(p::FilterChainMatch {
+            transport_protocol: "b1175-unknown".into(),
+            ..Default::default()
+        });
+        b1175_bound(name, true, vec![chain])
+    }
+
+    /// 名前は読めるが、中身を復号できない資源
+    fn b1175_undecodable(name: &str) -> p::DeltaDiscoveryResponse {
+        let mut resp = b1111_lds(&[b1175_bound(name, true, vec![b1175_good()])], &[]);
+        resp.resources[0].resource.as_mut().unwrap().type_url = p::TYPE_CLUSTER.into();
+        resp
+    }
+
+    fn b1175_success() -> u64 {
+        state().lds_success.load(Ordering::Relaxed)
+    }
+
+    /// 応答を当てて、成功と数えたか（`update_success` が進んだか）を返す
+    fn b1175_apply(resp: p::DeltaDiscoveryResponse, subs: &mut Subs) -> bool {
+        let before = b1175_success();
+        handle(resp, subs);
+        b1175_success() > before
+    }
+
+    fn b1175_waiting(subs: &Subs) -> Vec<String> {
+        subs.gate.unmet.iter().cloned().collect()
+    }
+
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1175_all_accepted_is_ready() {
+        let mut subs = Subs::default();
+        let listeners = [
+            b1175_bound("b1175-in", true, vec![b1175_good()]),
+            b1175_bound("b1175-out", false, vec![b1175_good()]),
+        ];
+        assert!(b1175_apply(b1111_lds(&listeners, &[]), &mut subs));
+        assert!(subs.gate.ready);
+        assert!(state().lds_ready.load(Ordering::Relaxed));
+        let stats = crate::mesh::stats::envoy_stats_text(Some("lds.update_success"));
+        let value = format!("listener_manager.lds.update_success: {}", b1175_success());
+        assert!(stats.contains(&value), "{stats}");
+    }
+
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1175_all_rejected_waits() {
+        let mut subs = Subs::default();
+        let listeners = [b1175_refused("b1175-in"), b1175_refused("b1175-other")];
+        assert!(!b1175_apply(b1111_lds(&listeners, &[]), &mut subs));
+        assert!(!subs.gate.ready);
+        assert_eq!(b1175_waiting(&subs), ["b1175-in", "b1175-other"]);
+    }
+
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1175_rejected_inbound_waits() {
+        let mut subs = Subs::default();
+        let out = b1175_bound("b1175-out", false, vec![b1175_good()]);
+        let listeners = [b1175_refused("b1175-in"), out];
+        assert!(!b1175_apply(b1111_lds(&listeners, &[]), &mut subs));
+        assert!(!subs.gate.ready);
+        assert_eq!(b1175_waiting(&subs), ["b1175-in"]);
+        // 次の応答でも、直るまで成功と数えない
+        assert!(!b1175_apply(b1111_lds(&[], &[]), &mut subs));
+        let fixed = b1175_bound("b1175-in", true, vec![b1175_good()]);
+        assert!(b1175_apply(b1111_lds(&[fixed], &[]), &mut subs));
+        assert!(subs.gate.ready);
+    }
+
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1175_undecodable_listener_waits() {
+        let mut subs = Subs::default();
+        assert!(!b1175_apply(b1175_undecodable("b1175-in"), &mut subs));
+        assert!(!subs.gate.ready);
+        assert_eq!(b1175_waiting(&subs), ["b1175-in"]);
+        let fixed = b1175_bound("b1175-in", true, vec![b1175_good()]);
+        assert!(b1175_apply(b1111_lds(&[fixed], &[]), &mut subs));
+        assert!(subs.gate.ready);
+    }
+
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1175_closed_chain_of_the_sidecar_inbound_waits() {
+        let mut subs = Subs::default();
+        let closed = b1175_bound("b1175-in", true, vec![b1175_good(), b1175_closed()]);
+        assert!(!b1175_apply(b1111_lds(&[closed], &[]), &mut subs));
+        assert!(!subs.gate.ready);
+        // 閉じた鎖の無い版が来れば待たない
+        let fixed = b1175_bound("b1175-in", true, vec![b1175_good()]);
+        assert!(b1175_apply(b1111_lds(&[fixed], &[]), &mut subs));
+        assert!(subs.gate.ready);
+    }
+
+    /// 役割はノードの id の先頭で決まる。受け口が 1 つなら、ゲートウェイ・waypoint は鎖が全部閉じた時だけ待つ。
+    /// サイドカーは送信側の閉じた鎖を待たない
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1175_closed_chains_wait_by_role() {
+        let id = |t: &str| Role::from_node_id(&format!("{t}~10.0.0.1~a.ns~ns.svc.cluster.local"));
+        assert_eq!(id("sidecar"), Role::Sidecar);
+        assert_eq!(id("router"), Role::Gateway);
+        assert_eq!(id("agentgateway"), Role::Gateway);
+        assert_eq!(id("waypoint"), Role::Waypoint);
+        assert_eq!(id("unknown"), Role::Sidecar);
+        assert_eq!(Role::from_node_id(""), Role::Sidecar);
+        let some = vec![b1175_good(), b1175_closed()];
+        let all = vec![b1175_closed()];
+        for node in ["router", "agentgateway", "waypoint"] {
+            for (chains, waits) in [(&some, false), (&all, true)] {
+                for inbound in [true, false] {
+                    let mut subs = Subs::default();
+                    subs.gate.role = id(node);
+                    let l = b1175_bound("b1175-gw", inbound, chains.clone());
+                    let counted = b1175_apply(b1111_lds(&[l], &[]), &mut subs);
+                    assert_eq!(counted, !waits, "{node} inbound={inbound} {waits}");
+                    assert_eq!(subs.gate.ready, !waits, "{node} inbound={inbound}");
+                }
+            }
+        }
+        for chains in [some, all] {
+            let mut subs = Subs::default();
+            let l = b1175_bound("b1175-out", false, chains);
+            assert!(b1175_apply(b1111_lds(&[l], &[]), &mut subs));
+        }
+    }
+
+    /// 応答に、名前も中身も読めない資源を足す
+    fn b1175_with_nameless(mut resp: p::DeltaDiscoveryResponse) -> p::DeltaDiscoveryResponse {
+        resp.resources.append(&mut b1175_undecodable("").resources);
+        resp
+    }
+
+    /// 応答を新しい購読に当てて（成功と数えたか, ready, NACK を返したか）を返し、名前を削除して片付ける
+    fn b1175_once(role: Role, resp: p::DeltaDiscoveryResponse) -> (bool, bool, bool) {
+        let mut subs = Subs::default();
+        subs.gate.role = role;
+        let names: Vec<String> = resp.resources.iter().map(|r| r.name.clone()).collect();
+        let before = b1175_success();
+        let out = handle(resp, &mut subs);
+        let counted = b1175_success() > before;
+        let nack = out[0].error_detail.is_some();
+        let ready = subs.gate.ready;
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        handle(b1111_lds(&[], &names), &mut subs);
+        (counted, ready, nack)
+    }
+
+    /// 共有のゲートウェイは、使える受け口が 1 つでも在れば、ほかの閉じた・断った受け口を待たない（NACK は返す）。
+    /// waypoint とサイドカーは待つ
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1175_gateway_with_a_serving_listener_is_ready() {
+        let good = || b1175_bound("b1175-gw-good", true, vec![b1175_good()]);
+        let closed = || b1175_bound("b1175-gw-closed", true, vec![b1175_closed()]);
+        let refused = || b1175_refused("b1175-gw-refused");
+        let others = || {
+            [
+                ("closed", b1111_lds(&[closed(), good()], &[])),
+                ("refused", b1111_lds(&[refused(), good()], &[])),
+                ("nameless", b1175_with_nameless(b1111_lds(&[good()], &[]))),
+            ]
+        };
+        for (what, resp) in others() {
+            let got = b1175_once(Role::Gateway, resp);
+            assert_eq!(got, (true, true, true), "gateway {what}");
+        }
+        for role in [Role::Waypoint, Role::Sidecar] {
+            for (what, resp) in others() {
+                let got = b1175_once(role, resp);
+                assert_eq!(got, (false, false, true), "{role:?} {what}");
+            }
+        }
+        let empty = b1175_once(Role::Gateway, b1111_lds(&[], &[]));
+        assert_eq!(empty, (true, true, false), "empty");
+    }
+
+    /// ゲートウェイでも、使える受け口が 1 つも無い間は待つ。ポートを開かない受け口は、使える受け口に数えない
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1175_gateway_without_a_serving_listener_waits() {
+        let closed = |name: &str| b1175_bound(name, false, vec![b1175_closed()]);
+        let two_closed = [closed("b1175-none-a"), closed("b1175-none-b")];
+        let all_refused = [b1175_refused("b1175-none-a"), b1175_refused("b1175-none-b")];
+        // 鎖は開いているが、ポートを開かない
+        let mut unbound = b1111_outbound("b1175-none-svc", "192.0.2.77:41178", true);
+        unbound.filter_chains = vec![b1175_good()];
+        let unbound_only = [closed("b1175-none-a"), unbound];
+        for (what, listeners) in [
+            ("closed", two_closed.clone()),
+            ("refused", all_refused),
+            ("unbound", unbound_only),
+        ] {
+            let got = b1175_once(Role::Gateway, b1111_lds(&listeners, &[]));
+            assert_eq!(got, (false, false, true), "{what}");
+        }
+        // 片方が使える版になれば ready。閉じたままの受け口の理由は出続ける
+        let mut subs = Subs::default();
+        subs.gate.role = Role::Gateway;
+        assert!(!b1175_apply(b1111_lds(&two_closed, &[]), &mut subs));
+        assert!(!subs.gate.ready);
+        let fixed = b1175_bound("b1175-none-a", false, vec![b1175_good()]);
+        assert!(b1175_apply(b1111_lds(&[fixed], &[]), &mut subs));
+        assert!(subs.gate.ready);
+        let dump: serde_json::Value =
+            serde_json::from_str(&super::super::dump::config_dump("")).unwrap();
+        let listeners = dump["configs"][2]["dynamic_listeners"].as_array().unwrap();
+        let entry = listeners
             .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert_eq!(refused, expected);
+            .find(|e| e["name"] == "b1175-none-b")
+            .expect("closed listener");
+        assert!(entry["error_state"]["details"].is_string(), "{entry}");
+        // 閉じた受け口を出し直されても、NACK を返し、成功と数える
+        let before = b1175_success();
+        let out = handle(b1111_lds(&[closed("b1175-none-b")], &[]), &mut subs);
+        assert!(out[0].error_detail.is_some(), "no NACK");
+        assert!(b1175_success() > before);
+        handle(b1111_lds(&[], &["b1175-none-a", "b1175-none-b"]), &mut subs);
+    }
+
+    /// 認可の規則・ルートだけが閉じた受け口は「受け入れた」（NACK は返す）
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1175_closed_route_only_is_ready() {
+        let hcm = p::HttpConnectionManager {
+            route_specifier: Some(p::hcm::RouteSpecifier::RouteConfig(p::RouteConfiguration {
+                name: "inline".into(),
+                virtual_hosts: vec![b1218_vhost(
+                    "svc",
+                    "*",
+                    vec![b1218_route("bad", "/", Some(b1218_add("x-a", "\n")), "bad")],
+                )],
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let filter = p::Filter {
+            name: "envoy.filters.network.http_connection_manager".into(),
+            typed_config: Some(p::Any {
+                type_url: p::T_HCM.into(),
+                value: hcm.encode_to_vec(),
+            }),
+        };
+        let l = b1175_bound("b1175-in", true, vec![b1175_chain(filter, None)]);
+        let mut subs = Subs::default();
+        let before = b1175_success();
+        let out = handle(b1111_lds(&[l], &[]), &mut subs);
+        assert!(out[0].error_detail.is_some(), "not closed");
+        assert!(b1175_success() > before);
+        assert!(subs.gate.ready);
+        handle(b1111_lds(&[], &["b1175-in"]), &mut subs);
+    }
+
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1175_rejected_unbound_outbound_is_ready() {
+        let mut subs = Subs::default();
+        let listeners = [
+            b1175_bound("b1175-in", true, vec![b1175_good()]),
+            b1111_outbound("b1175-svc", "192.0.2.75:41176", false),
+        ];
+        assert!(b1175_apply(b1111_lds(&listeners, &[]), &mut subs));
+        assert!(subs.gate.ready);
+        assert_eq!(b1175_waiting(&subs), Vec::<String>::new());
+        handle(b1111_lds(&[], &["b1175-in", "b1175-svc"]), &mut subs);
+    }
+
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1175_removed_name_stops_waiting() {
+        let mut subs = Subs::default();
+        let l = b1175_refused("b1175-gone");
+        assert!(!b1175_apply(b1111_lds(&[l], &[]), &mut subs));
+        assert!(b1175_apply(b1111_lds(&[], &["b1175-gone"]), &mut subs));
+        assert!(subs.gate.ready);
+    }
+
+    /// 切断の間にサーバの側で消えた名前が返るように、張り直しで待っている名前を版を空で伝える
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1175_reconnect_tells_the_waiting_names() {
+        let mut subs = Subs::default();
+        let listeners = [
+            b1175_refused("b1175-re-refused"),
+            b1175_bound("b1175-re-closed", true, vec![b1175_closed()]),
+        ];
+        handle(b1111_lds(&listeners, &[]), &mut subs);
+        handle(b1175_undecodable("b1175-re-undecodable"), &mut subs);
+        let tell = || {
+            let raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
+            reconnect_versions(&raw, p::TYPE_LISTENER)
+        };
+        let names = [
+            "b1175-re-refused",
+            "b1175-re-closed",
+            "b1175-re-undecodable",
+        ];
+        for name in names {
+            assert_eq!(tell().get(name), Some(&String::new()), "{name}");
+        }
+        assert!(!subs.gate.ready);
+        // サーバは、知らない名前を削除として返す
+        assert!(b1175_apply(b1111_lds(&[], &names), &mut subs));
+        assert!(subs.gate.ready);
+        for name in names {
+            assert_eq!(tell().get(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1175_no_inbound_listener_is_ready() {
+        let mut subs = Subs::default();
+        let out = b1175_bound("b1175-out", false, vec![b1175_good()]);
+        assert!(b1175_apply(b1111_lds(&[out], &[]), &mut subs));
+        assert!(subs.gate.ready);
+    }
+
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1175_nameless_resource_waits_until_a_clean_response() {
+        let mut subs = Subs::default();
+        assert!(!b1175_apply(b1175_undecodable(""), &mut subs));
+        assert!(subs.gate.unmet.is_empty());
+        assert!(!subs.gate.ready);
+        // 断る物の在る応答では外れない
+        let refused = b1111_outbound("b1175-nameless", "192.0.2.76:41177", false);
+        assert!(!b1175_apply(b1111_lds(&[refused], &[]), &mut subs));
+        assert!(b1175_apply(b1111_lds(&[], &["b1175-nameless"]), &mut subs));
+        assert!(subs.gate.ready);
+    }
+
+    /// 一度 ready になったら、後の更新の拒否・閉じでは戻らない（その応答は成功と数えない）
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1175_ready_does_not_go_back() {
+        let mut subs = Subs::default();
+        let good = b1175_bound("b1175-in", true, vec![b1175_good()]);
+        assert!(b1175_apply(b1111_lds(&[good], &[]), &mut subs));
+        let closed = b1175_bound("b1175-in", true, vec![b1175_closed()]);
+        let new = b1175_refused("b1175-new");
+        assert!(!b1175_apply(b1111_lds(&[closed, new], &[]), &mut subs));
+        assert!(subs.gate.ready);
+        assert!(state().lds_ready.load(Ordering::Relaxed));
+        handle(b1111_lds(&[], &["b1175-in", "b1175-new"]), &mut subs);
+    }
+
+    /// 控え（Istio 1.31.1）の 8 場面は、どれも待つ物が残らない
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1175_fixture_scenes_are_ready() {
+        if !scenes_are_there() {
+            return;
+        }
+        for scene in ["client", "whoami"]
+            .into_iter()
+            .chain(SCENES.iter().map(|(s, _)| *s))
+        {
+            let mut subs = Subs::default();
+            if scene.ends_with("gateway") {
+                subs.gate.role = Role::Gateway;
+            } else if scene == "waypoint" {
+                subs.gate.role = Role::Waypoint;
+            }
+            for resp in scene_responses(scene) {
+                handle(resp, &mut subs);
+            }
+            assert_eq!(b1175_waiting(&subs), Vec::<String>::new(), "{scene}");
+            assert!(subs.gate.ready, "{scene}");
+        }
+    }
+
+    /// `/config_dump` は、断っている受け口・クラスタ・ルートの最後の拒否の文を持つ。受け入れと削除で消え、数は断って
+    /// いる資源の数まで。文は 1 行で長さに上限がある
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1175_config_dump_keeps_the_last_rejection_per_resource() {
+        let dump = || -> serde_json::Value {
+            serde_json::from_str(&super::super::dump::config_dump("")).unwrap()
+        };
+        let details = |kind: usize, list: &str, name: &str| -> Option<String> {
+            dump()["configs"][kind][list]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| {
+                    [
+                        &e["name"],
+                        &e["cluster"]["name"],
+                        &e["route_config"]["name"],
+                    ]
+                    .iter()
+                    .any(|n| *n == name)
+                })
+                .and_then(|e| e["error_state"]["details"].as_str().map(String::from))
+        };
+        let long = "x".repeat(2 * crate::config::MAX_LOAD_ERROR_BYTES);
+        let listener = format!("b1175-dump\n{long}");
+        let mut subs = Subs::default();
+        for _ in 0..3 {
+            handle(b1111_lds(&[b1175_refused(&listener)], &[]), &mut subs);
+        }
+        let text = details(2, "dynamic_listeners", &listener).expect("listener");
+        assert!(!text.contains('\n'), "{text}");
+        assert!(text.len() <= crate::config::MAX_LOAD_ERROR_BYTES + 8);
+        let count = |map: fn(&RawResources) -> &BTreeMap<String, String>| {
+            let raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
+            map(&raw)
+                .keys()
+                .filter(|k| k.starts_with("b1175-dump"))
+                .count()
+        };
+        assert_eq!(count(|r| &r.listener_errors), 1);
+
+        let dfp = p::Cluster {
+            name: "b1175-dump-cluster".into(),
+            lb_policy: 6,
+            cluster_type: Some(p::CustomClusterType {
+                name: "envoy.clusters.dynamic_forward_proxy".into(),
+            }),
+            ..Default::default()
+        };
+        handle(b1253_cds(&[dfp], &[]), &mut subs);
+        let text = details(1, "dynamic_warming_clusters", "b1175-dump-cluster");
+        assert!(text.is_some(), "{}", dump()["configs"][1]);
+
+        let mut table = b1218_rds(p::RouteConfiguration {
+            name: "b1175-dump-route".into(),
+            ..Default::default()
+        });
+        table.resources[0].resource.as_mut().unwrap().type_url = p::TYPE_CLUSTER.into();
+        handle(table, &mut subs);
+        assert!(details(3, "dynamic_route_configs", "b1175-dump-route").is_some());
+
+        // 受け入れと削除で消える
+        let fixed = b1175_bound(&listener, true, vec![b1175_good()]);
+        handle(b1111_lds(&[fixed], &[]), &mut subs);
+        assert_eq!(details(2, "dynamic_listeners", &listener), None);
+        handle(b1111_lds(&[], &[&listener]), &mut subs);
+        handle(b1253_cds(&[], &["b1175-dump-cluster"]), &mut subs);
+        let mut removed = b1218_rds(p::RouteConfiguration::default());
+        removed.resources.clear();
+        removed.removed_resources = vec!["b1175-dump-route".into()];
+        handle(removed, &mut subs);
+        assert_eq!(count(|r| &r.listener_errors), 0);
+        assert_eq!(count(|r| &r.cluster_errors), 0);
+        assert_eq!(count(|r| &r.route_errors), 0);
+    }
+
+    /// B-1274: ADS で中身の無い秘密が来たら NACK を返す
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1274_empty_ads_secret_is_nacked() {
+        let sec = p::Secret {
+            name: "kubernetes://b1274-empty".into(),
+            ..Default::default()
+        };
+        let resp = p::DeltaDiscoveryResponse {
+            resources: vec![p::Resource {
+                name: sec.name.clone(),
+                version: "1".into(),
+                resource: Some(p::Any {
+                    type_url: p::TYPE_SECRET.into(),
+                    value: sec.encode_to_vec(),
+                }),
+            }],
+            type_url: p::TYPE_SECRET.into(),
+            ..Default::default()
+        };
+        let out = handle(resp, &mut Subs::default());
+        let nack = out[0].error_detail.as_ref().expect("NACK").message.clone();
+        assert!(nack.contains("neither tls_certificate"), "{nack}");
     }
 }

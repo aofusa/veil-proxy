@@ -164,7 +164,12 @@ fn found<M: Message + Default + WireKnown>(bytes: &[u8]) -> Vec<String> {
     let (_, u) = decode_lossy::<M>(bytes).expect("prost and the walk read it");
     assert_eq!((u.more_refused, u.more_warned), (0, 0));
     let tell = |c: char, l: &[Unread]| l.iter().map(|u| format!("{c} {u}")).collect::<Vec<_>>();
-    [tell('R', &u.refused), tell('W', &u.warned)].concat()
+    [
+        tell('R', &u.refused),
+        tell('W', &u.warned),
+        tell('C', &u.to_close),
+    ]
+    .concat()
 }
 
 fn full() -> Node {
@@ -646,8 +651,9 @@ fn wire_decode_any_and_collect() {
         assert_eq!(m.action, 1);
         // 入れ子の `Any` は、呼ぶ側が型を渡した時に見る。内側の `collect` の分は、外側に混ざらない
         let (r, inner) = collect(|| decode_any::<Leaf>(&any("t", int(4, 1)), "t"));
-        assert!(r.is_ok());
-        assert_eq!(inner.refused[0].to_string(), "Leaf.guard (4)");
+        assert_eq!(r.unwrap_err(), "Leaf: unsupported fields: Leaf.guard (4)");
+        // 断って片付けた欄は、外側へ渡さない（宣言の在る番号なので、前の版を残す印も無い）
+        assert!(inner.is_empty(), "{inner:?}");
         decode_any::<Leaf>(&any("t", int(5, 1)), "t").unwrap();
         decode_any::<Leaf>(&any("t", int(5, 1)), "t").unwrap();
     });
@@ -674,21 +680,91 @@ fn wire_decode_any_and_collect() {
     assert!(decode_any::<Leaf>(&any("t", int(5, 1)), "t").is_ok());
 }
 
-/// 断るに切り替えた後（U4）の動き: 断る欄は文になり、警告だけなら通る
+/// 断る欄は文になり、警告だけなら通る。断った欄は外側へ渡さず、宣言の無い番号の種類だけを残す
 #[test]
-fn wire_settle_refuses_when_enforced() {
+fn wire_settle_refuses() {
     let walk = |b: &[u8]| unread(Node::spec(), b).unwrap();
     let both = [int(34, 1), int(38, 1), int(99, 1), int(34, 2)].concat();
-    let (r, found) = collect(|| settle("Node", walk(&both), true));
+    let (r, found) = collect(|| settle_found::<Node>(walk(&both)));
     assert_eq!(
         r.unwrap_err(),
         "Node: unsupported fields: Node.redirect_policy (34), Node.99"
     );
-    assert!(found.is_empty());
-    let (r, found) = collect(|| settle("Node", walk(&both), false));
-    assert_eq!((r, found.refused.len(), found.warned.len()), (Ok(()), 3, 1));
-    let (r, found) = collect(|| settle("Node", walk(&int(38, 1)), true));
+    assert!(found.refused.is_empty() && found.more_refused == 0);
+    assert_eq!(
+        (found.warned.len(), &found.keep[..]),
+        (1, &["Node.99".to_string()][..])
+    );
+    let (r, found) = collect(|| settle_found::<Node>(walk(&int(38, 1))));
     assert_eq!((r, found.warned.len()), (Ok(()), 1));
+}
+
+/// F-431: 断る欄を道で取り出す。残した道は、取り出した所からの道になる。数だけの物が在る間は取り出さない（外側が全体を断る）
+#[test]
+fn f431_u4_3_hits_are_taken_by_path() {
+    use crate::mesh::xds::proto::RouteConfiguration;
+    let at = |i: usize| [Seg::Field("virtual_hosts"), Seg::Index(i)];
+    let route = |x: u32| len(3, &int(x, 1));
+    let walk = |b: &[u8]| decode_lossy::<RouteConfiguration>(b).unwrap().1;
+    let table = [
+        len(2, &route(99)),
+        len(2, b""),
+        len(2, &[route(17), route(98)].concat()),
+        int(9, 1),
+    ]
+    .concat();
+    let mut found = walk(&table);
+    assert_eq!(found.refused.len(), 4);
+    assert_eq!(
+        found.refusal_outside("virtual_hosts").unwrap(),
+        "unsupported fields: RouteConfiguration.vhds (9)"
+    );
+    assert!(found.take_under(&at(1)).is_empty());
+    let mut third = found.take_under(&at(2));
+    assert_eq!(third.refusal_outside("routes"), None);
+    let second = third.take_under(&[Seg::Field("routes"), Seg::Index(1)]);
+    assert_eq!(
+        (third.refused.len(), &second.refused[0].path[..]),
+        (1, &[][..])
+    );
+    assert_eq!(second.handled().keep, ["Route.98"]);
+    // 宣言の在る番号は、前の版を残す理由にしない
+    assert!(third.handled().is_empty());
+    assert_eq!(found.refused.len(), 2);
+
+    let many = [len(2, &route(99).repeat(MAX_FOUND + 1)), len(2, b"")].concat();
+    let mut found = walk(&many);
+    assert_eq!((found.refused.len(), found.more_refused), (MAX_FOUND, 1));
+    assert!(found.take_under(&at(0)).is_empty());
+    assert!(found.refusal_outside("virtual_hosts").is_some());
+    assert_eq!(found.handled().keep, ["Route.99"]);
+}
+
+/// F-431: prost は、繰り返しでない欄の 2 度目のメッセージを前の物へ混ぜる。混ざった物の中の番目は復号した値と合わないので、
+/// 道で取り分けられない印を付ける（map の項の 2 つ目の値も）
+#[test]
+fn f431_u4_3_merged_messages_have_no_position() {
+    use crate::mesh::xds::rbac::RbacFilterHttp;
+    // `rules` の `policies["p"]` の 1 つ目の permission に、知らない欄の在る `header`
+    let header = len(4, &[len(1, b"h"), int(99, 1)].concat());
+    let policy = |body: &[u8]| [len(1, b"p"), len(2, body)].concat();
+    let rules = |entry: &[u8]| len(1, &len(2, entry));
+    let one = rules(&policy(&len(1, &header)));
+    let path = |b: &[u8]| {
+        let u = decode_lossy::<RbacFilterHttp>(b)
+            .unwrap()
+            .1
+            .refused
+            .remove(0);
+        u.path
+    };
+    let normal = path(&one);
+    assert_eq!(normal[..2], [Seg::Field("rules"), Seg::Field("policies")]);
+    assert_eq!(normal[2], Seg::Key("p".into()));
+    let second = path(&[rules(&policy(b"")), one.clone()].concat());
+    assert_eq!(second[..2], [Seg::Field("rules"), Seg::Merged]);
+    let two = [policy(b""), len(2, &len(1, &header))].concat();
+    assert_eq!(path(&rules(&two))[2], Seg::LongKey);
 }
 
 /// 制御プレーンから受ける型の表は、全部、prost が知っている番号・種類と同じ（F-431）
@@ -935,6 +1011,56 @@ fn declared<M: Message + Default + WireKnown>(
     }
 }
 
+/// 宣言した番号が、変換が閉じる欄として（ほかの重さでなく）1 件だけ返る
+fn declared_close<M: Message + Default + WireKnown>(close: &[(u32, &str)]) {
+    for (tag, name) in close {
+        let found = found::<M>(&len(*tag, &int(1, 1)));
+        assert!(
+            found.len() == 1
+                && found[0].starts_with("C ")
+                && found[0].ends_with(&format!(".{name} ({tag})")),
+            "{name} ({tag}): {found:?}"
+        );
+    }
+}
+
+/// F-431: 変換が閉じる欄は、断る欄の数の上限に当てず、総数を残す。中身の無いメッセージも 1 件と数える。受け取られなければ断る欄
+#[test]
+fn f431_u4_1_fields_to_close_are_counted_and_refused_when_not_taken() {
+    use crate::mesh::xds::rbac::Rbac;
+    let policies = |leaf: &[u8], n: usize| {
+        let permissions: Vec<u8> = (0..n).flat_map(|_| len(1, leaf)).collect();
+        // `Rbac.policies`（2）の項
+        len(2, &[len(1, b"p"), len(2, &permissions)].concat())
+    };
+    let walk = |bytes: &[u8]| decode_lossy::<Rbac>(bytes).unwrap().1;
+    for (leaf, kept) in [(len(13, b""), MAX_FOUND), (Vec::new(), 0)] {
+        let mut u = walk(&policies(&leaf, MAX_FOUND + 1));
+        assert!(!u.is_empty() && u.refused.is_empty() && u.more_refused == 0);
+        assert!(u.refusal().is_some());
+        let (hits, total) = u.take_to_close();
+        assert_eq!((hits.len(), total), (kept, MAX_FOUND + 1));
+        assert!(u.is_empty() && u.refusal().is_none());
+    }
+    // 読む枝の葉（`any`）は数えない
+    assert!(walk(&policies(&int(3, 1), 2)).is_empty());
+}
+
+/// F-431: 閉じた所の文は、同じ文を 1 つにし、上限を超えた分は数だけを残す
+#[test]
+fn f431_u4_1_closed_lines_are_bounded() {
+    let mut a = Unreads::default();
+    let mut b = Unreads::default();
+    for i in 0..=MAX_FOUND {
+        a.add_closed(format!("{i}"));
+        b.add_closed("0".into());
+    }
+    assert_eq!((a.closed.len(), a.more_closed), (MAX_FOUND, 1));
+    assert_eq!((b.closed.len(), b.more_closed), (1, 0));
+    a.absorb(b);
+    assert_eq!((a.closed.len(), a.more_closed), (MAX_FOUND, 1));
+}
+
 /// F-431: 制御プレーンの型に宣言した番号。番号と名前は、公開の proto の定義と同じ
 #[test]
 fn f431_u3b_declared_numbers_have_the_decided_severity() {
@@ -949,7 +1075,7 @@ fn f431_u3b_declared_numbers_have_the_decided_severity() {
             (10, "trust_chain_verification"),
             (18, "suppress_client_ca_list"),
         ],
-        &[],
+        &[19],
     );
     declared::<p::Cluster>(
         &[(59, "transport_socket_matcher")],
@@ -1002,7 +1128,7 @@ fn f431_u3b_declared_numbers_have_the_decided_severity() {
         &[],
     );
     declared::<p::ConnectConfig>(&[(1, "proxy_protocol_config"), (2, "allow_post")], &[], &[]);
-    declared::<p::DataSource>(&[(5, "watched_directory")], &[], &[]);
+    declared::<p::DataSource>(&[], &[(5, "watched_directory")], &[]);
     declared::<p::DirectResponseAction>(&[(3, "body_format")], &[], &[]);
     declared::<p::DownstreamTlsContext>(
         &[
@@ -1217,13 +1343,12 @@ fn f431_u3b_declared_numbers_have_the_decided_severity() {
         &[],
     );
     declared::<p::TlsCertificate>(
+        &[(3, "password"), (6, "private_key_provider"), (8, "pkcs12")],
         &[
-            (3, "password"),
-            (6, "private_key_provider"),
+            (4, "ocsp_staple"),
+            (5, "signed_certificate_timestamp"),
             (7, "watched_directory"),
-            (8, "pkcs12"),
         ],
-        &[(4, "ocsp_staple"), (5, "signed_certificate_timestamp")],
         &[],
     );
     declared::<p::UpstreamFilter>(&[(3, "config_discovery")], &[], &[]);
@@ -1298,9 +1423,9 @@ fn f431_u3b_declared_numbers_have_the_decided_severity() {
         &[],
     );
     declared::<r::FilterStateMatcher>(&[(3, "address_match")], &[], &[]);
-    declared::<r::Permission>(&[(13, "uri_template"), (14, "sourced_metadata")], &[], &[]);
+    declared_close::<r::Permission>(&[(13, "uri_template"), (14, "sourced_metadata")]);
     declared::<r::Policy>(&[(5, "cel_config")], &[], &[]);
-    declared::<r::Principal>(&[(13, "sourced_metadata"), (14, "custom")], &[], &[]);
+    declared_close::<r::Principal>(&[(13, "sourced_metadata"), (14, "custom")]);
     declared::<r::Rbac>(&[], &[(3, "audit_logging_options")], &[]);
     declared::<r::RbacFilterHttp>(
         &[],

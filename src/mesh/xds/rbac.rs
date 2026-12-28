@@ -1,12 +1,16 @@
 //! Envoy の RBAC フィルタ（Istio の AuthorizationPolicy）の変換（F-220）。
 //!
-//! 変換できない規則（CEL の条件・未知のマッチャ等）は安全側に倒す: ALLOW のポリシーなら
-//! そのポリシーを一致しない（＝許さない）扱いに、DENY のポリシーなら一致する（＝拒否する）扱いにする。
+//! 変換できない規則（未知のマッチャ・作れない正規表現など）は、その葉だけを安全側に倒す: ALLOW のポリシーなら
+//! その葉を一致しない（＝許さない）扱いに、DENY のポリシーなら一致する（＝拒否する）扱いにする（否定の下では反転）。
+//! 同じポリシーのほかの葉と、ほかのポリシーは今までどおり効く。CEL の条件は、ポリシーごと同じ向きに倒す。
 
 use super::proto::{self as p, Any};
-use super::translate::{string_matcher, R};
+use super::translate::{cidr, string_matcher, R};
+use crate::mesh::httpcore::note_closed_leaf;
 use crate::mesh::model::*;
-use crate::mesh::wire::decode_any;
+use crate::mesh::wire::{
+    self, decode_any_lossy, settle_found, take_under, Level, Seg, Unread, Unreads, MAX_FOUND,
+};
 
 // ---------------------------------------------------------------------------
 // proto（envoy.config.rbac.v3 と envoy.extensions.filters.{http,network}.rbac.v3）
@@ -74,9 +78,9 @@ pub struct Policy {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
-#[wire(deny(13, "uri_template"))]
-#[wire(deny(14, "sourced_metadata"))]
+#[wire(close)]
+#[wire(close(13, "uri_template"))]
+#[wire(close(14, "sourced_metadata"))]
 pub struct Permission {
     #[prost(
         oneof = "permission::Rule",
@@ -122,9 +126,9 @@ pub mod permission {
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse)]
-#[wire(deny(13, "sourced_metadata"))]
-#[wire(deny(14, "custom"))]
+#[wire(close)]
+#[wire(close(13, "sourced_metadata"))]
+#[wire(close(14, "custom"))]
 pub struct Principal {
     #[prost(
         oneof = "principal::Identifier",
@@ -273,22 +277,62 @@ const T_HTTP_RBAC: &str = "type.googleapis.com/envoy.extensions.filters.http.rba
 const T_NET_RBAC: &str = "type.googleapis.com/envoy.extensions.filters.network.rbac.v3.RBAC";
 
 pub fn http_rbac(any: &Any) -> R<RbacCfg> {
-    let f: RbacFilterHttp = decode_any(any, T_HTTP_RBAC).map_err(|_| "invalid RBAC (http)")?;
-    if f.matcher.is_some() {
-        return Err("RBAC matcher API is not supported".into());
-    }
-    from_rules(f.rules.as_ref(), f.shadow_rules.as_ref())
+    let (f, found) = decode_any_lossy::<RbacFilterHttp>(any, T_HTTP_RBAC)
+        .map_err(|e| format!("invalid RBAC (http): {e}"))?;
+    let matcher = f.matcher.is_some();
+    settled::<RbacFilterHttp>(f.rules.as_ref(), f.shadow_rules.as_ref(), matcher, found)
 }
 
 pub fn network_rbac(any: &Any) -> R<RbacCfg> {
-    let f: RbacFilterNetwork = decode_any(any, T_NET_RBAC).map_err(|_| "invalid RBAC (network)")?;
-    if f.matcher.is_some() {
-        return Err("RBAC matcher API is not supported".into());
-    }
-    from_rules(f.rules.as_ref(), f.shadow_rules.as_ref())
+    let (f, found) = decode_any_lossy::<RbacFilterNetwork>(any, T_NET_RBAC)
+        .map_err(|e| format!("invalid RBAC (network): {e}"))?;
+    let matcher = f.matcher.is_some();
+    settled::<RbacFilterNetwork>(f.rules.as_ref(), f.shadow_rules.as_ref(), matcher, found)
 }
 
-fn from_rules(rules: Option<&Rbac>, shadow: Option<&Rbac>) -> R<RbacCfg> {
+/// フィルタ 1 つを変換し、規則に結び付かない指摘を始末する。`Err` はフィルタごと（置かれた鎖を閉じる）
+fn settled<M: wire::WireKnown>(
+    rules: Option<&Rbac>,
+    shadow: Option<&Rbac>,
+    matcher: bool,
+    mut found: Unreads,
+) -> R<RbacCfg> {
+    let cfg = if matcher {
+        Err("RBAC matcher API is not supported".into())
+    } else {
+        from_rules(rules, shadow, &mut found)
+    };
+    match cfg {
+        Ok(cfg) => settle_found::<M>(found).map(|()| cfg),
+        Err(e) => {
+            wire::note(found.handled());
+            Err(e)
+        }
+    }
+}
+
+/// 規則を変換する。評価できない規則は、その葉だけを安全な側へ閉じる: ALLOW（と LOG）は一致させず、DENY は一致させ、否定の
+/// 下では反転する。`found` は走査の指摘で、閉じる欄（[`Level::Close`]）と、規則の中の断る欄をここで受け取り、閉じた所の文
+/// （[`Unreads::closed`]）を足す。残した断る欄は、規則の外（`Rbac`・フィルタの直下）の物。走査の当たりが閉じた葉より
+/// 多ければ、閉じ忘れた枝が在るので `Err`（鎖を閉じる）
+fn from_rules(rules: Option<&Rbac>, shadow: Option<&Rbac>, found: &mut Unreads) -> R<RbacCfg> {
+    let (hits, total) = found.take_to_close();
+    // 判定だけの規則（dry-run）の欄は警告だけ
+    let (dry_run, hits): (Vec<Unread>, Vec<Unread>) = hits
+        .into_iter()
+        .partition(|u| u.path.first() == Some(&Seg::Field("shadow_rules")));
+    for mut u in found
+        .take_under(&[Seg::Field("shadow_rules")])
+        .refused
+        .into_iter()
+        .chain(dry_run)
+    {
+        u.level = Level::Warn;
+        found.absorb(Unreads {
+            warned: vec![u],
+            ..Default::default()
+        });
+    }
     // rules が無く shadow だけなら dry-run（判定だけ）
     let (r, is_shadow) = match (rules, shadow) {
         (Some(r), _) => (r, false),
@@ -302,95 +346,240 @@ fn from_rules(rules: Option<&Rbac>, shadow: Option<&Rbac>) -> R<RbacCfg> {
         }
     };
     let action = match r.action {
+        0 => RbacAction::Allow,
         1 => RbacAction::Deny,
         2 => RbacAction::Log,
-        _ => RbacAction::Allow,
+        a => return Err(format!("unknown RBAC action {a}")),
     };
-    let mut names: Vec<&String> = r.policies.keys().collect();
-    names.sort();
-    let mut policies = Vec::new();
-    for name in names {
-        let pol = &r.policies[name];
-        // B-1115: `checked_condition` だけの条件も落とさない
-        let unsupported_condition = pol.condition.is_some() || pol.checked_condition.is_some();
-        // 評価できない葉の値: ALLOW（と LOG）は一致させず、DENY は一致させる（否定の下では反転）
-        let mut cx = Cx {
-            fallback: matches!(action, RbacAction::Deny),
-            unsupported: 0,
-        };
-        let in_policy = |e: String| format!("RBAC policy '{name}': {e}");
-        let mut permissions = non_empty(&pol.permissions, "permissions")
-            .and_then(|l| l.iter().map(|x| perm(x, &mut cx)).collect::<R<Vec<_>>>())
-            .map_err(in_policy)?;
-        let principals = non_empty(&pol.principals, "principals")
-            .and_then(|l| l.iter().map(|x| princ(x, &mut cx)).collect::<R<Vec<_>>>())
-            .map_err(in_policy)?;
-        if cx.unsupported > 0 {
+    let (policies, mut unread) = convert(r, action, found);
+    if let (false, Some(s)) = (is_shadow, shadow) {
+        // 使わない dry-run の規則も走査の当たりに入っているので、葉の数だけを合わせる
+        unread = unread.saturating_add(convert(s, action, &mut Unreads::default()).1);
+    }
+    if total > unread {
+        let first = hits.first().map(Unread::kind).unwrap_or_default();
+        return Err(format!(
+            "RBAC: {total} unsupported fields ({first}) but only {unread} rules can be closed for them"
+        ));
+    }
+    let mut out = Vec::with_capacity(policies.len());
+    for p in policies {
+        let mut lines = p.unsupported;
+        if p.unread > 0 {
+            lines.extend(unread_fields(&p.name, &hits, p.unread, action));
+        }
+        let at = format!("policy \"{}\"", crate::config::shown(&p.name));
+        let mut told = Vec::with_capacity(lines.len() + p.refused.len());
+        for l in lines {
+            let l = closed_line(&at, &l);
+            if !is_shadow {
+                found.add_closed(l.clone());
+            }
+            told.push(l);
+        }
+        for l in p.refused {
+            let l = closed_line(&at, &l);
+            if !is_shadow {
+                note_closed_leaf(format!("RBAC {l}"));
+            }
+            told.push(l);
+        }
+        // 効く規則の理由は NACK が（変わった時だけ）警告に書く。判定だけの規則は NACK にならないので、ここで書く
+        if is_shadow && !told.is_empty() {
             // 設定の受信時だけ（要求ごとではない）
             ftlog::warn!(
-                "RBAC policy '{}': {} unsupported rule(s) evaluated as {} (fail-closed)",
-                name,
-                cx.unsupported,
-                if cx.fallback {
-                    "matching"
-                } else {
-                    "not matching"
-                }
+                "[mesh] RBAC {}",
+                crate::config::bounded_line(&told.join("; "), crate::config::MAX_LOAD_ERROR_BYTES)
             );
         }
-        if unsupported_condition {
-            // CEL は評価できない: ALLOW は一致させない、DENY は常に一致させる
-            permissions = match action {
-                RbacAction::Deny => vec![RbacPermission::Any],
-                _ => vec![RbacPermission::Not(Box::new(RbacPermission::Any))],
-            };
-        }
-        policies.push((
-            name.clone(),
-            RbacPolicy {
-                permissions,
-                principals,
-            },
-        ));
+        out.push((p.name, p.policy));
     }
     Ok(RbacCfg {
         action,
-        policies,
+        policies: out,
         shadow: is_shadow,
     })
+}
+
+fn closed_line(at: &str, what: &str) -> String {
+    crate::config::bounded_line(
+        &format!("{at}: {what}"),
+        crate::config::MAX_LOAD_ERROR_BYTES,
+    )
+}
+
+/// ポリシー `name` の、変換の型に無い枝の葉の文。欄の名前は、走査の指摘の道（`rules.policies["名前"]…`）から引く
+fn unread_fields(name: &str, hits: &[Unread], leaves: usize, action: RbacAction) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for u in hits {
+        if u.path.get(2) != Some(&Seg::Key(name.to_string())) {
+            continue;
+        }
+        let line = format!("{}: the rule {}", u.kind(), effect(action));
+        if !out.contains(&line) {
+            out.push(line);
+        }
+    }
+    if out.is_empty() {
+        // 中身の無い葉か、指摘が数の上限を超えたか、長すぎる名前
+        out.push(format!(
+            "{leaves} unsupported rule(s): each {}",
+            effect(action)
+        ));
+    }
+    out
+}
+
+/// 評価できない規則の働き
+fn effect(action: RbacAction) -> &'static str {
+    match action {
+        RbacAction::Allow => "never matches (ALLOW)",
+        RbacAction::Deny => "always matches (DENY)",
+        RbacAction::Log => "never matches (LOG)",
+    }
+}
+
+/// 変換したポリシー 1 つと、安全な側へ閉じた所
+struct Converted {
+    name: String,
+    policy: RbacPolicy,
+    /// 型に無い枝の葉（中身の無い葉を含む）の数
+    unread: usize,
+    /// 型は読むが評価できない規則の文
+    unsupported: Vec<String>,
+    /// 値を読めない規則（正規表現・CIDR など）の文
+    refused: Vec<String>,
+}
+
+/// ポリシーの全部（名前の順）と、型に無い枝の葉の数。`found` からは、ポリシーの中の断る欄を取り出し、その欄の在る葉
+/// （[`perm`]・[`princ`]）かポリシーを閉じる
+fn convert(r: &Rbac, action: RbacAction, found: &mut Unreads) -> (Vec<Converted>, usize) {
+    let mut names: Vec<&String> = r.policies.keys().collect();
+    names.sort();
+    let mut out = Vec::with_capacity(names.len());
+    let mut unread = 0usize;
+    for name in names {
+        let pol = &r.policies[name];
+        let mut cx = Cx::new(action);
+        let mut hits = match found.refused.is_empty() {
+            true => Unreads::default(),
+            false => found.take_under(&[
+                Seg::Field("rules"),
+                Seg::Field("policies"),
+                Seg::Key(name.clone()),
+            ]),
+        };
+        let mut permissions = match non_empty(&pol.permissions, "permissions") {
+            Ok(l) => members(l, &["permissions"], &mut hits.refused, &mut cx, perm),
+            Err(e) => vec![cx.refused_perm(e)],
+        };
+        let principals = match non_empty(&pol.principals, "principals") {
+            Ok(l) => members(l, &["principals"], &mut hits.refused, &mut cx, princ),
+            Err(e) => vec![cx.refused_princ(e)],
+        };
+        // どの葉の物でもない断る欄（`cel_config`・新しい番号）: ポリシーごと、CEL と同じ向きに倒す
+        if let Some(what) = kinds(&hits.refused) {
+            permissions = vec![cx.unsupported_perm(&what)];
+            wire::note(hits.handled());
+        }
+        // CEL は評価できない: ALLOW は一致させない、DENY は常に一致させる
+        // B-1115: `checked_condition` だけの条件も落とさない
+        for (set, field) in [
+            (pol.condition.is_some(), "Policy.condition (3)"),
+            (
+                pol.checked_condition.is_some(),
+                "Policy.checked_condition (4)",
+            ),
+        ] {
+            if set {
+                permissions = vec![cx.unsupported_perm(field)];
+            }
+        }
+        unread = unread.saturating_add(cx.unread);
+        out.push(Converted {
+            name: name.clone(),
+            policy: RbacPolicy {
+                permissions,
+                principals,
+            },
+            unread: cx.unread,
+            unsupported: cx.unsupported,
+            refused: cx.refused,
+        });
+    }
+    (out, unread)
+}
+
+/// 断る欄の種類の並び（同じ種類は 1 つ）。無ければ `None`
+fn kinds(hits: &[Unread]) -> Option<String> {
+    let mut out: Vec<String> = Vec::new();
+    for u in hits {
+        let kind = u.kind();
+        if !out.contains(&kind) {
+            out.push(kind);
+        }
+    }
+    (!out.is_empty()).then(|| out.join(", "))
+}
+
+/// 並びの規則を 1 つずつ変換する。`at` は並びの欄までの道で、`hits`（並びを持つメッセージの断る欄）から、規則ごとの分を渡す
+fn members<X, Y>(
+    list: &[X],
+    at: &[&'static str],
+    hits: &mut Vec<Unread>,
+    cx: &mut Cx,
+    each: fn(&X, Vec<Unread>, &mut Cx) -> Y,
+) -> Vec<Y> {
+    let mut out = Vec::with_capacity(list.len());
+    for (i, x) in list.iter().enumerate() {
+        let own = match hits.is_empty() {
+            true => Vec::new(),
+            false => {
+                let at = at.iter().copied().map(Seg::Field).chain([Seg::Index(i)]);
+                take_under(hits, &at.collect::<Vec<_>>())
+            }
+        };
+        out.push(each(x, own, cx));
+    }
+    out
 }
 
 fn header(h: &p::HeaderMatcher) -> R<HeaderMatch> {
     super::translate::header_match(h)
 }
 
-fn cidr(c: &p::CidrRange) -> R<Cidr> {
-    let addr = c
-        .address_prefix
-        .parse()
-        .map_err(|_| format!("invalid CIDR '{}'", c.address_prefix))?;
-    let len = c
-        .prefix_len
-        .as_ref()
-        .map(|l| l.value as u8)
-        .unwrap_or(match addr {
-            std::net::IpAddr::V4(_) => 32,
-            std::net::IpAddr::V6(_) => 128,
-        });
-    Ok(Cidr { addr, len })
-}
-
 /// 変換の文脈。
 struct Cx {
     /// 評価できない葉を置き換える値（否定の下に入るたびに反転する）
     fallback: bool,
-    /// 評価できずに置き換えた葉の数
-    unsupported: usize,
+    /// 評価できない規則の働きの文（[`effect`]）
+    effect: &'static str,
+    /// 型に無い枝の葉（中身の無い葉を含む）の数
+    unread: usize,
+    unsupported: Vec<String>,
+    refused: Vec<String>,
 }
 
 impl Cx {
-    fn unsupported_perm(&mut self) -> RbacPermission {
-        self.unsupported += 1;
+    fn new(action: RbacAction) -> Self {
+        Cx {
+            fallback: matches!(action, RbacAction::Deny),
+            effect: effect(action),
+            unread: 0,
+            unsupported: Vec::new(),
+            refused: Vec::new(),
+        }
+    }
+
+    /// 文を 1 つ足す（同じ文は 1 つ。数の上限は走査の指摘と同じ）
+    fn tell(list: &mut Vec<String>, what: &str, effect: &str) {
+        let line = format!("{what}: the rule {effect}");
+        if list.len() < MAX_FOUND && !list.contains(&line) {
+            list.push(line);
+        }
+    }
+
+    fn closed_perm(&self) -> RbacPermission {
         if self.fallback {
             RbacPermission::Any
         } else {
@@ -398,8 +587,7 @@ impl Cx {
         }
     }
 
-    fn unsupported_princ(&mut self) -> RbacPrincipal {
-        self.unsupported += 1;
+    fn closed_princ(&self) -> RbacPrincipal {
         if self.fallback {
             RbacPrincipal::Any
         } else {
@@ -407,8 +595,30 @@ impl Cx {
         }
     }
 
+    /// 型は読むが評価できない permission。`what` は欄の名前
+    fn unsupported_perm(&mut self, what: &str) -> RbacPermission {
+        Self::tell(&mut self.unsupported, what, self.effect);
+        self.closed_perm()
+    }
+
+    fn unsupported_princ(&mut self, what: &str) -> RbacPrincipal {
+        Self::tell(&mut self.unsupported, what, self.effect);
+        self.closed_princ()
+    }
+
+    /// 値を読めない permission。`why` は理由
+    fn refused_perm(&mut self, why: String) -> RbacPermission {
+        Self::tell(&mut self.refused, &why, self.effect);
+        self.closed_perm()
+    }
+
+    fn refused_princ(&mut self, why: String) -> RbacPrincipal {
+        Self::tell(&mut self.refused, &why, self.effect);
+        self.closed_princ()
+    }
+
     /// 否定の中を変換する（安全側の値が反転する）
-    fn negated<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+    fn negated<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         self.fallback = !self.fallback;
         let r = f(self);
         self.fallback = !self.fallback;
@@ -430,58 +640,94 @@ fn non_empty<'a, T>(list: &'a [T], what: &str) -> R<&'a [T]> {
     Ok(list)
 }
 
-fn perm(x: &Permission, cx: &mut Cx) -> R<RbacPermission> {
+/// permission 1 つ。読めない葉は、その葉だけを安全な側の値にする。`hits` は中の断る欄で、中の規則に渡らなかった物が在れば、
+/// この規則を閉じる
+fn perm(x: &Permission, mut hits: Vec<Unread>, cx: &mut Cx) -> RbacPermission {
+    let read = perm_or_reason(x, &mut hits, cx).unwrap_or_else(|e| cx.refused_perm(e));
+    match kinds(&hits) {
+        Some(what) => cx.unsupported_perm(&what),
+        None => read,
+    }
+}
+
+fn perm_or_reason(x: &Permission, hits: &mut Vec<Unread>, cx: &mut Cx) -> R<RbacPermission> {
     use permission::Rule as P;
     Ok(match &x.rule {
-        Some(P::AndRules(s)) => RbacPermission::And(
-            non_empty(&s.rules, "and_rules")?
-                .iter()
-                .map(|r| perm(r, cx))
-                .collect::<R<_>>()?,
-        ),
-        Some(P::OrRules(s)) => RbacPermission::Or(
-            non_empty(&s.rules, "or_rules")?
-                .iter()
-                .map(|r| perm(r, cx))
-                .collect::<R<_>>()?,
-        ),
+        Some(P::AndRules(s)) => {
+            let list = non_empty(&s.rules, "and_rules")?;
+            RbacPermission::And(members(list, &["and_rules", "rules"], hits, cx, perm))
+        }
+        Some(P::OrRules(s)) => {
+            let list = non_empty(&s.rules, "or_rules")?;
+            RbacPermission::Or(members(list, &["or_rules", "rules"], hits, cx, perm))
+        }
         Some(P::Any(true)) => RbacPermission::Any,
         Some(P::Any(false)) => RbacPermission::Not(Box::new(RbacPermission::Any)),
         Some(P::Header(h)) => RbacPermission::Header(header(h)?),
         Some(P::UrlPath(pm)) => match path_matcher(pm)? {
             Some(m) => RbacPermission::Path(m),
-            None => cx.unsupported_perm(),
+            None => cx.unsupported_perm("Permission.url_path (10) without a path"),
         },
         Some(P::DestinationIp(c)) => RbacPermission::DestIp(cidr(c)?),
-        Some(P::DestinationPort(port)) => RbacPermission::DestPort(*port as u16),
+        // B-1291: 16 ビットに切り詰めると、65616 が 80 になる
+        Some(P::DestinationPort(port)) => RbacPermission::DestPort(
+            u16::try_from(*port).map_err(|_| format!("invalid destination_port {port}"))?,
+        ),
+        // 空の範囲は「偽」で、否定の下の ALLOW が全員を許し、DENY が誰も断らない
+        Some(P::DestinationPortRange(r)) if r.start.max(0) >= r.end => {
+            return Err(format!(
+                "empty destination_port_range {}..{}",
+                r.start, r.end
+            ))
+        }
+        // 終端は含まないので、65536 まではポートの値だけ
+        Some(P::DestinationPortRange(r)) if r.end > 65536 => {
+            return Err(format!(
+                "invalid destination_port_range {}..{}",
+                r.start, r.end
+            ))
+        }
         Some(P::DestinationPortRange(r)) => RbacPermission::Or(
             (r.start.max(0)..r.end.max(0))
                 .take(65536)
                 .map(|p| RbacPermission::DestPort(p as u16))
                 .collect(),
         ),
-        Some(P::NotRule(n)) => RbacPermission::Not(Box::new(cx.negated(|cx| perm(n, cx))?)),
+        Some(P::NotRule(n)) => {
+            let own = take_under(hits, &[Seg::Field("not_rule")]);
+            RbacPermission::Not(Box::new(cx.negated(|cx| perm(n, own, cx))))
+        }
         Some(P::RequestedServerName(sm)) => RbacPermission::Sni(string_matcher(sm)?),
         // 評価できない: ポリシーの種類で安全側に倒す（ALLOW は一致させず、DENY は一致させる）
-        Some(P::Metadata(_)) | Some(P::Matcher(_)) | None => cx.unsupported_perm(),
+        Some(P::Metadata(_)) => cx.unsupported_perm("Permission.metadata (7)"),
+        Some(P::Matcher(_)) => cx.unsupported_perm("Permission.matcher (12)"),
+        None => {
+            cx.unread += 1;
+            cx.closed_perm()
+        }
     })
 }
 
-fn princ(x: &Principal, cx: &mut Cx) -> R<RbacPrincipal> {
+/// principal 1 つ（[`perm`] と同じ）
+fn princ(x: &Principal, mut hits: Vec<Unread>, cx: &mut Cx) -> RbacPrincipal {
+    let read = princ_or_reason(x, &mut hits, cx).unwrap_or_else(|e| cx.refused_princ(e));
+    match kinds(&hits) {
+        Some(what) => cx.unsupported_princ(&what),
+        None => read,
+    }
+}
+
+fn princ_or_reason(x: &Principal, hits: &mut Vec<Unread>, cx: &mut Cx) -> R<RbacPrincipal> {
     use principal::Identifier as I;
     Ok(match &x.identifier {
-        Some(I::AndIds(s)) => RbacPrincipal::And(
-            non_empty(&s.ids, "and_ids")?
-                .iter()
-                .map(|i| princ(i, cx))
-                .collect::<R<_>>()?,
-        ),
-        Some(I::OrIds(s)) => RbacPrincipal::Or(
-            non_empty(&s.ids, "or_ids")?
-                .iter()
-                .map(|i| princ(i, cx))
-                .collect::<R<_>>()?,
-        ),
+        Some(I::AndIds(s)) => {
+            let list = non_empty(&s.ids, "and_ids")?;
+            RbacPrincipal::And(members(list, &["and_ids", "ids"], hits, cx, princ))
+        }
+        Some(I::OrIds(s)) => {
+            let list = non_empty(&s.ids, "or_ids")?;
+            RbacPrincipal::Or(members(list, &["or_ids", "ids"], hits, cx, princ))
+        }
         Some(I::Any(true)) => RbacPrincipal::Any,
         Some(I::Any(false)) => RbacPrincipal::Not(Box::new(RbacPrincipal::Any)),
         Some(I::Authenticated(a)) => RbacPrincipal::Authenticated(match &a.principal_name {
@@ -495,7 +741,7 @@ fn princ(x: &Principal, cx: &mut Cx) -> R<RbacPrincipal> {
         // Envoy の principal の url_path は permission の url_path と同じ照合
         Some(I::UrlPath(pm)) => match path_matcher(pm)? {
             Some(m) => RbacPrincipal::Path(m),
-            None => cx.unsupported_princ(),
+            None => cx.unsupported_princ("Principal.url_path (9) without a path"),
         },
         Some(I::Metadata(m)) => {
             let pr = RbacPrincipal::Metadata {
@@ -505,26 +751,33 @@ fn princ(x: &Principal, cx: &mut Cx) -> R<RbacPrincipal> {
             };
             if m.filter != JWT_AUTHN {
                 // ほかのフィルタのメタデータは持っていない（「無い」と読むと、DENY が外れ、`invert` の ALLOW が全員を許す）
-                cx.unsupported_princ()
+                cx.unsupported_princ("Principal.metadata (7) of another filter")
             } else if m.invert {
                 RbacPrincipal::Not(Box::new(pr))
             } else {
                 pr
             }
         }
-        Some(I::NotId(n)) => RbacPrincipal::Not(Box::new(cx.negated(|cx| princ(n, cx))?)),
+        Some(I::NotId(n)) => {
+            let own = take_under(hits, &[Seg::Field("not_id")]);
+            RbacPrincipal::Not(Box::new(cx.negated(|cx| princ(n, own, cx))))
+        }
         // waypoint: HBONE の mTLS の相手（`%DOWNSTREAM_PEER_URI_SAN%`）。veil は内部リスナーへ相手の ID を
         // そのまま引き継ぐので、認証済みの主体と同じに扱う
         Some(I::FilterState(f)) if f.key == "io.istio.peer_principal" => {
-            RbacPrincipal::Authenticated(match &f.string_match {
-                Some(sm) => Some(string_matcher(sm)?),
-                None => None,
-            })
+            match &f.string_match {
+                Some(sm) => RbacPrincipal::Authenticated(Some(string_matcher(sm)?)),
+                // B-1032: 文字列でない照合を「ID が在れば誰でも」と読まない
+                None => cx.unsupported_princ("Principal.filter_state (12) without a string match"),
+            }
         }
         Some(I::FilterState(f)) => {
             return Err(format!("unsupported RBAC filter_state principal {}", f.key));
         }
-        None => cx.unsupported_princ(),
+        None => {
+            cx.unread += 1;
+            cx.closed_princ()
+        }
     })
 }
 
@@ -721,6 +974,11 @@ mod tests {
         super::allowed(cfg, i).unwrap()
     }
 
+    /// 走査の指摘の無い規則の変換
+    fn from_rules(rules: Option<&Rbac>, shadow: Option<&Rbac>) -> R<RbacCfg> {
+        super::from_rules(rules, shadow, &mut Unreads::default())
+    }
+
     fn eval_princ(x: &RbacPrincipal, i: &RbacInput<'_>) -> bool {
         super::eval_princ(x, i).unwrap()
     }
@@ -761,11 +1019,7 @@ mod tests {
         };
         // ワイヤ形式を経由しても失われない（oneof の tags に 12 が無いと None になり全拒否になっていた）
         let decoded = Principal::decode(pr.encode_to_vec().as_slice()).unwrap();
-        let mut cx = Cx {
-            fallback: false,
-            unsupported: 0,
-        };
-        let x = princ(&decoded, &mut cx).unwrap();
+        let x = princ(&decoded, Vec::new(), &mut Cx::new(RbacAction::Allow));
         let none = |_: &str| None;
         let md = |_: &str, _: &[String]| None;
         assert!(eval_princ(
@@ -1079,17 +1333,25 @@ mod tests {
         assert!(wrong.is_empty(), "wrong decisions: {wrong:?}");
     }
 
-    /// B-1024: 作れない正規表現の在る認可は拒否する（NACK。「一致しない規則」として受けると DENY が効かない）
+    /// B-1024: 作れない正規表現の規則は、DENY なら常に一致させ、理由を NACK に出す（「一致しない規則」として受けると DENY が
+    /// 効かない）
     #[test]
-    fn b1024_unusable_regex_in_a_policy_is_rejected() {
-        let accepted: Vec<&str> = ["(", "/a)|(?:/b", "(?x)/a # note", "(?=/a)/a"]
+    fn b1024_unusable_regex_in_a_policy_is_closed() {
+        let wrong: Vec<&str> = ["(", "/a)|(?:/b", "(?x)/a # note", "(?=/a)/a"]
             .into_iter()
             .filter(|re| {
                 let r = deny(Some(permission::Rule::RequestedServerName(regex(re))), None);
-                from_rules(Some(&r), None).is_ok()
+                let (cfg, notes) =
+                    crate::mesh::httpcore::collect_notes(|| from_rules(Some(&r), None));
+                let closed = matches!(
+                    cfg.unwrap().policies[0].1.permissions[..],
+                    [RbacPermission::Any]
+                );
+                let told = notes.closed_summary().unwrap_or_default();
+                !(closed && told.contains("always matches (DENY)"))
             })
             .collect();
-        assert!(accepted.is_empty(), "accepted: {accepted:?}");
+        assert!(wrong.is_empty(), "not closed: {wrong:?}");
     }
 
     /// B-1024: 受け取った設定（`Any`）の DENY が、実際の要求を 403 で断る（規則に当たらない要求は通る）

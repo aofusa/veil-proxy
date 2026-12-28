@@ -134,8 +134,16 @@ pub fn from_full(
         ftlog::debug!("[mesh] unsupported tracer {}", any.type_url);
         return Ok(None);
     }
-    let Ok(z) = decode_any::<ZipkinConfig>(any, T_ZIPKIN) else {
-        return Ok(None);
+    let z = match decode_any::<ZipkinConfig>(any, T_ZIPKIN) {
+        Ok(z) => z,
+        // 読めないトレースの設定は使わずに続ける（通信は止めない）。理由は警告に出す
+        Err(e) => {
+            super::wire::tell_once(format!(
+                "[mesh] ignoring the tracer: {}",
+                crate::config::bounded_line(&e, crate::config::MAX_PART_BYTES)
+            ));
+            return Ok(None);
+        }
     };
     let (cluster, uri) = match &z.collector_service {
         Some(HttpService { http_uri: Some(u) }) => (u.cluster.clone(), u.uri.clone()),
