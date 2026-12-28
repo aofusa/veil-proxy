@@ -408,10 +408,13 @@ EOF
   # HTTP と宣言したポートは HTTP だけを通す（B-1164）。fortio の TCP のエコーのポートを HTTP/1 と宣言すると届かず、opaque に
   # 変えると（認可は同じ all-unauthenticated のまま）届く。受ける側が veil の時だけ
   if is_veil fortio; then
-    tcp_echo() { fexec fortio load -n 3 -qps 0 -loglevel Error tcp://fortio:8078 2>&1 | grep -q "tcp OK : 3"; }
-    tcp_closed() { local i; for i in 1 2 3; do if tcp_echo; then return 1; fi; done; }
-    if retry 60 tcp_echo; then ok "TCP echo before the port is declared as HTTP"; else bad "TCP echo before the port is declared as HTTP"; fi
-    cat <<EOF | kubectl -n "$NS" apply -f - >/dev/null
+    # 出力は out に残す。pipefail の下で grep -q へ直に流すと、当たった時に kubectl が SIGPIPE で落ちて偽になる
+    tcp_echo() { out="$(fexec fortio load -n 3 -qps 0 -loglevel Error tcp://fortio:8078 2>&1)" || true; echo "$out" | grep -q "tcp OK : 3"; }
+    # 届かない = fortio が走った（集計の行が在る）上で、3 本の成功が無い。kubectl の失敗は数えない
+    tcp_closed() { local i; for i in 1 2 3; do if tcp_echo || ! echo "$out" | grep -qE "All done|Total Bytes"; then return 1; fi; done; }
+    if retry 60 tcp_echo; then
+      ok "TCP echo before the port is declared as HTTP"
+      cat <<EOF | kubectl -n "$NS" apply -f - >/dev/null
 apiVersion: policy.linkerd.io/v1beta3
 kind: Server
 metadata: {name: fortio-echo}
@@ -421,10 +424,13 @@ spec:
   proxyProtocol: HTTP/1
   accessPolicy: all-unauthenticated
 EOF
-    if retry 60 tcp_closed; then ok "a port declared as HTTP/1 does not relay other protocols"; else bad "a port declared as HTTP/1 relayed a TCP echo"; fi
-    kubectl -n "$NS" patch servers.policy.linkerd.io fortio-echo --type merge -p '{"spec":{"proxyProtocol":"opaque"}}' >/dev/null
-    if retry 60 tcp_echo; then ok "the same port declared as opaque relays them"; else bad "the port declared as opaque does not relay a TCP echo"; fi
-    kubectl -n "$NS" delete servers.policy.linkerd.io fortio-echo >/dev/null 2>&1
+      if retry 60 tcp_closed; then ok "a port declared as HTTP/1 does not relay other protocols"; else bad "a port declared as HTTP/1 relayed a TCP echo or fortio did not run: $(echo "$out" | tail -3)"; fi
+      kubectl -n "$NS" patch servers.policy.linkerd.io fortio-echo --type merge -p '{"spec":{"proxyProtocol":"opaque"}}' >/dev/null
+      if retry 60 tcp_echo; then ok "the same port declared as opaque relays them"; else bad "the port declared as opaque does not relay a TCP echo: $(echo "$out" | tail -3)"; fi
+      kubectl -n "$NS" delete servers.policy.linkerd.io fortio-echo >/dev/null 2>&1
+    else
+      bad "TCP echo before the port is declared as HTTP: $(echo "$out" | tail -3)"
+    fi
   fi
   # Circuit breaking（failure accrual）: 2 つのエンドポイントのうち常に 500 を返す方を外す
   cat <<EOF | kubectl -n "$NS" apply -f - >/dev/null
