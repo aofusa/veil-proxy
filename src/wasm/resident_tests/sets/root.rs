@@ -234,6 +234,18 @@ fn root_of(engine: &FilterEngine, name: &str) -> Rc<Root> {
     engine.get_module(name).unwrap().pool.root().unwrap()
 }
 
+/// ソケットをたくさん開く試験（上流と両端で 200〜512 個）は、試験の間これを持つ。fd の soft の上限を hard まで上げ
+/// （OpenBSD の既定は soft 128・hard 1024。製品も起動時に同じ関数で上げる）、そういう試験を 1 本ずつにして、山が重ならない
+/// ようにする
+fn many_sockets() -> std::sync::MutexGuard<'static, ()> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let one = ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::system::raise_nofile_limit();
+    one
+}
+
 /// 落ちるまで、このスレッドの `http_call` の宛先になる上流。接続ごとに、要求の見出しを読んでから応答を返して閉じる
 struct Upstream(
     std::net::SocketAddr,
@@ -569,6 +581,8 @@ fn f425_the_bodies_that_wait_for_the_root_are_bounded() {
         return;
     }
     const MIB: usize = 1024 * 1024;
+    // 100 本を同時に送る
+    let _sockets = many_sockets();
     crate::runtime::block_on(async {
         let _upstream = Upstream::start(MIB);
         HOLD_HTTP_CALLS.with(|h| h.set(true));
@@ -1098,6 +1112,8 @@ fn f425_the_headers_that_wait_for_the_root_are_bounded() {
         eprintln!("io_uring unavailable; skipping");
         return;
     }
+    // 100 本を同時に送る
+    let _sockets = many_sockets();
     crate::runtime::block_on(async {
         let mut response = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n".to_vec();
         response.extend(b"a:\r\n".repeat(15_000));
@@ -1141,6 +1157,8 @@ fn f425_waiting_calls_are_checked_again_before_they_are_sent() {
         eprintln!("io_uring unavailable; skipping");
         return;
     }
+    // 256 本（製品の同時に送る数）を同時に送る
+    let _sockets = many_sockets();
     crate::runtime::block_on(async {
         let upstream = Upstream::start(2);
         let parts = || {
@@ -1201,10 +1219,16 @@ fn f425_the_bytes_of_waiting_calls_are_bounded_and_return() {
     crate::runtime::block_on(async {
         const BODY: usize = 60_000;
         HOLD_HTTP_CALLS.with(|h| h.set(true));
+        // 1 回の tick は 8 件（約 0.5 MB の写し）まで。全部（約 1,100 件）を 1 回で出すと、インタープリタと遅い確保の機械では、
+        // 1 回のコールバックの実時間の上限（約 1 秒）で切られて、上限に届かない。断られた（か 3,000 件出した）ら周期を止める
         let parts = Parts {
-            tick: "(call $period (i32.const 0)) (global.set $blen (i32.const 60000))
+            tick: "(global.set $blen (i32.const 60000))
               (loop $next (call $send) (br_if $next (i32.and (i32.eqz (global.get $status))
-                (i32.lt_u (global.get $sent) (i32.const 3000)))))",
+                (i32.and (i32.lt_u (global.get $sent) (i32.const 3000))
+                  (i32.ne (i32.rem_u (global.get $sent) (i32.const 8)) (i32.const 0))))))
+              (if (i32.or (i32.ne (global.get $status) (i32.const 0))
+                    (i32.ge_u (global.get $sent) (i32.const 3000)))
+                (then (call $period (i32.const 0))))",
             headers:
                 "(if (i32.eq (local.get $n) (i32.const 6)) (then (call $period (i32.const 1))))",
             ..Default::default()
@@ -1213,7 +1237,7 @@ fn f425_the_bytes_of_waiting_calls_are_bounded_and_return() {
         let (engine, m) = start(NAME, parts, 100);
         send_headers(&engine, &m, 6).await;
         let root = root_of(&engine, NAME);
-        until("the only tick", || !root.is_ticking()).await;
+        until("the ticks stop", || !root.is_ticking()).await;
         let s = look(&engine, &m).await;
         let (bytes, root_bytes) = root.queued_bytes();
         assert!(
