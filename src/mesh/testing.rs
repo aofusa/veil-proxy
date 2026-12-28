@@ -1220,23 +1220,52 @@ pub(crate) enum H2Event {
     Closed,
 }
 
-/// HTTP/2 のクライアント（ブロックするソケット。1 本の接続でストリームを好きな順に開き、届いたフレームを順に見る。10 秒
-/// 読めなければ落ちる）。[`h2_script`] の台本が使う
-pub(crate) struct RawH2 {
-    s: std::net::TcpStream,
+/// [`RawH2`] の下の接続（平文のソケットか、その上の TLS）
+pub(crate) trait H2Transport: Read + Write {
+    /// 書く側を閉じる
+    fn finish_writing(&mut self);
+}
+
+impl H2Transport for std::net::TcpStream {
+    fn finish_writing(&mut self) {
+        let _ = self.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+impl H2Transport for rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream> {
+    fn finish_writing(&mut self) {
+        self.conn.send_close_notify();
+        let _ = self.flush();
+        let _ = self.sock.shutdown(std::net::Shutdown::Write);
+    }
+}
+
+/// HTTP/2 のクライアント（ブロックするソケット。1 本の接続でストリームを好きな順に開き、届いたフレームを順に見る。
+/// ソケットの期限までに読めなければ落ちる）。[`h2_script`] の台本が使う
+pub(crate) struct RawH2<S = std::net::TcpStream> {
+    s: S,
     enc: crate::http2::frame::FrameEncoder,
     dec: crate::http2::frame::FrameDecoder,
     henc: crate::http2::hpack::HpackEncoder,
     hdec: crate::http2::hpack::HpackDecoder,
     /// まだ送っていないフレーム（[`Self::flush`] が 1 回で書く）
     out: Vec<u8>,
+    /// メッシュが返した接続の受信ウィンドウの合計（ストリーム 0 の WINDOW_UPDATE）
+    pub(crate) conn_credit: u64,
 }
 
 impl RawH2 {
     fn new(s: std::net::TcpStream) -> Self {
-        use crate::http2::settings::defaults;
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         s.set_nodelay(true).unwrap();
+        Self::over(s)
+    }
+}
+
+impl<S: H2Transport> RawH2<S> {
+    /// 繋いだ接続 `s` の上のクライアント（読みの期限は呼び出し側がソケットに付ける）
+    pub(crate) fn over(s: S) -> Self {
+        use crate::http2::settings::defaults;
         let enc = crate::http2::frame::FrameEncoder::new(defaults::MAX_FRAME_SIZE);
         let mut out = defaults::CONNECTION_PREFACE.to_vec();
         out.extend_from_slice(&enc.encode_settings(&[], false));
@@ -1247,6 +1276,7 @@ impl RawH2 {
             henc: crate::http2::hpack::HpackEncoder::new(4096),
             hdec: crate::http2::hpack::HpackDecoder::new(4096),
             out,
+            conn_credit: 0,
         }
     }
 
@@ -1288,13 +1318,14 @@ impl RawH2 {
 
     /// GOAWAY を受けたクライアントとして書く側を閉じ、接続の終わりまでにほかのフレームが来ないことを見る
     pub(crate) fn finish(mut self) {
-        let _ = self.s.shutdown(std::net::Shutdown::Write);
+        self.s.finish_writing();
         assert_eq!(self.event(), H2Event::Closed);
     }
 
     /// 積んだフレームを 1 回の書き込みで送る
     pub(crate) fn flush(&mut self) {
         self.s.write_all(&self.out).unwrap();
+        self.s.flush().unwrap();
         self.out.clear();
     }
 
@@ -1320,7 +1351,12 @@ impl RawH2 {
             match self.dec.decode(&header, &payload).unwrap() {
                 Frame::Settings { ack: false, .. } => {
                     self.s.write_all(&self.enc.encode_settings_ack()).unwrap();
+                    self.s.flush().unwrap();
                 }
+                Frame::WindowUpdate {
+                    stream_id: 0,
+                    increment,
+                } => self.conn_credit += u64::from(increment),
                 Frame::Headers {
                     stream_id,
                     end_stream,
@@ -1415,6 +1451,33 @@ pub(crate) async fn socket_script<F: std::future::Future<Output = ()> + 'static>
 pub(crate) async fn h2_script(ctx: Arc<ConnCtx>, client: impl FnOnce(RawH2) + Send + 'static) {
     let serve = |s: crate::runtime::tcp::TcpStream| async move {
         super::h2::serve(s, Vec::new(), ctx).await
+    };
+    socket_script(serve, |c| client(RawH2::new(c))).await;
+}
+
+/// [`h2_script`] の、メッシュの側の HTTP/2 の設定を選ぶ版（製品の入口は設定を選べないので、同じ処理を組み立てる）
+pub(crate) async fn h2_script_with(
+    ctx: Arc<ConnCtx>,
+    settings: crate::http2::Http2Settings,
+    client: impl FnOnce(RawH2) + Send + 'static,
+) {
+    let serve = |s: crate::runtime::tcp::TcpStream| async move {
+        let mut conn =
+            crate::http2::Http2Connection::new_with_initial_buffer(s, settings, Vec::new());
+        conn.handshake().await.expect("the HTTP/2 handshake");
+        let mut metric = crate::metrics::ActiveConnectionMetric::new(false);
+        let client = crate::proxy::H2ClientConn::new("127.0.0.1", ctx.peer, conn.raw_fd());
+        let svc = super::h2::MeshH2Service {
+            ctx: std::cell::RefCell::new(ctx),
+        };
+        let _ = crate::proxy::handle_http2_requests_with(
+            &mut conn,
+            client.client(),
+            &mut metric,
+            None,
+            &svc,
+        )
+        .await;
     };
     socket_script(serve, |c| client(RawH2::new(c))).await;
 }

@@ -142,3 +142,55 @@ fn b1156_inbound_port_that_becomes_opaque_ends_the_connection() {
         }
     });
 }
+
+/// 種類が HTTP でなくなって断った接続は、HTTP に戻っても受けない: 新しい設定（別の `Arc<HttpCm>`）に替わった時も、最初と
+/// 同じ `Arc<HttpCm>` が入れ直された時も。断った要求は上流に届かない
+#[test]
+fn b1251_linkerd_return_to_http_is_still_refused() {
+    if no_runtime() {
+        return;
+    }
+    crate::runtime::block_on(async move {
+        for same_hcm in [true, false] {
+            let (up, seen) = testing::recording_h2_upstream(2);
+            let dst = SocketAddr::from(([192, 0, 2, 156], 41600 + u16::from(same_hcm)));
+            let policy = move || Some(http(&[], first(vec![backend(forward(up), &[])])));
+            set_policy(dst, policy());
+            let ctx = accepted(Direction::Outbound, dst);
+            let first_cfg = target(dst).cfg.load_full();
+            testing::h2_script(ctx, move |mut c: RawH2| {
+                assert_eq!(c.get(1), 200);
+                // 処理中のストリームを残して、接続がフレームを読み続けるようにする
+                c.open(3, "GET", "/stream", true).flush();
+                assert_eq!(c.event(), H2Event::Head(3, 200, false));
+                assert_eq!(c.event(), H2Event::Data(3, b"hello".into(), false));
+                target(dst)
+                    .cfg
+                    .store(Some(Arc::new(OutCfg::Opaque(refuse_tcp()))));
+                c.open(5, "GET", "/refused", true).flush();
+                assert_eq!(c.event(), H2Event::GoAway(3, 0));
+                assert_eq!(c.event(), H2Event::Reset(5, REFUSED_STREAM));
+                if same_hcm {
+                    target(dst).cfg.store(first_cfg);
+                } else {
+                    set_policy(dst, policy());
+                }
+                c.open(7, "GET", "/refused", true).flush();
+                assert_eq!(
+                    c.event(),
+                    H2Event::Reset(7, REFUSED_STREAM),
+                    "same HttpCm: {same_hcm}"
+                );
+                c.cancel(3).flush();
+                c.finish();
+            })
+            .await;
+            let paths: Vec<String> = seen
+                .try_iter()
+                .flatten()
+                .filter(|f| f.starts_with(":path: "))
+                .collect();
+            assert_eq!(paths, [":path: /", ":path: /stream"]);
+        }
+    });
+}

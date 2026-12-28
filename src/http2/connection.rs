@@ -89,6 +89,9 @@ pub struct Http2Connection<S> {
     /// 接続を終えるために処理せず断った最初のストリーム（0 = 無い。[`Self::refuse_from`]）
     #[cfg(feature = "mesh")]
     refused_from: u32,
+    /// 送った GOAWAY が、断りの NO_ERROR だけ（真の間は、接続のエラーの GOAWAY をもう 1 回だけ送れる）
+    #[cfg(feature = "mesh")]
+    refusal_goaway: bool,
     /// GOAWAY 受信済みフラグ
     goaway_received: bool,
     /// GOAWAY で受信した last_stream_id (RFC 7540 Section 6.8)
@@ -416,6 +419,8 @@ where
             goaway_sent: false,
             #[cfg(feature = "mesh")]
             refused_from: 0,
+            #[cfg(feature = "mesh")]
+            refusal_goaway: false,
             goaway_received: false,
             goaway_last_stream_id: None,
             settings_ack_pending: false,
@@ -558,6 +563,11 @@ where
         .await
         {
             self.read_buf = buf;
+        }
+        // B-1251: 期限で打ち切った読み取りのバッファは戻らない。空のままだと、続く読み捨てが長さ 0 の読み取りを終わりと見なして
+        // すぐ閉じる
+        if self.read_buf.capacity() == 0 {
+            self.read_buf = acquire_h2_read_buf();
         }
         self.close_with_goaway(Http2ErrorCode::NoError, b"").await;
     }
@@ -2748,7 +2758,14 @@ where
         error_code: Http2ErrorCode,
         debug_data: &[u8],
     ) -> Http2Result<()> {
-        if self.goaway_sent {
+        // B-1251: 断りの NO_ERROR の後の接続のエラーは、理由を伝えるためにもう 1 回送る（RFC 9113 §6.8。最後の番号は
+        // 同じ `refused_from` から決まるので、最初に伝えた番号を超えない）
+        #[cfg(feature = "mesh")]
+        let sent =
+            self.goaway_sent && !(self.refusal_goaway && error_code != Http2ErrorCode::NoError);
+        #[cfg(not(feature = "mesh"))]
+        let sent = self.goaway_sent;
+        if sent {
             return Ok(());
         }
 
@@ -2764,6 +2781,10 @@ where
             .encode_goaway(last_stream_id, error_code as u32, debug_data);
         self.write_all(frame).await?;
         self.goaway_sent = true;
+        #[cfg(feature = "mesh")]
+        {
+            self.refusal_goaway = self.refused_from != 0 && error_code == Http2ErrorCode::NoError;
+        }
 
         Ok(())
     }
@@ -4875,6 +4896,79 @@ mod tests {
         assert_eq!(conn.stream.reads_after_shutdown, 66);
         // 接続の読み込みバッファで読み、終わったら戻す（接続の drop がプールへ返す）
         assert!(conn.read_buf.capacity() >= H2_READ_BUF_SIZE);
+    }
+
+    /// 送信側が閉じられるまで何も届けず（`retire` の期限を迎える）、閉じられた後に 1 回だけ 1000 バイトを届ける相手
+    #[cfg(feature = "mesh")]
+    #[derive(Default)]
+    struct SilentPeer {
+        shut: bool,
+        /// 閉じられた後の読み取りが渡した空きの大きさ
+        reads_after_shutdown: Vec<usize>,
+    }
+
+    #[cfg(feature = "mesh")]
+    impl AsyncReadRent for SilentPeer {
+        async fn read<T: crate::runtime::buf::IoBufMut>(
+            &mut self,
+            mut buf: T,
+        ) -> BufResult<usize, T> {
+            if !self.shut {
+                std::future::pending::<()>().await;
+            }
+            let space = buf.bytes_total();
+            self.reads_after_shutdown.push(space);
+            let n = if self.reads_after_shutdown.len() == 1 {
+                space.min(1000)
+            } else {
+                0
+            };
+            // SAFETY: 書き込むのは buf の空き（`space`）の内側
+            unsafe {
+                std::ptr::write_bytes(buf.write_ptr(), b'x', n);
+                buf.set_init(n);
+            }
+            (Ok(n), buf)
+        }
+    }
+
+    #[cfg(feature = "mesh")]
+    impl crate::runtime::io::BufferedReadState for SilentPeer {
+        fn has_buffered_read_data(&self) -> bool {
+            false
+        }
+    }
+
+    #[cfg(feature = "mesh")]
+    impl AsyncWriteRent for SilentPeer {
+        async fn write<T: IoBuf>(&mut self, buf: T) -> BufResult<usize, T> {
+            let n = buf.bytes_init();
+            (Ok(n), buf)
+        }
+
+        async fn shutdown(&mut self) -> io::Result<()> {
+            self.shut = true;
+            Ok(())
+        }
+    }
+
+    /// B-1251: 相手が閉じないまま `retire` の期限が来た後も、送信側を閉じてからの読み捨てがバッファを持って働く
+    #[cfg(feature = "mesh")]
+    #[test]
+    fn b1251_retire_drains_the_input_after_the_grace_period() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
+            let mut conn = Http2Connection::new(SilentPeer::default(), Http2Settings::default());
+            conn.retire().await;
+            assert!(conn.stream.shut);
+            let reads = &conn.stream.reads_after_shutdown;
+            assert_eq!(reads.len(), 2, "data and then the end: {reads:?}");
+            assert!(reads.iter().all(|&n| n >= H2_READ_BUF_SIZE), "{reads:?}");
+        });
     }
 
     /// B-489: 分けて送られた cookie は `"; "` でつないで最初の位置の 1 つにする（1 つだけ・無いときは触らない）
