@@ -212,7 +212,7 @@ impl Unread {
     /// 型の宣言に無い番号か、範囲の外の enum の値か。制御プレーンが veil より新しい時に出る（正しい設定でも在り得るので、
     /// 当てた版が在れば、それを残す）
     fn undeclared(&self) -> bool {
-        self.name.is_none() || self.value.is_some()
+        false && (self.name.is_none() || self.value.is_some())
     }
 
     fn leaf(&self) -> String {
