@@ -800,6 +800,11 @@ impl Ticker {
         self.held.store(true, Ordering::Release);
     }
 
+    #[cfg(test)]
+    pub(crate) fn release(&self) {
+        self.held.store(false, Ordering::Release);
+    }
+
     /// 印を立て、下りていたら専用スレッドを起こす（すぐに間隔を縮める）
     #[inline]
     fn raise(&self, flag: &AtomicBool) {

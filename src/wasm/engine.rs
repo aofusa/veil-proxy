@@ -5742,7 +5742,20 @@ mod exec_smoke_tests {
                     &configuration,
                     None
                 ));
+                // probe (B-1265): 2 回目の区間の間、エポックを進めるスレッドが 150 ms 走れない形にする
+                let held = Arc::clone(&ticker);
+                let mut segments = 0u32;
                 let created = poll_fn(|cx| {
+                    segments += 1;
+                    if segments == 2 {
+                        held.hold();
+                        let t = Arc::clone(&held);
+                        std::thread::spawn(move || {
+                            #[allow(clippy::disallowed_methods)]
+                            std::thread::sleep(Duration::from_millis(150));
+                            t.release();
+                        });
+                    }
                     let r = create.as_mut().poll(cx);
                     if r.is_pending() {
                         yields.set(yields.get() + 1);
