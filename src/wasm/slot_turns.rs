@@ -257,6 +257,9 @@ impl SlotWait {
         if !crate::runtime::has_driver() {
             return self.again_blocking();
         }
+        if crate::runtime::has_driver() {
+            return false;
+        }
         if self.seat.is_some() {
             // このきっかけは使い終わった
             WORKER.with(|w| w.cue.set(Cue::None));
