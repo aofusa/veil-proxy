@@ -50,9 +50,10 @@ pub(super) type Answer = Vec<Act>;
 /// `Control` ごとに違う物が要る）。ポート 1 は `bind(:0)` が配らず、誰も bind しない
 // B-1348: bind して捨てたポートは、並んで走るほかの試験の `bind(:0)` に配られ、再接続がその受け口に届く
 fn refused_addr() -> SocketAddr {
-    static NEXT: AtomicU32 = AtomicU32::new(1);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    SocketAddr::from((Ipv4Addr::from(0x7f01_0000 + n), 1))
+    // mutation (B-1348): the old form, a port that was bound and dropped
+    let _: AtomicU32 = AtomicU32::new(1);
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap()
 }
 
 pub(super) struct Control {
