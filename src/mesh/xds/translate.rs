@@ -222,6 +222,12 @@ fn struct_strings(s: &p::Struct) -> Vec<(String, String)> {
     v
 }
 
+/// `Struct` の文字列でない値を持つ鍵（複数なら順で最初の物）
+fn non_string_key(s: &p::Struct) -> Option<&str> {
+    let odd = s.fields.iter().filter(|(_, v)| v.as_str().is_none());
+    odd.map(|(k, _)| k.as_str()).min()
+}
+
 /// ECDS で届いた HTTP フィルタ（`TypedExtensionConfig.typed_config`）を変換する。
 /// Istio の WasmPlugin は Wasm、pilot-agent が取得に失敗して差し替えたものは RBAC（拒否）か何もしないフィルタ。
 pub fn ecds_filter(name: &str, any: &p::Any) -> R<HttpFilterCfg> {
@@ -2629,7 +2635,15 @@ pub fn cluster_with(c: &p::Cluster, found: &Unreads) -> R<ClusterCfg> {
         .and_then(|h| h.upstream_http_protocol_options.as_ref())
         .is_some_and(|u| u.auto_sni || u.auto_san_validation);
     let mut tls_matches = Vec::new();
-    for m in &c.transport_socket_matches {
+    for (i, m) in c.transport_socket_matches.iter().enumerate() {
+        // B-1314: 文字列でない条件を落とすと、残りだけで一致する（全部落ちれば、何にでも一致する）
+        if let Some(key) = m.r#match.as_ref().and_then(non_string_key) {
+            return Err(format!(
+                "cluster {}: transport_socket_matches[{i}]: match value of \"{}\" is not a string",
+                c.name,
+                crate::config::shown(key)
+            ));
+        }
         let crit = m.r#match.as_ref().map(struct_strings).unwrap_or_default();
         let tls = match &m.transport_socket {
             Some(ts) => transport_socket_upstream(ts, auto_sni)

@@ -908,7 +908,8 @@ fn f431_u4_3b_cluster_updates_never_leave_the_requested_tls_off() {
             number,
             false,
         ),
-        // 文字列でない条件は変換で落ちるので、その項は何にでも一致する
+        // 文字列でない条件は変換が断るが、知らない番号の在る更新は変換まで行かない。平文の道は、その項を条件の空の項に
+        // 数える（閉じる側）
         (
             "number: auto mTLS to TLS for a non-string match",
             auto(&good),
@@ -1111,4 +1112,59 @@ fn f431_u4_3b_unreadable_ecds_default_is_reported() {
     let mut gone = resp(p::TYPE_LISTENER, &[]);
     gone.removed_resources = vec![name.into()];
     handle(gone, &mut subs);
+}
+
+/// F-431: 一致の条件に文字列でない値の在るクラスタは、初回も更新も閉じる。値を落とすと条件が減り、一致が広がる
+#[test]
+#[serial_test::serial(trust_gen)]
+fn f431_b1314_non_string_match_values_are_refused() {
+    // `tlsMode` = `value`（`Value` の欄）の項。送り方は平文
+    let entry = |value: Vec<u8>| {
+        let condition = f(1, cat(&[f(1, "tlsMode"), f(2, value)]));
+        f(43, cat(&[f(2, condition), f(3, f(1, "raw_buffer"))]))
+    };
+    let number = cat(&[vec![0x11], 1f64.to_le_bytes().to_vec()]);
+    let values = [
+        ("null", n(1, 0)),
+        ("number", number),
+        ("bool", n(4, 1)),
+        ("struct", f(5, "")),
+        ("list", f(6, "")),
+        ("unset", Vec::new()),
+    ];
+    let mut subs = Subs::default();
+    for (i, (case, value)) in values.into_iter().enumerate() {
+        let name = format!("u4-3d-value-{i}");
+        let slot = {
+            let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.cluster_slot(&name)
+        };
+        let cluster = |more: &[u8]| {
+            resp(
+                p::TYPE_CLUSTER,
+                &[(&name, cat(&[f(1, &name), more.to_vec()]))],
+            )
+        };
+        let good = entry(f(3, "istio"));
+        let bad = cat(&[good.clone(), entry(value)]);
+        let refused = |why: &str| {
+            why.contains("transport_socket_matches[1]: match value of \"tlsMode\" is not a string")
+                && why.contains("get a 503")
+                && !why.contains(KEPT)
+        };
+
+        let why = apply(cluster(&bad), &mut subs);
+        assert!(refused(&why) && slot.cfg.load().is_none(), "{case}: {why}");
+        assert_eq!(
+            (case, apply(cluster(&good), &mut subs).as_str()),
+            (case, "")
+        );
+        assert!(slot.cfg.load().is_some(), "{case}");
+        let why = apply(cluster(&bad), &mut subs);
+        assert!(refused(&why) && slot.cfg.load().is_none(), "{case}: {why}");
+
+        let mut gone = resp(p::TYPE_CLUSTER, &[]);
+        gone.removed_resources = vec![name];
+        handle(gone, &mut subs);
+    }
 }
