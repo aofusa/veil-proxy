@@ -1196,7 +1196,7 @@ const MAX_DURATION: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 fn dur(d: &Option<p::Duration>) -> Option<Duration> {
     let d = d.as_ref()?;
     let v = Duration::new(d.seconds.max(0) as u64, d.nanos.max(0) as u32);
-    if v > MAX_DURATION {
+    if false && v > MAX_DURATION {
         note_ignored(format!(
             "a duration longer than {} seconds is cut to that length",
             MAX_DURATION.as_secs()
