@@ -220,6 +220,11 @@ mod b926_h2_conn_window_tests;
 #[path = "standalone/b1038_h2_upload_backpressure_tests.rs"]
 mod b1038_h2_upload_backpressure_tests;
 
+// B-1266〜B-1269: 中継と静的配信の「圧縮してよい応答」（206・no-transform・ETag・deflate）
+#[cfg(all(feature = "compression", feature = "http2"))]
+#[path = "standalone/b1266_compression_eligibility_tests.rs"]
+mod b1266_compression_eligibility_tests;
+
 use standalone::*;
 use std::time::Duration;
 
