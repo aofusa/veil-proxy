@@ -231,6 +231,14 @@ impl Warmup {
         }
     }
 
+    /// 秘密の適用の結果。
+    fn applied(&mut self, name: &str, res: &Result<(), String>) {
+        match res {
+            Ok(()) => self.accepted(name),
+            Err(e) => self.rejected(name, e),
+        }
+    }
+
     /// 秘密を受け入れた。
     pub fn accepted(&mut self, name: &str) {
         if !self.live {
@@ -337,11 +345,7 @@ fn note_applied(name: &str, res: &Result<(), String>) {
     if LIVE.load(Ordering::Acquire) {
         return;
     }
-    let mut w = warmup();
-    match res {
-        Ok(()) => w.accepted(name),
-        Err(e) => w.rejected(name, e),
-    }
+    warmup().applied(name, res);
 }
 
 /// 準備ができたか（`/ready` と `server.state`。管理の API が呼ぶ）。`pre` は秘密の他の条件。上限を過ぎて待つのを
@@ -571,6 +575,11 @@ pub fn apply(sec: &p::Secret) -> Result<(), String> {
 }
 
 fn apply_secret(sec: &p::Secret) -> Result<(), String> {
+    // B-1274: 中身の無い秘密（証明書も検証の設定も無い。veil の読まない型だけの物を含む）は受け入れない。受け入れると、
+    // 何も入っていないのに「届いた」と数えて、準備の判定（B-706）を抜ける
+    if sec.tls_certificate.is_none() && sec.validation_context.is_none() {
+        return Err("secret has neither tls_certificate nor validation_context".into());
+    }
     if let Some(tc) = &sec.tls_certificate {
         let chain = tc
             .certificate_chain
@@ -1182,6 +1191,64 @@ mod tests {
             wait_bound(&sc("a", Some((0, 500_000_000)))),
             Some(Duration::from_millis(500))
         );
+    }
+
+    /// B-1274: 中身の無い秘密（証明書も検証の設定も無い）は断り、待っている参照は届いた事にならない。証明書だけ・検証の
+    /// 設定だけ・両方の秘密は受け入れて進む
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1274_empty_secret_is_rejected_and_keeps_the_gate_waiting() {
+        let t0 = Instant::now();
+        let poll_after = |sec: &p::Secret| {
+            let mut w = Warmup::default();
+            w.set_refs(cl("c"), vec![r(&sec.name, None)], t0);
+            let res = apply_secret(sec);
+            w.applied(&sec.name, &res);
+            (res, w.poll(true, t0 + S))
+        };
+        let inline = |b: &str| {
+            Some(p::DataSource {
+                specifier: Some(S::InlineBytes(b.as_bytes().to_vec())),
+            })
+        };
+        let empty = p::Secret {
+            name: "b1274-empty".into(),
+            ..Default::default()
+        };
+        let (res, poll) = poll_after(&empty);
+        assert!(
+            res.as_ref().is_err_and(|e| e.contains("neither")),
+            "{res:?}"
+        );
+        assert_eq!(poll, Poll::Waiting);
+
+        let mut params = rcgen::CertificateParams::new(vec!["b1274.test".to_string()]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let pem = params.self_signed(&key).unwrap().pem();
+        let certificate = Some(p::TlsCertificate {
+            certificate_chain: inline(&pem),
+            private_key: inline(&key.serialize_pem()),
+            ..Default::default()
+        });
+        let validation = Some(p::CertificateValidationContext {
+            trusted_ca: inline(&pem),
+            ..Default::default()
+        });
+        for (name, tls_certificate, validation_context) in [
+            ("b1274-cert", certificate.clone(), None),
+            ("b1274-ca", None, validation.clone()),
+            ("b1274-both", certificate, validation),
+        ] {
+            let sec = p::Secret {
+                name: name.into(),
+                tls_certificate,
+                validation_context,
+            };
+            let (res, poll) = poll_after(&sec);
+            assert_eq!(res, Ok(()), "{name}");
+            assert_eq!(poll, live(&[]), "{name}");
+        }
     }
 
     /// 上限の無い参照は、秘密が届くまで（どれだけ経っても）待つ。秘密の他の条件が揃うまでも準備はできない
