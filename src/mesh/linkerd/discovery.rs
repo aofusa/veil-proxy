@@ -11,12 +11,12 @@
 //!   依頼して、届くまで少し待つ（届かなければ素通し）。
 
 use super::control::{self, CtlTarget, Request};
-use super::env::Config;
+use super::env::{Config, DefaultPolicy};
 use super::proto as p;
 use crate::mesh::host_routes::{HostGroup, HostPattern, HostRoutes};
 use crate::mesh::httpcore::{
     collect_notes, config_added_header, config_host, config_path, config_value, is_framing_header,
-    is_proxy_set_header, note_ignored, notes_mark, prefix_notes,
+    is_proxy_set_header, note_closed, note_closed_leaf, note_ignored, notes_mark, prefix_notes,
 };
 use crate::mesh::model::*;
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -415,7 +415,12 @@ fn apply_inbound(cfg: &Config, port: u16, t: &InPort, srv: &p::Server, has_polic
     let (translated, notes) = collect_notes(|| translate_inbound(cfg, port, srv));
     match translated {
         Ok(ic) => {
-            notes.warn_ignored(&format!("[linkerd] inbound policy for port {port}"));
+            let what = format!("[linkerd] inbound policy for port {port}");
+            notes.warn_ignored(&what);
+            // 閉じた認可・ポート。同じ内容の更新のたびに繰り返さない
+            if let Some(closed) = notes.closed_summary() {
+                crate::mesh::wire::tell_once(format!("{what}: {closed}"));
+            }
             if let RouteRef::Inline(rt) = &ic.hcm.routes {
                 ftlog::debug!(
                     "[linkerd] inbound {}: {:?} routes {:?}, {} server authorizations",
@@ -1641,71 +1646,105 @@ fn translate_outbound(
 // inbound の変換
 // ---------------------------------------------------------------------------
 
-fn network_principal(n: &p::Network) -> Option<RbacPrincipal> {
-    let net = n.net.as_ref()?;
-    let ip = net.ip.as_ref()?.to_ip()?;
-    let inc = RbacPrincipal::DirectRemoteIp(Cidr {
-        addr: ip,
-        len: net.prefix_len as u8,
-    });
+// B-1026: 認可は許可の和だけなので、読めない部分を「一致しない」にすると、いつも閉じる側になる
+
+/// 制御プレーンの網。アドレスの無い・読めない物と、桁が範囲の外の物は `Err`（桁を切り詰めると、256 が 0 = 全部に一致になる）
+// B-1326
+fn network(n: &p::IpNetwork) -> Result<Cidr, String> {
+    let addr =
+        n.ip.as_ref()
+            .and_then(|i| i.to_ip())
+            .ok_or("the address cannot be read")?;
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    match u8::try_from(n.prefix_len) {
+        Ok(len) if len <= max => Ok(Cidr { addr, len }),
+        _ => Err(format!(
+            "the prefix length {} of {addr} is out of range",
+            n.prefix_len
+        )),
+    }
+}
+
+/// 網の項 1 つの条件。除外が 1 つでも読めなければ項ごと `Err`（除外だけを落とすと、外すはずの相手に開く）
+fn network_principal(n: &p::Network) -> Result<RbacPrincipal, String> {
+    let net = n.net.as_ref().ok_or("net is missing")?;
+    let inc = RbacPrincipal::DirectRemoteIp(network(net)?);
     if n.except.is_empty() {
-        return Some(inc);
+        return Ok(inc);
     }
     let mut v = vec![inc];
-    for e in &n.except {
-        if let Some(ip) = e.ip.as_ref().and_then(|i| i.to_ip()) {
-            v.push(RbacPrincipal::Not(Box::new(RbacPrincipal::DirectRemoteIp(
-                Cidr {
-                    addr: ip,
-                    len: e.prefix_len as u8,
-                },
-            ))));
+    for (i, e) in n.except.iter().enumerate() {
+        let e = network(e).map_err(|e| format!("except[{i}]: {e}"))?;
+        v.push(RbacPrincipal::Not(Box::new(RbacPrincipal::DirectRemoteIp(
+            e,
+        ))));
+    }
+    Ok(RbacPrincipal::And(v))
+}
+
+/// 相手の ID の条件。種類の無い・読めない物は `Err`
+fn authn_principal(a: Option<&p::Authn>) -> Result<RbacPrincipal, &'static str> {
+    let permit = a
+        .ok_or("authentication is missing")?
+        .permit
+        .as_ref()
+        .ok_or("authentication.permit cannot be read")?;
+    let clients = match permit {
+        p::authn::Permit::Unauthenticated(_) => return Ok(RbacPrincipal::Any),
+        p::authn::Permit::MeshTls(m) => m
+            .clients
+            .as_ref()
+            .ok_or("authentication.meshTLS.clients cannot be read")?,
+    };
+    Ok(match clients {
+        p::permit_mesh_tls::Clients::Identities(ids) => {
+            let mut v: Vec<RbacPrincipal> = ids
+                .identities
+                .iter()
+                .map(|i| RbacPrincipal::Authenticated(Some(StringMatcher::exact(&i.name))))
+                .collect();
+            for s in &ids.suffixes {
+                if s.parts.is_empty() {
+                    v.push(RbacPrincipal::Authenticated(None));
+                } else {
+                    v.push(RbacPrincipal::Authenticated(Some(StringMatcher {
+                        pattern: StrMatch::Suffix(format!(".{}", s.parts.join("."))),
+                        ignore_case: true,
+                    })));
+                }
+            }
+            RbacPrincipal::Or(v)
+        }
+        // ID の在る相手なら誰でも
+        p::permit_mesh_tls::Clients::Unauthenticated(_) => RbacPrincipal::Authenticated(None),
+    })
+}
+
+/// 認可 1 つ。読めない網はその網だけを外し、使える網が 1 つも無い物と、認証の条件が読めない物は、principal の無い
+/// （= どの相手にも一致しない）ポリシーにする
+fn authz_policy(name: &str, a: &p::Authz) -> RbacPolicy {
+    let closed = |what: &str| note_closed_leaf(format!("authorization {name:?}: {what}"));
+    let mut nets = Vec::with_capacity(a.networks.len());
+    for (i, n) in a.networks.iter().enumerate() {
+        match network_principal(n) {
+            Ok(n) => nets.push(n),
+            Err(e) => closed(&format!("networks[{i}]: {e}; it matches no client")),
         }
     }
-    Some(RbacPrincipal::And(v))
-}
-
-fn authn_principal(a: Option<&p::Authn>) -> RbacPrincipal {
-    match a.and_then(|a| a.permit.as_ref()) {
-        Some(p::authn::Permit::Unauthenticated(_)) | None => RbacPrincipal::Any,
-        Some(p::authn::Permit::MeshTls(m)) => match &m.clients {
-            Some(p::permit_mesh_tls::Clients::Identities(ids)) => {
-                let mut v: Vec<RbacPrincipal> = ids
-                    .identities
-                    .iter()
-                    .map(|i| RbacPrincipal::Authenticated(Some(StringMatcher::exact(&i.name))))
-                    .collect();
-                for s in &ids.suffixes {
-                    if s.parts.is_empty() {
-                        v.push(RbacPrincipal::Authenticated(None));
-                    } else {
-                        v.push(RbacPrincipal::Authenticated(Some(StringMatcher {
-                            pattern: StrMatch::Suffix(format!(".{}", s.parts.join("."))),
-                            ignore_case: true,
-                        })));
-                    }
-                }
-                RbacPrincipal::Or(v)
-            }
-            // mTLS なら誰でも（クライアント証明書が無い TLS も含む）
-            _ => RbacPrincipal::Authenticated(None),
-        },
+    if nets.is_empty() {
+        closed("there is no usable network; it matches no client");
     }
-}
-
-fn authz_policy(a: &p::Authz) -> RbacPolicy {
-    let nets: Vec<RbacPrincipal> = a.networks.iter().filter_map(network_principal).collect();
-    let net = if nets.is_empty() {
-        RbacPrincipal::Any
-    } else {
-        RbacPrincipal::Or(nets)
+    let authn = authn_principal(a.authentication.as_ref())
+        .inspect_err(|e| closed(&format!("{e}; it matches no client")));
+    let principals = match authn {
+        Ok(authn) if !nets.is_empty() => {
+            vec![RbacPrincipal::And(vec![RbacPrincipal::Or(nets), authn])]
+        }
+        _ => Vec::new(),
     };
     RbacPolicy {
         permissions: vec![RbacPermission::Any],
-        principals: vec![RbacPrincipal::And(vec![
-            net,
-            authn_principal(a.authentication.as_ref()),
-        ])],
+        principals,
     }
 }
 
@@ -1722,7 +1761,8 @@ fn rbac(authzs: &[&p::Authz]) -> Arc<RbacCfg> {
                     .as_ref()
                     .map(|m| m.name())
                     .unwrap_or_else(|| format!("authz-{}", i));
-                (name, authz_policy(a))
+                let policy = authz_policy(&name, a);
+                (name, policy)
             })
             .collect(),
         shadow: false,
@@ -1876,10 +1916,11 @@ fn translate_inbound(cfg: &Config, port: u16, srv: &p::Server) -> Result<InCfg, 
         }
         Some(K::Opaque(_)) => (InProto::Opaque, Vec::new()),
         Some(K::Tls(_)) => (InProto::Tls, Vec::new()),
-        None => (
-            InProto::Detect,
-            inbound_http_routes(cfg, &[], &srv.authorizations)?,
-        ),
+        // B-1325: 読めない種類の中のルートごとの認可は分からないので、検出で代えず、ポートを断る
+        None => {
+            note_closed("the protocol cannot be read; connections are refused".into());
+            return Ok(refuse_inbound());
+        }
     };
     Ok(InCfg {
         proto,
@@ -1895,33 +1936,40 @@ fn translate_inbound(cfg: &Config, port: u16, srv: &p::Server) -> Result<InCfg, 
 
 /// ポリシーが届かないときの既定（`LINKERD2_PROXY_INBOUND_DEFAULT_POLICY`）。
 pub(super) fn default_inbound(cfg: &Config, port: u16) -> InCfg {
-    let any_net = |permit: Option<p::authn::Permit>| p::Authz {
-        networks: vec![p::Network {
-            net: Some(p::IpNetwork {
-                ip: Some(p::IpAddress::from_ip([0, 0, 0, 0].into())),
-                prefix_len: 0,
-            }),
-            except: Vec::new(),
-        }],
-        authentication: Some(p::Authn { permit }),
-        labels: HashMap::new(),
-        metadata: None,
-    };
-    let authzs = match cfg.default_policy.as_str() {
-        "deny" => Vec::new(),
-        "all-authenticated" | "cluster-authenticated" => {
-            vec![any_net(Some(p::authn::Permit::MeshTls(p::PermitMeshTls {
-                clients: Some(p::permit_mesh_tls::Clients::Identities(
-                    p::PermitClientIdentities {
-                        identities: Vec::new(),
-                        suffixes: vec![p::IdentitySuffix { parts: Vec::new() }],
-                    },
-                )),
-            })))]
+    let authzs = match &cfg.default_policy {
+        DefaultPolicy::Deny => Vec::new(),
+        DefaultPolicy::Allow {
+            authenticated,
+            networks,
+        } => {
+            let permit = if *authenticated {
+                p::authn::Permit::MeshTls(p::PermitMeshTls {
+                    clients: Some(p::permit_mesh_tls::Clients::Identities(
+                        p::PermitClientIdentities {
+                            identities: Vec::new(),
+                            suffixes: vec![p::IdentitySuffix { parts: Vec::new() }],
+                        },
+                    )),
+                })
+            } else {
+                p::authn::Permit::Unauthenticated(p::Empty {})
+            };
+            let network = |n: &Cidr| p::Network {
+                net: Some(p::IpNetwork {
+                    ip: Some(p::IpAddress::from_ip(n.addr)),
+                    prefix_len: n.len.into(),
+                }),
+                except: Vec::new(),
+            };
+            vec![p::Authz {
+                networks: networks.iter().map(network).collect(),
+                authentication: Some(p::Authn {
+                    permit: Some(permit),
+                }),
+                labels: HashMap::new(),
+                metadata: None,
+            }]
         }
-        _ => vec![any_net(Some(p::authn::Permit::Unauthenticated(
-            p::Empty {},
-        )))],
     };
     let proto = if cfg.opaque_ports.contains(&port) {
         p::InboundProtocol {
@@ -1978,6 +2026,11 @@ mod failure_tests;
 #[cfg(test)]
 #[path = "route_hosts_tests.rs"]
 mod route_hosts_tests;
+
+// 読めない認可・プロトコルと、既定のポリシー
+#[cfg(test)]
+#[path = "authz_tests.rs"]
+mod authz_tests;
 
 // 接続の途中で種類が HTTP でなくなったポリシー
 #[cfg(test)]

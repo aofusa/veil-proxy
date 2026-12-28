@@ -1,8 +1,105 @@
 //! proxy-injector が渡す環境変数（`LINKERD2_PROXY_*`）。対象の版（edge-26.10 / proxy v2.370）の注入テンプレートと
 //! linkerd2-proxy の `linkerd/app/src/env.rs` から、veil が使うものだけを読む。
 
-use std::net::SocketAddr;
+use crate::mesh::model::Cidr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
+
+/// 既定のポリシーの名前と、`cluster-*` の名前が使うクラスタの網（コンマ区切りの CIDR）
+const DEFAULT_POLICY: &str = "LINKERD2_PROXY_INBOUND_DEFAULT_POLICY";
+const CLUSTER_NETWORKS: &str = "LINKERD2_PROXY_POLICY_CLUSTER_NETWORKS";
+
+/// inbound のポートのポリシーが制御プレーンから届くまでの既定
+#[derive(Debug, Clone)]
+pub enum DefaultPolicy {
+    Deny,
+    /// `networks` の中の相手を許す（`authenticated` なら、メッシュの ID の在る相手だけ）
+    Allow {
+        authenticated: bool,
+        networks: Vec<Cidr>,
+    },
+}
+
+impl DefaultPolicy {
+    /// 環境変数（`get`）から読む。読めない物は `Deny` にする。2 つ目は起動の時に出す警告
+    // B-1026: 知らない名前を許可に、`cluster-*` を網の条件の無い許可に読み替えていた
+    pub(super) fn read(get: impl Fn(&str) -> Option<String>) -> (Self, Option<String>) {
+        let allow = |authenticated, networks| DefaultPolicy::Allow {
+            authenticated,
+            networks,
+        };
+        let everywhere = || {
+            vec![Cidr {
+                addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                len: 0,
+            }]
+        };
+        let name = get(DEFAULT_POLICY).unwrap_or_else(|| "all-unauthenticated".into());
+        match name.as_str() {
+            "deny" => (DefaultPolicy::Deny, None),
+            "all-authenticated" => (allow(true, everywhere()), None),
+            "all-unauthenticated" => (allow(false, everywhere()), None),
+            "cluster-authenticated" | "cluster-unauthenticated" => {
+                match networks(get(CLUSTER_NETWORKS)) {
+                    Ok(nets) => (allow(name == "cluster-authenticated", nets), None),
+                    Err(why) => (
+                        DefaultPolicy::Deny,
+                        Some(format!(
+                            "{CLUSTER_NETWORKS} {why}; {DEFAULT_POLICY}={name} is treated as deny"
+                        )),
+                    ),
+                }
+            }
+            "audit" => (
+                allow(false, everywhere()),
+                Some(format!(
+                    "{DEFAULT_POLICY}=audit allows every client; audit records are not supported"
+                )),
+            ),
+            _ => (
+                DefaultPolicy::Deny,
+                Some(format!(
+                    "{DEFAULT_POLICY} has an unknown value \"{}\"; it is treated as deny",
+                    crate::config::shown(&name)
+                )),
+            ),
+        }
+    }
+}
+
+/// コンマ区切りの CIDR の一覧。1 つでも読めない・1 つも無いなら `Err`
+fn networks(v: Option<String>) -> Result<Vec<Cidr>, String> {
+    let v = v.ok_or("is not set")?;
+    let nets = v
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            cidr(s).ok_or_else(|| {
+                format!(
+                    "has an entry that is not a network (\"{}\")",
+                    crate::config::shown(s)
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if nets.is_empty() {
+        return Err("is empty".into());
+    }
+    Ok(nets)
+}
+
+/// `10.0.0.0/8`・`fd00::/8` 形式
+fn cidr(v: &str) -> Option<Cidr> {
+    let (addr, len) = v.split_once('/')?;
+    let addr: IpAddr = addr.parse().ok()?;
+    let len = len
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| len.parse::<u8>().ok())??;
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    (len <= max).then_some(Cidr { addr, len })
+}
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -29,8 +126,9 @@ pub struct Config {
     pub workload: String,
     /// `{"ns":"..","nodeName":"..","pod":".."}`（Destination の `context_token`）
     pub dst_context: String,
-    /// `all-unauthenticated` 等（Policy が届かないときの既定）
-    pub default_policy: String,
+    /// Policy が届かないときの既定と、その読みの警告（ログの準備ができてから出す）
+    pub default_policy: DefaultPolicy,
+    pub default_policy_warning: Option<String>,
     /// プロトコルの検出をしない inbound のポート（opaque）
     pub opaque_ports: Vec<u16>,
     pub cores: usize,
@@ -88,6 +186,9 @@ impl Config {
     pub fn from_env() -> Result<Self, String> {
         let req = |n: &str| var(n).ok_or_else(|| format!("{} is not set", n));
         let d = |n: &str, def: Duration| var(n).and_then(|v| duration(&v)).unwrap_or(def);
+        // 空の値・UTF-8 でない値を「無い」と読まない（無い時の既定は許可）
+        let (default_policy, default_policy_warning) =
+            DefaultPolicy::read(|n| std::env::var_os(n).map(|v| v.to_string_lossy().into_owned()));
         Ok(Config {
             inbound_addr: addr("LINKERD2_PROXY_INBOUND_LISTEN_ADDR", "0.0.0.0:4143"),
             outbound_addr: addr("LINKERD2_PROXY_OUTBOUND_LISTEN_ADDR", "127.0.0.1:4140"),
@@ -113,8 +214,8 @@ impl Config {
                 .unwrap_or_default()
                 .trim()
                 .to_string(),
-            default_policy: var("LINKERD2_PROXY_INBOUND_DEFAULT_POLICY")
-                .unwrap_or_else(|| "all-unauthenticated".into()),
+            default_policy,
+            default_policy_warning,
             opaque_ports: var("LINKERD2_PROXY_INBOUND_PORTS_DISABLE_PROTOCOL_DETECTION")
                 .map(|v| ports(&v))
                 .unwrap_or_default(),
@@ -161,6 +262,8 @@ impl Config {
 impl Config {
     /// 試験用の設定（注入テンプレートの既定のポート。制御プレーンには繋がない）
     pub(crate) fn for_test(default_policy: &str) -> Self {
+        let (default_policy, default_policy_warning) =
+            DefaultPolicy::read(|n| (n == DEFAULT_POLICY).then(|| default_policy.to_string()));
         Config {
             inbound_addr: "0.0.0.0:4143".parse().unwrap(),
             outbound_addr: "127.0.0.1:4140".parse().unwrap(),
@@ -179,7 +282,8 @@ impl Config {
             trust_anchors: String::new(),
             workload: String::new(),
             dst_context: String::new(),
-            default_policy: default_policy.into(),
+            default_policy,
+            default_policy_warning,
             opaque_ports: Vec::new(),
             cores: 1,
             shutdown_enabled: false,
