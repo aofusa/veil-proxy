@@ -139,6 +139,11 @@ impl WaitList {
         drop(waker);
     }
 
+    /// 誰も並んでいない
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.borrow().first == NONE
+    }
+
     /// 先頭の人（列に残す）
     pub(super) fn front(&self) -> Option<(usize, Waker)> {
         let l = self.0.borrow();

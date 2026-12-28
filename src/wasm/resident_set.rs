@@ -14,6 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use super::slot_turns::SlotTurns;
 use super::types::{PoolingConfig, WasmConfig};
 
 static NEXT_SET_ID: AtomicU64 = AtomicU64::new(1);
@@ -609,6 +610,8 @@ pub(crate) struct EngineResidents {
     /// 使い回さないインスタンスの数の上限。プールを使う OS（OpenBSD 以外）で枠を足したときだけ `Some`（足していなければ
     /// プールの大きさは設定の値のままで、上限はプールが守る）。エンジンを作るときに決まり、エンジンを引き継ぐリロードでも変わらない
     pub(crate) quota: Option<InstanceQuota>,
+    /// 使い回さないインスタンスの枠を待つ順番（B-1067）
+    pub(super) turns: SlotTurns,
     /// リロードで別のエンジンに替わった（[`Self::retire`]）
     retired: AtomicBool,
 }
@@ -623,14 +626,14 @@ impl EngineResidents {
         let extra = set.as_ref().map_or(0, |s| s.reserve(threads));
         // 数えは全ワーカーが同じ番地を書くので、要るときだけ持つ。OpenBSD はプールを使わず、枠も上限も無い
         let counted = cfg!(not(target_os = "openbsd")) && extra > 0;
+        let slots = pooling.total_memories.min(pooling.total_tables) as usize;
         Self {
             reserved: set.as_ref().map(|s| s.len()),
             extra,
             set: arc_swap::ArcSwapOption::from(set),
             // Rust 等のモジュールはメモリと表を 1 つずつ使う。少ない方で止めないと、使い回すインスタンスの分の枠を使う
-            quota: counted.then(|| {
-                InstanceQuota::new(pooling.total_memories.min(pooling.total_tables) as usize)
-            }),
+            quota: counted.then(|| InstanceQuota::new(slots)),
+            turns: SlotTurns::new(slots, threads),
             retired: AtomicBool::new(false),
         }
     }

@@ -2121,16 +2121,17 @@ mod failure_policy_tests {
         reuse: bool,
         tweak: impl FnOnce(&mut WasmDefaults),
     ) -> anyhow::Result<Fixture> {
-        build_metered(module_wat, policy, reuse, None, tweak)
+        build_metered(module_wat, policy, reuse, (None, 0), tweak)
     }
 
+    /// `threads`: 要求の段を走らせるワーカーの数（0 は分からない）
     // 理由付き allow: 試験の準備・後片付け（同期の FS。データプレーン外）
     #[allow(clippy::disallowed_methods)]
     fn build_metered(
         module_wat: &str,
         policy: Option<FailurePolicy>,
         reuse: bool,
-        metering: Option<Metering>,
+        (metering, threads): (Option<Metering>, usize),
         tweak: impl FnOnce(&mut WasmDefaults),
     ) -> anyhow::Result<Fixture> {
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -2169,7 +2170,7 @@ mod failure_policy_tests {
             shared_data_max_keys: crate::wasm::DEFAULT_SHARED_DATA_MAX_KEYS,
             metering,
         };
-        let engine = FilterEngine::new(&config)?;
+        let engine = FilterEngine::with_residents(&config, None, threads)?;
         // 設定ファイルの起動・リロードと同じ検査
         engine.validate_by_failure_policy()?;
         Ok(Fixture { engine, _dir: dir })
@@ -2513,7 +2514,7 @@ mod failure_policy_tests {
 
     /// `tasks` 個の要求を、このワーカーで同時に始め、断られた（503 の）数を返す
     #[cfg(not(target_os = "openbsd"))]
-    async fn rejected_of(f: &std::rc::Rc<Fixture>, tasks: usize) -> usize {
+    async fn rejected_of(f: &Arc<Fixture>, tasks: usize) -> usize {
         use std::cell::Cell;
         use std::rc::Rc;
         let (done, rejected) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
@@ -2543,17 +2544,21 @@ mod failure_policy_tests {
         rejected.get()
     }
 
+    /// `turns` 周する起動時のコールバック（800 万周で数 ms〜十数 ms。何度も譲る）
+    #[cfg(not(target_os = "openbsd"))]
+    fn busy_start(turns: u32) -> String {
+        format!(
+            "(local $i i32) (local.set $i (i32.const {turns})) \
+             (loop $l (br_if $l (local.tee $i (i32.sub (local.get $i) (i32.const 1))))) \
+             (i32.const 1)"
+        )
+    }
+
     /// B-1067: 1 つのワーカーに、インスタンスの枠より多い要求が同時に在り、枠を持つゲストが譲り合っているだけなら、枠を待つ
     /// 要求を断らない（ゲストの仕事の合計は、枠の空きをやり直す約 127 ms より長い）
     #[test]
     #[cfg(not(target_os = "openbsd"))]
     fn b1067_requests_wait_for_the_slots_of_yielding_guests() {
-        /// 起動時のコールバックが何度も譲る（合わせて数 ms〜十数 ms）
-        const BUSY_START: &str = r#"(local $i i32)
-        (local.set $i (i32.const 8000000))
-        (loop $l (br_if $l (local.tee $i (i32.sub (local.get $i) (i32.const 1)))))
-        (i32.const 1)"#;
-
         #[cfg(veil_rt_uring)]
         if crate::runtime::ring::IoUring::new(8, 0).is_err() {
             eprintln!("io_uring unavailable; skipping");
@@ -2562,14 +2567,14 @@ mod failure_policy_tests {
         // 遅い機械でも、列で待つ時間の上限には掛からない
         let _wait =
             crate::wasm::resident_tests::ShortQueueWait::new(std::time::Duration::from_secs(300));
-        let m = wat(BUSY_START, "(i32.const 0)", "");
+        let m = wat(&busy_start(8_000_000), "(i32.const 0)", "");
         for metering in [Metering::Fuel, Metering::Clock] {
-            let f = build_metered(&m, None, false, Some(metering), |d| {
+            let f = build_metered(&m, None, false, (Some(metering), 1), |d| {
                 d.pooling.total_memories = 4;
                 d.max_execution_time_ms = 10_000;
             })
             .unwrap();
-            let f = std::rc::Rc::new(f);
+            let f = Arc::new(f);
             crate::runtime::block_on(async move {
                 let rejected = rejected_of(&f, 64).await;
                 let exhausted = crate::wasm::resident_tests::pool_exhausted();
@@ -2579,6 +2584,40 @@ mod failure_policy_tests {
                 );
             });
         }
+    }
+
+    /// B-1067: 2 つのワーカーが枠を取り合っても同じ（1 つのワーカーが枠を占めて、もう 1 つの要求が断られる事が無い）。
+    ///
+    /// 枠が初めて尽きた時に、枠を占めたワーカーが空けるまでは、もう 1 つのワーカーは今までの約 127 ms を待つ。ゲストの遅い
+    /// OS（Pulley）ではそれに収まらないので、Linux だけで回す
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn b1067_workers_share_the_slots() {
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::ring::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        let m = wat(&busy_start(2_000_000), "(i32.const 0)", "");
+        let f = build_metered(&m, None, false, (Some(Metering::Fuel), 2), |d| {
+            d.pooling.total_memories = 4;
+            d.max_execution_time_ms = 10_000;
+        })
+        .unwrap();
+        let f = Arc::new(f);
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let f = f.clone();
+                std::thread::spawn(move || {
+                    let _wait = crate::wasm::resident_tests::ShortQueueWait::new(
+                        std::time::Duration::from_secs(300),
+                    );
+                    crate::runtime::block_on(async move { rejected_of(&f, 128).await })
+                })
+            })
+            .collect();
+        let rejected: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert_eq!(rejected, [0, 0]);
     }
 }
 
