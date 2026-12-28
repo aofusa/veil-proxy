@@ -622,9 +622,11 @@ requests, and what they store in the root context or in global variables is ther
   a request waits for at most one of them. The instance is free while a call waits for its response.
 - **Calls** go to the upstreams that calls of a request can reach. In a root callback, `proxy_http_call` returns
   `InternalFailure` when too many calls of that instance wait
-  ([External Service Integration](#external-service-integration-http-calls)). `max_http_calls` limits each callback. Calls that
+  ([External Service Integration](#external-service-integration-http-calls)). `max_http_calls` limits each callback, but not
+  how often calls are made: each instance sends up to 256 at a time, each over a new connection. Calls that
   requests leave behind cannot use up all the room: root callbacks can always have 64 calls (1 MiB together) waiting, and these
-  are sent first. A waiting call is checked again against `allow_http_calls` and `allowed_upstreams` of the current
+  are sent first: while root callbacks keep making calls faster than they are sent, the calls that requests left behind make
+  no progress. A waiting call is checked again against `allow_http_calls` and `allowed_upstreams` of the current
   configuration just before it is sent. If a reload removed the permission, the call is not sent and gets a `504` response
   with `x-wasm-error: http_call_failed`.
 - **Responses** (bodies, headers and trailers) that these calls receive, and that wait for the instance, take at most 64 MiB
