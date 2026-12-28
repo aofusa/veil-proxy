@@ -1298,7 +1298,7 @@ fn filter_chain(
             // インラインの表の断る欄は、RDS の表と同じに表の中で閉じる。ほかは鎖ごと
             let mut table = Unreads::default();
             if let Some(p::hcm::RouteSpecifier::RouteConfig(_)) = &hcm.route_specifier {
-                table = found.take_under(&[Seg::Field("route_config")]);
+                table = Unreads::default();
             }
             wire::settle_found::<p::HttpConnectionManager>(found)
                 .map_err(|e| format!("invalid HttpConnectionManager: {e}"))?;
