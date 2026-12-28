@@ -3976,4 +3976,21 @@ mod tests {
         assert_eq!(lines[1], ["204 0", "204 0"]);
         assert_eq!(lines[2], ["200 0"]);
     }
+
+    /// probe（main に入れない）: フューチャの大きさを出して、わざと落ちる
+    #[test]
+    fn r_b1306_sizes() {
+        fn size3<A, B, C, F>(_: impl FnOnce(A, B, C) -> F) -> usize {
+            std::mem::size_of::<F>()
+        }
+        type Tcp = crate::runtime::tcp::TcpStream;
+        type Down = crate::mesh::server::DownStream;
+        panic!(
+            "R_SIZES serve<tcp> {} serve<down> {} framing {} req_parts {}",
+            size3(serve::<Tcp>),
+            size3(serve::<Down>),
+            std::mem::size_of::<Framing>(),
+            std::mem::size_of::<l7::ReqParts<'static>>(),
+        );
+    }
 }
