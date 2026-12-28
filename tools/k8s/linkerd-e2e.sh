@@ -409,9 +409,10 @@ EOF
   # 変えると（認可は同じ all-unauthenticated のまま）届く。受ける側が veil の時だけ
   if is_veil fortio; then
     # 出力は out に残す。pipefail の下で grep -q へ直に流すと、当たった時に kubectl が SIGPIPE で落ちて偽になる
-    tcp_echo() { out="$(fexec fortio load -n 3 -qps 0 -loglevel Error tcp://fortio:8078 2>&1)" || true; echo "$out" | grep -q "tcp OK : 3"; }
-    # 届かない = fortio が走った（集計の行が在る）上で、成功した接続が 1 本も無い（`tcp OK` の行が無い）。kubectl の失敗は数えない
-    tcp_closed() { local i; for i in 1 2 3; do tcp_echo || true; if ! echo "$out" | grep -qE "All done|Total Bytes" || [[ $out == *"tcp OK"* ]]; then return 1; fi; done; }
+    # 届く = 全部の呼び出しが成功。呼び出しの回数は `-n` の値と一致しないので、固定しない
+    tcp_echo() { out="$(fexec fortio load -n 3 -qps 0 -loglevel Error tcp://fortio:8078 2>&1)" || true; echo "$out" | grep -qE "tcp OK : [1-9][0-9]* \(100\.0 %\)"; }
+    # 届かない = fortio が走った（`All done` の行が在る）上で、成功した接続が 1 本も無い（`tcp OK` の行が無い）。kubectl の失敗は数えない
+    tcp_closed() { local i; for i in 1 2 3; do tcp_echo || true; if [[ $out != *"All done"* || $out == *"tcp OK"* ]]; then return 1; fi; done; }
     if retry 60 tcp_echo; then
       ok "TCP echo before the port is declared as HTTP"
       cat <<EOF | kubectl -n "$NS" apply -f - >/dev/null
@@ -424,7 +425,7 @@ spec:
   proxyProtocol: HTTP/1
   accessPolicy: all-unauthenticated
 EOF
-      if retry 60 tcp_closed; then ok "a port declared as HTTP/1 does not relay other protocols"; else bad "a port declared as HTTP/1 relayed a TCP echo or fortio did not run: $(echo "$out" | tail -3)"; fi
+      if retry 60 tcp_closed; then ok "a port declared as HTTP/1 does not relay other protocols"; else bad "a port declared as HTTP/1 relayed a TCP echo or fortio did not run: $(echo "$out" | tail -5)"; fi
       kubectl -n "$NS" patch servers.policy.linkerd.io fortio-echo --type merge -p '{"spec":{"proxyProtocol":"opaque"}}' >/dev/null
       if retry 60 tcp_echo; then ok "the same port declared as opaque relays them"; else bad "the port declared as opaque does not relay a TCP echo: $(echo "$out" | tail -3)"; fi
       kubectl -n "$NS" delete servers.policy.linkerd.io fortio-echo >/dev/null 2>&1
