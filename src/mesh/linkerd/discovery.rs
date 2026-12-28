@@ -2643,8 +2643,7 @@ fn inbound_http_routes(
         let rb = rbac(own.iter().chain(server));
         for rule in &route.rules {
             // F-431: inbound の型で読む（outbound の型で読むと、inbound に無い番号 4 が応答の操作として通る）
-            let (filters, failures) = rule_filters::<p::InboundHttpFilter>(&name, &rule.filters);
-            let filters: Vec<p::HttpFilter> = filters.into_iter().map(Into::into).collect();
+            let (filters, failures) = rule_filters::<p::HttpFilter>(&name, &rule.filters);
             for m in read_matches(&name, &rule.matches)? {
                 let mut mr = http_rule(&name, app_action(cfg), m, &filters, &failures)?;
                 mr.rbac = Some(rb.clone());
