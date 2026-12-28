@@ -443,9 +443,6 @@ fn reached(kind: Watched) {
 fn tell_unreachable(kind: Watched, e: &CallError) {
     let bit = 1 << kind as u8;
     let told = UNREACHABLE.get();
-    if told & bit != 0 {
-        return;
-    }
     UNREACHABLE.set(told | bit);
     let why = crate::config::bounded_line(&e.to_string(), 256);
     let (controller, then) = match kind {
