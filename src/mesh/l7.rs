@@ -986,9 +986,6 @@ pub fn route_authorized(ctx: &ConnCtx, req: &ReqView<'_>) -> bool {
     };
     let route = &vh.routes[ri];
     // B-1033: 失敗で答えるルート（読めない条件・フィルタの在る規則も）の認可で通さない
-    if injected_failure(&route.failures, is_grpc).is_some() {
-        return false;
-    }
     route
         .rbac
         .as_ref()

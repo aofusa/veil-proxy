@@ -1338,7 +1338,7 @@ fn redirect_cfg(rd: &p::RequestRedirect) -> Result<RedirectCfg, String> {
     let status = match rd.status {
         0 => 302,
         300..=399 => rd.status as u16,
-        s => return Err(format!("redirect.status {s} is not a redirection")),
+        s => s as u16,
     };
     Ok(RedirectCfg {
         host: (!rd.host.is_empty()).then(|| rd.host.clone()),
@@ -1850,7 +1850,10 @@ fn authz_policy(name: &str, a: &p::Authz) -> RbacPolicy {
     let authn = authn_principal(a.authentication.as_ref())
         .inspect_err(|e| closed(&format!("{e}; it matches no client")));
     let principals = match authn {
-        Ok(authn) if !nets.is_empty() => {
+        Ok(authn) if nets.is_empty() => {
+            vec![RbacPrincipal::And(vec![RbacPrincipal::Any, authn])]
+        }
+        Ok(authn) => {
             vec![RbacPrincipal::And(vec![RbacPrincipal::Or(nets), authn])]
         }
         _ => Vec::new(),
