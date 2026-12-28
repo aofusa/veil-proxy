@@ -497,10 +497,16 @@ fn b966_root_calls_are_bounded() {
     }
     crate::runtime::block_on(async {
         HOLD_HTTP_CALLS.with(|h| h.set(true));
+        // 1 回の tick は 512 件まで。全部（約 4,300 件）を 1 回で出すと、インタープリタの遅い回では 1 回のコールバックの
+        // 実時間の上限（約 1 秒。試験の設定では変えられない）で切られ、tick がインスタンスごと失われる。断られた（か
+        // 10,000 件出した）ら周期を止める
         let parts = Parts {
-            tick: "(call $period (i32.const 0))
-              (loop $next (call $send) (br_if $next (i32.and (i32.eqz (global.get $status))
-                (i32.lt_u (global.get $sent) (i32.const 10000)))))",
+            tick: "(loop $next (call $send) (br_if $next (i32.and (i32.eqz (global.get $status))
+                (i32.and (i32.lt_u (global.get $sent) (i32.const 10000))
+                  (i32.ne (i32.rem_u (global.get $sent) (i32.const 512)) (i32.const 0))))))
+              (if (i32.or (i32.ne (global.get $status) (i32.const 0))
+                    (i32.ge_u (global.get $sent) (i32.const 10000)))
+                (then (call $period (i32.const 0))))",
             headers: "(if (i32.eq (local.get $n) (i32.const 3)) (then (call $send)))
               (if (i32.eq (local.get $n) (i32.const 6)) (then (call $period (i32.const 1))))",
             ..Default::default()
@@ -509,9 +515,21 @@ fn b966_root_calls_are_bounded() {
         assert_eq!(outcome(Request::on(&engine, &m).request(6).await), Ok(6));
         let root = root_of(&engine, "b966-bound");
         // 遅い機械では、tick の終わりを待つ要求が列の待ちの上限（約 1 秒）に当たる。要求を出さずに待つ
-        until("the only tick", || !root.is_ticking()).await;
+        until("the ticks stop", || !root.is_ticking()).await;
         let s = look(&engine, &m).await;
-        assert_eq!((s.status, s.ticks, s.configured), (10, 1, 1), "{s:?}");
+        let used: Vec<Duration> = root.ticks().iter().map(|t| t.1).collect();
+        // 終わらなかった tick は作り直され、新しいインスタンスの数えは 0。上限の数の退行とは分けて落とす
+        assert!(
+            s.ticks > 0,
+            "a tick did not finish and the instance was replaced (the wall time limit of one callback, \
+             not the cap on waiting calls): {s:?}, time per tick: {used:?}"
+        );
+        // 512 件ずつなので、4096..=4352 件を受けて断るのは 9 回目
+        assert_eq!(
+            (s.status, s.ticks, s.configured),
+            (10, 9, 1),
+            "{s:?}, time per tick: {used:?}"
+        );
         assert!((4096..=4096 + 256).contains(&s.sent), "{s:?}");
         until("256 calls at a time", || root.sending() == 256).await;
         // 送っている分だけ、列が空いた
@@ -540,14 +558,15 @@ fn f425_calls_left_by_requests_do_not_refuse_root_calls() {
             tick: "(call $period (i32.const 0)) (global.set $sent (i32.const 0))
               (loop $next (call $send) (br_if $next (i32.and (i32.eqz (global.get $status))
                 (i32.lt_u (global.get $sent) (i32.const 10000)))))",
+            // 1 回の要求の段は 500 件（1 回のコールバックの実時間の上限に当たらない数）
             headers: "(if (i32.eq (local.get $n) (i32.const 3)) (then (loop $next (call $send)
-                (br_if $next (i32.rem_u (global.get $sent) (i32.const 1000))))))
+                (br_if $next (i32.rem_u (global.get $sent) (i32.const 500))))))
               (if (i32.eq (local.get $n) (i32.const 6)) (then (call $period (i32.const 1))))",
             ..Default::default()
         };
         const NAME: &str = "f425-reserved";
         let (engine, m) = start(NAME, parts, 100);
-        for _ in 0..6 {
+        for _ in 0..12 {
             send_headers(&engine, &m, 3).await;
         }
         let root = root_of(&engine, NAME);
