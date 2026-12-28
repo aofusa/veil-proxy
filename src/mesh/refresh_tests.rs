@@ -111,7 +111,7 @@ fn ended(e: &std::io::Error) {
     );
 }
 
-/// 続いている HTTP/1.1 の接続で GET を 1 つ送る（本文の無い応答のステータス。応答なしに閉じられたら `None`）
+/// 続いている HTTP/1.1 の接続で GET を 1 つ送る（応答のステータス。応答なしに閉じられたら `None`）
 fn h1_get<S: H2Transport>(s: &mut S) -> Option<u16> {
     if let Err(e) = s
         .write_all(b"GET / HTTP/1.1\r\nhost: svc\r\n\r\n")
@@ -121,7 +121,10 @@ fn h1_get<S: H2Transport>(s: &mut S) -> Option<u16> {
         return None;
     }
     let mut got = Vec::new();
-    while !got.ends_with(b"\r\n\r\n") {
+    loop {
+        if let Some(status) = whole_response(&got) {
+            return Some(status);
+        }
         let mut b = [0u8; 1024];
         match s.read(&mut b) {
             Ok(n) if n > 0 => got.extend_from_slice(&b[..n]),
@@ -134,12 +137,18 @@ fn h1_get<S: H2Transport>(s: &mut S) -> Option<u16> {
             }
         }
     }
-    Some(status(&got))
 }
 
-fn status(head: &[u8]) -> u16 {
-    let line = String::from_utf8_lossy(head);
-    line.get(9..12).and_then(|s| s.parse().ok()).expect(&line)
+/// `got` が HTTP/1.1 の応答 1 つの全部（`content-length` の本文まで）なら、そのステータス
+fn whole_response(got: &[u8]) -> Option<u16> {
+    let text = String::from_utf8_lossy(got).to_ascii_lowercase();
+    let (head, body) = text.split_once("\r\n\r\n")?;
+    let len: usize = head
+        .split("\r\n")
+        .find_map(|l| l.strip_prefix("content-length: "))
+        .map_or(0, |v| v.parse().unwrap());
+    assert!(body.len() <= len, "{text}");
+    (body.len() == len).then(|| head[9..12].parse().unwrap())
 }
 
 fn timeouts(c: &TcpStream) {
@@ -254,6 +263,8 @@ fn b1284_tunnelled_connection_follows_the_updates() {
     if no_runtime() {
         return;
     }
+    // Envoy として動くプロセスだけが素の CONNECT を受ける
+    let _allow = crate::http2::connection::AllowConnectForTest::set(true);
     // CONNECT を終端して、クラスタのエンドポイントの内部リスナーへ渡す外側の設定
     let mut m = mesh(Opts::default());
     let ctx = Arc::get_mut(&mut m.ctx).unwrap();
@@ -277,14 +288,16 @@ fn b1284_tunnelled_connection_follows_the_updates() {
         c.data(1, b"GET / HTTP/1.1\r\nhost: svc\r\n\r\n", false)
             .flush();
         let mut got = Vec::new();
-        while !got.ends_with(b"\r\n\r\n") {
+        loop {
+            if let Some(status) = whole_response(&got) {
+                return Some(status);
+            }
             match c.event() {
                 H2Event::Data(1, d, false) => got.extend_from_slice(&d),
                 H2Event::Data(1, d, true) if d.is_empty() && got.is_empty() => return None,
                 other => panic!("unexpected {other:?} after {got:?}"),
             }
         }
-        Some(status(&got))
     }
     crate::runtime::block_on(async move {
         publish_internal(Some(ChainAction::Http(direct(200).ctx.hcm.clone())));
