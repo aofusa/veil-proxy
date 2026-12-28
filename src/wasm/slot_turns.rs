@@ -61,7 +61,6 @@ impl Drop for Yielded {
 #[inline(never)]
 fn guest_ended() {
     let _ = YIELDED.try_with(|n| n.set(n.get().saturating_sub(1)));
-    wake_first();
 }
 
 /// 列の先頭の人を起こす（列には残す。始めてよいかは、起きた所で見る）
