@@ -135,7 +135,7 @@ pub(super) fn route(
         lst
     };
     // 静的なリスナー（ブートストラップ）は LDS で変わらないので選び直さない
-    let version = fixed.is_none().then_some(table.version);
+    let version = fixed.is_none().then_some(state().listeners.load().version);
     Some((target.clone(), dst, version))
 }
 
@@ -516,7 +516,7 @@ pub async fn handle_internal(
         dst,
         dst,
         to.listener,
-        Some(to.table_version),
+        None,
         Some(inherited),
     )
     .await;
