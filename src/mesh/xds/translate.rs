@@ -518,7 +518,6 @@ pub fn revocation_lists_and_file(
             });
             if read.is_err() {
                 // 設定は正しくてもファイルの状態で失敗する。当て済みのクラスタを、これで閉じない
-                wire::note_environment();
             }
             read
         }
