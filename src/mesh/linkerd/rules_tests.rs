@@ -1005,3 +1005,88 @@ fn b1033_closed_notes_are_told_when_the_policy_is_refused() {
     apply_inbound(&cfg, 80, &t, &http_in(&rules));
     both(take_told());
 }
+
+/// ルートが選んだクラスタの端点
+fn picked(c: &ConnCtx, path: &str) -> Vec<(String, bool)> {
+    let req = ReqView {
+        method: b"GET",
+        path: path.as_bytes(),
+        authority: b"a.test",
+        headers: &[],
+        scheme: b"http",
+    };
+    match l7::decide(c, &req, Default::default(), &mut l7::WasmRan::default()) {
+        Decision::Forward(f) => endpoints(&f.cluster),
+        _ => panic!("not forwarded: {path}"),
+    }
+}
+
+/// 同じアドレスの `forward` が 2 つ在っても、相手の ID ごとの端点を使う。順に依らず、ID の読めない方は 503、ID の在る方は
+/// mTLS のままで、どちらも平文で届かない
+#[test]
+fn b1033_forward_backends_at_one_address_keep_their_own_identity() {
+    if no_runtime() {
+        return;
+    }
+    let (up, hits) = upstream();
+    let route = |at: &str, id: Option<p::TlsIdentity>| {
+        let Some(p::backend::Kind::Forward(mut wa)) = forward(up) else {
+            unreachable!()
+        };
+        wa.tls_identity = id;
+        let to = first(vec![backend(Some(p::backend::Kind::Forward(wa)), &[])]);
+        p::OutboundHttpRoute {
+            metadata: named(at),
+            hosts: Vec::new(),
+            rules: vec![p::OutboundHttpRule {
+                matches: vec![prefix(at)],
+                backends: to,
+                ..Default::default()
+            }],
+        }
+    };
+    // `/f` の相手の ID と、その端点（`None` = 使わない）
+    let cases = [
+        (Some(p::TlsIdentity::default()), None),
+        (meshed(), Some(true)),
+    ];
+    for (id, mtls) in cases {
+        for id_first in [true, false] {
+            let mut routes = vec![route("/f", id.clone()), route("/n", None)];
+            if !id_first {
+                routes.reverse();
+            }
+            let (c, closed) = read_out(p::outbound_protocol::Kind::Http1(p::OutboundHttp {
+                routes,
+                failure_accrual: None,
+            }));
+            // 警告に出る名前は、相手の区別を含まない
+            if mtls.is_none() {
+                let said = format!("backend \"forward:{up}\" is not used");
+                assert!(closed.expect("noted").contains(&said), "{said}");
+            }
+            let want: Vec<_> = mtls.map(|tls| (up.to_string(), tls)).into_iter().collect();
+            assert_eq!(picked(&c, "/f"), want, "{mtls:?} {id_first}");
+            assert_eq!(
+                picked(&c, "/n"),
+                [(up.to_string(), false)],
+                "{mtls:?} {id_first}"
+            );
+            let hits = hits.clone();
+            crate::runtime::block_on(async move {
+                let get =
+                    async |req: &'static [u8]| testing::h1_exchange(&c, &[req]).await[0].status;
+                let before = hits.load(Ordering::SeqCst);
+                let status = get(b"GET /f HTTP/1.1\r\nhost: svc\r\n\r\n").await;
+                if mtls.is_none() {
+                    assert_eq!(status, 503, "{id_first}");
+                    assert_eq!(hits.load(Ordering::SeqCst), before, "sent in the clear");
+                } else {
+                    // 上流は平文だけなので、mTLS の接続は成り立たない
+                    assert_ne!(status, 200, "sent in the clear: {id_first}");
+                }
+                assert_eq!(get(b"GET /n HTTP/1.1\r\nhost: svc\r\n\r\n").await, 200);
+            });
+        }
+    }
+}

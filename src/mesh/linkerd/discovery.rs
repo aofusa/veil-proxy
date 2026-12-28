@@ -134,8 +134,10 @@ static OUT: Lazy<ArcSwap<HashMap<SocketAddr, Arc<OutTarget>>>> =
     Lazy::new(|| ArcSwap::from_pointee(HashMap::new()));
 static IN: Lazy<ArcSwap<HashMap<u16, Arc<InPort>>>> =
     Lazy::new(|| ArcSwap::from_pointee(HashMap::new()));
-/// バックエンド（`Destination.Get` の path・forward の宛先）→ クラスタ（制御のスレッドだけが触る）
-static BACKENDS: Lazy<Mutex<HashMap<String, Arc<ClusterSlot>>>> =
+/// バックエンドの表の鍵: クラスタの名前（ログに出る）と、`forward` の相手の区別（[`peer_key`]。ほかは空）
+type BackendKey = (String, Vec<u8>);
+/// バックエンド（`Destination.Get` の path・forward の宛先と相手）→ クラスタ（制御のスレッドだけが触る）
+static BACKENDS: Lazy<Mutex<HashMap<BackendKey, Arc<ClusterSlot>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 /// 相手の ID → TLS の設定
 static TLS: Lazy<Mutex<HashMap<String, Arc<UpstreamTls>>>> =
@@ -691,13 +693,25 @@ fn backend_cfg(cfg: &Config, name: &str, outlier: Option<OutlierCfg>) -> Cluster
     }
 }
 
+/// `forward` の相手の区別: 相手の ID とプロトコルの手掛かりの欄の符号化。欄がどちらも無ければ空
+// B-1033: アドレスだけの鍵だと、同じアドレスの `forward` を後の物が上書きし、ID の読めない相手へ平文で届いた
+fn peer_key(wa: &p::WeightedAddr) -> Vec<u8> {
+    // 中身が空の欄も、長さ 0 の欄として書かれる（欄が無い物とは別）。どちらの型にも map は無いので、同じ中身は同じ並び
+    let peer = p::WeightedAddr {
+        tls_identity: wa.tls_identity.clone(),
+        protocol_hint: wa.protocol_hint.clone(),
+        ..Default::default()
+    };
+    prost::Message::encode_to_vec(&peer)
+}
+
 /// バックエンドのクラスタ（`Destination.Get` を購読する。forward は宛先 1 つ）。
 fn backend_slot(
     cfg: &Arc<Config>,
     b: &p::Backend,
     outlier: Option<OutlierCfg>,
 ) -> Option<Arc<ClusterSlot>> {
-    let (key, path, forward) = match &b.kind {
+    let (name, path, forward) = match &b.kind {
         Some(p::backend::Kind::Balancer(bal)) => {
             let path = bal.discovery.as_ref()?.dst.as_ref()?.path.clone();
             (path.clone(), Some(path), None)
@@ -708,12 +722,16 @@ fn backend_slot(
         }
         None => return None,
     };
+    let key = (
+        name.clone(),
+        forward.as_ref().map_or_else(Vec::new, peer_key),
+    );
     let mut backends = BACKENDS.lock().unwrap_or_else(|e| e.into_inner());
     let slot = match backends.get(&key) {
         Some(s) => s.clone(),
         None => {
-            let s = Arc::new(ClusterSlot::new(&key));
-            backends.insert(key.clone(), s.clone());
+            let s = Arc::new(ClusterSlot::new(&name));
+            backends.insert(key, s.clone());
             if let Some(path) = path {
                 crate::runtime::spawn(watch_destination(cfg.clone(), path, s.clone()));
             }
@@ -723,12 +741,12 @@ fn backend_slot(
     // 更新のたびに入れ直す（相手の ID が読めなくなった・変わった・読めるようになった）
     if let Some(wa) = &forward {
         let ep = endpoint(wa, &HashMap::new())
-            .inspect_err(|e| note_closed(format!("backend {key:?} is not used: {e}")));
+            .inspect_err(|e| note_closed(format!("backend {name:?} is not used: {e}")));
         slot.replace_endpoints(EndpointSet::new(ep.into_iter().collect()));
-        mark_resolved(&key);
+        mark_resolved(&name);
     }
     slot.cfg
-        .store(Arc::new(Some(Arc::new(backend_cfg(cfg, &key, outlier)))));
+        .store(Arc::new(Some(Arc::new(backend_cfg(cfg, &name, outlier)))));
     Some(slot)
 }
 
@@ -751,7 +769,7 @@ fn forward_tcp(cfg: &Config, dst: SocketAddr) -> Arc<TcpProxyCfg> {
     let key = format!("forward:{}", dst);
     let mut backends = BACKENDS.lock().unwrap_or_else(|e| e.into_inner());
     let slot = backends
-        .entry(key.clone())
+        .entry((key.clone(), Vec::new()))
         .or_insert_with(|| {
             let s = Arc::new(ClusterSlot::new(&key));
             s.endpoints
