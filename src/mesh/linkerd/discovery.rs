@@ -134,8 +134,10 @@ static OUT: Lazy<ArcSwap<HashMap<SocketAddr, Arc<OutTarget>>>> =
     Lazy::new(|| ArcSwap::from_pointee(HashMap::new()));
 static IN: Lazy<ArcSwap<HashMap<u16, Arc<InPort>>>> =
     Lazy::new(|| ArcSwap::from_pointee(HashMap::new()));
-/// バックエンド（`Destination.Get` の path・forward の宛先）→ クラスタ（制御のスレッドだけが触る）
-static BACKENDS: Lazy<Mutex<HashMap<String, Arc<ClusterSlot>>>> =
+/// バックエンドの表の鍵: クラスタの名前（ログに出る）と、`forward` の相手の区別（[`peer_key`]。ほかは空）
+type BackendKey = (String, Vec<u8>);
+/// バックエンド（`Destination.Get` の path・forward の宛先と相手）→ クラスタ（制御のスレッドだけが触る）
+static BACKENDS: Lazy<Mutex<HashMap<BackendKey, Arc<ClusterSlot>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 /// 相手の ID → TLS の設定
 static TLS: Lazy<Mutex<HashMap<String, Arc<UpstreamTls>>>> =
@@ -343,7 +345,6 @@ pub async fn watch_outbound(cfg: Arc<Config>, dst: SocketAddr) {
         })),
     };
     let mut backoff = Duration::from_millis(100);
-    let mut has_policy = false;
     loop {
         if crate::config::SHUTDOWN_FLAG.load(Ordering::Relaxed) {
             return;
@@ -353,7 +354,7 @@ pub async fn watch_outbound(cfg: Arc<Config>, dst: SocketAddr) {
                 match c.next::<p::OutboundPolicy>(WATCH_IDLE).await {
                     Ok(Some(pol)) => {
                         backoff = Duration::from_millis(100);
-                        has_policy = apply_outbound(&cfg, dst, &t, &pol, has_policy);
+                        apply_outbound(&cfg, dst, &t, &pol);
                     }
                     Ok(None) => break,
                     Err(e) => {
@@ -374,53 +375,50 @@ pub async fn watch_outbound(cfg: Arc<Config>, dst: SocketAddr) {
     }
 }
 
-/// 届いたポリシーを宛先の設定にする。戻り値は、読めたポリシーを使っているか（`has_policy` は、これまでの戻り値）。
-fn apply_outbound(
-    cfg: &Arc<Config>,
-    dst: SocketAddr,
-    t: &OutTarget,
-    pol: &p::OutboundPolicy,
-    has_policy: bool,
-) -> bool {
-    let (translated, notes) = collect_notes(|| translate_outbound(cfg, dst, pol));
-    match translated {
-        Ok(oc) => {
-            notes.warn_ignored(&format!("[linkerd] outbound policy for {dst}"));
-            t.cfg.store(Some(Arc::new(oc)));
-            true
-        }
-        Err(e) if has_policy => {
-            ftlog::warn!(
-                "[linkerd] outbound policy for {}: {}; the previous policy stays in use",
-                dst,
-                e
-            );
-            true
-        }
-        // B-1021: 読めないポリシーは拒否かもしれないので、元の宛先へ素通しにしない
-        Err(e) => {
-            ftlog::warn!(
-                "[linkerd] outbound policy for {}: {}; connections are refused until a valid policy arrives",
-                dst,
-                e
-            );
-            t.cfg.store(Some(Arc::new(OutCfg::Opaque(refuse_tcp()))));
-            false
-        }
+/// 閉じた物の警告。同じ内容の更新のたびに繰り返さない
+fn tell_closed(what: &str, closed: Option<String>) {
+    if let Some(closed) = closed {
+        crate::mesh::wire::tell_once(format!("{what}: {closed}"));
     }
 }
 
-/// 届いたポリシーをポートの設定にする。戻り値は、読めたポリシーを使っているか（`has_policy` は、これまでの戻り値）。
-fn apply_inbound(cfg: &Config, port: u16, t: &InPort, srv: &p::Server, has_policy: bool) -> bool {
-    let (translated, notes) = collect_notes(|| translate_inbound(cfg, port, srv));
-    match translated {
-        Ok(ic) => {
-            let what = format!("[linkerd] inbound policy for port {port}");
+/// 読めないポリシーの警告（外から来た文字列を含む）
+fn tell_refused(what: &str, why: &str) {
+    let why = crate::config::bounded_line(why, crate::config::MAX_LOAD_ERROR_BYTES);
+    crate::mesh::wire::tell_once(format!(
+        "{what}: {why}; connections are refused until a valid policy arrives"
+    ));
+}
+
+/// 届いたポリシーを宛先の設定にする。
+fn apply_outbound(cfg: &Arc<Config>, dst: SocketAddr, t: &OutTarget, pol: &p::OutboundPolicy) {
+    let (translated, notes) = collect_notes(|| translate_outbound(cfg, dst, pol));
+    let what = format!("[linkerd] outbound policy for {dst}");
+    let oc = match translated {
+        Ok(oc) => {
             notes.warn_ignored(&what);
-            // 閉じた認可・ポート。同じ内容の更新のたびに繰り返さない
-            if let Some(closed) = notes.closed_summary() {
-                crate::mesh::wire::tell_once(format!("{what}: {closed}"));
-            }
+            tell_closed(&what, notes.closed_summary());
+            oc
+        }
+        // B-1021: 読めないポリシーは拒否かもしれないので、元の宛先へ素通しにしない。更新でも同じ: 前の設定で続けると、許可を
+        // 取り消す更新が当たらないまま開いている（B-1033）
+        Err(e) => {
+            tell_closed(&what, notes.closed_summary());
+            tell_refused(&what, &e);
+            OutCfg::Opaque(refuse_tcp())
+        }
+    };
+    t.cfg.store(Some(Arc::new(oc)));
+}
+
+/// 届いたポリシーをポートの設定にする。
+fn apply_inbound(cfg: &Config, port: u16, t: &InPort, srv: &p::Server) {
+    let (translated, notes) = collect_notes(|| translate_inbound(cfg, port, srv));
+    let what = format!("[linkerd] inbound policy for port {port}");
+    let ic = match translated {
+        Ok(ic) => {
+            notes.warn_ignored(&what);
+            tell_closed(&what, notes.closed_summary());
             if let RouteRef::Inline(rt) = &ic.hcm.routes {
                 ftlog::debug!(
                     "[linkerd] inbound {}: {:?} routes {:?}, {} server authorizations",
@@ -434,28 +432,16 @@ fn apply_inbound(cfg: &Config, port: u16, t: &InPort, srv: &p::Server, has_polic
                     srv.authorizations.len()
                 );
             }
-            t.cfg.store(Some(Arc::new(ic)));
-            true
+            ic
         }
-        Err(e) if has_policy => {
-            ftlog::warn!(
-                "[linkerd] inbound policy for {}: {}; the previous policy stays in use",
-                port,
-                e
-            );
-            true
-        }
-        // B-1145: 読めないポリシーは、既定のポリシー（許可かもしれない）で代えない
+        // B-1145: 読めないポリシーは、既定のポリシー（許可かもしれない）でも、前の設定（B-1033）でも代えない
         Err(e) => {
-            ftlog::warn!(
-                "[linkerd] inbound policy for {}: {}; connections are refused until a valid policy arrives",
-                port,
-                e
-            );
-            t.cfg.store(Some(Arc::new(refuse_inbound())));
-            false
+            tell_closed(&what, notes.closed_summary());
+            tell_refused(&what, &e);
+            refuse_inbound()
         }
-    }
+    };
+    t.cfg.store(Some(Arc::new(ic)));
 }
 
 pub async fn watch_inbound(cfg: Arc<Config>, port: u16) {
@@ -469,7 +455,6 @@ pub async fn watch_inbound(cfg: Arc<Config>, port: u16) {
         port: port as u32,
     };
     let mut backoff = Duration::from_millis(100);
-    let mut has_policy = false;
     loop {
         if crate::config::SHUTDOWN_FLAG.load(Ordering::Relaxed) {
             return;
@@ -479,7 +464,7 @@ pub async fn watch_inbound(cfg: Arc<Config>, port: u16) {
                 match c.next::<p::Server>(WATCH_IDLE).await {
                     Ok(Some(srv)) => {
                         backoff = Duration::from_millis(100);
-                        has_policy = apply_inbound(&cfg, port, &t, &srv, has_policy);
+                        apply_inbound(&cfg, port, &t, &srv);
                     }
                     Ok(None) => break,
                     Err(e) => {
@@ -496,6 +481,56 @@ pub async fn watch_inbound(cfg: Arc<Config>, port: u16) {
         crate::runtime::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(10));
     }
+}
+
+/// 宛先の今のエンドポイント（アドレス → 届いた項目と、組のラベル）
+type Endpoints = HashMap<SocketAddr, (p::WeightedAddr, Arc<HashMap<String, String>>)>;
+
+/// 届いた更新をクラスタのエンドポイントに当てる。使えないエンドポイントは外す（残りへ寄る。全部なら、エンドポイントなし）
+fn apply_update(path: &str, slot: &ClusterSlot, current: &mut Endpoints, u: p::Update) {
+    // アドレスは入れ替わり続けるので、警告の行には入れない（覚える枠を使い切る）
+    let unused = |addr: Option<SocketAddr>, why: &str| {
+        crate::mesh::wire::tell_once(format!(
+            "[linkerd] destination {path}: an endpoint is not used: {why}"
+        ));
+        ftlog::debug!("[linkerd] {}: {:?} is not used: {}", path, addr, why);
+    };
+    match u.update {
+        Some(p::update::Update::Add(set)) => {
+            let labels = Arc::new(set.metric_labels);
+            for wa in set.addrs {
+                match wa.addr.as_ref().and_then(|a| a.to_addr()) {
+                    Some(a) => {
+                        current.insert(a, (wa, labels.clone()));
+                    }
+                    None => unused(None, BAD_ADDR),
+                }
+            }
+        }
+        Some(p::update::Update::Remove(set)) => {
+            for a in set.addrs.iter().filter_map(|a| a.to_addr()) {
+                current.remove(&a);
+            }
+        }
+        Some(p::update::Update::NoEndpoints(_)) => current.clear(),
+        // B-1033: 何が変わったか分からないので、エンドポイントは今のまま
+        None => {
+            crate::mesh::wire::tell_once(format!(
+                "[linkerd] destination {path}: an update of an unknown kind is ignored"
+            ));
+            return;
+        }
+    }
+    let mut eps = Vec::with_capacity(current.len());
+    for (a, (wa, labels)) in current.iter() {
+        match endpoint(wa, labels) {
+            Ok(e) => eps.push(e),
+            Err(why) => unused(Some(*a), why),
+        }
+    }
+    ftlog::debug!("[linkerd] {}: {} endpoints", path, eps.len());
+    slot.replace_endpoints(EndpointSet::new(eps));
+    mark_resolved(&slot.name);
 }
 
 /// `Destination.Get` を購読してクラスタのエンドポイントを更新する。
@@ -516,37 +551,13 @@ async fn watch_destination(cfg: Arc<Config>, path: String, slot: Arc<ClusterSlot
         if crate::config::SHUTDOWN_FLAG.load(Ordering::Relaxed) {
             return;
         }
-        let mut current: HashMap<SocketAddr, (p::WeightedAddr, Arc<HashMap<String, String>>)> =
-            HashMap::new();
+        let mut current = Endpoints::new();
         match control::call(&ct, DST_GET, &req).await {
             Ok(mut c) => loop {
                 match c.next::<p::Update>(WATCH_IDLE).await {
                     Ok(Some(u)) => {
                         backoff = Duration::from_millis(100);
-                        match u.update {
-                            Some(p::update::Update::Add(set)) => {
-                                let labels = Arc::new(set.metric_labels);
-                                for wa in set.addrs {
-                                    if let Some(a) = wa.addr.as_ref().and_then(|a| a.to_addr()) {
-                                        current.insert(a, (wa, labels.clone()));
-                                    }
-                                }
-                            }
-                            Some(p::update::Update::Remove(set)) => {
-                                for a in set.addrs.iter().filter_map(|a| a.to_addr()) {
-                                    current.remove(&a);
-                                }
-                            }
-                            Some(p::update::Update::NoEndpoints(_)) => current.clear(),
-                            None => continue,
-                        }
-                        let eps: Vec<MeshEndpoint> = current
-                            .values()
-                            .filter_map(|(wa, labels)| endpoint(wa, labels))
-                            .collect();
-                        ftlog::debug!("[linkerd] {}: {} endpoints", path, eps.len());
-                        slot.replace_endpoints(EndpointSet::new(eps));
-                        mark_resolved(&slot.name);
+                        apply_update(&path, &slot, &mut current, u);
                     }
                     Ok(None) => break,
                     Err(e) => {
@@ -593,7 +604,7 @@ fn tls_for(identity: &str, sni: &str) -> Option<Arc<UpstreamTls>> {
         h1: plain.clone(),
         h2: plain,
         mesh_mtls: true,
-        transport: mk(&[p::TRANSPORT_ALPN]),
+        transport: Some(mk(&[p::TRANSPORT_ALPN])?),
         principal: None,
         trust_gen: crate::mesh::identity::trust_generation(),
         regen: Default::default(),
@@ -602,33 +613,42 @@ fn tls_for(identity: &str, sni: &str) -> Option<Arc<UpstreamTls>> {
     Some(t)
 }
 
-fn endpoint(wa: &p::WeightedAddr, set_labels: &HashMap<String, String>) -> Option<MeshEndpoint> {
-    let addr = wa.addr.as_ref()?.to_addr()?;
-    let mut me = MeshEndpoint::new(addr);
+const BAD_ADDR: &str = "the address or the port cannot be read";
+
+/// 相手の ID から TLS の設定を作る（`tls` は [`tls_for`]）
+fn peer_tls(
+    id: &p::TlsIdentity,
+    tls: impl FnOnce(&str, &str) -> Option<Arc<UpstreamTls>>,
+) -> Result<Arc<UpstreamTls>, &'static str> {
+    let name = match &id.strategy {
+        Some(p::tls_identity::Strategy::DnsLikeIdentity(d)) => &d.name,
+        Some(p::tls_identity::Strategy::UriLikeIdentity(u)) => &u.uri,
+        None => return Err("the kind of the TLS identity cannot be read"),
+    };
+    let sni = id.server_name.as_ref().map_or(name, |s| &s.name);
+    tls(name, sni).ok_or("the TLS settings cannot be built")
+}
+
+/// 制御プレーンのエンドポイント。アドレス・ポート・相手の ID が読めない物と、TLS の設定を作れない物は `Err`（使わない）。ID の
+/// 欄そのものが無い物は、メッシュの外の相手なので平文
+// B-1033: 以前は、読めない ID の相手へ平文で、範囲の外のポート（B-1326）は切り詰めた別のポートへ送った
+fn endpoint(
+    wa: &p::WeightedAddr,
+    set_labels: &HashMap<String, String>,
+) -> Result<MeshEndpoint, &'static str> {
+    let addr = wa.addr.as_ref().and_then(|a| a.to_addr());
+    let mut me = MeshEndpoint::new(addr.ok_or(BAD_ADDR)?);
     me.weight = wa.weight.max(1);
     if let Some(id) = &wa.tls_identity {
-        let name = match &id.strategy {
-            Some(p::tls_identity::Strategy::DnsLikeIdentity(d)) => Some(d.name.clone()),
-            Some(p::tls_identity::Strategy::UriLikeIdentity(u)) => Some(u.uri.clone()),
-            None => None,
-        };
-        if let Some(name) = name {
-            let sni = id
-                .server_name
-                .as_ref()
-                .map(|s| s.name.clone())
-                .unwrap_or_else(|| name.clone());
-            me.tls = tls_for(&name, &sni);
-        }
+        me.tls = Some(peer_tls(id, tls_for)?);
     }
     if let Some(h) = &wa.protocol_hint {
         me.h2_upgrade = matches!(h.protocol, Some(p::protocol_hint::Protocol::H2(_)));
+        let port = h.opaque_transport.as_ref().map_or(0, |o| o.inbound_port);
+        let port =
+            u16::try_from(port).map_err(|_| "the port of the opaque transport is out of range")?;
         if me.tls.is_some() {
-            me.tagged_port = h
-                .opaque_transport
-                .as_ref()
-                .map(|o| o.inbound_port as u16)
-                .filter(|p| *p != 0);
+            me.tagged_port = (port != 0).then_some(port);
         }
     }
     let mut labels: Vec<(&String, &String)> =
@@ -643,7 +663,7 @@ fn endpoint(wa: &p::WeightedAddr, set_labels: &HashMap<String, String>) -> Optio
             .join(",");
         me.metric_labels = Some(Arc::from(s.as_str()));
     }
-    Some(me)
+    Ok(me)
 }
 
 fn backend_cfg(cfg: &Config, name: &str, outlier: Option<OutlierCfg>) -> ClusterCfg {
@@ -673,13 +693,25 @@ fn backend_cfg(cfg: &Config, name: &str, outlier: Option<OutlierCfg>) -> Cluster
     }
 }
 
+/// `forward` の相手の区別: 相手の ID とプロトコルの手掛かりの欄の符号化。欄がどちらも無ければ空
+// B-1033: アドレスだけの鍵だと、同じアドレスの `forward` を後の物が上書きし、ID の読めない相手へ平文で届いた
+fn peer_key(wa: &p::WeightedAddr) -> Vec<u8> {
+    // 中身が空の欄も、長さ 0 の欄として書かれる（欄が無い物とは別）。どちらの型にも map は無いので、同じ中身は同じ並び
+    let peer = p::WeightedAddr {
+        tls_identity: wa.tls_identity.clone(),
+        protocol_hint: wa.protocol_hint.clone(),
+        ..Default::default()
+    };
+    prost::Message::encode_to_vec(&peer)
+}
+
 /// バックエンドのクラスタ（`Destination.Get` を購読する。forward は宛先 1 つ）。
 fn backend_slot(
     cfg: &Arc<Config>,
     b: &p::Backend,
     outlier: Option<OutlierCfg>,
 ) -> Option<Arc<ClusterSlot>> {
-    let (key, path, forward) = match &b.kind {
+    let (name, path, forward) = match &b.kind {
         Some(p::backend::Kind::Balancer(bal)) => {
             let path = bal.discovery.as_ref()?.dst.as_ref()?.path.clone();
             (path.clone(), Some(path), None)
@@ -690,26 +722,31 @@ fn backend_slot(
         }
         None => return None,
     };
+    let key = (
+        name.clone(),
+        forward.as_ref().map_or_else(Vec::new, peer_key),
+    );
     let mut backends = BACKENDS.lock().unwrap_or_else(|e| e.into_inner());
     let slot = match backends.get(&key) {
         Some(s) => s.clone(),
         None => {
-            let s = Arc::new(ClusterSlot::new(&key));
-            backends.insert(key.clone(), s.clone());
+            let s = Arc::new(ClusterSlot::new(&name));
+            backends.insert(key, s.clone());
             if let Some(path) = path {
                 crate::runtime::spawn(watch_destination(cfg.clone(), path, s.clone()));
-            }
-            if let Some(wa) = &forward {
-                if let Some(ep) = endpoint(wa, &HashMap::new()) {
-                    s.endpoints.store(Arc::new(EndpointSet::new(vec![ep])));
-                }
-                mark_resolved(&key);
             }
             s
         }
     };
+    // 更新のたびに入れ直す（相手の ID が読めなくなった・変わった・読めるようになった）
+    if let Some(wa) = &forward {
+        let ep = endpoint(wa, &HashMap::new())
+            .inspect_err(|e| note_closed(format!("backend {name:?} is not used: {e}")));
+        slot.replace_endpoints(EndpointSet::new(ep.into_iter().collect()));
+        mark_resolved(&name);
+    }
     slot.cfg
-        .store(Arc::new(Some(Arc::new(backend_cfg(cfg, &key, outlier)))));
+        .store(Arc::new(Some(Arc::new(backend_cfg(cfg, &name, outlier)))));
     Some(slot)
 }
 
@@ -732,7 +769,7 @@ fn forward_tcp(cfg: &Config, dst: SocketAddr) -> Arc<TcpProxyCfg> {
     let key = format!("forward:{}", dst);
     let mut backends = BACKENDS.lock().unwrap_or_else(|e| e.into_inner());
     let slot = backends
-        .entry(key.clone())
+        .entry((key.clone(), Vec::new()))
         .or_insert_with(|| {
             let s = Arc::new(ClusterSlot::new(&key));
             s.endpoints
@@ -808,7 +845,7 @@ fn outlier(fa: Option<&p::FailureAccrual>) -> Option<OutlierCfg> {
 
 /// 失敗を返すフィルタ（HTTP と gRPC の `FailureInjector`、opaque と TLS の `Forbidden`・`Invalid`）。
 // B-1021: 拒否（`EgressNetwork` の `Deny`）と、無効なバックエンドは、制御プレーンからこの形で来る
-trait FailureFilter: prost::Message + Default {
+trait FailureFilter: prost::Message + Default + PartialEq {
     /// このフィルタが返す失敗。知らない種類は、拒否かもしれないので、いつも失敗にする。失敗でない種類は `None`
     fn failure(&self) -> Option<InjectedFailure>;
 }
@@ -868,10 +905,18 @@ fn grpc_failure_code(code: u32) -> (u16, u32) {
 /// ルートの段のフィルタの失敗（要求ごとに順に見る）。
 fn rule_failures<F: FailureFilter>(route: &str, filters: &[F]) -> Vec<InjectedFailure> {
     let failures: Vec<_> = filters.iter().filter_map(F::failure).collect();
-    if failures.contains(&InjectedFailure::UNREADABLE) {
+    // 種類の無い（= 読めない）フィルタは、既定値と同じ
+    let unread: Vec<_> = (0..filters.len())
+        .filter(|&i| filters[i] == F::default())
+        .collect();
+    for i in &unread {
+        note_closed(format!(
+            "route {route:?}: the kind of filters[{i}] cannot be read; this rule answers 500"
+        ));
+    }
+    if unread.is_empty() && failures.contains(&InjectedFailure::UNREADABLE) {
         ftlog::warn!(
-            "[linkerd] outbound route {:?}: every request is answered with 500 (the control plane sent a \
-             failure filter, or a filter this proxy cannot read)",
+            "[linkerd] route {:?}: every request is answered with 500 (the control plane sent a failure filter)",
             route
         );
     }
@@ -973,64 +1018,124 @@ fn ratio_per_million(r: &Option<p::Ratio>) -> u32 {
     }
 }
 
-/// HTTPRoute の一致を [`MeshRoute`] の条件にする（パス・メソッド・ヘッダ・クエリ）。
+// B-1033: 読めない条件を消すと、規則が広く当たるだけでなく弱くなり、その規則に当たるはずの要求が、弱い兄弟の規則（許可かも
+// しれない）へ行く。代わりの条件を置いて条件の数（= 強さ）を保ち、その規則は 500 で答える（[`answered_failures`]）
+
+/// 読めないメソッド・ヘッダの条件の代わり、読めないクエリの条件の代わりが見る名前。どちらも、どの要求にも在る
+const UNREAD_HEADER: &str = ":method";
+const UNREAD_QUERY: &str = ":path";
+
+/// 読めない条件の代わりに置く、どの要求にも当たる条件
+fn stand_in(name: &str, what: &str) -> HeaderMatch {
+    note_closed(format!("{what}; this rule answers 500"));
+    HeaderMatch {
+        name: name.into(),
+        kind: HeaderMatchKind::Present(true),
+        invert: false,
+        treat_missing_as_empty: false,
+    }
+}
+
+/// [`stand_in`] の条件か。制御プレーンの条件は値の照合だけなので、在るだけの条件はほかに無い
+fn is_stand_in(h: &HeaderMatch) -> bool {
+    matches!(h.kind, HeaderMatchKind::Present(_))
+}
+
+/// 規則の失敗。読めない一致の条件の在る規則は、いつも 500
+fn answered_failures(
+    headers: &[HeaderMatch],
+    failures: &[InjectedFailure],
+) -> Vec<InjectedFailure> {
+    if headers.iter().any(is_stand_in) {
+        return vec![InjectedFailure::UNREADABLE];
+    }
+    failures.to_vec()
+}
+
+fn regex_matcher(re: &str) -> Result<StringMatcher, String> {
+    Ok(StringMatcher {
+        pattern: StrMatch::Regex(FullRegex::new(re)?),
+        ignore_case: false,
+    })
+}
+
+/// 値がそのまま一致するヘッダの条件
+fn exact_header(name: &str, value: &str) -> HeaderMatch {
+    HeaderMatch {
+        name: name.into(),
+        kind: HeaderMatchKind::Str(StringMatcher::exact(value)),
+        invert: false,
+        treat_missing_as_empty: false,
+    }
+}
+
+/// ヘッダの条件（HTTP・gRPC）
+fn header_match(h: &p::HeaderMatch) -> HeaderMatch {
+    // 空の名前の条件はどの要求にも当たらず、当たるはずの要求が弱い兄弟の規則へ行くので、読めない条件にする
+    let value = match &h.value {
+        _ if h.name.is_empty() => Err("its name is empty".into()),
+        Some(p::header_match::Value::Exact(v)) => std::str::from_utf8(v)
+            .map(StringMatcher::exact)
+            .map_err(|_| "its value is not UTF-8".to_string()),
+        Some(p::header_match::Value::Regex(r)) => regex_matcher(r),
+        None => Err("its kind cannot be read".into()),
+    };
+    match value {
+        Ok(m) => HeaderMatch {
+            name: h.name.to_ascii_lowercase(),
+            kind: HeaderMatchKind::Str(m),
+            invert: false,
+            treat_missing_as_empty: false,
+        },
+        Err(e) => stand_in(UNREAD_HEADER, &format!("header match {:?}: {e}", h.name)),
+    }
+}
+
+/// HTTPRoute の一致を [`MeshRoute`] の条件にする（パス・メソッド・ヘッダ・クエリ）。パスが読めなければ `Err`（強さが決まらない）。
+/// ほかの読めない条件は [`stand_in`]
 fn route_match(
     m: Option<&p::HttpRouteMatch>,
 ) -> Result<(PathMatch, Vec<HeaderMatch>, Vec<QueryMatch>), String> {
     let Some(m) = m else {
         return Ok((PathMatch::Any, Vec::new(), Vec::new()));
     };
-    let path = match m.path.as_ref().and_then(|p| p.kind.as_ref()) {
-        Some(p::path_match::Kind::Exact(s)) => PathMatch::Exact(s.clone()),
-        Some(p::path_match::Kind::Prefix(s)) if s.is_empty() || s == "/" => PathMatch::Any,
+    let path = match m.path.as_ref().map(|p| &p.kind) {
+        None => PathMatch::Any,
+        Some(Some(p::path_match::Kind::Exact(s))) => PathMatch::Exact(s.clone()),
+        Some(Some(p::path_match::Kind::Prefix(s))) if s.is_empty() || s == "/" => PathMatch::Any,
         // Gateway API の PathPrefix は区切り単位（`/a` は `/a`・`/a/..`）
-        Some(p::path_match::Kind::Prefix(s)) => {
+        Some(Some(p::path_match::Kind::Prefix(s))) => {
             PathMatch::Separated(s.trim_end_matches('/').to_string())
         }
-        Some(p::path_match::Kind::Regex(r)) => PathMatch::Regex(FullRegex::new(r)?),
-        None => PathMatch::Any,
+        Some(Some(p::path_match::Kind::Regex(r))) => PathMatch::Regex(FullRegex::new(r)?),
+        Some(None) => return Err("the kind of a path match cannot be read".into()),
     };
     let mut headers = Vec::new();
-    if let Some(method) = m.method.as_ref().and_then(|m| m.as_str()) {
-        headers.push(HeaderMatch {
-            name: ":method".into(),
-            kind: HeaderMatchKind::Str(StringMatcher::exact(&method)),
-            invert: false,
-            treat_missing_as_empty: false,
+    if let Some(method) = &m.method {
+        headers.push(match method.as_str() {
+            Some(m) if !m.is_empty() => exact_header(":method", &m),
+            _ => stand_in(UNREAD_HEADER, "the method match cannot be read"),
         });
     }
-    for h in &m.headers {
-        let sm = match &h.value {
-            Some(p::header_match::Value::Exact(v)) => {
-                StringMatcher::exact(&String::from_utf8_lossy(v))
-            }
-            Some(p::header_match::Value::Regex(r)) => StringMatcher {
-                pattern: StrMatch::Regex(FullRegex::new(r)?),
-                ignore_case: false,
-            },
-            None => continue,
-        };
-        headers.push(HeaderMatch {
-            name: h.name.to_ascii_lowercase(),
-            kind: HeaderMatchKind::Str(sm),
-            invert: false,
-            treat_missing_as_empty: false,
-        });
-    }
+    headers.extend(m.headers.iter().map(header_match));
     let mut query = Vec::new();
     for q in &m.query_params {
         let value = match &q.value {
-            Some(p::query_param_match::Value::Exact(v)) => Some(StringMatcher::exact(v)),
-            Some(p::query_param_match::Value::Regex(r)) => Some(StringMatcher {
-                pattern: StrMatch::Regex(FullRegex::new(r)?),
-                ignore_case: false,
-            }),
-            None => None,
+            _ if q.name.is_empty() => Err("its name is empty".into()),
+            Some(p::query_param_match::Value::Exact(v)) => Ok(StringMatcher::exact(v)),
+            Some(p::query_param_match::Value::Regex(r)) => regex_matcher(r),
+            None => Err("its kind cannot be read".into()),
         };
-        query.push(QueryMatch {
-            name: q.name.clone(),
-            value,
-        });
+        match value {
+            Ok(m) => query.push(QueryMatch {
+                name: q.name.clone(),
+                value: Some(m),
+            }),
+            Err(e) => headers.push(stand_in(
+                UNREAD_QUERY,
+                &format!("query match {:?}: {e}", q.name),
+            )),
+        }
     }
     Ok((path, headers, query))
 }
@@ -1038,7 +1143,8 @@ fn route_match(
 /// ルートの強さ（大きい方が先）
 type Precedence = (u8, usize, usize, usize);
 
-/// Gateway API の優先順（完全一致のパス → 長い接頭辞 → メソッド → ヘッダの数 → クエリの数）。
+/// Gateway API の優先順（完全一致のパス → 長い接頭辞 → メソッド → ヘッダの数 → クエリの数）。読めないクエリの条件の代わりは、
+/// クエリに数える
 fn precedence(r: &MeshRoute) -> Precedence {
     let (kind, len) = match &r.path {
         PathMatch::Exact(s) => (3, s.len()),
@@ -1046,7 +1152,17 @@ fn precedence(r: &MeshRoute) -> Precedence {
         PathMatch::Regex(re) => (1, re.as_str().len()),
         _ => (0, 0),
     };
-    (kind, len, r.headers.len(), r.query.len())
+    let unread_query = r
+        .headers
+        .iter()
+        .filter(|h| is_stand_in(h) && h.name == UNREAD_QUERY)
+        .count();
+    (
+        kind,
+        len,
+        r.headers.len() - unread_query,
+        r.query.len() + unread_query,
+    )
 }
 
 /// GRPCRoute の規則の優先順。[`grpc_match`] がどの規則にも足す `:method` の条件は数えない（条件の無い規則との並びを変えない）
@@ -1221,8 +1337,45 @@ fn grpc_retry(r: &p::GrpcRetry) -> Option<Arc<RetryPolicy>> {
     }))
 }
 
-/// HTTP のフィルタのうち、ヘッダ・リダイレクトをルートに入れる（失敗の注入は [`rule_failures`]。制御プレーンは outbound にだけ
-/// 出すので、inbound では読まない）。
+/// リダイレクトの行き先。方式・パスの書き換えの種類が読めない物と、ポート・ステータスが範囲の外の物は `Err`（https・元のパス・
+/// 切り詰めた値に化けさせない）。欄の省略は、要求のまま
+// B-726・B-1225
+fn redirect_cfg(rd: &p::RequestRedirect) -> Result<RedirectCfg, String> {
+    use p::path_modifier::Replace;
+    use p::scheme::Type;
+    let scheme = match rd.scheme.as_ref().map(|s| &s.r#type) {
+        None => None,
+        Some(Some(Type::Registered(0))) => Some("http".to_string()),
+        Some(Some(Type::Registered(1))) => Some("https".to_string()),
+        Some(Some(Type::Unregistered(u))) if !u.is_empty() => Some(u.clone()),
+        Some(_) => return Err("redirect.scheme cannot be read".into()),
+    };
+    let (path, prefix_rewrite) = match rd.path.as_ref().map(|p| &p.replace) {
+        None => (None, None),
+        Some(Some(Replace::Full(f))) => (Some(f.clone()), None),
+        Some(Some(Replace::Prefix(f))) => (None, Some(f.clone())),
+        Some(None) => return Err("the kind of redirect.path cannot be read".into()),
+    };
+    let port =
+        u16::try_from(rd.port).map_err(|_| format!("redirect.port {} is out of range", rd.port))?;
+    let status = match rd.status {
+        0 => 302,
+        300..=399 => rd.status as u16,
+        s => return Err(format!("redirect.status {s} is not a redirection")),
+    };
+    Ok(RedirectCfg {
+        host: (!rd.host.is_empty()).then(|| rd.host.clone()),
+        port: (port != 0).then_some(port),
+        scheme,
+        path,
+        prefix_rewrite,
+        strip_query: false,
+        status,
+    })
+}
+
+/// HTTP のフィルタのうち、ヘッダ・リダイレクトをルートに入れる（失敗の注入と読めない種類は [`rule_failures`]）。読めない
+/// リダイレクトの在るルートは 500
 fn apply_http_filters(r: &mut MeshRoute, filters: &[p::HttpFilter]) -> Result<(), String> {
     let mark = notes_mark();
     for f in filters {
@@ -1254,30 +1407,13 @@ fn apply_http_filters(r: &mut MeshRoute, filters: &[p::HttpFilter]) -> Result<()
                     }
                     None => {}
                 }
-                r.action = RouteAction::Redirect(Arc::new(RedirectCfg {
-                    host: (!rd.host.is_empty()).then(|| rd.host.clone()),
-                    port: (rd.port != 0).then_some(rd.port as u16),
-                    scheme: rd.scheme.as_ref().and_then(|s| match &s.r#type {
-                        Some(p::scheme::Type::Registered(0)) => Some("http".to_string()),
-                        Some(p::scheme::Type::Registered(_)) => Some("https".to_string()),
-                        Some(p::scheme::Type::Unregistered(u)) => Some(u.clone()),
-                        None => None,
-                    }),
-                    path: match rd.path.as_ref().and_then(|p| p.replace.as_ref()) {
-                        Some(p::path_modifier::Replace::Full(f)) => Some(f.clone()),
-                        _ => None,
-                    },
-                    prefix_rewrite: match rd.path.as_ref().and_then(|p| p.replace.as_ref()) {
-                        Some(p::path_modifier::Replace::Prefix(f)) => Some(f.clone()),
-                        _ => None,
-                    },
-                    strip_query: false,
-                    status: if rd.status == 0 {
-                        302
-                    } else {
-                        rd.status as u16
-                    },
-                }));
+                match redirect_cfg(rd) {
+                    Ok(rd) => r.action = RouteAction::Redirect(Arc::new(rd)),
+                    Err(e) => {
+                        note_closed(format!("{e}; this rule answers 500"));
+                        r.failures.push(InjectedFailure::UNREADABLE);
+                    }
+                }
             }
             Some(p::http_filter::Kind::FailureInjector(_)) | None => {}
         }
@@ -1372,6 +1508,45 @@ pub fn http_cm(
     }
 }
 
+/// HTTPRoute の規則の一致 1 つ分のルート（outbound・inbound）
+fn http_rule(
+    name: &str,
+    action: RouteAction,
+    m: Option<&p::HttpRouteMatch>,
+    filters: &[p::HttpFilter],
+    failures: &[InjectedFailure],
+) -> Result<MeshRoute, String> {
+    let mark = notes_mark();
+    let mut r = base_route(name, action);
+    (r.path, r.headers, r.query) = route_match(m).map_err(|e| format!("route {name:?}: {e}"))?;
+    prefix_notes(mark, || format!("route {name:?}: "));
+    r.failures = answered_failures(&r.headers, failures);
+    // B-1218: 使えない値の在るフィルタは、その規則だけを 500 にする。ポリシー全体を断ると、更新でも閉じる決め（B-1033）と
+    // 重なって、隣の規則と probe まで止まる
+    if let Err(e) = apply_http_filters(&mut r, filters) {
+        note_closed(format!("route {name:?}: {e}; this rule answers 500"));
+        r.failures = vec![InjectedFailure::UNREADABLE];
+    }
+    Ok(r)
+}
+
+/// GRPCRoute の規則の一致 1 つ分のルート（outbound・inbound）
+fn grpc_rule(
+    name: &str,
+    action: RouteAction,
+    m: Option<&p::GrpcRouteMatch>,
+    failures: &[InjectedFailure],
+) -> Result<MeshRoute, String> {
+    let mark = notes_mark();
+    let mut r = base_route(name, action);
+    if let Some(m) = m {
+        grpc_match(&mut r, m).map_err(|e| format!("route {name:?}: {e}"))?;
+    }
+    prefix_notes(mark, || format!("route {name:?}: "));
+    r.failures = answered_failures(&r.headers, failures);
+    Ok(r)
+}
+
 fn outbound_http(
     cfg: &Arc<Config>,
     dst: SocketAddr,
@@ -1397,15 +1572,8 @@ fn outbound_http(
                 rule.matches.iter().map(Some).collect()
             };
             for m in matches {
-                let (path, headers, query) = route_match(m)?;
-                let mut mr = base_route(&rname, clone_action(&action));
-                mr.path = path;
-                mr.headers = headers;
-                mr.query = query;
-                apply_http_filters(&mut mr, &rule.filters)
-                    .map_err(|e| format!("route {rname:?}: {e}"))?;
-                mr.failures = failures.clone();
-                routes.push(mr);
+                let action = clone_action(&action);
+                routes.push(http_rule(&rname, action, m, &rule.filters, &failures)?);
             }
         }
         groups.push(HostGroup { hosts, routes });
@@ -1443,12 +1611,7 @@ fn outbound_grpc(
                 rule.matches.iter().map(Some).collect()
             };
             for m in matches {
-                let mut mr = base_route(&rname, clone_action(&action));
-                if let Some(m) = m {
-                    grpc_match(&mut mr, m)?;
-                }
-                mr.failures = failures.clone();
-                routes.push(mr);
+                routes.push(grpc_rule(&rname, clone_action(&action), m, &failures)?);
             }
         }
         groups.push(HostGroup { hosts, routes });
@@ -1464,12 +1627,7 @@ fn outbound_grpc(
 /// GRPCRoute の規則の一致。gRPC の要求は必ず POST なので、ほかのメソッドには当てない（`matches` の無い規則には条件が無い）
 // B-1158: 前はパスだけで決めたので、gRPC を許可したルートに、同じパスへの `GET` などが当たった
 fn grpc_match(mr: &mut MeshRoute, m: &p::GrpcRouteMatch) -> Result<(), String> {
-    mr.headers.push(HeaderMatch {
-        name: ":method".into(),
-        kind: HeaderMatchKind::Str(StringMatcher::exact("POST")),
-        invert: false,
-        treat_missing_as_empty: false,
-    });
+    mr.headers.push(exact_header(":method", "POST"));
     if let Some(rpc) = &m.rpc {
         mr.path = match (rpc.service.is_empty(), rpc.method.is_empty()) {
             (false, false) => PathMatch::Exact(format!("/{}/{}", rpc.service, rpc.method)),
@@ -1481,24 +1639,7 @@ fn grpc_match(mr: &mut MeshRoute, m: &p::GrpcRouteMatch) -> Result<(), String> {
             (true, true) => PathMatch::Any,
         };
     }
-    for h in &m.headers {
-        let sm = match &h.value {
-            Some(p::header_match::Value::Exact(v)) => {
-                StringMatcher::exact(&String::from_utf8_lossy(v))
-            }
-            Some(p::header_match::Value::Regex(r)) => StringMatcher {
-                pattern: StrMatch::Regex(FullRegex::new(r)?),
-                ignore_case: false,
-            },
-            None => continue,
-        };
-        mr.headers.push(HeaderMatch {
-            name: h.name.to_ascii_lowercase(),
-            kind: HeaderMatchKind::Str(sm),
-            invert: false,
-            treat_missing_as_empty: false,
-        });
-    }
+    mr.headers.extend(m.headers.iter().map(header_match));
     Ok(())
 }
 
@@ -1830,20 +1971,15 @@ fn inbound_http_routes(
         let authzs: Vec<&p::Authz> = route.authorizations.iter().chain(server.iter()).collect();
         let rb = rbac(&authzs);
         for rule in &route.rules {
+            let failures = rule_failures(&name, &rule.filters);
             let matches: Vec<Option<&p::HttpRouteMatch>> = if rule.matches.is_empty() {
                 vec![None]
             } else {
                 rule.matches.iter().map(Some).collect()
             };
             for m in matches {
-                let (path, headers, query) = route_match(m)?;
-                let mut mr = base_route(&name, app_action(cfg));
-                mr.path = path;
-                mr.headers = headers;
-                mr.query = query;
+                let mut mr = http_rule(&name, app_action(cfg), m, &rule.filters, &failures)?;
                 mr.rbac = Some(rb.clone());
-                apply_http_filters(&mut mr, &rule.filters)
-                    .map_err(|e| format!("route {name:?}: {e}"))?;
                 routes.push(mr);
             }
         }
@@ -1858,6 +1994,11 @@ fn inbound_grpc_routes(
     server: &[p::Authz],
 ) -> Result<Vec<HostGroup>, String> {
     let mut out = Vec::new();
+    // 規則の無いルートだけのポートは、HTTPRoute と同じく、どの要求にも当たらない（B-1329）
+    if routes.is_empty() {
+        out.push(inbound_default_route(cfg, server));
+        return Ok(out);
+    }
     for route in routes {
         let name = route
             .metadata
@@ -1869,24 +2010,19 @@ fn inbound_grpc_routes(
         let authzs: Vec<&p::Authz> = route.authorizations.iter().chain(server.iter()).collect();
         let rb = rbac(&authzs);
         for rule in &route.rules {
+            let failures = rule_failures(&name, &rule.filters);
             let matches: Vec<Option<&p::GrpcRouteMatch>> = if rule.matches.is_empty() {
                 vec![None]
             } else {
                 rule.matches.iter().map(Some).collect()
             };
             for m in matches {
-                let mut mr = base_route(&name, app_action(cfg));
-                if let Some(m) = m {
-                    grpc_match(&mut mr, m)?;
-                }
+                let mut mr = grpc_rule(&name, app_action(cfg), m, &failures)?;
                 mr.rbac = Some(rb.clone());
                 routes.push(mr);
             }
         }
         out.push(HostGroup { hosts, routes });
-    }
-    if out.iter().all(|g| g.routes.is_empty()) {
-        out.push(inbound_default_route(cfg, server));
     }
     Ok(out)
 }
@@ -2031,6 +2167,11 @@ mod route_hosts_tests;
 #[cfg(test)]
 #[path = "authz_tests.rs"]
 mod authz_tests;
+
+// 読めない一致の条件・フィルタ・エンドポイントと、読めない更新
+#[cfg(test)]
+#[path = "rules_tests.rs"]
+mod rules_tests;
 
 // 接続の途中で種類が HTTP でなくなったポリシー
 #[cfg(test)]
@@ -2524,10 +2665,10 @@ mod tests {
         path(Replace::Prefix(String::new())).unwrap();
     }
 
-    /// B-1218: 足し込めない値の在る outbound・inbound のポリシーは、ルートの名前つきで読めないポリシーになる（今ある
-    /// 「前の版を残す・閉じる」の道に乗る）
+    /// B-1218: 足し込めない値の在る規則は、outbound・inbound のポリシーを読んだまま、その規則だけが 500 になる。理由は
+    /// ルートの名前つきで警告する
     #[test]
-    fn b1218_linkerd_policy_with_an_unwritable_value_is_refused() {
+    fn b1218_linkerd_rule_with_an_unwritable_value_answers_500() {
         let filter = p::HttpFilter {
             kind: Some(p::http_filter::Kind::RequestHeaderModifier(
                 p::HeaderModifier {
@@ -2572,14 +2713,24 @@ mod tests {
             ..Default::default()
         };
         let dst: SocketAddr = "192.0.2.1:80".parse().unwrap();
-        for e in [
-            translate_outbound(&cfg, dst, &out).err(),
-            translate_inbound(&cfg, 80, &inbound).err(),
-        ] {
-            let e = e.expect("refused");
+        let (translated, out_notes) = collect_notes(|| translate_outbound(&cfg, dst, &out));
+        let Ok(OutCfg::Http { hcm: out_hcm, .. }) = translated else {
+            panic!("the outbound policy is refused");
+        };
+        let (translated, in_notes) = collect_notes(|| translate_inbound(&cfg, 80, &inbound));
+        let in_cfg = translated.expect("the inbound policy is read");
+        for (hcm, notes) in [(out_hcm, out_notes), (in_cfg.hcm, in_notes)] {
+            let RouteRef::Inline(t) = &hcm.routes else {
+                panic!("an inline table");
+            };
+            let routes: Vec<_> = t.vhosts.iter().flat_map(|v| v.routes.iter()).collect();
+            assert_eq!(routes.len(), 1);
+            assert_eq!(routes[0].failures, [InjectedFailure::UNREADABLE]);
+            let said = notes.closed_summary().expect("noted");
             assert!(
-                e.contains("b1218") && e.contains("request_header_modifier.add"),
-                "{e}"
+                said.contains("route \"b1218\": request_header_modifier.add")
+                    && said.contains("this rule answers 500"),
+                "{said}"
             );
         }
     }

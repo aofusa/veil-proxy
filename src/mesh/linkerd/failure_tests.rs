@@ -1133,7 +1133,7 @@ fn b1021_http_policy_does_not_pass_other_protocols_through() {
     });
 }
 
-/// 決め 4: 最初に届いたポリシーが読めなければ閉じる（素通しの設定の後でも）。読めるポリシーの後なら、その設定のまま
+/// 決め 4: 最初に届いたポリシーが読めなければ閉じる（素通しの設定の後でも）。読めるポリシーの後の更新でも同じ（B-1033）
 #[test]
 fn b1021_unreadable_outbound_policy_does_not_pass_through() {
     if no_runtime() {
@@ -1162,13 +1162,15 @@ fn b1021_unreadable_outbound_policy_does_not_pass_through() {
         let through = OutCfg::Opaque(forward_tcp(&cfg, dst));
         for before in [None, Some(Arc::new(through))] {
             t.cfg.store(before);
-            assert!(!apply_outbound(&cfg, dst, &t, &unreadable, false));
+            apply_outbound(&cfg, dst, &t, &unreadable);
             assert_eq!(dial(dst, b"ping", true).await, b"");
         }
         assert_eq!(passed.load(Ordering::SeqCst), 0, "passed through");
-        assert!(apply_outbound(&cfg, dst, &t, &allow, false));
+        apply_outbound(&cfg, dst, &t, &allow);
         assert_eq!(dial(dst, b"ping", true).await, b"Dping");
-        assert!(apply_outbound(&cfg, dst, &t, &unreadable, true));
+        apply_outbound(&cfg, dst, &t, &unreadable);
+        assert_eq!(dial(dst, b"ping", true).await, b"");
+        apply_outbound(&cfg, dst, &t, &allow);
         assert_eq!(dial(dst, b"ping", true).await, b"Dping");
     });
 }

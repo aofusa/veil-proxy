@@ -143,6 +143,60 @@ fn b1156_inbound_port_that_becomes_opaque_ends_the_connection() {
     });
 }
 
+/// 読めるポリシーの後に読めない更新が届いたら、続いている接続も、前のルートと認可で続けずに終わる
+#[test]
+fn b1033_unreadable_update_ends_the_connection() {
+    if no_runtime() {
+        return;
+    }
+    crate::runtime::block_on(async move {
+        for h2 in [true, false] {
+            let up = app(h2);
+            let dst = SocketAddr::from(([192, 0, 2, 156], 41_620 + u16::from(h2)));
+            set_policy(dst, Some(http(&[], first(vec![backend(forward(up), &[])]))));
+            let ctx = accepted(Direction::Outbound, dst);
+            let unread = move || {
+                let mut h = p::OutboundHttp::default();
+                h.routes.push(p::OutboundHttpRoute {
+                    hosts: vec![p::HostMatch::default()],
+                    ..Default::default()
+                });
+                let kind = Some(p::outbound_protocol::Kind::Http1(h));
+                let cfg = Arc::new(Config::for_test("all-unauthenticated"));
+                let pol = super::failure_tests::policy(kind);
+                apply_outbound(&cfg, dst, &target(dst), &pol);
+            };
+            check(h2, ctx, Box::new(|| {}), Box::new(unread)).await;
+
+            let app = app(h2);
+            let cfg = Config::for_test("all-unauthenticated");
+            let port = Arc::new(InPort {
+                cfg: ArcSwapOption::new(Some(Arc::new(default_inbound(&cfg, app.port())))),
+            });
+            IN.rcu(|m| {
+                let mut m = (**m).clone();
+                m.insert(app.port(), port.clone());
+                m
+            });
+            let ctx = accepted(Direction::Inbound, app);
+            let unread = move || {
+                let mut d = p::InboundDetect::default();
+                d.http_routes.push(p::InboundHttpRoute {
+                    hosts: vec![p::HostMatch::default()],
+                    ..Default::default()
+                });
+                let kind = Some(p::inbound_protocol::Kind::Detect(d));
+                let srv = p::Server {
+                    protocol: Some(p::InboundProtocol { kind }),
+                    ..Default::default()
+                };
+                apply_inbound(&cfg, app.port(), &port, &srv);
+            };
+            check(h2, ctx, Box::new(|| {}), Box::new(unread)).await;
+        }
+    });
+}
+
 /// 種類が HTTP でなくなって断った接続は、HTTP に戻っても受けない: 新しい設定（別の `Arc<HttpCm>`）に替わった時も、最初と
 /// 同じ `Arc<HttpCm>` が入れ直された時も。断った要求は上流に届かない
 #[test]

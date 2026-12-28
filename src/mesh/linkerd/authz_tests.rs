@@ -159,20 +159,24 @@ const PEERS: [(&str, Option<&str>); 4] = [
 fn b1026_an_unreadable_authorization_matches_no_client() {
     for (bad, said) in unreadable() {
         for (ip, id) in PEERS {
-            let (ic, closed) = read(&server(false, vec![], vec![bad.clone()]));
+            let (ic, _) = read(&server(false, vec![], vec![bad.clone()]));
             assert!(!tcp(&ic, ip, id), "{said}: {ip} {id:?}");
             assert!(!http(&ic, "a.test", "/", ip, id), "{said}: {ip} {id:?}");
-            let closed = closed.expect("noted");
-            assert!(
-                closed.contains("authorization \"named\"") && closed.contains(said),
-                "{said}: {closed}"
-            );
             for grpc in [false, true] {
                 let route = ("r", vec![], vec![bad.clone()]);
                 let (ic, _) = read(&server(grpc, vec![route], vec![]));
                 assert!(!http(&ic, "a.test", "/s/M", ip, id), "{said}: {ip} {id:?}");
             }
         }
+    }
+    // 警告の文は、判定を全部見た後で見る（開いた時に、赤の理由が判定になる）
+    for (bad, said) in unreadable() {
+        let (_, closed) = read(&server(false, vec![], vec![bad]));
+        let closed = closed.expect("noted");
+        assert!(
+            closed.contains("authorization \"named\"") && closed.contains(said),
+            "{said}: {closed}"
+        );
     }
 }
 
@@ -256,7 +260,7 @@ fn b1026_an_unknown_inbound_protocol_refuses_the_port() {
         for before in [None, Some(Arc::new(default_inbound(&cfg, 80)))] {
             t.cfg.store(before);
             crate::mesh::wire::take_told();
-            assert!(apply_inbound(&cfg, 80, &t, &srv, false));
+            apply_inbound(&cfg, 80, &t, &srv);
             let told = crate::mesh::wire::take_told();
             assert!(
                 told.iter()
@@ -268,7 +272,7 @@ fn b1026_an_unknown_inbound_protocol_refuses_the_port() {
                 assert!(!tcp(&now(), ip, id) && !http(&now(), "a.test", "/", ip, id));
             }
         }
-        assert!(apply_inbound(&cfg, 80, &t, &open, true));
+        apply_inbound(&cfg, 80, &t, &open);
         assert!(tcp(&now(), "10.1.2.3", None) && http(&now(), "a.test", "/", "10.1.2.3", None));
     }
 }
@@ -280,19 +284,14 @@ fn b1026_default_policy_names() {
     const NONE: [bool; 6] = [false; 6];
     let cases: &[(Option<&str>, Option<&str>, [bool; 6], Option<&str>)] = &[
         (Some("deny"), Some(NETS), NONE, None),
-        // `all-*` の網は IPv4 だけ（前と同じ）
+        // `all-*` の網は IPv4 と IPv6 の全部（B-1332）
         (
             Some("all-authenticated"),
             None,
-            [false, true, false, true, false, false],
+            [false, true, false, true, false, true],
             None,
         ),
-        (
-            Some("all-unauthenticated"),
-            None,
-            [true, true, true, true, false, false],
-            None,
-        ),
+        (Some("all-unauthenticated"), None, [true; 6], None),
         (
             Some("cluster-authenticated"),
             Some(NETS),
@@ -308,11 +307,11 @@ fn b1026_default_policy_names() {
         (
             Some("audit"),
             None,
-            [true, true, true, true, false, false],
+            [true; 6],
             Some("audit records are not supported"),
         ),
-        // 変数が無い時は前と同じ
-        (None, None, [true, true, true, true, false, false], None),
+        // 変数が無い時は all-unauthenticated
+        (None, None, [true; 6], None),
         (Some(""), Some(NETS), NONE, Some("unknown value \"\"")),
         (
             Some("allow-some"),
@@ -360,6 +359,30 @@ fn b1026_default_policy_names() {
     };
     for (name, nets, want, said) in cases {
         check(*name, *nets, *want, *said);
+    }
+    // B-1332: クラスタの網の外の IPv6 の相手
+    for (name, want) in [
+        ("all-unauthenticated", true),
+        ("audit", true),
+        ("deny", false),
+        ("cluster-unauthenticated", false),
+    ] {
+        let (policy, _) = DefaultPolicy::read(|n| {
+            match n {
+                "LINKERD2_PROXY_INBOUND_DEFAULT_POLICY" => Some(name),
+                _ => Some(NETS),
+            }
+            .map(str::to_string)
+        });
+        let mut cfg = Config::for_test("deny");
+        cfg.default_policy = policy;
+        let ic = default_inbound(&cfg, 80);
+        assert_eq!(tcp(&ic, "2001:db8::1", None), want, "{name}");
+        assert_eq!(
+            http(&ic, "a.test", "/", "2001:db8::1", None),
+            want,
+            "{name}"
+        );
     }
     for name in ["cluster-authenticated", "cluster-unauthenticated"] {
         for (nets, said) in [
