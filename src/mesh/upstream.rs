@@ -2088,6 +2088,39 @@ mod tests {
         );
     }
 
+    /// B-1163: 上流の HTTP/2 の接続は、張ったランタイム（`block_on`）と一緒に終わる。同じスレッドの次の `block_on` で同じ宛先へ送る
+    /// 要求は、プールに残った接続（アクターのタスクはもう居ない）でなく、新しい接続で送る。以前は残った接続へ割り当てて応答を
+    /// 待ち続けた。試験は往復ごとに `block_on` を呼ぶので、上流の代わりのポートの番号が前の往復と重なったときに止まった
+    #[test]
+    fn b1163_pooled_h2_connection_does_not_outlive_its_runtime() {
+        use crate::mesh::testing;
+        #[cfg(veil_rt_uring)]
+        if crate::runtime::IoUring::new(8, 0).is_err() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        for down_h2 in [false, true] {
+            // 接続を順に 2 本受ける
+            let upstream = testing::h2_upstream(2);
+            for round in 0..2 {
+                let m = testing::mesh(testing::Opts {
+                    upstream: Some(upstream),
+                    proto: UpstreamProto::Http2,
+                    ..testing::Opts::default()
+                });
+                let status = crate::runtime::block_on(async move {
+                    if down_h2 {
+                        testing::h2_request(&m.ctx, b"GET", false).await.status
+                    } else {
+                        let req: &[u8] = b"GET / HTTP/1.1\r\nhost: svc\r\n\r\n";
+                        testing::h1_exchange(&m.ctx, &[req]).await[0].status
+                    }
+                });
+                assert_eq!(status, 200, "down_h2={down_h2} round {round}");
+            }
+        }
+    }
+
     #[test]
     fn jump_hash_is_stable() {
         for k in 0..100u64 {

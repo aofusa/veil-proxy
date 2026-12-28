@@ -155,8 +155,8 @@ pub(crate) enum UpResp {
 /// 積めなくても、残りを読み切った後に `Reset` を返す。以前は `None`（正常な終わり）に見え、切れた応答が完了として渡っていた。
 ///
 /// 送信端は接続の共有の状態（`Inner::streams`）にあり、閉じるのはアクターがストリームを外すとき（`pump_streams` と
-/// `run_actor` の終わりの処理）だけ。終わりの処理を通らずにアクターのタスクだけが消えても、チャネルは閉じない
-/// （ランタイムの停止では受け手も一緒に捨てられるので、待ち続ける受け手は残らない）。
+/// `run_actor` の終わりの処理）だけ。終わりの処理を通らずにアクターのタスクだけが消えたとき（ランタイムの停止）は、
+/// [`ActorShared`] の Drop が `finish` せずに捨てる（受け手には `Reset`。B-1163）。
 pub(crate) struct RespRx(Receiver<UpResp>);
 
 impl RespRx {
@@ -352,6 +352,38 @@ impl Shared {
     }
 }
 
+/// アクターが持つ共有の状態。アクターのタスクがどう消えても（終わりの処理を通った・`block_on` を抜けるときに落とされた・一度も
+/// poll されなかった）、接続を死んだものにして、残ったストリームの送信端を捨てる。
+///
+/// B-1163: プールはスレッドローカルで、`block_on` をまたいで残るが、アクターのタスクは `block_on` を抜けるときに落ちる（B-1152）。
+/// 印を付けるのが `run_actor` の終わりの処理だけだった間は、持ち主の居ない接続がプールに生きた接続として残り、同じスレッドの次の
+/// `block_on` で同じ宛先への要求がそこへ割り当てられて、誰も書かず・読まず、応答を待ち続けた。
+struct ActorShared(Rc<Shared>);
+
+impl std::ops::Deref for ActorShared {
+    type Target = Shared;
+
+    #[inline(always)]
+    fn deref(&self) -> &Shared {
+        &self.0
+    }
+}
+
+impl Drop for ActorShared {
+    fn drop(&mut self) {
+        self.dead.set(true);
+        // アクターは `inner` を借りたまま待たないので、借りられないのは巻き戻しの途中だけ（中身は共有の状態と一緒に落ちる）
+        let Ok(mut g) = self.inner.try_borrow_mut() else {
+            return;
+        };
+        g.out = Vec::new();
+        let streams = std::mem::take(&mut g.streams);
+        // 送信端の Drop は受け手を起こすので、借用の外で落とす
+        drop(g);
+        drop(streams);
+    }
+}
+
 /// 上流 HTTP/2 接続のハンドル（プールが保持し、`open` でストリームを割り当てる）。
 #[derive(Clone)]
 pub(crate) struct H2Mux {
@@ -385,7 +417,7 @@ impl H2Mux {
         S: MuxIo + Unpin + 'static,
     {
         let sh = Shared::new(https);
-        crate::runtime::spawn(run_actor(io, sh.clone(), idle_timeout));
+        crate::runtime::spawn(run_actor(io, ActorShared(sh.clone()), idle_timeout));
         Self { sh }
     }
 
@@ -1158,7 +1190,7 @@ fn watch_streams(sh: &Shared, cx: &mut Context<'_>) {
     }
 }
 
-async fn run_actor<S>(mut io: S, sh: Rc<Shared>, idle_timeout: Duration)
+async fn run_actor<S>(mut io: S, sh: ActorShared, idle_timeout: Duration)
 where
     S: MuxIo + Unpin,
 {
@@ -2845,7 +2877,9 @@ mod tests {
                     assert!(!mux.is_dead());
                     pool_insert("b729", mux);
                 });
-                assert!(b729_pooled("b729"));
+                // アクタは `block_on` を抜けるときに落ちていて、プールには死んだ接続が残る（B-1163）
+                assert!(H2_MUX_POOL.with(|p| p.borrow().contains_key("b729")));
+                assert!(!b729_pooled("b729"));
                 // `shutdown_thread` を呼ばない
                 srv
             })
@@ -2875,6 +2909,52 @@ mod tests {
             ),
             false,
         );
+    }
+
+    /// B-1163: `block_on` を抜けるとアクターのタスクは落ちるが、プール（スレッドローカル）は残る。残った接続は死んだものとして
+    /// 外れ、同じスレッドの次の `block_on` の要求はそこへ割り当てられない（以前は生きた接続に見え、要求が応答を待ち続けた）。
+    /// 開いたままのストリームの受け手には `Reset` が見える。`polled` が偽なら、アクターは一度も poll されずに落ちる
+    #[test]
+    fn b1163_connection_dies_with_its_runtime() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        for polled in [true, false] {
+            let key = if polled { "b1163-polled" } else { "b1163-new" };
+            // 上流は応答しない（クライアントが閉じるのを待つだけ）
+            let (client, _server) = pair();
+            let stream = crate::runtime::block_on(async move {
+                let mux = H2Mux::start(client, false, Duration::from_secs(60));
+                let s = mux
+                    .open(b"GET", b"/", b"up", std::iter::empty(), true)
+                    .expect("a stream");
+                if polled {
+                    crate::runtime::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert!(!mux.is_dead());
+                pool_insert(key, mux);
+                s
+            });
+            assert!(
+                !b729_pooled(key),
+                "polled={polled}: the pooled connection has no task but looks alive"
+            );
+            run(async move {
+                let next = pool_open(key, b"GET", b"/", b"up", std::iter::empty(), true);
+                assert!(
+                    next.is_none(),
+                    "polled={polled}: a dead connection was used"
+                );
+                let r =
+                    crate::runtime::time::timeout(Duration::from_secs(5), stream.resp_rx.recv())
+                        .await;
+                assert!(
+                    matches!(r, Ok(Some(UpResp::Reset { retryable: false }))),
+                    "polled={polled}: the receiver of an open stream must see a reset"
+                );
+            });
+        }
     }
 
     /// アクターの終了を待つ（タスクを残したままランタイムを抜けないため）。

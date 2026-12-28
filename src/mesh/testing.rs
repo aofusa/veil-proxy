@@ -889,7 +889,19 @@ pub(crate) async fn h2_request_with<F: std::future::Future<Output = ()> + 'stati
     let mut head = None;
     let mut body = Vec::new();
     let mut data = 0;
-    while let Some(r) = st.resp_rx.recv().await {
+    // 期限の無い待ちにしない（B-1163: 上流の応答が来ない不具合で、試験が落ちずに止まり続けた）
+    loop {
+        let next = crate::runtime::time::timeout(Duration::from_secs(10), st.resp_rx.recv());
+        let Ok(next) = next.await else {
+            panic!(
+                "{} {}: the HTTP/2 response did not go on for 10 s; status received: {:?}, \
+                 DATA frames received: {data}",
+                String::from_utf8_lossy(method),
+                String::from_utf8_lossy(path),
+                head.as_ref().map(|(status, _): &(u16, Vec<_>)| *status)
+            );
+        };
+        let Some(r) = next else { break };
         match r {
             UpResp::Head { status, headers } => head = Some((status, headers)),
             UpResp::Data(d) => {
