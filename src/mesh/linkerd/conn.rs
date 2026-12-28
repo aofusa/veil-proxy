@@ -422,7 +422,7 @@ pub(super) async fn serve_port(
     // B-1164: HTTP と宣言したポートは、相手が何と名乗っても先頭を見て、HTTP の処理（ルートの認可）だけを通す。L4 で
     // アプリへ送ると、ルートの認可を通らない（Server の認可だけになる）
     let http_only = matches!(ic.proto, InProto::Http1 | InProto::Http2);
-    if http_only || (http_ok && ic.proto == InProto::Detect) {
+    if http_ok && (http_only || ic.proto == InProto::Detect) {
         let (det, acc) = read_classify(&mut ds, initial, DETECT_TIMEOUT).await;
         match det {
             Detected::Closed => {}
