@@ -1005,9 +1005,22 @@ fn on_match(o: &p::XdsOnMatch, chains: &[p::FilterChain]) -> R<ChainOnMatch> {
     }
 }
 
+/// 鎖の一致のポート（1〜65535）。16 ビットに切り詰めると、別のポートに一致する（65616 が 80 になる）
+// B-1296
+fn match_port(value: u32, field: &str) -> R<u16> {
+    u16::try_from(value)
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or_else(|| format!("invalid {field} {value}"))
+}
+
 fn chain_match(m: &p::FilterChainMatch) -> R<ChainMatch> {
     Ok(ChainMatch {
-        dst_port: m.destination_port.as_ref().map(|p| p.value as u16),
+        dst_port: m
+            .destination_port
+            .as_ref()
+            .map(|p| match_port(p.value, "destination_port"))
+            .transpose()?,
         prefix_ranges: m.prefix_ranges.iter().map(cidr).collect::<R<_>>()?,
         server_names: m
             .server_names
@@ -1022,19 +1035,24 @@ fn chain_match(m: &p::FilterChainMatch) -> R<ChainMatch> {
         },
         application_protocols: m.application_protocols.clone(),
         source_prefix_ranges: m.source_prefix_ranges.iter().map(cidr).collect::<R<_>>()?,
-        source_ports: m.source_ports.iter().map(|p| *p as u16).collect(),
+        source_ports: m
+            .source_ports
+            .iter()
+            .map(|p| match_port(*p, "source_ports"))
+            .collect::<R<_>>()?,
     })
 }
 
-/// 何もしないネットワークフィルタ（観測・peer exchange 等。veil が別の仕組みで行う）。
-fn is_passive_network_filter(name: &str, ty: &str) -> bool {
-    matches!(
-        name,
-        "istio.metadata_exchange" | "istio.stats" | "envoy.filters.network.connection_limit"
-    ) || ty.contains("metadataexchange")
-        || ty.ends_with("stats.PluginConfig")
-        // waypoint の filter state（宛先・相手の ID の受け渡し）。veil は接続の文脈で直接渡す
-        || ty.contains("set_filter_state")
+/// 何もしないネットワークフィルタ（観測・peer exchange 等。veil が別の仕組みで行う）。名前で読み飛ばすのは、型が無い物
+/// （`untyped`）とその名前の型の物だけ。型の違う物は、型の規則で読む
+// B-1294
+fn is_passive_network_filter(name: &str, untyped: bool, ty: &str) -> bool {
+    match name {
+        "istio.metadata_exchange" if untyped => true,
+        "envoy.filters.network.connection_limit" if untyped || ty == T_CONNECTION_LIMIT => true,
+        // `set_filter_state` は waypoint の宛先・相手の ID の受け渡し。veil は接続の文脈で直接渡す
+        _ => ty == p::T_METADATA_EXCHANGE || ty == T_NET_SET_FILTER_STATE,
+    }
 }
 
 /// 閉じた鎖を見分ける一致の条件の要約（ポート・`transport_protocol`・宛先の CIDR・SNI。並びは最初の 2 個と残りの数）。
@@ -2183,7 +2201,10 @@ fn redirect_cfg(rd: &p::RedirectAction) -> R<RedirectCfg> {
     config_path("redirect.prefix_rewrite", &rd.prefix_rewrite)?;
     Ok(RedirectCfg {
         host: (!rd.host_redirect.is_empty()).then(|| rd.host_redirect.clone()),
-        port: (rd.port_redirect != 0).then_some(rd.port_redirect as u16),
+        port: (rd.port_redirect != 0)
+            .then(|| u16::try_from(rd.port_redirect))
+            .transpose()
+            .map_err(|_| format!("invalid redirect.port_redirect {}", rd.port_redirect))?,
         scheme: if rd.https_redirect {
             Some("https".into())
         } else {
@@ -2497,8 +2518,14 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
         .and_then(|b| b.source_address.as_ref())
         .and_then(|sa| {
             let ip: std::net::IpAddr = sa.address.parse().ok()?;
-            Some(SocketAddr::new(ip, sa.port_value as u16))
-        });
+            Some((ip, sa.port_value))
+        })
+        .map(|(ip, port)| {
+            u16::try_from(port)
+                .map(|port| SocketAddr::new(ip, port))
+                .map_err(|_| format!("invalid upstream_bind_config.source_address port {port}"))
+        })
+        .transpose()?;
     let eds_name = c
         .eds_cluster_config
         .as_ref()
@@ -2511,7 +2538,11 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
         .original_dst_lb_config
         .as_ref()
         .and_then(|o| o.upstream_port_override.as_ref())
-        .map(|p| p.value as u16);
+        .map(|p| {
+            u16::try_from(p.value)
+                .map_err(|_| format!("invalid upstream_port_override {}", p.value))
+        })
+        .transpose()?;
     Ok(ClusterCfg {
         port_override,
         svc_labels,
@@ -2559,6 +2590,13 @@ pub fn endpoint_set(la: &p::ClusterLoadAssignment, resolve_names: bool) -> Endpo
             let Some(addr_msg) = &ep.address else {
                 continue;
             };
+            // 16 ビットに切り詰めると、別のポートへつなぐ
+            if matches!(&addr_msg.address, Some(p::address::Address::SocketAddress(sa))
+                if sa.port_value > u32::from(u16::MAX))
+            {
+                wire::tell_once("[mesh] ignoring an endpoint whose port is out of range".into());
+                continue;
+            }
             // 内部アドレス: 元の宛先はメタデータ `envoy.filters.listener.original_dst.local`
             let internal = match &addr_msg.address {
                 Some(p::address::Address::EnvoyInternalAddress(ia)) => {
@@ -5434,5 +5472,111 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// B-1296: 鎖の一致の `destination_port`・`source_ports` は 1〜65535 だけ。外の値は、切り詰めずに受け口を断る
+    #[test]
+    fn b1296_chain_match_ports_are_not_truncated() {
+        let read = |destination: Option<u32>, sources: &[u32]| {
+            let mut chain = b1253_chain("p", 80, vec![b1253_tcp("c")]);
+            chain.filter_chain_match = Some(p::FilterChainMatch {
+                destination_port: destination.map(|value| p::UInt32Value { value }),
+                source_ports: sources.to_vec(),
+                ..Default::default()
+            });
+            listener(&b1253_listener(vec![chain]), &mut Registry::default())
+                .map(|ml| (ml.chains[0].m.dst_port, ml.chains[0].m.source_ports.clone()))
+        };
+        for bad in [0, 65536, 65616, u32::MAX] {
+            let e = read(Some(bad), &[]).expect_err("destination_port");
+            assert!(
+                e.contains(&format!("invalid destination_port {bad}")),
+                "{e}"
+            );
+            let e = read(None, &[80, bad]).expect_err("source_ports");
+            assert!(e.contains(&format!("invalid source_ports {bad}")), "{e}");
+        }
+        for good in [1u16, 80, 65535] {
+            let got = read(Some(good.into()), &[good.into()]);
+            assert_eq!(got, Ok((Some(good), vec![good])));
+        }
+    }
+
+    /// B-1296: ほかの、制御プレーンから来るポートとステータスも切り詰めない
+    #[test]
+    fn b1296_other_ports_and_codes_are_not_truncated() {
+        let socket = |port_value: u32| p::SocketAddress {
+            address: "10.0.0.1".into(),
+            port_value,
+        };
+        let address = |port: u32| p::Address {
+            address: Some(p::address::Address::SocketAddress(socket(port))),
+        };
+        assert_eq!(address(65616).socket_addr(), None);
+        assert_eq!(address(65535).socket_addr().map(|a| a.port()), Some(65535));
+
+        let endpoints = |port: u32, resolve_names: bool| {
+            let la = p::ClusterLoadAssignment {
+                endpoints: vec![p::LocalityLbEndpoints {
+                    lb_endpoints: vec![p::LbEndpoint {
+                        endpoint: Some(p::Endpoint {
+                            address: Some(address(port)),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            endpoint_set(&la, resolve_names).endpoints.len()
+        };
+        for resolve_names in [false, true] {
+            assert_eq!(endpoints(80, resolve_names), 1);
+            assert_eq!(endpoints(65616, resolve_names), 0);
+        }
+
+        let port_override = |value: u32| {
+            cluster(&p::Cluster {
+                name: "c".into(),
+                original_dst_lb_config: Some(p::OriginalDstLbConfig {
+                    upstream_port_override: Some(p::UInt32Value { value }),
+                }),
+                ..Default::default()
+            })
+            .map(|c| c.port_override)
+        };
+        assert_eq!(port_override(65535), Ok(Some(65535)));
+        let e = port_override(65616).expect_err("refused");
+        assert!(e.contains("upstream_port_override 65616"), "{e}");
+        let bind = |port: u32| {
+            cluster(&p::Cluster {
+                name: "c".into(),
+                upstream_bind_config: Some(p::BindConfig {
+                    source_address: Some(socket(port)),
+                }),
+                ..Default::default()
+            })
+            .map(|c| c.bind.map(|a| a.port()))
+        };
+        assert_eq!(bind(0), Ok(Some(0)));
+        let e = bind(65616).expect_err("refused");
+        assert!(e.contains("source_address port 65616"), "{e}");
+
+        let redirect = |port_redirect: u32| {
+            redirect_cfg(&p::RedirectAction {
+                port_redirect,
+                ..Default::default()
+            })
+            .map(|r| r.port)
+        };
+        assert_eq!(redirect(65535), Ok(Some(65535)));
+        let e = redirect(65616).expect_err("refused");
+        assert!(e.contains("port_redirect 65616"), "{e}");
+
+        let retry = retry_policy(&p::RetryPolicy {
+            retriable_status_codes: vec![65536 + 502, 503],
+            ..Default::default()
+        });
+        assert_eq!(retry.retriable_status_codes, [503]);
     }
 }
