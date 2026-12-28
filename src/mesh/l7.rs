@@ -62,7 +62,7 @@ impl ConnCtx {
                     // 閉じた文脈はここに来ない（HTTP でなくなった時に設定は差し替わっていて、戻っても別の `Arc`）
                     CurrentHcm::Http(h) if Arc::ptr_eq(&h, &self.hcm) => {}
                     // B-1156: 許可を取り消した更新の後に、古いルートと認可で続けない
-                    CurrentHcm::NotHttp => {}
+                    CurrentHcm::NotHttp => return None,
                     _ if self.is_closed() => return None,
                     CurrentHcm::Http(h) => {
                         let mut c = self.shallow_clone();
