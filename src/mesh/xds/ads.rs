@@ -685,7 +685,7 @@ fn keeps_previous(old: &p::Cluster, new: &p::Cluster, found: &Unreads) -> bool {
         return old.transport_socket == new.transport_socket
             && old.transport_socket_matches == new.transport_socket_matches;
     }
-    !found.keep.is_empty() && (translate::asks_for_tls(old) || !translate::asks_for_tls(new))
+    !found.keep.is_empty()
 }
 
 fn apply_clusters(
