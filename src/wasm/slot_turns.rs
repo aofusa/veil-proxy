@@ -355,11 +355,7 @@ impl SlotWait {
         };
         self.nap_at = None;
         let _ = WORKER.try_with(|w| {
-            let first = w.line.is_first(seat);
             w.line.leave(seat);
-            if first {
-                w.wake_first();
-            }
         });
     }
 }
