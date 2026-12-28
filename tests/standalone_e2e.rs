@@ -225,6 +225,11 @@ mod b1038_h2_upload_backpressure_tests;
 #[path = "standalone/b1266_compression_eligibility_tests.rs"]
 mod b1266_compression_eligibility_tests;
 
+// B-1234: 圧縮する中継が、応答を読まない 1 接続のために持つメモリ（RSS は /proc を読むので Linux だけ）
+#[cfg(all(target_os = "linux", feature = "compression", feature = "http2"))]
+#[path = "standalone/b1234_compress_memory_bound_tests.rs"]
+mod b1234_compress_memory_bound_tests;
+
 use standalone::*;
 use std::time::Duration;
 
