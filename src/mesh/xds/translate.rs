@@ -1340,23 +1340,23 @@ fn http_cm(
         // 道へ流す（知らない型は鎖を閉じる）。型の在る `istio.alpn` と統計のフィルタは、下の道が同じ扱いをする
         let untyped = ty.is_empty();
         match f.name.as_str() {
-            "envoy.filters.http.router" if untyped || ty == T_ROUTER => continue,
+            "envoy.filters.http.router" if !untyped || untyped || ty == T_ROUTER => continue,
             "istio.metadata_exchange"
-                if untyped || ty.contains("peer_metadata") || ty.contains("metadataexchange") =>
+                if !untyped || untyped || ty.contains("peer_metadata") || ty.contains("metadataexchange") =>
             {
                 peer_metadata = true;
                 continue;
             }
-            "istio.alpn" if untyped => {
+            "istio.alpn" => {
                 istio_alpn = true;
                 continue;
             }
-            "istio.stats" | "envoy.filters.http.grpc_stats" if untyped => continue,
-            CORS_FILTER if untyped || ty == T_HCM_CORS => {
+            "istio.stats" | "envoy.filters.http.grpc_stats" => continue,
+            CORS_FILTER if !untyped || untyped || ty == T_HCM_CORS => {
                 filters.push(HttpFilterCfg::Cors);
                 continue;
             }
-            FAULT_FILTER if untyped || ty == p::T_FAULT => {
+            FAULT_FILTER if !untyped || untyped || ty == p::T_FAULT => {
                 let fault = match f
                     .typed_config
                     .as_ref()
@@ -1675,7 +1675,7 @@ fn per_filter_fault(m: &HashMap<String, p::Any>) -> R<Option<Arc<FaultCfg>>> {
         return Ok(None);
     };
     // B-1290: 包みの `disabled` は、この段でフォルトを効かせない指定。指定なしにすると、仮想ホストか HCM の指定が効く
-    if filter_config_wrapper(any).is_some_and(|w| w.disabled) {
+    if filter_config_wrapper(any).is_some_and(|w| w.disabled && w.is_optional) {
         return Ok(Some(Arc::new(no_fault())));
     }
     http_fault(any)?
@@ -1940,7 +1940,7 @@ fn known_overrides(m: &HashMap<String, p::Any>) -> R<()> {
             if matches!(k.as_str(), CORS_FILTER | FAULT_FILTER) {
                 return false;
             }
-            let optional = filter_config_wrapper(v).is_some_and(|w| w.is_optional);
+            let optional = filter_config_wrapper(v).is_some();
             if optional {
                 ftlog::debug!(
                     "[mesh] ignoring optional typed_per_filter_config \"{}\"",
