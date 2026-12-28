@@ -122,7 +122,10 @@ pub(super) fn first(backends: Vec<p::RouteBackend>) -> Option<p::Distribution> {
 }
 
 /// 1 つの規則だけのポリシー
-fn http(filters: &[Vec<u8>], backends: Option<p::Distribution>) -> p::outbound_protocol::Kind {
+pub(super) fn http(
+    filters: &[Vec<u8>],
+    backends: Option<p::Distribution>,
+) -> p::outbound_protocol::Kind {
     p::outbound_protocol::Kind::Http1(p::OutboundHttp {
         routes: vec![p::OutboundHttpRoute {
             rules: vec![p::OutboundHttpRule {
@@ -481,7 +484,7 @@ pub(super) fn policy(kind: Option<p::outbound_protocol::Kind>) -> p::OutboundPol
 }
 
 /// 宛先 `dst` の設定の置き場（在れば今の物）
-fn target(dst: SocketAddr) -> Arc<OutTarget> {
+pub(super) fn target(dst: SocketAddr) -> Arc<OutTarget> {
     let new = Arc::new(OutTarget {
         cfg: ArcSwapOption::empty(),
     });
@@ -494,7 +497,7 @@ fn target(dst: SocketAddr) -> Arc<OutTarget> {
 }
 
 /// 宛先 `dst` のポリシーを `kind` にする
-fn set_policy(dst: SocketAddr, kind: Option<p::outbound_protocol::Kind>) {
+pub(super) fn set_policy(dst: SocketAddr, kind: Option<p::outbound_protocol::Kind>) {
     let cfg = Arc::new(Config::for_test("all-unauthenticated"));
     let oc = translate_outbound(&cfg, dst, &policy(kind)).unwrap();
     // 購読しないバックエンドを待って、接続を遅らせない
@@ -534,7 +537,10 @@ fn opaque_route(rules: Vec<p::OpaqueRule>) -> p::OpaqueRoute {
     }
 }
 
-fn opaque(filters: &[Vec<u8>], backends: Option<p::Distribution>) -> p::outbound_protocol::Kind {
+pub(super) fn opaque(
+    filters: &[Vec<u8>],
+    backends: Option<p::Distribution>,
+) -> p::outbound_protocol::Kind {
     p::outbound_protocol::Kind::Opaque(p::OutboundOpaque {
         routes: vec![opaque_route(vec![l4_rule(filters, backends)])],
     })

@@ -28,7 +28,7 @@ pub struct ConnCtx {
     pub peer_cert_hash: Option<Arc<str>>,
     pub peer_dns: Vec<String>,
     pub sni: Option<String>,
-    /// LDS の更新でフィルタチェーンを選び直すための接続の属性（静的なリスナーは `None`）
+    /// LDS の更新でフィルタチェーンを選び直すための接続の属性（LDS で変わらない物 = 静的なリスナーと Linkerd は `None`）
     pub relookup: Option<Arc<Relookup>>,
     /// この文脈を作ったときのリスナーの表の版
     pub table_version: u64,
@@ -36,29 +36,81 @@ pub struct ConnCtx {
     pub stats: bool,
 }
 
+/// 接続を受けた受け口（表が替わった後に、同じ受け口を引き直す鍵）。
+pub enum AcceptedOn {
+    /// 自分でポートを開く受け口のアドレス
+    Bound(SocketAddr),
+    /// 内部リスナー（名前で引き直す。HBONE の CONNECT の中身・内部アドレスのエンドポイント）
+    Internal(Arc<MeshListener>),
+}
+
 /// 接続のフィルタチェーンを選び直すのに要る属性。
 pub struct Relookup {
-    pub laddr: SocketAddr,
+    pub listener: AcceptedOn,
     pub dst: SocketAddr,
     pub transport: TransportProto,
     pub alpn: Vec<String>,
+    /// 接続を受けた時のフィルタチェーン（その TLS の条件でハンドシェイクを検証した）
+    pub chain: Arc<FilterChain>,
+    /// `chain` の TLS で相手が出した証明書（DER）。外側の接続から引き継いだ ID は含まない
+    pub client_cert: Option<Vec<u8>>,
 }
+
+impl Relookup {
+    /// この接続を、選び直したチェーン `now` へ今つないでも、TLS の条件で受け入れるか。サーバ証明書・ALPN だけの違いと、同じ
+    /// 中身の届き直しでは断らない。
+    // B-1286: 以前は、クライアント証明書を求める形へ替わった後も、証明書を出していない接続が要求を続けられた
+    fn admitted_by(&self, now: &FilterChain) -> bool {
+        let (then, now) = match (&self.chain.tls, &now.tls) {
+            (None, None) => return true,
+            (Some(then), Some(now)) => (then, now),
+            _ => return false,
+        };
+        if Arc::ptr_eq(then, now) {
+            return true;
+        }
+        let Some(cert) = &self.client_cert else {
+            return !now.require_client_cert;
+        };
+        // 信頼の根は名前で見る（インラインの物は中身の印が名前に入る）。証明書の連鎖は持っていないので、別の根では確かめ
+        // 直せない
+        then.validation_name == now.validation_name
+            && (now.san_matchers.is_empty()
+                || super::identity::san_matches(
+                    &super::identity::parse_sans(cert),
+                    &now.san_matchers,
+                ))
+    }
+}
+
+/// [`ConnCtx::closed`] の印（`table_version` に入れる。表の版は 1 ずつ増えるので、この値に届かない）
+const CLOSED: u64 = u64::MAX;
 
 impl ConnCtx {
     /// リスナーの表が更新されていれば、同じ接続の属性でフィルタチェーンを選び直した文脈を返す
     /// （Envoy は LDS の更新で古いリスナーの接続を排出する。veil は次の要求から新しい設定を使う）。
-    /// HTTP でなくなった・リスナーが消えたときは `None`（接続を閉じる）。
+    /// HTTP でなくなった・リスナーが消えた・新しい TLS の条件がこの接続を受け入れないときは `None`（新しい要求を受けない。
+    /// HTTP/1.1 は接続を閉じ、HTTP/2 は GOAWAY で終える）。[`Self::closed`] の後はいつも `None`。
     pub fn refreshed(self: &Arc<Self>) -> Option<Arc<ConnCtx>> {
         // Linkerd: ポート（inbound）・宛先（outbound）のポリシーが更新されていれば次の要求から使う
         #[cfg(feature = "mesh-linkerd")]
         if self.hcm.linkerd {
             if let Some(dst) = self.orig_dst {
-                if let Some(h) = super::linkerd::discovery::current_hcm(self.direction, dst) {
-                    if !Arc::ptr_eq(&h, &self.hcm) {
+                use super::linkerd::discovery::{current_hcm, CurrentHcm};
+                match current_hcm(self.direction, dst) {
+                    // 閉じた文脈は、今の設定が何であっても受けない（[`Self::closed`] の約束）。下の腕より先に見る: 同じ `Arc` の
+                    // 設定が入れ直されても、GOAWAY を送った接続では受けない
+                    _ if self.is_closed() => return None,
+                    CurrentHcm::Http(h) if Arc::ptr_eq(&h, &self.hcm) => {}
+                    // B-1156: 許可を取り消した更新の後に、古いルートと認可で続けない
+                    CurrentHcm::NotHttp => return None,
+                    CurrentHcm::Http(h) => {
                         let mut c = self.shallow_clone();
                         c.hcm = h;
                         return Some(Arc::new(c));
                     }
+                    // 制御プレーンの不調で接続を切らない（最後に受け取った設定で続ける）
+                    CurrentHcm::Unknown => {}
                 }
             }
             return Some(self.clone());
@@ -70,11 +122,20 @@ impl ConnCtx {
         if table.version == self.table_version {
             return Some(self.clone());
         }
-        let lst = table.bound.iter().find(|l| l.addr == rl.laddr)?.clone();
-        let target = if lst.use_original_dst {
-            table.find_original_dst(rl.dst).cloned().unwrap_or(lst)
-        } else {
-            lst
+        if self.is_closed() {
+            return None;
+        }
+        let target = match &rl.listener {
+            AcceptedOn::Bound(laddr) => {
+                let lst = table.bound.iter().find(|l| l.addr == *laddr)?;
+                if lst.use_original_dst {
+                    table.find_original_dst(rl.dst).unwrap_or(lst)
+                } else {
+                    lst
+                }
+            }
+            // B-1284: 以前は内部リスナーの接続（waypoint の L7 の認可はここで判定する）を選び直さなかった
+            AcceptedOn::Internal(l) => table.internal.get(&l.name)?,
         };
         let alpn: Vec<&str> = rl.alpn.iter().map(|s| s.as_str()).collect();
         let facts = ConnFacts {
@@ -84,10 +145,13 @@ impl ConnCtx {
             transport: Some(rl.transport),
             alpn: &alpn,
         };
-        let chain = super::server::select_chain(&target, &facts)?;
+        let chain = super::server::select_chain(target, &facts)?;
         let ChainAction::Http(hcm) = &chain.action else {
             return None;
         };
+        if !rl.admitted_by(chain) {
+            return None;
+        }
         Some(Arc::new(ConnCtx {
             hcm: hcm.clone(),
             direction: self.direction,
@@ -104,7 +168,20 @@ impl ConnCtx {
         }))
     }
 
-    #[cfg(feature = "mesh-linkerd")]
+    /// 新しい要求をもう受けない接続の文脈（設定が HTTP に戻っても、GOAWAY を送った接続では受けない）
+    // B-1251: 専用の欄でなく表の版に印を付け、版が同じ時の `refreshed` に判定を足さない
+    pub fn closed(&self) -> Arc<ConnCtx> {
+        let mut c = self.shallow_clone();
+        c.table_version = CLOSED;
+        Arc::new(c)
+    }
+
+    /// [`Self::closed`] の文脈か
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.table_version == CLOSED
+    }
+
     fn shallow_clone(&self) -> ConnCtx {
         ConnCtx {
             hcm: self.hcm.clone(),

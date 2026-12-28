@@ -640,7 +640,7 @@ pub fn summary() -> Vec<(String, String, i64)> {
 
 pub use crate::x509_san::{parse_not_after, parse_sans, San};
 
-fn san_matches(sans: &[San], matchers: &[SanMatcher]) -> bool {
+pub(super) fn san_matches(sans: &[San], matchers: &[SanMatcher]) -> bool {
     if matchers.is_empty() {
         return true;
     }
