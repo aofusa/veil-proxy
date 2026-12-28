@@ -178,7 +178,7 @@ impl Gate {
             self.nameless = false;
         }
         let clean =
-            (self.unmet.is_empty() && !self.nameless) || (self.role == Role::Gateway && serving);
+            (self.unmet.is_empty() && !self.nameless) || (self.role != Role::Sidecar && serving);
         self.ready |= clean;
         clean
     }
@@ -192,8 +192,7 @@ fn is_closed(c: &Arc<FilterChain>) -> bool {
 /// 使える受け口か（ポートを開き、閉じていない鎖が 1 本でも在る）
 // B-1175
 fn serves(ml: &MeshListener) -> bool {
-    ml.bind_to_port
-        && ml
+    ml
             .chains
             .iter()
             .chain(ml.default_chain.iter())
