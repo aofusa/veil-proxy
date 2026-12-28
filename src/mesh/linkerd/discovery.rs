@@ -455,8 +455,8 @@ fn tell_unreachable(kind: Watched, e: &CallError) {
         ),
         Watched::Outbound => (
             "policy",
-            "destinations with a policy keep it; connections to destinations without a policy are \
-             closed",
+            "destinations that have a policy, or that the controller answered as not found, stay as \
+             they are; connections to destinations that have not been answered yet are closed",
         ),
         Watched::Destination => ("destination", "endpoints stay as they are"),
     };
@@ -1188,9 +1188,21 @@ fn tcp_cfg(clusters: Vec<(Arc<ClusterSlot>, u32)>) -> TcpProxyCfg {
 // outbound の変換
 // ---------------------------------------------------------------------------
 
+/// 受けた期限・間隔の上限。タイマーは今の時刻に長さを足すので、受けた秒数のままでは時刻の加算が溢れる
+// F-431
+const MAX_DURATION: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
+/// 欄の無い物・0 は `None`。[`MAX_DURATION`] を超える値は上限
 fn dur(d: &Option<p::Duration>) -> Option<Duration> {
     let d = d.as_ref()?;
     let v = Duration::new(d.seconds.max(0) as u64, d.nanos.max(0) as u32);
+    if v > MAX_DURATION {
+        note_ignored(format!(
+            "a duration longer than {} seconds is cut to that length",
+            MAX_DURATION.as_secs()
+        ));
+        return Some(MAX_DURATION);
+    }
     (!v.is_zero()).then_some(v)
 }
 
@@ -1251,17 +1263,31 @@ enum Modifier<'a> {
     Redirect,
 }
 
+/// HTTP の `FailureInjector` が返す失敗
+fn http_failure(f: &p::HttpFailureInjector) -> InjectedFailure {
+    let status = failure_status(f.status);
+    InjectedFailure {
+        status,
+        grpc: crate::mesh::l7::httpcore_grpc_from_http(status),
+        per_million: ratio_per_million(&f.ratio),
+    }
+}
+
+// inbound はバックエンドを持たないので、`modifier`（backendRef の段）は既定のまま
+impl FailureFilter for p::InboundHttpFilter {
+    fn failure(&self) -> Option<InjectedFailure> {
+        match &self.kind {
+            Some(p::inbound_http_filter::Kind::FailureInjector(f)) => Some(http_failure(f)),
+            Some(_) => None,
+            None => Some(InjectedFailure::UNREADABLE),
+        }
+    }
+}
+
 impl FailureFilter for p::HttpFilter {
     fn failure(&self) -> Option<InjectedFailure> {
         match &self.kind {
-            Some(p::http_filter::Kind::FailureInjector(f)) => {
-                let status = failure_status(f.status);
-                Some(InjectedFailure {
-                    status,
-                    grpc: crate::mesh::l7::httpcore_grpc_from_http(status),
-                    per_million: ratio_per_million(&f.ratio),
-                })
-            }
+            Some(p::http_filter::Kind::FailureInjector(f)) => Some(http_failure(f)),
             Some(_) => None,
             None => Some(InjectedFailure::UNREADABLE),
         }
@@ -2616,7 +2642,9 @@ fn inbound_http_routes(
         let own: Vec<_> = route.authorizations.iter().map(Authz::read).collect();
         let rb = rbac(own.iter().chain(server));
         for rule in &route.rules {
-            let (filters, failures) = rule_filters::<p::HttpFilter>(&name, &rule.filters);
+            // F-431: inbound の型で読む（outbound の型で読むと、inbound に無い番号 4 が応答の操作として通る）
+            let (filters, failures) = rule_filters::<p::InboundHttpFilter>(&name, &rule.filters);
+            let filters: Vec<p::HttpFilter> = filters.into_iter().map(Into::into).collect();
             for m in read_matches(&name, &rule.matches)? {
                 let mut mr = http_rule(&name, app_action(cfg), m, &filters, &failures)?;
                 mr.rbac = Some(rb.clone());

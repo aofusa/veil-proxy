@@ -343,7 +343,10 @@ async fn assert_closes(answer: Option<Answer>, told: bool) {
     } else {
         assert!(got.is_empty(), "{got:?}");
         assert_eq!(lost.len(), 1, "{lost:?}");
-        assert!(lost[0].ends_with("without a policy are closed"), "{lost:?}");
+        assert!(
+            lost[0].ends_with("have not been answered yet are closed"),
+            "{lost:?}"
+        );
     }
 }
 

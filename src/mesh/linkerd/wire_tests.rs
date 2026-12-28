@@ -105,6 +105,8 @@ fn api() -> Vec<Api> {
         InboundHttpRule: 1 2;
         InboundGrpcRoute: 1 2 3 4;
         InboundGrpcRule: 1 2;
+        InboundHttpFilter: 1 2 3;
+        // outbound の HTTPRoute のフィルタ（4 = `response_header_modifier`）。gRPC は inbound と outbound が同じ番号
         HttpFilter: 1 2 3 4;
         GrpcFilter: 1 2;
         // outbound
@@ -185,6 +187,7 @@ fn f431_u5_every_received_type_is_listed() {
         p::HostMatch::spec(),
         p::HttpRouteMatch::spec(),
         p::GrpcRouteMatch::spec(),
+        p::InboundHttpFilter::spec(),
         p::HttpFilter::spec(),
         p::GrpcFilter::spec(),
         p::OpaqueFilter::spec(),
@@ -231,6 +234,7 @@ fn f431_u5_every_received_type_is_listed() {
             "IPv6",
             "Identity",
             "IdentitySuffix",
+            "InboundHttpFilter",
             "Invalid",
             "IpAddress",
             "IpNetwork",
@@ -678,7 +682,6 @@ fn http_filters() -> Vec<(Vec<u8>, &'static str)> {
             "Ratio.15",
         ),
         (field(2, &grown(vec![])), "HeaderModifier.15"),
-        (field(4, &grown(vec![])), "HeaderModifier.15"),
         (field(2, &field(1, &grown(vec![]))), "Headers.15"),
         (field(2, &field(2, &field(1, &grown(head)))), "Header.15"),
         (field(3, &grown(vec![])), "RequestRedirect.15"),
@@ -687,7 +690,11 @@ fn http_filters() -> Vec<(Vec<u8>, &'static str)> {
             field(3, &field(3, &grown(field(1, b"/x")))),
             "PathModifier.15",
         ),
-        (vec![0x0a, 0x05], "cannot decode HttpFilter"),
+        // 型の名前は向きで違う（inbound は `InboundHttpFilter`）
+        (
+            vec![0x0a, 0x05],
+            "HttpFilter: failed to decode Protobuf message",
+        ),
     ]
 }
 
@@ -716,6 +723,26 @@ fn f431_u5_an_unknown_number_in_a_filter_closes_its_rule_only() {
             "{closed}"
         );
     }
+    // 番号 4（`response_header_modifier`）は outbound にだけ在る。inbound では、中身に依らず種類が読めない
+    // F-431
+    let f = field(4, &grown(vec![]));
+    let [out, inb] = http_both(&q, std::slice::from_ref(&f));
+    for ((c, closed), said) in [
+        (out, "HeaderModifier.15"),
+        (inb, "the kind of filters[0] cannot be read"),
+    ] {
+        assert_eq!(answer(&c, "GET", "/a", &[]), CLOSED, "{said}");
+        assert_eq!(answer(&c, "GET", "/n", &[]), to("next"), "{said}");
+        noted(closed, said);
+    }
+    let to_backend = first(vec![backend(forward(dst()), &[f])]);
+    let (c, closed) = read_out(super::failure_tests::http(&[], to_backend));
+    assert_eq!(answer(&c, "GET", "/a", &[]), CLOSED);
+    let closed = closed.expect("noted");
+    assert!(
+        closed.contains("the share of this backend fails") && closed.contains("HeaderModifier.15"),
+        "{closed}"
+    );
     let m = field(1, &service_f());
     let never = injector(7, Some((0, 1)));
     for (f, said) in [

@@ -279,7 +279,10 @@ fn f431_u5b_an_unreachable_controller_is_told_once_per_kind() {
         let said = said_unreachable();
         assert_eq!(said.len(), 3, "{said:?}");
         for (controller, then) in [
-            ("policy", "destinations without a policy are closed"),
+            (
+                "policy",
+                "destinations that have not been answered yet are closed",
+            ),
             ("policy", "inbound ports keep their policy"),
             ("destination", "endpoints stay as they are"),
         ] {
@@ -361,6 +364,96 @@ fn b1035_the_detect_timeout_is_the_policys() {
     // HTTP と宣言したポートには値が届かない
     let ic = translate_inbound(&cfg, 80, &http_in(&[rule("r", prefix("/"))])).unwrap();
     assert_eq!(ic.detect_timeout, secs(10));
+}
+
+/// 期限・間隔は 1 年で切り、切ったら指摘する。1 年以下の値・欄なし・0・負は今までどおり
+// F-431
+#[test]
+fn f431_u5c_a_duration_is_cut_at_one_year() {
+    let year = 365 * 24 * 60 * 60_i64;
+    let cut = Some(Duration::from_secs(year as u64));
+    for (given, want, noted) in [
+        (None, None, false),
+        (Some(duration(0, 0)), None, false),
+        (Some(duration(-1, 0)), None, false),
+        (Some(duration(3, 0)), Some(Duration::from_secs(3)), false),
+        (Some(duration(year, 0)), cut, false),
+        (Some(duration(year, 1)), cut, true),
+        (Some(duration(year + 1, 0)), cut, true),
+        (Some(duration(i64::MAX, 0)), cut, true),
+        (Some(duration(i64::MAX, i32::MAX)), cut, true),
+    ] {
+        let (got, notes) = collect_notes(|| dur(&given));
+        assert_eq!(got, want, "{given:?}");
+        assert_eq!(notes.ignored_summary().is_some(), noted, "{given:?}");
+    }
+}
+
+/// 変換を通した先（ルートの期限・アイドル・再試行の期限・外れの罰）にも、切った値が入る
+// F-431
+#[test]
+fn f431_u5c_the_translated_policy_holds_the_cut_durations() {
+    let long = || Some(duration(i64::MAX, 0));
+    let year = Duration::from_secs(365 * 24 * 60 * 60);
+    let kind = p::outbound_protocol::Kind::Http1(p::OutboundHttp {
+        routes: vec![p::OutboundHttpRoute {
+            rules: vec![p::OutboundHttpRule {
+                backends: first(vec![backend(forward(dst()), &[])]),
+                timeouts: Some(p::Timeouts {
+                    response: long(),
+                    request: long(),
+                    idle: long(),
+                }),
+                retry: Some(p::HttpRetry {
+                    max_retries: 1,
+                    timeout: long(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        failure_accrual: None,
+    });
+    let cfg = Arc::new(Config::for_test("all-unauthenticated"));
+    let pol = policy(Some(kind));
+    let (translated, notes) = collect_notes(|| translate_outbound(&cfg, dst(), &pol));
+    let Ok(OutCfg::Http { hcm, .. }) = translated else {
+        panic!("not HTTP");
+    };
+    let said = notes.ignored_summary().expect("noted");
+    assert!(said.contains("is cut to that length"), "{said}");
+    let RouteRef::Inline(t) = &hcm.routes else {
+        panic!("an inline table");
+    };
+    let RouteAction::Forward(a) = &t.vhosts[0].routes[0].action else {
+        panic!("not forwarded");
+    };
+    let timeout = a.timeout.expect("timeouts");
+    assert_eq!((timeout.response, timeout.stream), (Some(year), Some(year)));
+    assert_eq!(a.idle_timeout, Some(year));
+    let retry = a.retry.as_ref().expect("retried");
+    assert_eq!(retry.per_try_timeout, Some(year));
+
+    let fa = p::FailureAccrual {
+        kind: Some(p::failure_accrual::Kind::ConsecutiveFailures(
+            p::ConsecutiveFailures {
+                max_failures: 1,
+                backoff: Some(p::ExponentialBackoff {
+                    min_backoff: long(),
+                    max_backoff: long(),
+                    ..Default::default()
+                }),
+            },
+        )),
+    };
+    let out = outlier(Some(&fa)).expect("accrual");
+    assert_eq!(out.base_ejection, year);
+    assert!(
+        matches!(out.readmit, Readmit::Linkerd { max_backoff, .. } if max_backoff == year),
+        "{:?}",
+        out.readmit
+    );
 }
 
 /// 繋いだまま何も送らないクライアント（サーバが先に話すプロトコル）を `serve` に渡し、`reached` が増えるまでの時間
