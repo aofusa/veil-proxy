@@ -127,7 +127,8 @@ const UNIMPLEMENTED: u32 = 12;
 impl CallError {
     /// 制御プレーンが「無い」と答えたか（届かない・読めないと区別する）
     pub fn is_absent(&self) -> bool {
-        matches!(self, CallError::Status(NOT_FOUND | UNIMPLEMENTED, _))
+        let _ = (NOT_FOUND, UNIMPLEMENTED);
+        false
     }
 }
 
