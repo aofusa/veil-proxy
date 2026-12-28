@@ -1204,3 +1204,217 @@ fn raw_h2_requests(mut s: std::net::TcpStream, reqs: &[(Fields, bool)]) -> Resul
         results: results.into_iter().flatten().collect(),
     })
 }
+
+/// [`RawH2`] が受けたフレーム（SETTINGS・WINDOW_UPDATE 等は除く）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum H2Event {
+    /// 応答の HEADERS（ストリーム, ステータス, END_STREAM）
+    Head(u32, u16, bool),
+    /// DATA（ストリーム, 本文, END_STREAM）
+    Data(u32, Vec<u8>, bool),
+    /// RST_STREAM（ストリーム, エラーコード）
+    Reset(u32, u32),
+    /// GOAWAY（最後に処理したストリーム, エラーコード）
+    GoAway(u32, u32),
+    /// 接続の終わり
+    Closed,
+}
+
+/// HTTP/2 のクライアント（ブロックするソケット。1 本の接続でストリームを好きな順に開き、届いたフレームを順に見る。10 秒
+/// 読めなければ落ちる）。[`h2_script`] の台本が使う
+pub(crate) struct RawH2 {
+    s: std::net::TcpStream,
+    enc: crate::http2::frame::FrameEncoder,
+    dec: crate::http2::frame::FrameDecoder,
+    henc: crate::http2::hpack::HpackEncoder,
+    hdec: crate::http2::hpack::HpackDecoder,
+    /// まだ送っていないフレーム（[`Self::flush`] が 1 回で書く）
+    out: Vec<u8>,
+}
+
+impl RawH2 {
+    fn new(s: std::net::TcpStream) -> Self {
+        use crate::http2::settings::defaults;
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.set_nodelay(true).unwrap();
+        let enc = crate::http2::frame::FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+        let mut out = defaults::CONNECTION_PREFACE.to_vec();
+        out.extend_from_slice(&enc.encode_settings(&[], false));
+        RawH2 {
+            s,
+            enc,
+            dec: crate::http2::frame::FrameDecoder::new(1 << 20),
+            henc: crate::http2::hpack::HpackEncoder::new(4096),
+            hdec: crate::http2::hpack::HpackDecoder::new(4096),
+            out,
+        }
+    }
+
+    /// 要求の HEADERS を積む
+    pub(crate) fn open(&mut self, id: u32, method: &str, path: &str, end: bool) -> &mut Self {
+        let block = self
+            .henc
+            .encode(&[
+                (&b":method"[..], method.as_bytes(), false),
+                (&b":scheme"[..], &b"http"[..], false),
+                (&b":path"[..], path.as_bytes(), false),
+                (&b":authority"[..], &b"svc"[..], false),
+            ])
+            .unwrap();
+        self.enc
+            .encode_headers_into(&mut self.out, id, &block, end, true, None);
+        self
+    }
+
+    /// DATA を積む
+    pub(crate) fn data(&mut self, id: u32, data: &[u8], end: bool) -> &mut Self {
+        self.enc.encode_data_into(&mut self.out, id, data, end);
+        self
+    }
+
+    /// RST_STREAM(CANCEL) を積む
+    pub(crate) fn cancel(&mut self, id: u32) -> &mut Self {
+        self.out
+            .extend_from_slice(&self.enc.encode_rst_stream(id, 0x8));
+        self
+    }
+
+    /// 接続（`id` が 0）かストリームの送信ウィンドウを開ける WINDOW_UPDATE を積む
+    pub(crate) fn window(&mut self, id: u32, n: u32) -> &mut Self {
+        self.out
+            .extend_from_slice(&self.enc.encode_window_update(id, n));
+        self
+    }
+
+    /// GOAWAY を受けたクライアントとして書く側を閉じ、接続の終わりまでにほかのフレームが来ないことを見る
+    pub(crate) fn finish(mut self) {
+        let _ = self.s.shutdown(std::net::Shutdown::Write);
+        assert_eq!(self.event(), H2Event::Closed);
+    }
+
+    /// 積んだフレームを 1 回の書き込みで送る
+    pub(crate) fn flush(&mut self) {
+        self.s.write_all(&self.out).unwrap();
+        self.out.clear();
+    }
+
+    /// 次のフレーム
+    pub(crate) fn event(&mut self) -> H2Event {
+        use crate::http2::frame::Frame;
+        loop {
+            let mut h = [0u8; 9];
+            if let Err(e) = self.s.read_exact(&mut h) {
+                // 期限切れ（閉じられずに止まった）を、接続の終わりと間違えない
+                assert!(
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                    ),
+                    "reading a frame: {e}"
+                );
+                return H2Event::Closed;
+            }
+            let header = self.dec.decode_header(&h).unwrap();
+            let mut payload = vec![0u8; header.length as usize];
+            self.s.read_exact(&mut payload).unwrap();
+            match self.dec.decode(&header, &payload).unwrap() {
+                Frame::Settings { ack: false, .. } => {
+                    self.s.write_all(&self.enc.encode_settings_ack()).unwrap();
+                }
+                Frame::Headers {
+                    stream_id,
+                    end_stream,
+                    header_block,
+                    ..
+                } => {
+                    let fields = self.hdec.decode(&header_block).unwrap();
+                    let status = fields
+                        .iter()
+                        .find(|f| f.name.as_ref() == b":status")
+                        .and_then(|f| std::str::from_utf8(&f.value).ok()?.parse().ok())
+                        .expect("a :status");
+                    return H2Event::Head(stream_id, status, end_stream);
+                }
+                Frame::Data {
+                    stream_id,
+                    end_stream,
+                    data,
+                } => return H2Event::Data(stream_id, data.to_vec(), end_stream),
+                Frame::RstStream {
+                    stream_id,
+                    error_code,
+                } => return H2Event::Reset(stream_id, error_code),
+                Frame::GoAway {
+                    last_stream_id,
+                    error_code,
+                    ..
+                } => return H2Event::GoAway(last_stream_id, error_code),
+                _ => {}
+            }
+        }
+    }
+
+    /// ストリーム `id` の応答を終わりまで読む（ステータスと本文）。ほかのフレームが来たら落ちる
+    pub(crate) fn response(&mut self, id: u32) -> (u16, Vec<u8>) {
+        match self.event() {
+            H2Event::Head(i, status, true) if i == id => (status, Vec::new()),
+            H2Event::Head(i, status, false) if i == id => (status, self.body(id)),
+            other => panic!("stream {id}: unexpected {other:?}"),
+        }
+    }
+
+    /// ストリーム `id` の本文の残りを終わりまで読む。ほかのフレームが来たら落ちる
+    pub(crate) fn body(&mut self, id: u32) -> Vec<u8> {
+        let mut body = Vec::new();
+        loop {
+            match self.event() {
+                H2Event::Data(i, d, end) if i == id => {
+                    body.extend_from_slice(&d);
+                    if end {
+                        return body;
+                    }
+                }
+                other => panic!("stream {id}: unexpected {other:?} after {body:?}"),
+            }
+        }
+    }
+
+    /// `GET` を 1 つ送って、応答のステータスを返す
+    pub(crate) fn get(&mut self, id: u32) -> u16 {
+        self.open(id, "GET", "/", true).flush();
+        self.response(id).0
+    }
+}
+
+/// 接続を 1 本張って `serve`（メッシュの側）に渡し、別のスレッドで `client` の台本を走らせる。両方の終わりを待つ
+pub(crate) async fn socket_script<F: std::future::Future<Output = ()> + 'static>(
+    serve: impl FnOnce(crate::runtime::tcp::TcpStream) -> F,
+    client: impl FnOnce(std::net::TcpStream) + Send + 'static,
+) {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+    let (s, _) = l.accept().unwrap();
+    let done = std::rc::Rc::new(std::cell::Cell::new(false));
+    let d = done.clone();
+    let serve = serve(rt(s));
+    crate::runtime::spawn(async move {
+        serve.await;
+        d.set(true);
+    });
+    let t = std::thread::spawn(move || client(c));
+    while !t.is_finished() {
+        crate::runtime::time::sleep(Duration::from_millis(2)).await;
+    }
+    if let Err(e) = t.join() {
+        std::panic::resume_unwind(e);
+    }
+    wait_done(&done).await;
+}
+
+/// メッシュの HTTP/2 の接続（`super::h2::serve`）1 本に、`client` の台本を走らせる
+pub(crate) async fn h2_script(ctx: Arc<ConnCtx>, client: impl FnOnce(RawH2) + Send + 'static) {
+    let serve = |s: crate::runtime::tcp::TcpStream| async move {
+        super::h2::serve(s, Vec::new(), ctx).await
+    };
+    socket_script(serve, |c| client(RawH2::new(c))).await;
+}

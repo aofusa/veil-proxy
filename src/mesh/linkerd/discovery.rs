@@ -1958,6 +1958,11 @@ mod failure_tests;
 #[path = "route_hosts_tests.rs"]
 mod route_hosts_tests;
 
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+#[path = "kind_change_tests.rs"]
+mod kind_change_tests;
+
 // 本物の制御プレーンの応答の控えの変換
 #[cfg(test)]
 #[path = "fixture_tests.rs"]
