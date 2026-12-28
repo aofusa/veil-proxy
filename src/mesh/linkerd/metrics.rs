@@ -383,6 +383,10 @@ pub fn text() -> String {
         "# TYPE veil_linkerd_watches gauge\nveil_linkerd_watches{{kind=\"outbound\"}} {}\nveil_linkerd_watches{{kind=\"inbound\"}} {}\nveil_linkerd_watches{{kind=\"destination\"}} {}\n",
         o, i, b
     ));
+    let [inbound, outbound, destination] = super::discovery::closed_counts();
+    out.push_str(&format!(
+        "# HELP veil_linkerd_closed Subscriptions that are closing something because there is no usable policy.\n# TYPE veil_linkerd_closed gauge\nveil_linkerd_closed{{kind=\"inbound\"}} {inbound}\nveil_linkerd_closed{{kind=\"outbound\"}} {outbound}\nveil_linkerd_closed{{kind=\"destination\"}} {destination}\n"
+    ));
     out.push_str(&format!(
         "# HELP control_identity_cert_expiration_timestamp_seconds Time when this proxy's current mTLS identity certificate will expire (in seconds since the UNIX epoch).\n# TYPE control_identity_cert_expiration_timestamp_seconds gauge\ncontrol_identity_cert_expiration_timestamp_seconds {}\n",
         super::identity::EXPIRY.load(std::sync::atomic::Ordering::Relaxed)

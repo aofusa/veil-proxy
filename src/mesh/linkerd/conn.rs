@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 pub static CONFIG: OnceCell<Arc<Config>> = OnceCell::new();
 
-/// プロトコルの検出の待ち（本家の既定と同じ 10 秒。サーバが先に話すプロトコルは opaque に倒す）
+/// プロトコルの検出の待ちの既定（10 秒。ポリシーの `Detect.timeout` が無い時。サーバが先に話すプロトコルは opaque に倒す）
 pub(super) const DETECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// ワーカーが受けた接続（`laddr` で inbound / outbound を分ける）。
@@ -120,11 +120,15 @@ pub(super) async fn outbound(cfg: &Config, stream: TcpStream, peer: SocketAddr, 
         return;
     }
     let oc = discovery::outbound(dst).await;
-    let (det, initial) = match oc.as_deref() {
-        Some(OutCfg::Http { .. } | OutCfg::Tls(_)) => {
-            detect::sniff(&stream, Some(DETECT_TIMEOUT)).await
-        }
-        _ => (Detected::Other, Vec::new()),
+    // B-1035: 検出の宛先の期限は、ポリシーの値
+    let within = match oc.as_deref() {
+        Some(OutCfg::Http { detect_timeout, .. }) => Some(*detect_timeout),
+        Some(OutCfg::Tls(_)) => Some(DETECT_TIMEOUT),
+        _ => None,
+    };
+    let (det, initial) = match within {
+        Some(t) => detect::sniff(&stream, Some(t)).await,
+        None => (Detected::Other, Vec::new()),
     };
     if det == Detected::Closed {
         return;
@@ -133,11 +137,7 @@ pub(super) async fn outbound(cfg: &Config, stream: TcpStream, peer: SocketAddr, 
         return;
     };
     match oc.as_deref() {
-        Some(OutCfg::Http {
-            hcm,
-            detect: _,
-            opaque,
-        }) => match det {
+        Some(OutCfg::Http { hcm, opaque, .. }) => match det {
             Detected::Http1 | Detected::H2c => {
                 let c = ctx(hcm.clone(), Direction::Outbound, dst, peer, None);
                 serve_http(ds, Vec::new(), det == Detected::H2c, c).await;
@@ -423,7 +423,8 @@ pub(super) async fn serve_port(
     // アプリへ送ると、ルートの認可を通らない（Server の認可だけになる）
     let http_only = matches!(ic.proto, InProto::Http1 | InProto::Http2);
     if http_only || (http_ok && ic.proto == InProto::Detect) {
-        let (det, acc) = read_classify(&mut ds, initial, DETECT_TIMEOUT).await;
+        // B-1035: HTTP と宣言したポートには期限が届かないので、10 秒のまま
+        let (det, acc) = read_classify(&mut ds, initial, ic.detect_timeout).await;
         match det {
             Detected::Closed => {}
             Detected::Http1 | Detected::H2c => {

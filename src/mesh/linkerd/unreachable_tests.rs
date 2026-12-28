@@ -23,7 +23,7 @@ use std::sync::atomic::AtomicUsize;
 
 /// 応答 1 つの中身
 #[derive(Clone)]
-enum Act {
+pub(super) enum Act {
     /// gRPC のメッセージ 1 つ
     Message(Vec<u8>),
     /// grpc-status で終える（grpc-message は購読ごとに違う）
@@ -32,19 +32,21 @@ enum Act {
     Http(&'static [u8]),
     /// RST_STREAM
     Reset,
+    /// 答えた後に、接続ごと閉じる
+    Close,
 }
-use Act::{Http, Message as Msg, Reset, Status};
+use Act::{Close, Http, Message as Msg, Reset, Status};
 
 /// protobuf として読めないメッセージ
-fn bad() -> Act {
+pub(super) fn bad() -> Act {
     Msg(vec![0xff])
 }
 
 /// 購読 1 回への答え。終わりの無い物は、ストリームを開いたままにする
-type Answer = Vec<Act>;
+pub(super) type Answer = Vec<Act>;
 
-struct Control {
-    cfg: Arc<Config>,
+pub(super) struct Control {
+    pub(super) cfg: Arc<Config>,
     /// 購読ごとの答え。最後の物は繰り返す
     answers: Arc<Mutex<VecDeque<Answer>>>,
     /// 答え終えた購読の数
@@ -53,26 +55,48 @@ struct Control {
 
 impl Control {
     /// `answers` を順に答える制御プレーン
-    fn new(default_policy: &str, answers: Vec<Answer>) -> Self {
+    pub(super) fn new(default_policy: &str, answers: Vec<Answer>) -> Self {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
-        let c = std::net::TcpStream::connect(addr).unwrap();
-        let (s, _) = l.accept().unwrap();
         let ctl = Self::at(addr, default_policy);
-        *ctl.answers.lock().unwrap() = answers.into();
-        control::use_plain_connection(&policy_target(&ctl.cfg), rt(c));
-        let (answers, served) = (ctl.answers.clone(), ctl.served.clone());
-        std::thread::spawn(move || serve(s, &answers, &served));
+        ctl.plug(&l, &policy_target(&ctl.cfg), answers);
         ctl
     }
 
+    /// `answers` を順に答える、宛先の制御プレーン
+    pub(super) fn destination(answers: Vec<Answer>) -> Self {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let mut ctl = Self::at(addr, "deny");
+        let mut cfg = Config::for_test("deny");
+        cfg.dst_addr = addr.to_string();
+        ctl.cfg = Arc::new(cfg);
+        let dst = CtlTarget {
+            addr: ctl.cfg.dst_addr.clone(),
+            name: String::new(),
+            client_cert: true,
+        };
+        ctl.plug(&l, &dst, answers);
+        ctl
+    }
+
+    /// `l` への接続を 1 本張り、`target` の呼び出しに使わせて、`answers` を答える
+    pub(super) fn plug(&self, l: &std::net::TcpListener, target: &CtlTarget, answers: Vec<Answer>) {
+        let c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        *self.answers.lock().unwrap() = answers.into();
+        control::use_plain_connection(target, rt(c));
+        let (answers, served) = (self.answers.clone(), self.served.clone());
+        std::thread::spawn(move || serve(s, &answers, &served));
+    }
+
     /// 繋がらない制御プレーン
-    fn unreachable(default_policy: &str) -> Self {
+    pub(super) fn unreachable(default_policy: &str) -> Self {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         Self::at(l.local_addr().unwrap(), default_policy)
     }
 
-    fn at(addr: SocketAddr, default_policy: &str) -> Self {
+    pub(super) fn at(addr: SocketAddr, default_policy: &str) -> Self {
         let mut cfg = Config::for_test(default_policy);
         cfg.policy_addr = addr.to_string();
         Control {
@@ -83,12 +107,12 @@ impl Control {
     }
 
     /// 次の購読から `answer` を答える
-    fn answer(&self, answer: Answer) {
+    pub(super) fn answer(&self, answer: Answer) {
         *self.answers.lock().unwrap() = VecDeque::from([answer]);
     }
 
     /// 購読があと `n` 回答えられ、その答えが処理されるまで待つ（次の購読は、前の答えの処理の後に来る）
-    async fn settle(&self, n: usize) {
+    pub(super) async fn settle(&self, n: usize) {
         let want = self.served.load(Ordering::SeqCst) + n + 1;
         wait_for("the subscriptions", || {
             self.served.load(Ordering::SeqCst) >= want
@@ -97,7 +121,7 @@ impl Control {
     }
 }
 
-async fn wait_for(what: &str, done: impl Fn() -> bool) {
+pub(super) async fn wait_for(what: &str, done: impl Fn() -> bool) {
     let start = std::time::Instant::now();
     while !done() {
         assert!(
@@ -148,6 +172,7 @@ fn serve(
         let nth = served.fetch_add(1, Ordering::SeqCst).to_string();
         let mut out = Vec::new();
         let mut opened = false;
+        let mut close = false;
         let mut head = |out: &mut Vec<u8>, fields: &[(&[u8], &[u8])], end| {
             let fields: Vec<_> = fields.iter().map(|(n, v)| (*n, *v, false)).collect();
             let block = hpack.encode(&fields).unwrap();
@@ -177,30 +202,40 @@ fn serve(
                 }
                 Http(status) => head(&mut out, &[(b":status", status)], true),
                 Reset => out.extend(enc.encode_rst_stream(id, 2)),
+                Close => close = true,
             }
         }
         s.write_all(&out).ok()?;
+        if close {
+            // 読み残しのある close は RST になって、答えが失われ得るので、書く側だけ閉じて読み切る
+            s.shutdown(std::net::Shutdown::Write).ok()?;
+            std::io::copy(&mut s, &mut std::io::sink()).ok()?;
+            return Some(());
+        }
     }
 }
 
-fn run<F: std::future::Future<Output = ()> + 'static>(f: F) {
+pub(super) fn run<F: std::future::Future<Output = ()> + 'static>(f: F) {
     if no_runtime() {
         return;
     }
+    // 試験を 1 スレッドで回すと、前の試験の印がこのスレッドに残る
+    UNREACHABLE.set(0);
+    SAID_UNREACHABLE.with(|s| s.borrow_mut().clear());
     super::super::identity::READY.store(true, Ordering::Relaxed);
     crate::runtime::block_on(f);
     crate::runtime::shutdown_thread();
 }
 
 /// `dst` へ送る L4 のポリシー（`deny` なら拒否）
-fn out_policy(dst: SocketAddr, deny: bool) -> Act {
+pub(super) fn out_policy(dst: SocketAddr, deny: bool) -> Act {
     let filters = if deny { vec![forbidden()] } else { Vec::new() };
     let kind = opaque(&filters, first(vec![backend(forward(dst), &[])]));
     Msg(policy(Some(kind)).encode_to_vec())
 }
 
 /// L4 のポートのポリシー（`open` なら誰でも許す）
-fn in_policy(open: bool) -> Act {
+pub(super) fn in_policy(open: bool) -> Act {
     let srv = p::Server {
         protocol: Some(p::InboundProtocol {
             kind: Some(p::inbound_protocol::Kind::Opaque(p::Empty {})),
@@ -215,7 +250,7 @@ fn in_policy(open: bool) -> Act {
 }
 
 /// 警告の行のうち、`what` のもの
-fn told_about(told: &std::collections::BTreeSet<String>, what: &str) -> Vec<String> {
+pub(super) fn told_about(told: &std::collections::BTreeSet<String>, what: &str) -> Vec<String> {
     let what = format!("{what}: ");
     told.iter().filter(|l| l.contains(&what)).cloned().collect()
 }
@@ -264,15 +299,21 @@ fn b1151_call_errors_keep_their_kind() {
 }
 
 /// 閉じる設定（行き先の無い L4）が入っている = 新しい接続は、ポリシーを待たずに閉じる
-fn closing(t: &OutTarget) -> bool {
+pub(super) fn closing(t: &OutTarget) -> bool {
     matches!(
         t.cfg.load().as_deref(),
         Some(OutCfg::Opaque(tp)) if tp.clusters.is_empty()
     )
 }
 
-/// `answer`（`None` は繋がらない）で終わる試みの後は、閉じる設定が入り、平文で先へ送らず、警告は 1 回
-async fn assert_closes(answer: Option<Answer>) {
+/// このスレッドが出した、制御プレーンへ届かない警告
+pub(super) fn said_unreachable() -> Vec<String> {
+    SAID_UNREACHABLE.with(|s| s.borrow().clone())
+}
+
+/// `answer`（`None` は繋がらない）で終わる試みの後は、閉じる設定が入り、平文で先へ送らず、警告は 1 回。`told` は、その
+/// 警告が宛先の行か（答えの在る誤り）、制御プレーンへ届かない行か
+async fn assert_closes(answer: Option<Answer>, told: bool) {
     let _ = take_told();
     let (dst, passed) = echo(b'D');
     let answers = answer.is_some();
@@ -294,33 +335,41 @@ async fn assert_closes(answer: Option<Answer>) {
     assert_eq!(dial(dst, b"ping", true).await, b"");
     assert_eq!(passed.load(Ordering::SeqCst), 0, "reached in plaintext");
     let got = told_about(&take_told(), &format!("outbound policy for {dst}"));
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert!(got[0].ends_with(CLOSED), "{got:?}");
+    let lost = said_unreachable();
+    if told {
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(got[0].ends_with(CLOSED), "{got:?}");
+        assert!(lost.is_empty(), "{lost:?}");
+    } else {
+        assert!(got.is_empty(), "{got:?}");
+        assert_eq!(lost.len(), 1, "{lost:?}");
+        assert!(lost[0].ends_with("without a policy are closed"), "{lost:?}");
+    }
 }
 
 #[test]
 fn b1151_unavailable_closes_new_connections() {
-    run(assert_closes(Some(vec![Status(14)])));
+    run(assert_closes(Some(vec![Status(14)]), true));
 }
 
 #[test]
 fn b1151_an_unreadable_first_policy_closes_new_connections() {
-    run(assert_closes(Some(vec![bad()])));
+    run(assert_closes(Some(vec![bad()]), true));
 }
 
 #[test]
 fn b1151_a_cut_subscription_closes_new_connections() {
-    run(assert_closes(Some(vec![Reset])));
+    run(assert_closes(Some(vec![Reset]), false));
 }
 
 #[test]
 fn b1151_an_unreachable_controller_closes_new_connections() {
-    run(assert_closes(None));
+    run(assert_closes(None, false));
 }
 
 #[test]
 fn b1151_a_stream_without_a_policy_closes_new_connections() {
-    run(assert_closes(Some(vec![Status(0)])));
+    run(assert_closes(Some(vec![Status(0)]), false));
 }
 
 /// 閉じた後でも、「無い」の答えが来れば元の宛先へ、ポリシーが来ればそのポリシーで動く
@@ -446,8 +495,8 @@ fn b1151_outbound_keeps_a_policy_it_has_read() {
     });
 }
 
-/// 読めない応答（文が変わっても）と、「無い」でない状態は、警告 1 回。「無い」は警告に出さない。切断は、outbound が閉じた時の
-/// 1 回だけ
+/// 読めない応答（文が変わっても）と、「無い」でない状態は、警告 1 回。「無い」は警告に出さない。切断は購読ごとの行を出さない
+/// （制御プレーンへ届かない行になる）
 #[test]
 fn b1151_a_failing_subscription_is_told_once() {
     run(async {
@@ -464,7 +513,7 @@ fn b1151_a_failing_subscription_is_told_once() {
             ),
             (vec![vec![Status(14)]], status, status),
             (vec![vec![Status(5)]], "", ""),
-            (vec![vec![Reset]], "stream reset", ""),
+            (vec![vec![Reset]], "", ""),
         ];
         let lines = join_all(cases.into_iter().map(|(answers, out, inn)| async move {
             let (dst, _) = echo(b'D');
@@ -494,7 +543,7 @@ fn b1151_a_failing_subscription_is_told_once() {
 }
 
 /// ポート `port` の設定の置き場
-fn in_target(port: u16) -> Arc<InPort> {
+pub(super) fn in_target(port: u16) -> Arc<InPort> {
     let new = Arc::new(InPort {
         cfg: ArcSwapOption::empty(),
     });
