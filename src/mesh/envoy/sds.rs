@@ -1229,7 +1229,6 @@ mod tests {
         let certificate = Some(p::TlsCertificate {
             certificate_chain: inline(&pem),
             private_key: inline(&key.serialize_pem()),
-            ..Default::default()
         });
         let validation = Some(p::CertificateValidationContext {
             trusted_ca: inline(&pem),
