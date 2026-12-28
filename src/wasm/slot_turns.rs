@@ -299,7 +299,7 @@ impl SlotWait {
         let Some(nap) = self.next_backoff() else {
             return false;
         };
-        crate::runtime::cap_safe_sleep(nap);
+        futures::executor::block_on(crate::runtime::time::sleep(nap));
         true
     }
 
