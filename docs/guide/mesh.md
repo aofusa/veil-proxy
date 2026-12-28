@@ -28,7 +28,11 @@ mesh keeps its own proxy.
   talks to Linkerd's control plane over gRPC.
 - **One model.** Envoy's xDS and Linkerd's policies are translated into the same intermediate model (listeners,
   filter chains, routes, clusters, endpoints, RBAC). Updates replace resources with `ArcSwap`; the data plane only
-  reads them. Requests on long-lived connections pick up the new configuration from the next request.
+  reads them. Requests on long-lived connections pick up the new configuration from the next request. If the update
+  removes the listener or its HTTP configuration, or changes the TLS requirements so that the connection would no
+  longer be accepted (for example, it now requires a client certificate), the connection ends instead: HTTP/1.1
+  connections close before the next request, and HTTP/2 connections receive a GOAWAY, finish the streams in progress
+  and close. TCP connections (L4 forwarding) and established WebSockets keep the configuration they were accepted with.
 - **Transparent interception** uses the mesh's own iptables (istio-init / istio-cni, linkerd-init) and
   `SO_ORIGINAL_DST`. Linux only.
 
@@ -83,7 +87,8 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   - Outlier detection ejects and readmits as Envoy does. The ejection time is `baseEjectionTime` times the number of
     consecutive ejections, up to Envoy's `max_ejection_time` (by default 300 s or `baseEjectionTime`, whichever is
     longer); that number goes down by one per `interval` without an ejection. A cluster whose `max_ejection_time` is
-    shorter than its `base_ejection_time` is rejected (NACK), and the previous configuration stays in effect. `maxEjectionPercent` caps the share of ejected endpoints, counting the one about
+    shorter than its `base_ejection_time` is rejected (NACK), and requests to it get a 503 until a valid version
+    arrives. `maxEjectionPercent` caps the share of ejected endpoints, counting the one about
     to be ejected: with Istio's default of 10 %, a service with fewer than ten endpoints never ejects one. To eject in
     a small service, raise `maxEjectionPercent` in the DestinationRule (for example 50 for one of two endpoints).
   - A route's `timeout` starts when the whole request has been sent to the upstream, so the time a client takes to upload
@@ -99,6 +104,13 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
     default, also when the HCM does not set `normalize_path`). A request the escaped-slash action rejects gets 400 (`DPE`).
     Request targets that contain `#` (a fragment) or bytes that are not UTF-8 get 400 (HTTP/2: a stream error), as with
     Envoy's fragment rejection.
+  - Request header names that contain an underscore follow the HCM setting `headers_with_underscores_action`, before
+    authorization, JWT checks, Wasm filters and routing. `REJECT_REQUEST` answers 400 (`DPE`); gRPC requests get
+    `grpc-status: 3`. `DROP_HEADER` removes the headers. Without the setting they are forwarded. Trailers of chunked
+    HTTP/1.1 requests are handled in the same way: with `REJECT_REQUEST`, veil cuts off the request to the upstream,
+    answers 400 and closes the connection. Trailers of HTTP/2 requests are never forwarded. A value that veil does not
+    know closes the filter chain, or keeps the previous version on an update (NACK). Istio sets `REJECT_REQUEST` on
+    Gateway API gateways, so clients that send such header names get 400 there.
   - HTTP/1.1 chunked bodies are parsed strictly (RFC 9112 §7.1). A request with malformed framing gets 400 (`DPE`)
     and the connection is closed; a response with malformed framing is cut off and both connections are closed.
   - JWT checks are skipped only for CORS preflights: `OPTIONS` with both `Origin` and
@@ -218,6 +230,14 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   so a gateway whose Kubernetes secret is missing becomes ready after 15 seconds; a warning then names the secrets that
   did not arrive. Once ready, the proxy stays ready (a later problem with a secret does not make it unready). A
   configuration that references no SDS secret becomes ready as soon as its listeners and clusters arrive.
+  The proxy also stays unready while it has not applied a listener it needs. A sidecar waits when a listener that binds
+  a port (or an internal listener) was rejected and has no earlier version, when a listener could not be decoded, or
+  when veil had to close a filter chain of its inbound listener. A waypoint waits for the same rejections, and for
+  closed filter chains only when every chain of a listener that binds a port is closed. A gateway carries the
+  configuration of more than one owner, so it waits only while such a listener is pending and no listener that binds a
+  port has an open filter chain; listeners that cannot be applied stay closed and are still reported. A rejected
+  listener that does not bind a port, a closed route or a closed authorization rule does not delay readiness.
+  `listener_manager.lds.update_success` in `/stats` stays at 0 while the proxy waits. Once ready, the proxy stays ready.
 
 ## Linkerd
 
@@ -237,7 +257,7 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   (`Server`, `AuthorizationPolicy`, `MeshTLSAuthentication`, route-level authorization,
   the default inbound policy).
   - Denied and invalid routes: an `EgressNetwork` with `trafficPolicy: Deny` answers HTTP requests with 403 and gRPC requests with `PERMISSION_DENIED`, and closes TCP and TLS connections. An invalid `backendRef` (for example a Service that does not exist) fails its share of the traffic: HTTP requests get 500, gRPC requests get `UNKNOWN`, and TCP and TLS connections are closed. That share does not move to the other backends. A route or backend with a filter that veil cannot read fails in the same way; this includes a `GRPCRoute` with `ResponseHeaderModifier`, which Linkerd does not support.
-  - Limits of a policy change: while no policy has arrived from the control plane, veil sends outbound traffic to its original destination, so `Deny` has no effect yet. TCP, TLS, and WebSocket connections that are already open stay open after a change to `Deny`. If an update changes the policy from HTTP to TLS or TCP (for example, you delete the `HTTPRoute` and only a `TLSRoute` remains), HTTP connections that are already open keep using the old routes until they close.
+  - Limits of a policy change: while no policy has arrived from the control plane, veil sends outbound traffic to its original destination, so `Deny` has no effect yet. TCP, TLS, and WebSocket connections that are already open stay open after a change to `Deny`. If an update changes the policy from HTTP to TLS or TCP (for example, you delete the `HTTPRoute` and only a `TLSRoute` remains), HTTP connections that are already open end at the next request: HTTP/1.1 connections close before it, and HTTP/2 connections receive a GOAWAY, finish the streams in progress and close.
   - `TLSRoute`: veil selects the route by the SNI of the connection. An exact hostname wins over a wildcard, and a longer wildcard wins over a shorter one. `*.example.com` matches `a.example.com` and `a.b.example.com`, but not `example.com`. A connection that matches no route is closed; for an `EgressNetwork`, `trafficPolicy` decides instead. Where a `TLSRoute` applies, veil closes connections that are not TLS and TLS connections without SNI, even if the route has no `hostnames`.
   - Hostnames: an `HTTPRoute` or `GRPCRoute` with `hostnames` applies only to requests for those hosts, on both the client side and the server side. veil ignores the port, letter case, and one trailing dot. An exact hostname wins over a wildcard, a longer wildcard wins over a shorter one, and a route without `hostnames` comes last. If no rule of a route matches, veil tries the next one. A request that matches no route gets 404; for an `EgressNetwork`, `trafficPolicy` decides instead. Where a route has `hostnames`, veil also answers 404 to a request whose `Host` is malformed or differs from `:authority`.
   - `GRPCRoute`: a rule with `matches` applies only to `POST` requests. A rule without `matches` applies to every request.
@@ -287,12 +307,16 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
 - An Envoy filter that veil does not implement, unless marked optional, closes only the filter chain that has it.
   veil replaces a filter chain that it cannot read with one that closes the connections matching it, applies the
   listener, and answers NACK with the reason. The other chains take effect. This is also true for an update on a
-  running sidecar: a chain that worked with the previous version closes when a version that veil cannot read arrives.
+  running sidecar: a chain that worked with the previous version closes when a version that veil cannot read arrives,
+  unless the update also has a field that veil does not know (then the previous version of the listener stays; see
+  below).
   `config_dump` lists the applied listener and the reason (`error_state`); it contains what istioctl reads, not every
-  field. Where this page says that a setting inside a listener (an HTTP filter, the downstream TLS context, inline
+  field. `config_dump` also lists, under `error_state`, the last rejection of each listener, cluster and route that is
+  currently rejected; rejected clusters that have no version in use appear in `dynamic_warming_clusters`. Where this page says that a setting inside a listener (an HTTP filter, the downstream TLS context, inline
   routes) is rejected, veil closes that filter chain in the same way; the previous version does not stay.
 - veil rejects (NACK) a whole listener only when it cannot read the address, the `filter_chain_matcher`, or the match
-  condition of a chain. If an earlier version was applied, that version stays in effect. When an outbound listener that
+  condition of a chain, or when the listener carries, outside its filter chains, a setting that veil does not support
+  or a field that it does not know. If an earlier version was applied, that version stays in effect. When an outbound listener that
   receives connections by original destination (`bindToPort: false`) is rejected the first time it arrives, veil closes
   connections to its destination until a valid version arrives or the listener is removed; it does not pass them
   through, even with `ALLOW_ANY`. For a `0.0.0.0` listener, this covers every destination on that port that has no
@@ -367,7 +391,8 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   is checked), and the issuer name and serial number in a list's authority key identifier are ignored (only the key
   identifier is compared). An empty (or whitespace-only) list means no list: istio-agent always sends `ca-crl.pem`,
   which is empty when the CA publishes no list. A list file that cannot be read or parsed, and a list given in an
-  environment variable, are rejected (NACK) and the previous trust anchors and lists stay in effect. Lists that webpki
+  environment variable, are rejected (NACK). A rejected SDS secret leaves the previous trust anchors and lists in
+  effect; what happens to a rejected cluster is described below. Lists that webpki
   does not support (version 1, delta, indirect lists and lists partitioned by reason) are rejected too, and so are
   lists whose distribution point has no URI name.
 - List files named by SDS secrets are checked about every 5 seconds, and a changed file takes effect within about that
@@ -382,16 +407,17 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   a list of 100,000 entries can use up to about 60 MB of memory. Resumed handshakes do not check certificates: after
   the trust anchors or lists change, sessions from before the change are not resumed, and for 20 seconds after a
   change the inbound side does not store new sessions.
-- Route conditions and matchers that veil cannot evaluate are rejected (NACK) and the previous configuration stays in
-  effect; they are never treated as 'matches everything'. In a VirtualService, a claim condition with an empty value
-  or with a value that is not a valid regular expression (for example `regex: "*"`) is rejected; use `regex: ".+"` to
-  require that a claim is present. A rejection covers the whole route configuration, so a proxy that has just started,
-  with no previous configuration, answers 404 for every host on that port. The other rejected settings can only be
-  added with an EnvoyFilter: `tls_context`, `filter_state`, `cookies`, `path_match_policy`, `dynamic_metadata` other
-  than the verified JWT payload, string matchers of type `custom`, metadata value matchers of type `null_match` and
-  `double_match`, empty lists of rules, principals or JWT requirements, and any condition other than the path in a JWT
-  rule.
-- `require_tls: EXTERNAL_ONLY` (only possible with an EnvoyFilter) is rejected (NACK).
+- veil does not treat a route condition or matcher that it cannot evaluate as 'matches everything'. The route that
+  has it and every route after it in the same virtual host answer 500, and veil answers NACK with the names of the
+  virtual host and the route. In a VirtualService, a claim condition with an empty value or with a value that is not a
+  valid regular expression (for example `regex: "*"`) is such a condition; use `regex: ".+"` to require that a claim
+  is present. The other conditions and matchers that veil cannot evaluate can only be added with an EnvoyFilter:
+  `tls_context`, `filter_state`, `cookies`, `path_match_policy`, `dynamic_metadata` other than the verified JWT
+  payload, string matchers of type `custom`, metadata value matchers of type `null_match` and `double_match`, empty
+  lists of rules, principals or JWT requirements, and any condition other than the path in a JWT rule. They close the
+  part that contains them (a route and those after it, an authorization rule or a filter chain).
+- `require_tls: EXTERNAL_ONLY` (only possible with an EnvoyFilter) closes the virtual host: all of its routes answer
+  500 (NACK).
 - veil checks the strings from the control plane that it writes into a request or a response when the configuration
   arrives.
   - A header value (header additions, CORS `allowMethods` / `allowHeaders` / `exposeHeaders` / `maxAge`, a redirect
@@ -412,16 +438,41 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
     response status) closes only that route: requests that match it get 500 and are not forwarded, and they do not
     fall through to a later route. The rest of the route table is applied, and veil answers NACK with the names of the
     virtual host and the route. A failing value on a virtual host closes all of its routes.
-  - A failure in a match condition, or in a value on the route configuration itself (only possible with an
-    EnvoyFilter), rejects the whole route table (NACK) and the previous one stays in effect. Right after veil is
-    upgraded or restarted there is no previous configuration, so every host on that port answers 404. When the route
-    table is part of the listener (a waypoint), the filter chain that holds it is closed instead.
+  - A failure in a match condition closes that route and every route after it in the same virtual host (500), so that
+    no request falls through to a later route. A failure in a value on the route configuration itself (only possible
+    with an EnvoyFilter) rejects the whole route table (NACK) and the previous one stays in effect; with no previous
+    one, every host on that port answers 404. When the route table is part of the listener (a waypoint), the filter
+    chain that holds it is closed instead.
   - A failure in a value of a filter chain (`server_name`, the Zipkin collector, the HBONE tunnel host name) closes
     that filter chain.
+- A setting that veil does not support, or a field or enum value that this version of veil does not know, closes the
+  part that contains it in the same way: the filter chain, the virtual host, the route, the cluster (503) or the
+  authorization rule. An unknown field can also come from an istiod that is newer than veil, so when such an update
+  arrives for a listener or a route table that already has a version in effect, that version stays in effect (an
+  unknown field inside an authorization rule only closes that rule; for clusters, see below). Upgrade veil before
+  istiod.
+- A cluster update that veil rejects is not served with the previous version: requests to the cluster get a 503 until a
+  valid version arrives. There are two exceptions. An update with a field or enum value that veil does not know keeps
+  the previous version if that version made no plaintext connections, if the update asks for TLS nowhere, or if both
+  choose between plaintext and TLS in the same way for every endpoint. An update whose certificate revocation list file
+  cannot be read keeps the previous version only if the TLS-related settings of the cluster are unchanged.
+- A `match` in `transport_socket_matches` must contain only string values; otherwise the cluster is rejected. For
+  `ORIGINAL_DST` clusters, only an entry without a condition applies.
+- When veil closes only authorization rules, it applies the listener and still answers NACK, so `istioctl
+  proxy-status` shows the listener as rejected. If the reasons only say "the rule never matches (ALLOW)" or "the rule
+  always matches (DENY)", no filter chain is closed: only the requests that those rules decide are affected, and they
+  are denied more often, never less.
+- `watched_directory` on a certificate or a private key in a TLS secret is ignored with a warning (in a validation
+  context it is rejected): veil does not watch the directory, and reads the files again when a new SDS response arrives
+  or at a restart. Certificate revocation list files in a TLS secret are still checked for changes about every 5 seconds.
+- Some settings have no effect. veil only logs a warning for the minimum TLS version and the cipher suites
+  (`minProtocolVersion` and `cipherSuites` of a Gateway) and for additional listener addresses
+  (`additional_addresses`), and it skips the `connection_limit` network filter without a message.
 - With Linkerd, a configuration that fails a check leaves the previous policy in use, and without one, connections are
   refused.
-- Validation settings that veil cannot read or does not check are rejected (NACK), and the previous configuration stays
-  in effect; veil never falls back to an unverified connection:
+- Validation settings that veil cannot read or does not check are rejected (NACK); veil never falls back to an
+  unverified connection. A rejected SDS secret keeps the previous secret, a rejected cluster answers 503, and in a
+  listener the filter chain that has the setting is closed:
   - trust anchors: a `trusted_ca` that is not inline (a file or an environment variable; SDS secrets are fine),
     `system_root_certs`, `ca_certificate_provider_instance`, `watched_directory`, certificate providers
     (`validation_context_certificate_provider`, `validation_context_certificate_provider_instance`), and a
@@ -436,7 +487,9 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   - a TLS `transport_socket` without `typed_config`
 - Put revocation lists in the `crl` of an SDS validation context secret (for example `ca.crl` in a `credentialName`
   secret). A revocation list for a CA given as a file (`caCrl` next to `caCertificates` in a DestinationRule or
-  Gateway) is not supported and is rejected.
+  Gateway) is not supported and is rejected. When a DestinationRule update adds `caCrl`, the cluster answers 503 until
+  a version without it arrives, even if the cluster was plaintext before or the file does not exist (an empty file is
+  accepted).
 - When a downstream TLS context has subject alt name matchers, a client certificate is required even without
   `require_client_certificate` (this includes a Gateway in `OPTIONAL_MUTUAL` mode with `subjectAltNames`; to keep the
   certificate optional, remove `subjectAltNames` and restrict names with an AuthorizationPolicy).

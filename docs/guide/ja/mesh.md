@@ -26,7 +26,9 @@ destination・identity・policy）は無改造のまま使い、veil の Pod と
   `linkerd2-proxy` なら環境変数 `LINKERD2_PROXY_*` を読み、Linkerd の制御プレーンと gRPC で話します。
 - **1 つのモデル。** Envoy の xDS も Linkerd のポリシーも同じ中間表現（リスナー・フィルタチェーン・ルート・クラスタ・
   エンドポイント・RBAC）に変換します。更新は無停止で差し替わり、データプレーンは読むだけです。長く使われる接続の要求も
-  次の要求から新しい設定を使います。
+  次の要求から新しい設定を使います。更新で受け口や HTTP の設定が無くなった時と、TLS の条件が変わってその接続を受け入れられなく
+  なった時（クライアント証明書が必須になった等）は、接続を終えます（HTTP/1.1 は次の要求の前に閉じ、HTTP/2 は GOAWAY を送り、
+  処理中のストリームを終わらせてから閉じます）。TCP の接続（L4 の中継）と、確立した WebSocket は、受けた時の設定のまま続きます。
 - **透過転送**はメッシュ自身の iptables（istio-init / istio-cni・linkerd-init）と `SO_ORIGINAL_DST` を使います。Linux のみです。
 
 ## イメージ
@@ -77,7 +79,8 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
     ルートの `rewrite.authority` も在れば、ルートの指定が勝ちます。
   - 外れ値検出の外し方と戻し方は Envoy と同じです。外す時間は `baseEjectionTime` × 続けて外した回数で、Envoy の
     `max_ejection_time`（既定は 300 秒と `baseEjectionTime` の大きいほう）まで延び、回数は外さない `interval` ごとに 1
-    減ります。`max_ejection_time` が `base_ejection_time` より短いクラスタは拒否（NACK）し、前の設定を残します。`maxEjectionPercent` は外れて
+    減ります。`max_ejection_time` が `base_ejection_time` より短いクラスタは拒否（NACK）し、直った版が届くまで、そこへの要求は
+    503 になります。`maxEjectionPercent` は外れて
     いるエンドポイントの割合の上限で、これから外すものも数えます。Istio の既定の 10 % では、エンドポイントが 10 未満の
     サービスは 1 つも外しません。小さいサービスで外すには、DestinationRule の `maxEjectionPercent` を上げてください
     （2 つのエンドポイントの 1 つなら 50 など）。
@@ -92,6 +95,12 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
     書かないときも正規化します）。エスケープされたスラッシュの扱いで拒否する要求は 400（`DPE`）です。
     `#`（フラグメント）を含む要求先・UTF-8 でないバイトを含む要求先は 400 です（HTTP/2 はストリームのエラー。Envoy の
     フラグメントの拒否と同じです）。
+  - 名前に下線（`_`）を含む要求のヘッダは、認可・JWT の検証・Wasm のフィルタ・ルートの照合の前に、HCM の
+    `headers_with_underscores_action` のとおりに扱います。`REJECT_REQUEST` は 400（`DPE`。gRPC の要求には `grpc-status: 3`）で断り、
+    `DROP_HEADER` はそのヘッダを除きます。設定が無ければ、そのまま渡します。HTTP/1.1 の chunked の要求のトレーラも同じです。
+    `REJECT_REQUEST` では、上流への要求を途中で打ち切り、400 を返して接続を閉じます。HTTP/2 の要求のトレーラは、上流へ渡しません。
+    veil の知らない値なら、そのフィルタチェーンを閉じます（更新なら前の版を残します。どちらも NACK）。Istio は Gateway API の
+    ゲートウェイに `REJECT_REQUEST` を付けるので、そこへそのような名前のヘッダを送るクライアントは 400 になります。
   - HTTP/1.1 の chunked の本文は厳格に読みます（RFC 9112 §7.1）。フレーミングの不正な要求は 400（`DPE`）で接続を閉じ、
     フレーミングの不正な応答は途中で切って両方の接続を閉じます。
   - JWT の検証を飛ばすのは CORS のプリフライト（`Origin` と `Access-Control-Request-Method` の両方がある `OPTIONS`）だけです。
@@ -198,6 +207,12 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
   ので、Kubernetes の秘密が無いゲートウェイは 15 秒で準備ができ、届かなかった秘密の名前を警告に書きます。一度準備ができたら
   戻りません（後で秘密に問題が起きても準備できていないに戻らない）。SDS の秘密を参照しない構成は、リスナーとクラスタが届いた
   時点で準備ができます。
+  当てる必要のある受け口を当てていない間も、準備はできません。サイドカーは、ポートを開く受け口（または内部の受け口）が拒否されて
+  前の版が無い、受け口を復号できない、受信側の受け口のフィルタチェーンを閉じた、のどれかの時に待ちます。waypoint は、同じ拒否で
+  待ち、閉じたフィルタチェーンでは、ポートを開く受け口のチェーンが全部閉じた時だけ待ちます。ゲートウェイは複数の人の設定が載るので、
+  そのような受け口が残っていて、かつ、ポートを開く受け口に開いたフィルタチェーンが 1 つも無い間だけ待ちます。当てられない受け口は
+  閉じたままで、理由は出し続けます。ポートを開かない受け口の拒否・閉じたルート・閉じた認可の規則は、準備を遅らせません。待つ間、
+  `/stats` の `listener_manager.lds.update_success` は 0 のままです。一度準備ができたら戻りません。
 
 ## Linkerd
 
@@ -216,7 +231,7 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
   （エンドポイント・ID・HTTP/2 のヒント・opaque transport）、`InboundServerPolicies.WatchPort`（`Server`・
   `AuthorizationPolicy`・`MeshTLSAuthentication`・ルート単位の認可・inbound の既定のポリシー）。
   - 拒否と無効なルート: `trafficPolicy: Deny` の `EgressNetwork` は、HTTP の要求に 403、gRPC の要求に `PERMISSION_DENIED` を返し、TCP と TLS の接続を閉じます。無効な `backendRef`（Service が無いなど）は、その重みの割合が失敗します（HTTP は 500、gRPC は `UNKNOWN`、TCP と TLS は接続を閉じます）。ほかのバックエンドへは振り直しません。veil が読めないフィルタの付いたルートとバックエンドも同じです（Linkerd が対応しない、`GRPCRoute` の `ResponseHeaderModifier` を含みます）。
-  - ポリシーの変更の限界: 制御プレーンからポリシーが届かない間は、送る側の通信を元の宛先へ送るので、`Deny` はまだ効きません。既に繋がっている TCP・TLS・WebSocket の接続は、`Deny` に替えても続きます。更新でポリシーの種類が HTTP から TLS か TCP に変わる時（`HTTPRoute` を消して `TLSRoute` だけが残るなど）、既に繋がっている HTTP の接続は、閉じるまで古いルートを使い続けます。
+  - ポリシーの変更の限界: 制御プレーンからポリシーが届かない間は、送る側の通信を元の宛先へ送るので、`Deny` はまだ効きません。既に繋がっている TCP・TLS・WebSocket の接続は、`Deny` に替えても続きます。更新でポリシーの種類が HTTP から TLS か TCP に変わる時（`HTTPRoute` を消して `TLSRoute` だけが残るなど）、既に繋がっている HTTP の接続は、次の要求の時に終えます（HTTP/1.1 はその前に閉じ、HTTP/2 は GOAWAY を送り、処理中のストリームを終わらせてから閉じます）。
   - `TLSRoute`: 接続の SNI でルートを選びます。完全一致がワイルドカードより先、長いワイルドカードが短い物より先です。`*.example.com` は `a.example.com` と `a.b.example.com` に一致し、`example.com` には一致しません。どのルートにも一致しない接続は閉じます（`EgressNetwork` では `trafficPolicy` に従います）。`TLSRoute` の効く宛先では、TLS でない接続と SNI の無い TLS の接続は、ルートに `hostnames` が無くても閉じます。
   - ホスト名: `hostnames` の在る `HTTPRoute`・`GRPCRoute` は、そのホストへの要求にだけ効きます（送る側と受ける側の両方）。port・大文字と小文字・末尾の . 1 つは区別しません。完全一致がワイルドカードより先、長いワイルドカードが短い物より先、`hostnames` の無いルートが最後です。ルートの規則が 1 つも合わなければ、次のルートを見ます。どのルートにも合わない要求には 404 を返します（`EgressNetwork` では `trafficPolicy` に従います）。`hostnames` の在るルートが有る宛先では、`Host` の形が正しくない要求と、`Host` が `:authority` と違う要求にも 404 を返します。
   - `GRPCRoute`: `matches` の在る規則は、`POST` の要求にだけ効きます。`matches` の無い規則は、どの要求にも効きます。
@@ -291,7 +306,8 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
   （署名は確かめます）。失効リストの authority key identifier にある発行者の名前と番号は見ません（鍵の識別子だけを比べます）。
   空（空白だけを含む）の失効リストは失効リストなしです（istio-agent は
   `ca-crl.pem` を常に送り、CA が失効リストを出していなければ空です）。読めない・解析できない失効リストのファイルと、環境変数で
-  与えた失効リストは拒否（NACK）し、前の信頼アンカーと失効リストのまま動きます。webpki が扱わない失効リスト（版 1・差分・
+  与えた失効リストは拒否（NACK）します。拒否した SDS の秘密は前の信頼アンカーと失効リストのまま動きます（拒否したクラスタの扱いは
+  下に書きます）。webpki が扱わない失効リスト（版 1・差分・
   間接・理由で分けたもの）と、配布点の名前に URI の無い失効リストも拒否します。
 - SDS の秘密が指す失効リストのファイルは約 5 秒ごとに確かめ、変わったファイルはその間隔ほどで効きます（空のファイルは失効
   リストを外します）。失効リストのファイルが読めずに拒否した秘密は、ファイルが変わって読めるようになったときに適用します。
@@ -306,16 +322,14 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
   60 MB 使います。再開したハンドシェイクは証明書を検査しません。
   信頼アンカーか失効リストが変わった後は、変わる前のセッションを再開せず、変わってから 20 秒は受け側が新しいセッションを
   保存しません。
-- veil が評価できないルートの条件・照合の在る設定は拒否（NACK）し、前の設定のまま動きます（「何にでも一致」とは扱いません）。
-  VirtualService では、値が空の claim の条件と、
-  正規表現として読めない値（`regex: "*"` など）の claim の条件が拒否されます（claim が在る事を条件にするには `regex: ".+"` を使います）。
-  拒否はルートの表の全体に及ぶので、前の設定の無い起動の直後のプロキシは、そのポートの全部のホストに 404 を返します。
-  ほかの拒否する設定は、
-  EnvoyFilter でだけ足せる物です: `tls_context`・`filter_state`・`cookies`・`path_match_policy`・
-  検証済みの JWT の payload でない `dynamic_metadata`・文字列の照合の `custom`・
-  メタデータの値の `null_match`・`double_match`・中身の無い規則／主体／JWT の要件の並び・
-  JWT の規則のパスのほかの条件。
-- `require_tls: EXTERNAL_ONLY`（EnvoyFilter でだけ書けます）は拒否（NACK）します。
+- veil は、評価できないルートの条件・照合を「何にでも一致」とは扱いません。その条件の在るルートと、同じ仮想ホストの後ろの
+  ルートは 500 を返し、仮想ホストとルートの名前を付けて NACK を返します。VirtualService では、値が空の claim の条件と、
+  正規表現として読めない値（`regex: "*"` など）の claim の条件が当たります（claim が在る事を条件にするには `regex: ".+"` を
+  使います）。ほかの評価できない条件・照合は、EnvoyFilter でだけ足せる物です: `tls_context`・`filter_state`・`cookies`・
+  `path_match_policy`・検証済みの JWT の payload でない `dynamic_metadata`・文字列の照合の `custom`・メタデータの値の
+  `null_match`・`double_match`・中身の無い規則／主体／JWT の要件の並び・JWT の規則のパスのほかの条件。これらは、それを持つ所
+  （ルートとその後ろ、認可の規則、フィルタチェーン）を閉じます。
+- `require_tls: EXTERNAL_ONLY`（EnvoyFilter でだけ書けます）は、その仮想ホストを閉じます。全部のルートが 500 になります（NACK）。
 - 制御プレーンから来て、要求・応答に書く文字列は、設定を受け取った時に検査します。
   - ヘッダの値（ヘッダの足し込み、CORS の `allowMethods`・`allowHeaders`・`exposeHeaders`・`maxAge`、リダイレクトの
     方式、HCM の `server_name`）は、CR・LF・NUL を含められません。
@@ -334,14 +348,34 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
     そのルートだけを閉じます。一致する要求は 500 で答え、上流へは送らず、後ろのルートへも落としません。ルートの表の
     ほかは当て、仮想ホストとルートの名前を付けて NACK を返します。仮想ホストの値の失敗は、その仮想ホストの全部のルートを
     閉じます。
-  - 一致の条件の失敗と、ルートの表（`RouteConfiguration`）自体の値の失敗（EnvoyFilter でだけ書けます）は、ルートの表の
-    全体を拒否（NACK）し、前の表のまま動きます。veil の版を上げた直後や再起動の直後は前の設定が無いので、そのポートの
-    全部のホストが 404 になります。ルートの表がリスナの中に在る構成（waypoint）では、代わりにその表を持つフィルタチェーンを
-    閉じます。
+  - 一致の条件の失敗は、そのルートと、同じ仮想ホストの後ろのルートを閉じます（500。後ろのルートへは落としません）。
+    ルートの表（`RouteConfiguration`）自体の値の失敗（EnvoyFilter でだけ書けます）は、表の全体を拒否（NACK）し、前の表のまま
+    動きます。前の表が無ければ、そのポートの全部のホストが 404 になります。ルートの表がリスナの中に在る構成（waypoint）では、
+    代わりにその表を持つフィルタチェーンを閉じます。
   - フィルタチェーンの値の失敗（`server_name`、Zipkin のコレクタ、HBONE のトンネルのホスト名）は、そのフィルタチェーンを
     閉じます。
+- veil が対応しない設定と、その版の veil が知らない欄・enum の値も、同じように在る所だけを閉じます: フィルタチェーン・
+  仮想ホスト・ルート・クラスタ（503）・認可の規則。知らない欄は veil より新しい istiod からも来るので、当てた版の在る
+  リスナやルートの表にそのような更新が届いた時は、前の版のまま動きます（認可の規則の中の知らない欄は、その規則を閉じるだけ
+  です。クラスタは次の項）。istiod より先に veil を上げてください。
+- 拒否したクラスタの更新は、前の版で中継を続けず、直った版が届くまで、そのクラスタへの要求は 503 になります。例外は 2 つです。
+  veil の知らない欄・enum の値の在る更新は、前の版に平文の接続が無いか、更新がどこにも TLS を求めないか、両方で相手ごとの
+  平文と TLS の分かれ方が同じなら、前の版のまま動きます。失効リストのファイルを読めない更新は、クラスタの TLS に関わる設定が
+  前と同じ時だけ、前の版のまま動きます。
+- `transport_socket_matches` の `match` は、文字列の値だけにします。ほかの値が在るクラスタは拒否します。`ORIGINAL_DST` の
+  クラスタでは、条件の無い項だけが当たります。
+- 認可の規則だけを閉じた時も、リスナは当て、NACK を返します（`istioctl proxy-status` には拒否と出ます）。理由が
+  「the rule never matches (ALLOW)」「the rule always matches (DENY)」だけなら、フィルタチェーンは閉じていません。影響は、
+  その規則が判定を決める要求だけです（断る側にだけ広がります）。
+- TLS の秘密の証明書・秘密鍵の `watched_directory` は、警告して無視します（検証コンテキストの物は拒否します）。veil は
+  ディレクトリの変化を見張らず、新しい SDS の応答が届いた時か再起動で、ファイルを読み直します。TLS の秘密の失効リストの
+  ファイルは、今までどおり約 5 秒ごとに変化を確かめます。
+- 効かない設定が在ります。TLS の最小の版と暗号スイート（Gateway の `minProtocolVersion`・`cipherSuites`）と、リスナの 2 つ目
+  以降のアドレス（`additional_addresses`）は、警告をログに出すだけです。`connection_limit` のネットワークフィルタは、何も
+  出さずに読み飛ばします。
 - Linkerd では、検査に通らない設定が届いても前のポリシーのまま動きます（前の物が無ければ接続を断ります）。
-- veil が読めない・検査しない検証の設定は拒否（NACK）し、前の設定のまま動きます（検証なしの接続にはしません）:
+- veil が読めない・検査しない検証の設定は拒否（NACK）します（検証なしの接続にはしません）。拒否した SDS の秘密は前の秘密の
+  まま、拒否したクラスタは 503 を返し、リスナではその設定を持つフィルタチェーンを閉じます:
   - 信頼アンカーの与え方: インラインでない `trusted_ca`（ファイル・環境変数。SDS の秘密は可）、`system_root_certs`、
     `ca_certificate_provider_instance`、`watched_directory`、証明書の提供者（`validation_context_certificate_provider`・
     `validation_context_certificate_provider_instance`）、SDS の名前の無い `combined_validation_context`
@@ -354,6 +388,8 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
   - `typed_config` のない TLS の `transport_socket`
 - 失効リストは SDS の検証コンテキストの秘密の `crl`（`credentialName` の秘密の `ca.crl` など）に置いてください。ファイルで
   与える CA（DestinationRule・Gateway の `caCertificates`）の失効リスト（`caCrl`）には対応していません（拒否します）。
+  DestinationRule の更新で `caCrl` を足すと、それを外した版が届くまで、そのクラスタへの要求は 503 になります（前が平文だった
+  時も、ファイルが無い時も同じです。空のファイルは受け入れます）。
 - 下流の TLS コンテキストに SAN の条件があるときは、`require_client_certificate` がなくてもクライアント証明書は必須です
   （Gateway の `OPTIONAL_MUTUAL` に `subjectAltNames` を書いた場合も同じです。任意のままにするには `subjectAltNames` を外し、
   名前は AuthorizationPolicy で絞ってください）。
@@ -370,11 +406,15 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
   認可します（ポリシー無しで中継しません）。
 - veil が実装していない Envoy のフィルタは、任意（optional）の指定が無ければ、それを持つフィルタチェーンだけを閉じます。
   veil が読めないフィルタチェーンは、一致する接続を閉じるチェーンに置き換えてリスナを当て、理由を付けて NACK を返します。
-  ほかのチェーンは当たり、動いているサイドカーの更新でも同じです（前の版で動いていたチェーンも、読めない版が届けば閉じます）。
+  ほかのチェーンは当たり、動いているサイドカーの更新でも同じです（前の版で動いていたチェーンも、読めない版が届けば閉じます。
+  ただし、更新に veil の知らない欄も在る時は、リスナの前の版が残ります。下に書きます）。
   `config_dump` は、当てたリスナと理由（`error_state`）を返します。istioctl が読む項目を返し、全項目ではありません。
+  `config_dump` は、今拒否している受け口・クラスタ・ルートの、最後の拒否の理由も `error_state` に出します。使っている版の無い
+  拒否したクラスタは `dynamic_warming_clusters` に出ます。
   このページで、リスナの中の設定（HTTP フィルタ・下流の TLS・インラインのルート）を「拒否」と書く所も、そのチェーンを閉じます
   （前の版は残りません）。
-- リスナ全体を拒否（NACK）するのは、アドレス・`filter_chain_matcher`・チェーンの一致の条件を読めない時だけです。当てた版が
+- リスナ全体を拒否（NACK）するのは、アドレス・`filter_chain_matcher`・チェーンの一致の条件を読めない時と、フィルタチェーンの外に
+  veil が対応しない設定か veil の知らない欄が在る時だけです。当てた版が
   在れば、前の版のまま動きます。元の宛先で渡される送り側のリスナ（`bindToPort: false`）が、初めて届いた時に拒否されると、
   正しい版が届くか削除されるまで、その宛先への接続を閉じます（`ALLOW_ANY` でも素通しにしません）。`0.0.0.0` のリスナなら、
   そのポートの全部の宛先のうち、ほかのリスナの無いものが対象です。理由は NACK と `warn` のログに、拒否したリスナは

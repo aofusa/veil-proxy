@@ -11,3 +11,9 @@
 - 2026-12-25: `destination_port_range` の `start >= end` が空の OR になる（B-1023 の 2 回目の見直し）。
 
 - 2026-12-25: （B-1022 の見直し）`proxy_protocol` の受け口フィルタを、受けるのに読まない（`src/mesh/xds/translate.rs`。点検 A2 の S22）= ヘッダの在る接続は 400 か切断（閉じる側）だが、**ヘッダの無い接続は通り、IP の認可が LB のアドレスで決まる**（種類 = バグ・安全性）
+
+## 追記（2026-12-28。F-431 の U4-1）
+
+一部は済み: JWT の未知の要件・`io.istio.peer_principal` の文字列でない照合・`transport_socket_matches` の `transport_socket` の無い項・範囲の外の
+CIDR の桁・RBAC の未知の `action`・空の `destination_port_range`・`pattern` の無い `regex_rewrite`・復号できない Wasm の `configuration`。
+`connection_limit`・未知の受け口のフィルタは B-1257。
