@@ -5,6 +5,7 @@
 //! 所要時間を測る。UDP は取りこぼすので、B は返りが来るまで [`RESEND`] ごとに送り直し、断言は B の待ちだけにする。
 
 use super::standalone::*;
+use std::collections::HashSet;
 use std::io::Write;
 use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +19,10 @@ const SEND_FOR: Duration = Duration::from_secs(4);
 const STALL: Duration = Duration::from_secs(1);
 /// B の送り直しの間隔
 const RESEND: Duration = Duration::from_millis(2);
+/// 下りで最初の 1 個が A へ中継されるまでの上限。UDP は取りこぼし、VM のゲストは数秒止まることがあるので長く取る
+const FIRST_RELAY: Duration = Duration::from_secs(20);
+/// 下りで A が最初の 1 個を待つ間の、`D` の送り直しの間隔
+const FIRST_RESEND: Duration = Duration::from_millis(20);
 /// 送り手のスレッドの数。veil はデータグラムごとに受信と送信の 2 回のシステムコールを打つので、送り手を veil より速くする
 const SENDERS: usize = 3;
 
@@ -46,7 +51,8 @@ fn flood(sock: &UdpSocket, to: Option<std::net::SocketAddr>) {
     });
 }
 
-/// 先頭の 1 バイトで役を選ぶ上流: `E` = 折り返す、`D` = 送り元へ送り続ける、ほか = 読み捨てる
+/// 先頭の 1 バイトで役を選ぶ上流: `E` = 折り返す、`D` = 送り元へ送り続ける（送り元ごとに 1 回だけ。送り直された `D` で
+/// 負荷を増やさず、延ばさない）、ほか = 読み捨てる
 fn upstream(stop: Arc<AtomicBool>) -> u16 {
     let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
     let port = sock.local_addr().unwrap().port();
@@ -54,6 +60,7 @@ fn upstream(stop: Arc<AtomicBool>) -> u16 {
         .unwrap();
     std::thread::spawn(move || {
         let mut buf = [0u8; 64];
+        let mut flooding = HashSet::new();
         while !stop.load(Ordering::SeqCst) {
             let Ok((n, peer)) = sock.recv_from(&mut buf) else {
                 continue;
@@ -62,7 +69,7 @@ fn upstream(stop: Arc<AtomicBool>) -> u16 {
                 Some(b'E') => {
                     let _ = sock.send_to(&buf[..n], peer);
                 }
-                Some(b'D') => {
+                Some(b'D') if flooding.insert(peer) => {
                     let sock = sock.clone();
                     std::thread::spawn(move || flood(&sock, Some(peer)));
                 }
@@ -105,6 +112,14 @@ fn median_max(mut v: Vec<Duration>) -> (Duration, Duration, usize) {
     match v.len() {
         0 => (Duration::ZERO, Duration::ZERO, 0),
         n => (v[n / 2], v[n - 1], n),
+    }
+}
+
+fn backend() -> &'static str {
+    if cfg!(feature = "epoll") {
+        "epoll"
+    } else {
+        "default backend"
     }
 }
 
@@ -178,15 +193,31 @@ idle_timeout_secs = 30
     if up {
         flood(&a, None);
     } else {
-        // 返りが来はじめるまで送り直してから、上流が送り終えるまで待つ（A は読まない）
-        a.set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
+        // 返りが来はじめるまで送り直してから、上流が送り終えるまで待つ（A はその後は読まない）
+        a.set_read_timeout(Some(FIRST_RESEND)).unwrap();
         let mut got = [0u8; 64];
-        a.send(b"D").unwrap();
+        let mut sent = 0u32;
+        let relayed = loop {
+            // 送りの失敗は取りこぼしと同じ
+            let _ = a.send(b"D");
+            sent += 1;
+            if a.recv(&mut got).is_ok() {
+                break true;
+            }
+            if start.elapsed() >= FIRST_RELAY {
+                break false;
+            }
+        };
+        let waited = start.elapsed();
         assert!(
-            a.recv(&mut got).is_ok(),
-            "nothing was relayed: {}",
+            relayed,
+            "nothing was relayed in {waited:?} ({sent} requests sent): {}",
             veil.log()
+        );
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "B859 {label} [{}]: first relayed datagram after {waited:?}, {sent} requests sent",
+            backend(),
         );
         std::thread::sleep(SEND_FOR);
     }
@@ -213,11 +244,7 @@ idle_timeout_secs = 30
         std::io::stderr().lock(),
         "B859 {label} [{}]: B without A: median {base_med:?} max {base_max:?} n={base_n}; \
          B during A: median {med:?} max {max:?} n={n}",
-        if cfg!(feature = "epoll") {
-            "epoll"
-        } else {
-            "default backend"
-        },
+        backend(),
     );
     assert!(
         samples.iter().all(|s| s.2),
