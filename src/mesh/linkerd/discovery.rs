@@ -322,12 +322,12 @@ pub async fn outbound(dst: SocketAddr) -> Option<Arc<OutCfg>> {
             held = Some(Waiting::enter()?);
             limit = Some(Instant::now() + POLICY_WAIT);
             // 期限はスロットを作った時から（過ぎていれば、眠らずに返る）
-            poll_until(t.until, || t.cfg.load_full()).await?
+            poll_until(Instant::now() + POLICY_WAIT, || t.cfg.load_full()).await?
         }
     };
     // バックエンドのエンドポイントが届くまで待つ（最初の要求を `no healthy upstream` にしない）
     let slots = backends_of(&oc);
-    let pending = |s: &Arc<ClusterSlot>| !resolved(&s.name) && s.requested.elapsed() < POLICY_WAIT;
+    let pending = |s: &Arc<ClusterSlot>| !resolved(&s.name);
     if slots.iter().any(pending) {
         if held.is_none() {
             held = Some(Waiting::enter()?);
