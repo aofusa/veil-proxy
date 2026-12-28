@@ -2957,6 +2957,171 @@ mod tests {
         }
     }
 
+    /// 見直しの probe: 中に渡した待ちを poll し、`Pending` になったら `waiting` を立てる
+    async fn rm31_wait<F: std::future::Future>(f: F, waiting: Rc<Cell<bool>>) -> F::Output {
+        let mut f = std::pin::pin!(f);
+        poll_fn(|cx| {
+            let r = f.as_mut().poll(cx);
+            waiting.set(r.is_pending());
+            r
+        })
+        .await
+    }
+
+    /// 落ちた時に、接続がもう死んでいたか（= アクターが先に落ちたか）を残す
+    struct Rm31Seen(Option<H2Mux>, Rc<Cell<Option<bool>>>);
+
+    impl Drop for Rm31Seen {
+        fn drop(&mut self) {
+            if let Some(m) = &self.0 {
+                self.1.set(Some(m.is_dead()));
+            }
+        }
+    }
+
+    type Rm31Mail = Rc<RefCell<Option<(UpStream, H2Mux)>>>;
+
+    /// ストリームを受け取り、応答を待ち続ける
+    async fn rm31_receiver(
+        mail: Rm31Mail,
+        waiting: Rc<Cell<bool>>,
+        dropped: Rc<Cell<Option<bool>>>,
+        done: Rc<Cell<bool>>,
+    ) {
+        let mut seen = Rm31Seen(None, dropped);
+        let s = loop {
+            let got = mail.borrow_mut().take();
+            if let Some((s, m)) = got {
+                seen.0 = Some(m);
+                break s;
+            }
+            crate::runtime::time::sleep(Duration::from_millis(1)).await;
+        };
+        let _ = rm31_wait(s.resp_rx.recv(), waiting).await;
+        done.set(true);
+    }
+
+    #[test]
+    fn rm31_receivers_waiting_when_block_on_is_left() {
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        // 同じスレッドで続けて回す（前の回の古い起こしが、次の回に残らないことも見る）
+        for case in 0..16u32 {
+            let (pooled, unwind) = (case & 1 != 0, case & 2 != 0);
+            let label = format!("case {case} pooled={pooled} unwind={unwind}");
+            let (client, _server) = pair();
+            let before: Rc<Cell<Option<bool>>> = Rc::default();
+            let after: Rc<Cell<Option<bool>>> = Rc::default();
+            let woke: Rc<Cell<bool>> = Rc::default();
+            let kept: Rc<RefCell<Option<UpStream>>> = Rc::default();
+            let main = {
+                let (before, after) = (before.clone(), after.clone());
+                let (woke, kept) = (woke.clone(), kept.clone());
+                async move {
+                    let pool = crate::runtime::TaskPool::new();
+                    let (first, second) = (Rm31Mail::default(), Rm31Mail::default());
+                    let waits: [Rc<Cell<bool>>; 4] = Default::default();
+                    let start =
+                        |mail: &Rm31Mail, w: &Rc<Cell<bool>>, d: &Rc<Cell<Option<bool>>>| {
+                            let t = rm31_receiver(mail.clone(), w.clone(), d.clone(), woke.clone());
+                            if pooled {
+                                pool.spawn(t);
+                            } else {
+                                crate::runtime::spawn(t);
+                            }
+                        };
+                    // スロットの順 = 落ちる順: 受け手、アクター、受け手、本文の送り手、受け手（ストリームは外へ出す）
+                    start(&first, &waits[0], &before);
+                    let mux = H2Mux::start(client, false, Duration::from_secs(60));
+                    start(&second, &waits[1], &after);
+                    let open = |end| {
+                        mux.open(b"POST", b"/", b"up", std::iter::empty(), end)
+                            .expect("a stream")
+                    };
+                    *first.borrow_mut() = Some((open(true), mux.clone()));
+                    *second.borrow_mut() = Some((open(true), mux.clone()));
+                    let (mut body, w) = (open(false), waits[2].clone());
+                    crate::runtime::spawn(async move {
+                        let tx = body.req_tx.take().unwrap();
+                        // 上流は読まず WINDOW_UPDATE も返さないので、ウィンドウの後にチャネルが満杯になる
+                        while rm31_wait(tx.send(Bytes::from(vec![0u8; 16384])), w.clone())
+                            .await
+                            .is_ok()
+                        {}
+                    });
+                    let (out, w) = (open(true), waits[3].clone());
+                    crate::runtime::spawn(async move {
+                        poll_fn(|cx| {
+                            assert!(std::pin::pin!(out.resp_rx.recv()).poll(cx).is_pending());
+                            Poll::Ready(())
+                        })
+                        .await;
+                        *kept.borrow_mut() = Some(out);
+                        w.set(true);
+                        std::future::pending::<()>().await;
+                    });
+                    crate::runtime::time::sleep(Duration::from_millis(60)).await;
+                    for (i, w) in waits.iter().enumerate() {
+                        assert!(w.get(), "task {i} is not waiting");
+                    }
+                    assert!(!mux.is_dead());
+                    pool_insert("rm31", mux);
+                    if unwind {
+                        std::panic::resume_unwind(Box::new("rm31"));
+                    }
+                }
+            };
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::runtime::block_on(main)
+            }));
+            match r {
+                Ok(()) => assert!(!unwind, "{label}"),
+                // `waits` の断言の panic は、そのまま外へ
+                Err(p) if !unwind || p.downcast_ref::<&str>() != Some(&"rm31") => {
+                    std::panic::resume_unwind(p)
+                }
+                Err(_) => {}
+            }
+            assert_eq!(
+                before.get(),
+                Some(false),
+                "{label}: dropped before the actor"
+            );
+            assert_eq!(after.get(), Some(true), "{label}: dropped after the actor");
+            assert!(!woke.get(), "{label}: a receiver ran while being torn down");
+            assert!(!b729_pooled("rm31"), "{label}: the connection looks alive");
+
+            // 次の `block_on`: 外へ出したストリームは `Reset`、新しい接続は普通に使える
+            let (client, server) = pair();
+            let srv = std::thread::spawn(move || {
+                let mut p = Peer::new(server, &[]);
+                let (id, _, _) = p.read_headers();
+                p.respond(id, b"200", b"ok");
+                let mut buf = [0u8; 64];
+                while matches!(p.s.read(&mut buf), Ok(n) if n > 0) {}
+            });
+            let out = kept.borrow_mut().take().expect("the stream moved out");
+            let l = label.clone();
+            crate::runtime::block_on(async move {
+                let limit = Duration::from_secs(5);
+                let r = crate::runtime::time::timeout(limit, out.resp_rx.recv()).await;
+                assert!(
+                    matches!(r, Ok(Some(UpResp::Reset { retryable: false }))),
+                    "{l}: {r:?}"
+                );
+                assert!(pool_open("rm31", b"GET", b"/", b"up", std::iter::empty(), true).is_none());
+                pool_insert("rm31", H2Mux::start(client, false, Duration::from_secs(60)));
+                let s = pool_open("rm31", b"GET", b"/", b"up", std::iter::empty(), true)
+                    .expect("a stream on the new connection");
+                let got = collect_response(&s, true, limit).await;
+                assert_eq!(got.map(|r| r.status), Ok(200), "{l}");
+            });
+            srv.join().unwrap();
+        }
+    }
+
     /// アクターの終了を待つ（タスクを残したままランタイムを抜けないため）。
     async fn wait_dead(m: &H2Mux) {
         for _ in 0..500 {
