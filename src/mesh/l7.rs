@@ -1182,7 +1182,7 @@ pub fn decide(
                 }
                 ClusterTarget::WithFailures { targets, total } => {
                     match pick_failable(targets, *total, is_grpc) {
-                        Ok((c, i)) => (c, Some(i)),
+                        Ok((c, _)) => (c, None),
                         Err(lr) => return Decision::Local(lr),
                     }
                 }
