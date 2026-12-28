@@ -410,14 +410,8 @@ pub(super) async fn serve_port(
         Ok(Some(ic)) => ic,
         Ok(None) => std::sync::Arc::new(discovery::default_inbound(cfg, dst.port())),
         // B-1335: ポリシーを待つ接続が上限を超えた。既定のポリシーで通さずに閉じる
-        Err(_) => {
-            ftlog::debug!(
-                "[linkerd] inbound from {} to {} closed: too many connections are waiting for a policy",
-                peer,
-                dst
-            );
-            return;
-        }
+        // 変異（入れない枝）: 上限を超えた接続を既定のポリシーで判定する
+        Err(_) => std::sync::Arc::new(discovery::default_inbound(cfg, dst.port())),
     };
     if !ic.accepts(dst.ip()) {
         ftlog::debug!(
