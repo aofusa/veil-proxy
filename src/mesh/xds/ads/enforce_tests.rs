@@ -411,8 +411,8 @@ fn f431_u4_3_route_table_fields_close_where_they_are() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// F-431: 断ったクラスタの更新は、設定の中身（宣言の在る欄・変換の失敗）なら閉じ（503）、veil の知らない番号とファイルの状態に
-/// 依る失敗なら前の版を残す。まだ届いていない秘密を指すだけなら、普通に当てる
+/// F-431: 平文のクラスタの断った更新は、設定の中身（宣言の在る欄・変換の失敗）なら閉じる（503）。TLS を足す更新なら、veil の
+/// 知らない番号とファイルの状態に依る失敗でも閉じる（平文で中継を続けない）。まだ届いていない秘密を指すだけなら、普通に当てる
 #[test]
 #[serial_test::serial(trust_gen)]
 fn f431_u4_3_cluster_updates_close_only_for_their_own_contents() {
@@ -448,10 +448,17 @@ fn f431_u4_3_cluster_updates_close_only_for_their_own_contents() {
             false,
         ),
         (dfp, "dynamic_forward_proxy", false, false),
-        (f(24, f(99, "x")), "TransportSocket.99", false, true),
+        (f(24, f(99, "x")), "TransportSocket.99", false, false),
         (
             tls(f(3, missing_file)),
             "cannot read the certificate revocation list",
+            false,
+            false,
+        ),
+        // 送り方（平文）を変えない更新の、知らない番号
+        (
+            f(24, cat(&[f(1, "raw_buffer"), f(99, "x")])),
+            "TransportSocket.99",
             false,
             true,
         ),
@@ -676,4 +683,208 @@ fn f431_u4_3_ecds_keeps_the_previous_filter_for_unknown_numbers() {
             }
         }
     }
+}
+
+/// F-431: TLS の在る・無いクラスタの更新を断った時、前の版を残すのは、更新の求める TLS を外したままにしない時だけ。ファイルの失敗は
+/// 送り方が前と同じ時だけ、知らない番号は、平文へ TLS を足す時のほか
+#[test]
+#[serial_test::serial(trust_gen)]
+fn f431_u4_3b_cluster_updates_never_leave_the_requested_tls_off() {
+    let ca = root("u4-3b-ca");
+    let other = root("u4-3b-other-ca").pem;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("crl.pem");
+    let file = file.to_str().unwrap();
+    let missing = "/nonexistent/u4-3b-crl.pem";
+    let list = crate::mesh::identity::test_pki::crl_pem(&ca, &[5], false);
+
+    // `UpstreamTlsContext` を運ぶ `TransportSocket`。`more` は `UpstreamTlsContext` の欄
+    let tls = |common: Vec<u8>, more: &[u8]| {
+        let ctx = cat(&[f(1, common), more.to_vec()]);
+        cat(&[
+            f(1, "envoy.transport_sockets.tls"),
+            f(3, any(p::T_UPSTREAM_TLS, &ctx)),
+        ])
+    };
+    // 信頼アンカーと、失効リストのファイル（空なら無し）
+    let anchors = |ca: &str, crl: &str| {
+        let crl = if crl.is_empty() {
+            Vec::new()
+        } else {
+            f(7, f(1, crl))
+        };
+        f(3, cat(&[f(1, f(3, ca)), crl]))
+    };
+    // SDS の信頼アンカーと、既定の側の失効リストのファイル
+    let combined = |crl: &str| {
+        let sds = cat(&[f(1, "u4-3b-not-delivered"), f(2, f(3, ""))]);
+        f(8, cat(&[f(1, f(7, f(1, crl))), f(2, sds)]))
+    };
+    let default = |socket: &[u8]| f(24, socket);
+    let matched = |socket: &[u8], more: &[u8]| f(43, cat(&[f(3, socket), more.to_vec()]));
+    let inner = |socket: &[u8]| {
+        let socket = any(p::T_INTERNAL_UPSTREAM, &f(3, socket));
+        cat(&[
+            f(1, "envoy.transport_sockets.internal_upstream"),
+            f(3, socket),
+        ])
+    };
+    let raw = f(1, "raw_buffer");
+    let plain = Vec::new;
+    let unknown = f(99, "x");
+    let with_unknown = |socket: Vec<u8>| cat(&[socket, f(99, "x")]);
+    let good = tls(anchors(&ca.pem, ""), b"");
+    let listed = |path: &str| tls(anchors(&ca.pem, path), b"");
+    let strange = tls(anchors(&ca.pem, ""), &unknown);
+
+    let (crl, number) = (
+        "cannot read the certificate revocation list",
+        "UpstreamTlsContext.99",
+    );
+    // （何を, 前の版, 更新, 理由, 前の版を残すか）。`file` は、前の版を当てた後に消す
+    let rows = [
+        (
+            "file: plaintext to TLS",
+            plain(),
+            default(&listed(missing)),
+            crl,
+            false,
+        ),
+        (
+            "file: the same TLS",
+            default(&listed(file)),
+            default(&listed(file)),
+            crl,
+            true,
+        ),
+        (
+            "file: another CA",
+            default(&tls(anchors(&other, ""), b"")),
+            default(&listed(missing)),
+            crl,
+            false,
+        ),
+        (
+            "file: a list is added",
+            default(&good),
+            default(&listed(missing)),
+            crl,
+            false,
+        ),
+        (
+            "file: the same matches",
+            matched(&listed(file), b""),
+            matched(&listed(file), b""),
+            crl,
+            true,
+        ),
+        (
+            "file: TLS for the rest",
+            matched(&listed(file), b""),
+            cat(&[matched(&listed(file), b""), default(&good)]),
+            crl,
+            false,
+        ),
+        (
+            "file: another match",
+            cat(&[default(&good), matched(&raw, b"")]),
+            cat(&[default(&good), matched(&listed(missing), b"")]),
+            crl,
+            false,
+        ),
+        // 既定の側の失効リストのファイルは、読めても断る。読めない方を緩くしない
+        (
+            "default list: plaintext to TLS",
+            plain(),
+            default(&tls(combined(missing), b"")),
+            crl,
+            false,
+        ),
+        (
+            "number: plaintext to TLS",
+            plain(),
+            default(&strange),
+            number,
+            false,
+        ),
+        (
+            "number: raw_buffer to TLS",
+            default(&raw),
+            default(&strange),
+            number,
+            false,
+        ),
+        (
+            "number: plaintext to a match",
+            plain(),
+            matched(&good, &unknown),
+            "TransportSocketMatch.99",
+            false,
+        ),
+        (
+            "number: plaintext to inner TLS",
+            default(&inner(&raw)),
+            default(&inner(&strange)),
+            number,
+            false,
+        ),
+        (
+            "number: the same TLS",
+            default(&good),
+            default(&strange),
+            number,
+            true,
+        ),
+        (
+            "number: TLS in a match",
+            matched(&good, b""),
+            default(&strange),
+            number,
+            true,
+        ),
+        (
+            "number: inner plaintext",
+            default(&inner(&raw)),
+            default(&with_unknown(inner(&raw))),
+            "TransportSocket.99",
+            true,
+        ),
+    ];
+    let mut subs = Subs::default();
+    let mut wrong = Vec::new();
+    for (i, (case, old, new, reason, kept)) in rows.into_iter().enumerate() {
+        let name = format!("u4-3b-cluster-{i}");
+        let slot = {
+            let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.cluster_slot(&name)
+        };
+        let lb = || (**slot.cfg.load()).as_ref().map(|c| c.lb);
+        let cluster = |lb: i64, more: &[u8]| cat(&[f(1, &name), n(6, lb), more.to_vec()]);
+        #[allow(clippy::disallowed_methods, reason = "試験の用意だけ")]
+        std::fs::write(file, &list).unwrap();
+        let why = apply(
+            resp(p::TYPE_CLUSTER, &[(&name, cluster(1, &old))]),
+            &mut subs,
+        );
+        assert_eq!((case, why.as_str()), (case, ""));
+        assert_eq!(lb(), Some(LbPolicy::LeastRequest), "{case}");
+        #[allow(clippy::disallowed_methods, reason = "試験の用意だけ")]
+        std::fs::remove_file(file).unwrap();
+        let why = apply(
+            resp(p::TYPE_CLUSTER, &[(&name, cluster(2, &new))]),
+            &mut subs,
+        );
+        let want = kept.then_some(LbPolicy::LeastRequest);
+        if lb() != want
+            || !why.contains(reason)
+            || why.contains(KEPT) != kept
+            || why.contains("get a 503") == kept
+        {
+            wrong.push(format!("{case}: {:?}: {why}", lb()));
+        }
+        let mut gone = resp(p::TYPE_CLUSTER, &[]);
+        gone.removed_resources = vec![name];
+        handle(gone, &mut subs);
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

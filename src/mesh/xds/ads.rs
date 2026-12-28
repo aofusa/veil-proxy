@@ -669,6 +669,22 @@ fn decode_resources<M: Message + Default + WireKnown>(
     v
 }
 
+/// 断った更新 `new` の代わりに、当てた版 `old` を残してよいか。残すのは、更新が求める TLS を外したままにしない時だけ:
+///
+/// - ファイルの状態に依る失敗: 送り方（`transport_socket`・`transport_socket_matches`）が同じ時だけ。違えば、残した版の検証が
+///   更新の求める物より弱い事が在る
+/// - 型の宣言に無い番号（veil より新しい制御プレーン）: 当てた版に TLS が無く、更新に在る時のほか。送り方が同じ事は求めない
+///   （制御プレーンが TLS の設定に番号を 1 つ足しただけで、全部のクラスタが閉じる）
+// F-431
+fn keeps_previous(old: &p::Cluster, new: &p::Cluster, found: &Unreads) -> bool {
+    if found.environment {
+        // ファイルを読む前に、断る欄が無い事は確かめてある。中身の `Any` はバイト列のまま比べる
+        return old.transport_socket == new.transport_socket
+            && old.transport_socket_matches == new.transport_socket_matches;
+    }
+    !found.keep.is_empty() && (translate::asks_for_tls(old) || !translate::asks_for_tls(new))
+}
+
 fn apply_clusters(
     resp: &p::DeltaDiscoveryResponse,
     subs: &mut Subs,
@@ -690,8 +706,10 @@ fn apply_clusters(
         if res.is_err() {
             found = found.handled();
         }
-        // 型の宣言に無い番号（veil より新しい制御プレーン）と、ファイルの状態に依る失敗。当て済みの版を閉じる理由にしない
-        let keep = !found.keep.is_empty() || found.environment;
+        let keep = raw
+            .clusters
+            .get(&name)
+            .is_some_and(|(_, old)| keeps_previous(old, &c, &found));
         report.add(&name, found);
         match res {
             Ok(cfg) => {
@@ -708,7 +726,7 @@ fn apply_clusters(
                 raw.clusters.insert(name, (version, c));
             }
             Err(mut e) => {
-                if keep && raw.clusters.contains_key(&name) {
+                if keep {
                     e.push_str(KEPT);
                 } else {
                     // 設定そのものを断った: 前の版で中継を続けると、替えたはずの設定（検証の強化など）が効かない

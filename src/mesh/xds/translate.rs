@@ -659,7 +659,10 @@ fn common_tls(c: &p::CommonTlsContext) -> R<CommonTls> {
             // F-377: 既定の側の失効リストは SDS の信頼アンカーと合わせて検査する形を持たない（Envoy は 2 つを
             // 合わせる）。中身のある失効リストと葉だけの指定は、黙って捨てずに拒否する。空の失効リストは無いのと同じ
             if let Some(dv) = &cv.default_validation_context {
-                if revocation_lists(dv)?.is_some() {
+                // F-431: ここのファイルは読めても断る（空の物を除く）ので、読めない事を環境の失敗に数えない（数えると、無い
+                // ファイルの方が、在って中身の在るファイルより緩い）
+                let (crls, _) = wire::collect(|| revocation_lists(dv));
+                if crls?.is_some() {
                     return Err("a certificate revocation list (crl) in default_validation_context is not supported; put it in the SDS validation context secret".into());
                 }
                 if dv.only_verify_leaf_cert_crl {
@@ -830,6 +833,31 @@ fn unconfigured_socket(ts: &p::TransportSocket) -> R<()> {
             crate::config::shown(n)
         )),
     }
+}
+
+/// 平文と読める transport socket か。TLS のほか、読めない物も平文でないとする
+fn plaintext_socket(ts: &p::TransportSocket) -> bool {
+    match &ts.typed_config {
+        None => unconfigured_socket(ts).is_ok(),
+        Some(any) if any.type_url == p::T_INTERNAL_UPSTREAM => {
+            wire::decode_any_lossy::<p::InternalUpstreamTransport>(any, p::T_INTERNAL_UPSTREAM)
+                .ok()
+                .and_then(|(iu, _)| iu.transport_socket)
+                .is_some_and(|ts| plaintext_socket(&ts))
+        }
+        Some(any) => any.type_url == T_RAW_BUFFER,
+    }
+}
+
+/// クラスタが、上流への接続のどれかに TLS を求めるか（読めない送り方も、求める側に数える）
+// F-431
+pub(super) fn asks_for_tls(c: &p::Cluster) -> bool {
+    let matched = c.transport_socket_matches.iter();
+    c.transport_socket
+        .iter()
+        .map(Some)
+        .chain(matched.map(|m| m.transport_socket.as_ref()))
+        .any(|ts| ts.is_none_or(|ts| !plaintext_socket(ts)))
 }
 
 fn transport_socket_upstream(
