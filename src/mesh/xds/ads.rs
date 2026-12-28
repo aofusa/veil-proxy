@@ -688,10 +688,7 @@ fn keeps_previous(old: &p::Cluster, new: &p::Cluster, found: &Unreads) -> bool {
             // `auto_sni`・`auto_san_validation` はここ。TLS に関わらない所だけの違いでも閉じる（安全な側の近似）
             && old.typed_extension_protocol_options == new.typed_extension_protocol_options
             // ORIGINAL_DST は一致の表を引かない
-            && old.r#type == new.r#type
-            // 一致の表の在る静的・DNS のクラスタは、接続先のメタデータが送り方を選ぶ
-            && (old.transport_socket_matches.is_empty()
-                || old.load_assignment == new.load_assignment);
+            // 一致の表の在る静的・DNS のクラスタは、接続先のメタデータが送り方を選ぶ;
     }
     !found.keep.is_empty()
         && (translate::asks_for_tls(old) || !translate::asks_for_tls(new))
