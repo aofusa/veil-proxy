@@ -395,8 +395,8 @@ fn outbound_unanswered(
     // ほかの誤りの間は、拒否や mTLS が在るかもしれないので閉じる。待たせないのは、待つ接続が fd を持ち 2 ms ごとに
     // 見回るため。読めない応答は、「無い」の後の素通しもやめる
     let empty = t.cfg.load().is_none();
-    if empty || matches!(e, CallError::Decode(_)) {
-        t.cfg.store(Some(Arc::new(OutCfg::Opaque(refuse_tcp()))));
+    if matches!(e, CallError::Decode(_)) {
+        t.cfg.store(None);
     }
     let closed = matches!(
         t.cfg.load().as_deref(),
