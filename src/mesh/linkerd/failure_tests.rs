@@ -410,7 +410,7 @@ fn b1021_routes_without_failures_keep_their_targets() {
 // ---------------------------------------------------------------------------
 
 /// L4 の上流: 相手が送り終えるまで読み、`tag` を付けて返す。受けた接続の数も返す
-fn echo(tag: u8) -> (SocketAddr, Arc<AtomicUsize>) {
+pub(super) fn echo(tag: u8) -> (SocketAddr, Arc<AtomicUsize>) {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     let hits = Arc::new(AtomicUsize::new(0));
@@ -428,7 +428,7 @@ fn echo(tag: u8) -> (SocketAddr, Arc<AtomicUsize>) {
 }
 
 /// 宛先 `dst` へ 1 本繋いで `sent` を送り、閉じられるまでに返ってきたバイト。`half_close` なら、送り終えたら書く側を閉じる
-async fn dial(dst: SocketAddr, sent: &[u8], half_close: bool) -> Vec<u8> {
+pub(super) async fn dial(dst: SocketAddr, sent: &[u8], half_close: bool) -> Vec<u8> {
     dial_parts(dst, &[sent], half_close).await
 }
 
@@ -511,7 +511,7 @@ async fn l4(dst: SocketAddr, kind: p::outbound_protocol::Kind, sent: &[u8]) -> V
     dial(dst, sent, true).await
 }
 
-fn forbidden() -> Vec<u8> {
+pub(super) fn forbidden() -> Vec<u8> {
     field(2, b"")
 }
 

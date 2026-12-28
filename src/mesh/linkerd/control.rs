@@ -109,6 +109,43 @@ fn resolve(addr: &str) -> Vec<SocketAddr> {
         .unwrap_or_default()
 }
 
+/// gRPC の呼び出しの失敗。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallError {
+    /// 制御プレーンが答えた 0 でない grpc-status と、その grpc-message
+    Status(u32, String),
+    /// 届いた応答のバイト列を読めない
+    Decode(String),
+    /// 接続の失敗・切断・期限
+    Other(String),
+}
+
+/// grpc-status の `NOT_FOUND`・`UNIMPLEMENTED`
+const NOT_FOUND: u32 = 5;
+const UNIMPLEMENTED: u32 = 12;
+
+impl CallError {
+    /// 制御プレーンが「無い」と答えたか（届かない・読めないと区別する）
+    pub fn is_absent(&self) -> bool {
+        matches!(self, CallError::Status(NOT_FOUND | UNIMPLEMENTED, _))
+    }
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CallError::Status(code, msg) => write!(f, "grpc-status {}: {}", code, msg),
+            CallError::Decode(e) | CallError::Other(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<String> for CallError {
+    fn from(e: String) -> Self {
+        CallError::Other(e)
+    }
+}
+
 /// 相手への HTTP/2 接続（使える接続があれば再利用する）。
 async fn mux(t: &CtlTarget) -> Result<Rc<H2Mux>, String> {
     let key = format!("{}|{}", t.addr, t.client_cert);
@@ -169,7 +206,7 @@ fn frame<M: Message>(m: &M) -> Bytes {
     b.freeze()
 }
 
-fn grpc_error(headers: &[(Bytes, Bytes)]) -> Option<String> {
+fn grpc_error(headers: &[(Bytes, Bytes)]) -> Option<CallError> {
     let status = headers
         .iter()
         .find(|(k, _)| k.as_ref() == b"grpc-status")
@@ -182,11 +219,12 @@ fn grpc_error(headers: &[(Bytes, Bytes)]) -> Option<String> {
         .find(|(k, _)| k.as_ref() == b"grpc-message")
         .map(|(_, v)| String::from_utf8_lossy(v).into_owned())
         .unwrap_or_default();
-    Some(format!(
-        "grpc-status {}: {}",
-        String::from_utf8_lossy(&status),
-        msg
-    ))
+    // 数字でない状態は UNKNOWN（2）として扱う
+    let code = std::str::from_utf8(&status)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
+    Some(CallError::Status(code, msg))
 }
 
 /// `VEIL_MESH_LINKERD_RECORD=<ディレクトリ>`（未設定なら `None`）。環境変数は 1 回だけ読む。
@@ -233,7 +271,7 @@ pub struct Call {
 }
 
 /// 要求を 1 つ送って応答のストリームを開く（unary・server streaming 共通）。
-pub async fn call<Q: Message>(t: &CtlTarget, path: &str, req: &Q) -> Result<Call, String> {
+pub async fn call<Q: Message>(t: &CtlTarget, path: &str, req: &Q) -> Result<Call, CallError> {
     let m = mux(t).await?;
     let headers: [(&[u8], &[u8]); 3] = [
         (b"content-type", b"application/grpc"),
@@ -267,7 +305,7 @@ impl Call {
     pub async fn next<R: Message + Default>(
         &mut self,
         idle: Duration,
-    ) -> Result<Option<R>, String> {
+    ) -> Result<Option<R>, CallError> {
         loop {
             match self.dec.decode_next() {
                 Ok(Some(f)) => {
@@ -276,10 +314,10 @@ impl Call {
                     }
                     return R::decode(&f.data[..])
                         .map(Some)
-                        .map_err(|e| format!("invalid message: {}", e));
+                        .map_err(|e| CallError::Decode(format!("invalid message: {}", e)));
                 }
                 Ok(None) => {}
-                Err(e) => return Err(format!("bad gRPC frame: {}", e)),
+                Err(e) => return Err(CallError::Decode(format!("bad gRPC frame: {}", e))),
             }
             let item = crate::runtime::time::timeout(idle, self.st.resp_rx.recv())
                 .await
@@ -287,7 +325,7 @@ impl Call {
             match item {
                 Some(UpResp::Head { status, headers }) => {
                     if status != 200 {
-                        return Err(format!("HTTP {}", status));
+                        return Err(format!("HTTP {}", status).into());
                     }
                     if let Some(e) = grpc_error(&headers) {
                         return Err(e);
@@ -300,7 +338,7 @@ impl Call {
                         None => Ok(None),
                     };
                 }
-                Some(UpResp::Reset { .. }) => return Err("stream reset".into()),
+                Some(UpResp::Reset { .. }) => return Err("stream reset".to_string().into()),
                 None => return Ok(None),
             }
         }
@@ -313,9 +351,17 @@ pub async fn unary<Q: Message, R: Message + Default>(
     path: &str,
     req: &Q,
     timeout: Duration,
-) -> Result<R, String> {
+) -> Result<R, CallError> {
     let mut c = call(t, path, req).await?;
     c.next::<R>(timeout)
         .await?
-        .ok_or_else(|| "empty response".to_string())
+        .ok_or_else(|| "empty response".to_string().into())
+}
+
+/// 試験: `addr` への呼び出しに、繋いだ平文の接続を使う（TLS と証明書を通さない）。切れた後の繋ぎ直しは本来の道
+#[cfg(test)]
+pub(super) fn use_plain_connection(t: &CtlTarget, s: crate::runtime::tcp::TcpStream) {
+    let m = H2Mux::start(UpIo::Plain(s), true, Duration::from_secs(3600));
+    let key = format!("{}|{}", t.addr, t.client_cert);
+    MUX.with(|mm| mm.borrow_mut().insert(key, Rc::new(m)));
 }

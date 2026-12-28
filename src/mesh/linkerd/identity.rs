@@ -67,7 +67,9 @@ async fn certify(cfg: &Config, t: &CtlTarget) -> Result<SystemTime, String> {
         token,
         certificate_signing_request: csr,
     };
-    let resp: p::CertifyResponse = control::unary(t, PATH, &req, Duration::from_secs(10)).await?;
+    let resp: p::CertifyResponse = control::unary(t, PATH, &req, Duration::from_secs(10))
+        .await
+        .map_err(|e| e.to_string())?;
     let exp = resp
         .valid_until
         .ok_or("certify response without valid_until")?;
