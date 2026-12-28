@@ -888,3 +888,105 @@ fn f431_u4_3b_cluster_updates_never_leave_the_requested_tls_off() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// F-431: 復号できない資源と、断った EDS の理由にも、前の版を残した事を書く（当てた版が無ければ書かない）
+#[test]
+#[serial_test::serial(trust_gen)]
+fn f431_u4_3b_reasons_tell_when_the_previous_version_stays() {
+    let name = "u4-3b-kept";
+    let ca = root("u4-3b-kept-ca").pem;
+    let filter = any(T_RBAC, &f(1, b""));
+    let endpoints = |weight: &[u8]| {
+        let locality = f(2, f(4, weight));
+        cat(&[f(1, name), f(2, locality)])
+    };
+    let mut subs = Subs::default();
+    // 資源の全部で、欄 1 が途中で切れた列は復号できない
+    let broken = || vec![0x0a, 5, b'x'];
+    for (ty, good) in [
+        (p::TYPE_CLUSTER, f(1, name)),
+        (p::TYPE_LISTENER, listener(name, 201, &Extra("", b""))),
+        (p::TYPE_ROUTE, table(name, 201, &Extra("", b""))),
+        (p::TYPE_ENDPOINT, endpoints(&n(1, 3))),
+        (p::TYPE_SECRET, cat(&[f(1, name), f(4, f(1, f(3, &ca)))])),
+        (p::TYPE_ECDS, cat(&[f(1, name), f(2, &filter)])),
+    ] {
+        for update in [false, true] {
+            if update {
+                assert_eq!(
+                    apply(resp(ty, &[(name, good.clone())]), &mut subs),
+                    "",
+                    "{ty}"
+                );
+            }
+            let why = apply(resp(ty, &[(name, broken())]), &mut subs);
+            let want = format!(
+                "cannot decode {name} ({ty}){}",
+                if update { KEPT } else { "" }
+            );
+            assert_eq!(why, want);
+        }
+        if ty == p::TYPE_ENDPOINT {
+            let bad = endpoints(&f(99, "x"));
+            let why = apply(resp(ty, &[(name, bad.clone())]), &mut subs);
+            assert!(
+                why.contains("UInt32Value.99") && why.ends_with(KEPT),
+                "{why}"
+            );
+            let why = apply(resp(ty, &[("u4-3b-new", bad)]), &mut subs);
+            assert!(
+                why.contains("UInt32Value.99") && !why.contains(KEPT),
+                "{why}"
+            );
+        }
+    }
+    for ty in [
+        p::TYPE_CLUSTER,
+        p::TYPE_LISTENER,
+        p::TYPE_ROUTE,
+        p::TYPE_ENDPOINT,
+    ] {
+        let mut gone = resp(ty, &[]);
+        gone.removed_resources = vec![name.into()];
+        handle(gone, &mut subs);
+    }
+}
+
+/// F-431: ECDS の既定の設定を読めない事は、NACK の理由に出る。受け口は当て、フィルタは届くまで空のまま（要求は 500）。届いた後の
+/// 受け口の更新では、既定の設定を使わないので理由にしない
+#[test]
+#[serial_test::serial(trust_gen)]
+fn f431_u4_3b_unreadable_ecds_default_is_reported() {
+    let (name, filter) = ("u4-3b-default", "u4-3b-default-filter");
+    let discovery = f(2, any("type.example/x", b""));
+    let http = f(5, cat(&[f(1, filter), f(5, discovery)]));
+    let mut subs = Subs::default();
+    let version = |status| listener(name, status, &Extra("hcm", &http));
+    let why = apply(resp(p::TYPE_LISTENER, &[(name, version(201))]), &mut subs);
+    assert!(
+        why.contains("ECDS default for u4-3b-default-filter: unsupported ECDS filter")
+            && why.contains("type.example/x")
+            && !why.contains(KEPT),
+        "{why}"
+    );
+    assert_eq!(listener_shape(&subs, name), OLD);
+    assert!(subs.gate.ready, "an applied listener must not wait");
+    let slot = {
+        let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.ecds_slot(filter)
+    };
+    assert!(slot.filter.load().is_none(), "the filter must stay closed");
+    let config = cat(&[f(1, filter), f(2, any(T_RBAC, &f(1, b"")))]);
+    assert_eq!(
+        apply(resp(p::TYPE_ECDS, &[(filter, config)]), &mut subs),
+        ""
+    );
+    assert!(slot.filter.load().is_some());
+    assert_eq!(
+        apply(resp(p::TYPE_LISTENER, &[(name, version(201))]), &mut subs),
+        ""
+    );
+    let mut gone = resp(p::TYPE_LISTENER, &[]);
+    gone.removed_resources = vec![name.into()];
+    handle(gone, &mut subs);
+}

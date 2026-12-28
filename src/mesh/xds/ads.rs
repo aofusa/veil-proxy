@@ -644,10 +644,12 @@ fn handle(resp: p::DeltaDiscoveryResponse, subs: &mut Subs) -> Vec<p::DeltaDisco
 }
 
 /// 資源を復号する。4 つ目は、資源の型の読まない欄（中の `Any` の分は、変換を [`wire::collect`] で囲んで足す）。
-/// `failed` には、復号できなかった資源の名前と理由を足す。
+/// `failed` には、復号できなかった資源の名前と理由を足す。`applied` は、その名前の当てた版が在るか（在れば、それを残した事を
+/// 理由に足す）。
 fn decode_resources<M: Message + Default + WireKnown>(
     resp: &p::DeltaDiscoveryResponse,
     type_url: &str,
+    applied: impl Fn(&str) -> bool,
     nack: &mut Nack,
     failed: &mut Vec<(String, String)>,
 ) -> Vec<(String, String, M, Unreads)> {
@@ -660,7 +662,8 @@ fn decode_resources<M: Message + Default + WireKnown>(
         match decoded {
             Some((m, found)) => v.push((r.name.clone(), r.version.clone(), m, found)),
             None => {
-                let why = format!("cannot decode {} ({})", r.name, any.type_url);
+                let kept = if applied(&r.name) { KEPT } else { "" };
+                let why = format!("cannot decode {} ({}){kept}", r.name, any.type_url);
                 failed.push((r.name.clone(), why.clone()));
                 nack.refused.push(why);
             }
@@ -693,9 +696,10 @@ fn apply_clusters(
     report: &mut Report,
 ) {
     let mut failed = Vec::new();
-    let items = decode_resources::<p::Cluster>(resp, p::TYPE_CLUSTER, nack, &mut failed);
     let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
     let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
+    let applied = |n: &str| raw.clusters.contains_key(n);
+    let items = decode_resources::<p::Cluster>(resp, p::TYPE_CLUSTER, applied, nack, &mut failed);
     for (name, why) in &failed {
         remember_error(&mut raw.cluster_errors, name, why);
     }
@@ -871,7 +875,8 @@ fn apply_listeners(
     report: &mut Report,
 ) {
     let mut failed = Vec::new();
-    let items = decode_resources::<p::Listener>(resp, p::TYPE_LISTENER, nack, &mut failed);
+    let applied = |n: &str| subs.listeners.contains_key(n);
+    let items = decode_resources::<p::Listener>(resp, p::TYPE_LISTENER, applied, nack, &mut failed);
     let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
     let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
     // B-1175: 準備の門の材料
@@ -1051,9 +1056,11 @@ fn apply_listeners(
 
 fn apply_routes(resp: &p::DeltaDiscoveryResponse, nack: &mut Nack, report: &mut Report) {
     let mut failed = Vec::new();
-    let items = decode_resources::<p::RouteConfiguration>(resp, p::TYPE_ROUTE, nack, &mut failed);
     let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
     let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
+    let applied = |n: &str| raw.routes.contains_key(n);
+    let items =
+        decode_resources::<p::RouteConfiguration>(resp, p::TYPE_ROUTE, applied, nack, &mut failed);
     for (name, why) in &failed {
         remember_error(&mut raw.route_errors, name, why);
     }
@@ -1109,15 +1116,26 @@ fn apply_endpoints(
     nack: &mut Nack,
     report: &mut Report,
 ) {
-    let items =
-        decode_resources::<p::ClusterLoadAssignment>(resp, p::TYPE_ENDPOINT, nack, &mut Vec::new());
     let mut raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
+    let applied = |n: &str| raw.endpoints.contains_key(n);
+    let items = decode_resources::<p::ClusterLoadAssignment>(
+        resp,
+        p::TYPE_ENDPOINT,
+        applied,
+        nack,
+        &mut Vec::new(),
+    );
     for (name, version, la, found) in items {
         let refusal = found.refusal();
         report.add(&name, found.handled());
         if let Some(e) = refusal {
             // 前の宛先のまま（無ければ宛先が無く、503）
-            nack.refused.push(format!("endpoints {name}: {e}"));
+            let kept = if raw.endpoints.contains_key(&name) {
+                KEPT
+            } else {
+                ""
+            };
+            nack.refused.push(format!("endpoints {name}: {e}{kept}"));
             continue;
         }
         let set = translate::endpoint_set(&la, false);
@@ -1215,7 +1233,9 @@ fn apply_workloads(resp: &p::DeltaDiscoveryResponse, report: &mut Report) {
 }
 
 fn apply_secrets(resp: &p::DeltaDiscoveryResponse, nack: &mut Nack, report: &mut Report) {
-    let items = decode_resources::<p::Secret>(resp, p::TYPE_SECRET, nack, &mut Vec::new());
+    use crate::mesh::identity::{cert, roots};
+    let applied = |n: &str| cert(n).is_some() || roots(n).is_some();
+    let items = decode_resources::<p::Secret>(resp, p::TYPE_SECRET, applied, nack, &mut Vec::new());
     for (name, _version, mut sec, found) in items {
         if sec.name.is_empty() {
             sec.name = name.clone();
@@ -1231,8 +1251,17 @@ fn apply_secrets(resp: &p::DeltaDiscoveryResponse, nack: &mut Nack, report: &mut
 /// 断った更新は前のフィルタのまま（無ければ、そのフィルタの在る鎖の要求は 500）。読めない認可の規則は、受け口の認可と同じに葉だけを
 /// 閉じて当てる。
 fn apply_ecds(resp: &p::DeltaDiscoveryResponse, nack: &mut Nack, report: &mut Report) {
-    let items =
-        decode_resources::<p::TypedExtensionConfig>(resp, p::TYPE_ECDS, nack, &mut Vec::new());
+    let applied = |n: &str| {
+        let reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.ecds.get(n).is_some_and(|s| s.filter.load().is_some())
+    };
+    let items = decode_resources::<p::TypedExtensionConfig>(
+        resp,
+        p::TYPE_ECDS,
+        applied,
+        nack,
+        &mut Vec::new(),
+    );
     for (name, version, tc, mut found) in items {
         let name = if tc.name.is_empty() {
             name

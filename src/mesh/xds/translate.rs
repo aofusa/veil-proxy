@@ -1472,7 +1472,11 @@ fn http_cm(
                 if let Some(def) = &cd.default_config {
                     match ecds_filter(&f.name, def) {
                         Ok(fc) => slot.filter.store(Some(Arc::new(fc))),
-                        Err(e) => ftlog::warn!("[mesh] ECDS default for {}: {}", f.name, e),
+                        // 受け口は当てる（届くまでこの鎖の要求は 500）。理由は NACK に載せる
+                        Err(e) => note_closed(format!(
+                            "ECDS default for {}: {e}; requests on this filter chain get a 500 until ECDS delivers the filter",
+                            crate::config::bounded_line(&f.name, crate::config::MAX_PART_BYTES)
+                        )),
                     }
                 }
             }
