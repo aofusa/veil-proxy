@@ -726,7 +726,7 @@ async fn filter_chain(
     #[cfg_attr(not(feature = "wasm"), allow(unused_variables))] ran: &mut WasmRan,
 ) -> Result<super::jwt::JwtOutcome, LocalReply> {
     // B-1306: 正規化・JWT・認可・Wasm・ルートの一致のどれよりも前（除いたヘッダは、どれにも見せない）
-    if ctx.hcm.underscore_names != UnderscoreNames::Allow {
+    if ctx.hcm.underscore_names != UnderscoreNames::Allow && rq.framing.is_some() {
         if let Some(lr) = underscore_names(ctx.hcm.underscore_names, rq) {
             return Err(lr);
         }
