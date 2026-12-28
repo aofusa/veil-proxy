@@ -915,7 +915,6 @@ pub(super) fn same_tls_choice(a: &p::Cluster, b: &p::Cluster) -> bool {
         })
         && a.transport_socket.as_ref().is_none_or(plaintext_socket)
             == b.transport_socket.as_ref().is_none_or(plaintext_socket)
-        && (x.is_empty() || a.load_assignment == b.load_assignment)
 }
 
 fn transport_socket_upstream(
