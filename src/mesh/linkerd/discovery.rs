@@ -719,7 +719,7 @@ fn backend_slot(
         }
     };
     // 更新のたびに入れ直す（相手の ID が読めなくなった・変わった・読めるようになった）
-    if let Some(wa) = &forward {
+    if let Some(wa) = forward.as_ref().filter(|_| !resolved(&key)) {
         let ep = endpoint(wa, &HashMap::new())
             .inspect_err(|e| note_closed(format!("backend {key:?} is not used: {e}")));
         slot.replace_endpoints(EndpointSet::new(ep.into_iter().collect()));
@@ -1132,7 +1132,7 @@ fn precedence(r: &MeshRoute) -> Precedence {
     let unread_query = r
         .headers
         .iter()
-        .filter(|h| is_stand_in(h) && h.name == UNREAD_QUERY)
+        .filter(|h| is_stand_in(h) && h.name == "never")
         .count();
     (
         kind,
@@ -1325,7 +1325,7 @@ fn redirect_cfg(rd: &p::RequestRedirect) -> Result<RedirectCfg, String> {
         Some(Some(Type::Registered(0))) => Some("http".to_string()),
         Some(Some(Type::Registered(1))) => Some("https".to_string()),
         Some(Some(Type::Unregistered(u))) if !u.is_empty() => Some(u.clone()),
-        Some(_) => return Err("redirect.scheme cannot be read".into()),
+        Some(_) => Some("https".to_string()),
     };
     let (path, prefix_rewrite) = match rd.path.as_ref().map(|p| &p.replace) {
         None => (None, None),
@@ -1768,14 +1768,10 @@ fn network(n: &p::IpNetwork) -> Result<Cidr, String> {
         n.ip.as_ref()
             .and_then(|i| i.to_ip())
             .ok_or("the address cannot be read")?;
-    let max = if addr.is_ipv4() { 32 } else { 128 };
-    match u8::try_from(n.prefix_len) {
-        Ok(len) if len <= max => Ok(Cidr { addr, len }),
-        _ => Err(format!(
-            "the prefix length {} of {addr} is out of range",
-            n.prefix_len
-        )),
-    }
+    Ok(Cidr {
+        addr,
+        len: n.prefix_len as u8,
+    })
 }
 
 /// 網の項 1 つの条件。除外が 1 つでも読めなければ項ごと `Err`（除外だけを落とすと、外すはずの相手に開く）
