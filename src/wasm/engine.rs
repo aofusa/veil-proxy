@@ -4248,7 +4248,7 @@ impl Rig<'_> {
         let mut wait = SlotWait::new(slots.map(EngineResidents::share));
         wait.enter().await;
         let instance = loop {
-            if let Some(slots) = slots {
+            if let Some(slots) = slots.filter(|_| store.data().permit.is_none()) {
                 match slots.permit() {
                     Ok(permit) => store.data_mut().permit = Some(permit),
                     Err(quota) => {
@@ -4278,9 +4278,6 @@ impl Rig<'_> {
                 Ok(i) => break i,
                 Err(e) if e.is::<wasmtime::PoolConcurrencyLimitError>() => {
                     // 数えの枠を持ったまま待たない
-                    if let Some(permit) = store.data_mut().permit.take() {
-                        permit.cancel();
-                    }
                     if !wait.again().await {
                         return Err(e.context(FailKind("instantiate")));
                     }
