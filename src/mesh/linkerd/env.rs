@@ -57,7 +57,7 @@ impl DefaultPolicy {
                 )),
             ),
             _ => (
-                DefaultPolicy::Deny,
+                allow(false, everywhere()),
                 Some(format!(
                     "{DEFAULT_POLICY} has an unknown value \"{}\"; it is treated as deny",
                     crate::config::shown(&name)
