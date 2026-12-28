@@ -163,20 +163,28 @@ fn b1067_requests_without_wasm_are_served_while_a_callback_runs_fuel() {
 #[cfg(target_os = "linux")]
 #[test]
 fn b1067_more_requests_than_slots_are_all_served() {
-    /// 起動時のコールバックが数 ms 走るモジュール（インスタンスを作るたびに走るので、何度か譲る）
+    /// 起動時のコールバックが 30 ms 走るモジュール（インスタンスを作るたびに走る）。最初の検査（長くても 10 ms 後）では
+    /// 譲らないので、それより十分に長くして必ず何度も譲らせる（譲らないゲストは枠を持ったまま止まらず、枠が尽きない）。
+    /// 長さは輪の回数でなく時計で決める（機械の速さに依らない）
     const BUSY_START: &str = r#"(module
+  (import "env" "proxy_get_current_time_nanoseconds" (func $now (param i32) (result i32)))
   (memory (export "memory") 1)
   (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 1024))
   (func (export "proxy_on_context_create") (param i32 i32))
   (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
   (func (export "proxy_on_configure") (param i32 i32) (result i32)
-    (local $i i32)
-    (local.set $i (i32.const 2000000))
-    (loop $l (br_if $l (local.tee $i (i32.sub (local.get $i) (i32.const 1)))))
+    (local $end i64)
+    (drop (call $now (i32.const 16)))
+    (local.set $end (i64.add (i64.load (i32.const 16)) (i64.const 30000000)))
+    (loop $l
+      (drop (call $now (i32.const 16)))
+      (br_if $l (i64.lt_u (i64.load (i32.const 16)) (local.get $end))))
     (i32.const 1))
   (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32) (i32.const 0)))"#;
-    const CONNECTIONS: usize = 6;
-    const STREAMS: usize = 16;
+    // 枠 2 つに 16 本。2 つずつ重なって進むので仕事の合計は約 0.3 秒（待つ時間の上限の約 1 秒より十分に短い）。待たない形は
+    // 3 本目から断り、順番を待たない形（約 127 ms）も後ろの要求を断る
+    const CONNECTIONS: usize = 2;
+    const STREAMS: usize = 8;
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let ports = Ports::alloc();
@@ -184,7 +192,7 @@ fn b1067_more_requests_than_slots_are_all_served() {
     std::fs::write(&wat, BUSY_START).unwrap();
     let mut config = listeners_toml(ports, &cert, &key);
     config.push_str(&format!(
-        "\n[wasm]\nenabled = true\n[wasm.defaults.pooling]\ntotal_memories = 8\n\
+        "\n[wasm]\nenabled = true\n[wasm.defaults.pooling]\ntotal_memories = 2\n\
          \n[[wasm.modules]]\nname = \"busy\"\npath = \"{}\"\nfailure_policy = \"fail_closed\"\n\
          \n[[route]]\nmodules = [\"busy\"]\n[route.conditions]\npath = \"/busy\"\n\
          [route.action]\ntype = \"Respond\"\nbody = \"ok\"\n",
