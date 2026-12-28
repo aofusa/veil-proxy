@@ -234,8 +234,7 @@ impl SlotWait {
     /// 枠を取れなかった: きっかけを待って、もう 1 度作りに行くなら真。偽ならあきらめる
     pub(super) async fn again(&mut self) -> bool {
         if self.seat.is_some() {
-            // このきっかけは使い終わった
-            WORKER.with(|w| w.cue.set(Cue::None));
+            WORKER.with(|w| w.cue.set(Cue::Idle));
             self.nap_at = None;
             self.cued += u32::from(self.by_freed);
             if self.cued >= MAX_CUED {
