@@ -526,11 +526,13 @@ fn b1251_tls_client_that_does_not_close_is_closed_after_the_grace_period() {
             assert_eq!(c.event(), H2Event::GoAway(1, 0));
             assert_eq!(c.event(), H2Event::Reset(3, REFUSED_STREAM));
             assert_eq!(c.event(), H2Event::Closed);
-            // 読み捨ての間が終わるまで、ソケットを開けておく
+            // 送信側を閉じたメッシュへ、読み捨てられるはずの物を送り、読み捨ての間が終わるまでソケットを開けておく。長さ 0 の
+            // 読み取りはデータが届くと 0 を返すので、読み捨てがバッファを持たなければ、ここですぐ閉じる
+            c.window(0, 1).flush();
             std::thread::sleep(Duration::from_secs(2));
         })
         .await;
-        // 期限の 5 秒 + 読み捨ての 500 ms。すぐ閉じると 5 秒で終わる（下限だけを見るので、遅い機械でも落ちない）
+        // 期限の 5 秒 + 読み捨ての 500 ms。届いた物ですぐ閉じると 5 秒で終わる（下限だけを見るので、遅い機械でも落ちない）
         let took = ended - started.lock().unwrap().expect("the request was sent");
         assert!(took >= Duration::from_millis(5_350), "{took:?}");
     });
