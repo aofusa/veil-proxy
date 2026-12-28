@@ -855,7 +855,8 @@ fn plaintext_socket(ts: &p::TransportSocket) -> bool {
     }
 }
 
-/// クラスタが、上流への接続のどれかに TLS を求めるか（読めない送り方も、求める側に数える）
+/// クラスタが、上流への接続のどれかに TLS を求めるか（読めない送り方も、求める側に数える）。断った更新の側に使う
+/// ので、TLS を多めに言ってよい
 // F-431
 pub(super) fn asks_for_tls(c: &p::Cluster) -> bool {
     let matched = c.transport_socket_matches.iter();
@@ -868,7 +869,8 @@ pub(super) fn asks_for_tls(c: &p::Cluster) -> bool {
 
 /// クラスタに平文で送る道が在るか。数え方は、変換（[`cluster_with`]）と接続先ごとの選び方（`ClusterCfg::tls_for`）に
 /// 合わせる: 一致の表を前から見て、条件の空の項（文字列の値が 1 つも無い物も空）で終わり。抜ければ `transport_socket`。
-/// ORIGINAL_DST の相手はメタデータを持たないので、条件の在る項は当たらない
+/// ORIGINAL_DST の相手はメタデータを持たないので、条件の在る項は当たらない。当てた版に使うので、平文の道を多めに言って
+/// よい
 // F-431
 pub(super) fn allows_plaintext(c: &p::Cluster) -> bool {
     let original_dst = c.r#type == 4;
@@ -888,6 +890,32 @@ pub(super) fn allows_plaintext(c: &p::Cluster) -> bool {
         }
     }
     c.transport_socket.as_ref().is_none_or(plaintext_socket)
+}
+
+/// クラスタの 2 つの版で、相手ごとの平文・TLS の分かれ方が同じか。種類、一致の表の条件の並び、項ごとと表を抜けた時の
+/// 平文かどうか、表が在れば接続先（静的・DNS のクラスタは、接続先のメタデータが送り方を選ぶ）を比べる。TLS の中身
+/// （CA・SAN・SNI）は比べない
+// F-431
+pub(super) fn same_tls_choice(a: &p::Cluster, b: &p::Cluster) -> bool {
+    let (x, y) = (&a.transport_socket_matches, &b.transport_socket_matches);
+    a.r#type == b.r#type
+        && x.len() == y.len()
+        && x.iter().zip(y).all(|(x, y)| {
+            // `match` の無い項と、欄の無い `match` は同じ
+            x.r#match
+                .as_ref()
+                .map(|s| &s.fields)
+                .filter(|m| !m.is_empty())
+                == y.r#match
+                    .as_ref()
+                    .map(|s| &s.fields)
+                    .filter(|m| !m.is_empty())
+                && x.transport_socket.as_ref().is_some_and(plaintext_socket)
+                    == y.transport_socket.as_ref().is_some_and(plaintext_socket)
+        })
+        && a.transport_socket.as_ref().is_none_or(plaintext_socket)
+            == b.transport_socket.as_ref().is_none_or(plaintext_socket)
+        && (x.is_empty() || a.load_assignment == b.load_assignment)
 }
 
 fn transport_socket_upstream(
