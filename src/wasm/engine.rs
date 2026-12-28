@@ -4213,7 +4213,7 @@ impl Rig<'_> {
         }
         let instance = loop {
             // start 関数の譲りも I/O を取り込む（B-1067）
-            match drive_guest(instance_pre.instantiate_async(&mut store)).await {
+            match instance_pre.instantiate_async(&mut store).await {
                 Ok(i) => break i,
                 Err(e)
                     if backoff_ms <= INSTANTIATE_RETRY_MAX_MS
