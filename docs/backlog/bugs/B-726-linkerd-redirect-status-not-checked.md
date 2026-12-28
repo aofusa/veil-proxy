@@ -16,7 +16,7 @@
 ## 直し（2026-12-28。F-431 の U5-2）
 
 - 状態は 300〜399 だけ使う。範囲の外、65535 を超えるポート、読めない方式・パスの書き換えは、その規則を 500 にする（切り詰めない）。
-  状態の省略は 301（B-1328）。[B-1225](B-1225-mesh-linkerd-redirect-status-truncated.md) も同じ直し。
+  状態の省略は 301（[B-1328](B-1328-mesh-linkerd-redirect-default-302.md)）。[B-1225](B-1225-mesh-linkerd-redirect-status-truncated.md) も同じ直し。
 - 試験: `b1033_an_unreadable_redirect_closes_its_rule_only`・`b1033_readable_redirects_keep_their_meaning`（`src/mesh/linkerd/rules_tests.rs`）。
 
 ## 関連
