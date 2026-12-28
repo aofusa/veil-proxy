@@ -1919,7 +1919,7 @@ fn known_overrides(m: &HashMap<String, p::Any>) -> R<()> {
             "unsupported typed_per_filter_config \"{}\"",
             crate::config::shown(k)
         )),
-        None => Ok(()),
+        _ => Ok(()),
     }
 }
 
