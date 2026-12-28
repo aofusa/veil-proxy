@@ -649,7 +649,7 @@ fn decide(
     };
     m.counted_to = now;
     m.cpu_mark = cpu_now;
-    if m.run >= m.budget {
+    if !first && m.run >= m.budget {
         return Decision::OutOfCpu;
     }
     if now.saturating_duration_since(m.armed_at) >= m.wall {
