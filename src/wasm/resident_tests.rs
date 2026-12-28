@@ -82,14 +82,29 @@ pub(super) fn note_failure(e: Option<&anyhow::Error>) {
     }
 }
 
+/// probe: fd の上限を OpenBSD の既定（soft 128・hard 1024）にする
+fn probe_low_fds() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let limit = libc::rlimit {
+            rlim_cur: 128,
+            rlim_max: 1024,
+        };
+        // SAFETY: probe only; `limit` is an initialized struct that setrlimit reads
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+    });
+}
+
 /// 非同期のランタイムを起こせるか（io_uring がサンドボックスで拒まれる環境では飛ばす）
 #[cfg(all(veil_rt_uring, target_os = "linux"))]
 fn runtime_available() -> bool {
+    probe_low_fds();
     crate::runtime::ring::IoUring::new(8, 0).is_ok()
 }
 
 #[cfg(not(all(veil_rt_uring, target_os = "linux")))]
 fn runtime_available() -> bool {
+    probe_low_fds();
     true
 }
 
