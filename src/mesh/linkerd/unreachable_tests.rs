@@ -19,7 +19,8 @@ use futures::future::join_all;
 use prost::Message;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::sync::atomic::AtomicUsize;
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicU32, AtomicUsize};
 
 /// 応答 1 つの中身
 #[derive(Clone)]
@@ -45,6 +46,15 @@ pub(super) fn bad() -> Act {
 /// 購読 1 回への答え。終わりの無い物は、ストリームを開いたままにする
 pub(super) type Answer = Vec<Act>;
 
+/// 繋ぐと必ず拒否され、どの試験も待ち受けない番地。呼ぶたびに違う番地を返す（繋いだ接続は番地を鍵にして持つので、
+/// `Control` ごとに違う物が要る）。ポート 1 は `bind(:0)` が配らず、誰も bind しない
+// B-1348: bind して捨てたポートは、並んで走るほかの試験の `bind(:0)` に配られ、再接続がその受け口に届く
+fn refused_addr() -> SocketAddr {
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    SocketAddr::from((Ipv4Addr::from(0x7f01_0000 + n), 1))
+}
+
 pub(super) struct Control {
     pub(super) cfg: Arc<Config>,
     /// 購読ごとの答え。最後の物は繰り返す
@@ -56,9 +66,8 @@ pub(super) struct Control {
 impl Control {
     /// `answers` を順に答える制御プレーン
     pub(super) fn new(default_policy: &str, answers: Vec<Answer>) -> Self {
+        let ctl = Self::at(refused_addr(), default_policy);
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = l.local_addr().unwrap();
-        let ctl = Self::at(addr, default_policy);
         ctl.plug(&l, &policy_target(&ctl.cfg), answers);
         ctl
     }
@@ -66,7 +75,7 @@ impl Control {
     /// `answers` を順に答える、宛先の制御プレーン
     pub(super) fn destination(answers: Vec<Answer>) -> Self {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = l.local_addr().unwrap();
+        let addr = refused_addr();
         let mut ctl = Self::at(addr, "deny");
         let mut cfg = Config::for_test("deny");
         cfg.dst_addr = addr.to_string();
@@ -92,8 +101,7 @@ impl Control {
 
     /// 繋がらない制御プレーン
     pub(super) fn unreachable(default_policy: &str) -> Self {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        Self::at(l.local_addr().unwrap(), default_policy)
+        Self::at(refused_addr(), default_policy)
     }
 
     pub(super) fn at(addr: SocketAddr, default_policy: &str) -> Self {
@@ -253,6 +261,31 @@ pub(super) fn in_policy(open: bool) -> Act {
 pub(super) fn told_about(told: &std::collections::BTreeSet<String>, what: &str) -> Vec<String> {
     let what = format!("{what}: ");
     told.iter().filter(|l| l.contains(&what)).cloned().collect()
+}
+
+/// B-1348: 制御プレーンの番地は、ほかの試験の `bind("127.0.0.1:0")` に配られず（IP が 127.0.0.1 でなく、ポートは配る範囲の
+/// 外）、繋ぐと拒否され、`Control` ごとに違う
+#[test]
+fn b1348_a_controller_address_is_never_given_to_another_listener() {
+    run(async {
+        let unreachable = Control::unreachable("deny");
+        let policy = Control::new("deny", vec![vec![Status(14)]]);
+        let destination = Control::destination(vec![vec![Status(14)]]);
+        let mut seen = std::collections::HashSet::new();
+        for addr in [
+            &unreachable.cfg.policy_addr,
+            &policy.cfg.policy_addr,
+            &destination.cfg.dst_addr,
+        ] {
+            let addr: SocketAddr = addr.parse().unwrap();
+            assert!(addr.ip().is_loopback(), "{addr}");
+            assert_ne!(addr.ip(), Ipv4Addr::LOCALHOST, "{addr}");
+            assert!(addr.port() < 1024, "{addr}");
+            let e = std::net::TcpStream::connect(addr).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::ConnectionRefused, "{addr}");
+            assert!(seen.insert(addr), "shared by two controllers: {addr}");
+        }
+    });
 }
 
 /// 誤りの種類が、呼び手まで残る
