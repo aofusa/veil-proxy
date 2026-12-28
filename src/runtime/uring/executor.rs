@@ -1423,9 +1423,9 @@ pub(crate) fn reap_ready() {
     raw_io_reaped();
 }
 
-/// 譲ったゲスト（Wasm のコールバック）を列へ戻す前に、届いた完了とタイマーを取り込む（B-1067。呼ぶのは
-/// `wasm::metering::call_guest` だけ）。実行器の輪には何も足さない。中身は [`reap_ready`]（取り込む物が無ければシステムコールを
-/// 打たない）
+/// 譲ったゲスト（Wasm のコールバック）を列へ戻す前に、届いた完了とタイマーを取り込む（B-1067。呼ぶのは、ゲストの
+/// 呼び出しとインスタンスの作成が通る `wasm::metering::drive_guest` だけ）。実行器の輪には何も足さない。中身は [`reap_ready`]
+/// （取り込む物が無ければシステムコールを打たない）
 #[cfg(feature = "wasm")]
 pub(crate) fn reap_for_guest_yield() {
     reap_ready();

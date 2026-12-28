@@ -26,7 +26,7 @@
 //! 借用の決まり: `LOCAL`・`RETIRED`・`Resident::state` を借りている間に、ゲストの呼び出し・await・Store の破棄・`spawn`・`wake` を
 //! しない（どれも、ここへ戻って来得る）。
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
@@ -37,10 +37,11 @@ use std::time::{Duration, Instant};
 
 use wasmtime::{Instance, Store};
 
-use super::context::{HostState, HttpContext};
+use super::context::{HostState, HttpCalls, HttpContext};
 use super::exports::{self, Callback, ChainIo, LogView, Step};
 use super::metering::{Budget, Limits, Window};
 use super::resident_set::EngineResidents;
+use super::root::Root;
 use super::runner::{Guest, Job, Runner};
 use super::types::PendingHttpCall;
 use super::wait_list::WaitList;
@@ -127,11 +128,19 @@ pub(crate) struct InstanceSlot {
     /// どのルートも使わなくなった組の持ち主（このインスタンスを使う要求が残っている間だけ、持ち主も残す。
     /// [`State::Leaving`]）
     owner: RefCell<Option<Rc<Resident>>>,
+    /// root の周期と、待たない `http_call`（インスタンスの無い枠は `None`）
+    root: Option<Rc<Root>>,
+    /// このスレッドの中の番号（[`super::root::register`]）
+    id: Cell<u32>,
 }
 
 impl InstanceSlot {
     /// インスタンスの無い（借りられている状態の）枠
-    fn empty(configuration: Arc<[u8]>, reload: Option<Arc<AtomicU64>>) -> Rc<Self> {
+    fn empty(
+        configuration: Arc<[u8]>,
+        reload: Option<Arc<AtomicU64>>,
+        root: Option<Rc<Root>>,
+    ) -> Rc<Self> {
         Rc::new(Self {
             inst: RefCell::new(None),
             waiters: WaitList::new(),
@@ -143,12 +152,14 @@ impl InstanceSlot {
             configuration,
             reload,
             owner: RefCell::new(None),
+            root,
+            id: Cell::new(0),
         })
     }
 
     /// 初めから死んでいる枠（インスタンスを借りられずに段を飛ばした要求の印。以後の段も呼ばない）
     pub(crate) fn lost(configuration: Arc<[u8]>) -> Rc<Self> {
-        let slot = Self::empty(configuration, None);
+        let slot = Self::empty(configuration, None, None);
         slot.dead.set(true);
         slot
     }
@@ -156,7 +167,17 @@ impl InstanceSlot {
     /// 試験用: インスタンスの無い枠
     #[cfg(test)]
     pub(crate) fn for_test(configuration: Arc<[u8]>) -> Rc<Self> {
-        Self::empty(configuration, None)
+        Self::empty(configuration, None, None)
+    }
+
+    /// [`Root`]（組のもの）
+    pub(super) fn root(&self) -> Option<&Rc<Root>> {
+        self.root.as_ref()
+    }
+
+    /// [`super::root::register`] の番号
+    pub(super) fn id(&self) -> u32 {
+        self.id.get()
     }
 
     /// 空いているインスタンスを借りる（塞がっている・捨てられていれば `None`）
@@ -271,6 +292,13 @@ impl InstanceSlot {
         !self.pending_delete.borrow().is_empty()
     }
 
+    /// `context_id` が消す予定に在れば、取り出して真
+    pub(crate) fn take_pending_delete(&self, context_id: i32) -> bool {
+        let mut pending = self.pending_delete.borrow_mut();
+        let found = pending.iter().position(|&d| d == context_id);
+        found.map(|i| pending.swap_remove(i)).is_some()
+    }
+
     /// 消す予定の context を `max` 個まで取り出す
     pub(crate) fn take_pending_deletes(&self, max: usize) -> Vec<i32> {
         let mut pending = self.pending_delete.borrow_mut();
@@ -345,6 +373,9 @@ impl Drop for Acquire<'_> {
 
 /// インスタンスを 1 つ作るフューチャ（起動時のコールバックまで。何も借りない）
 pub(crate) type Start = Pin<Box<dyn Future<Output = anyhow::Result<PooledInstance>>>>;
+
+/// [`Start`] を何度でも作る（エンジンを借りない）
+pub(crate) type Starter = Box<dyn Fn() -> Start>;
 
 /// インスタンスを作っている 1 回の試み。待っている要求の誰かが進め、終わったら全員が同じ結果を受け取る
 struct Attempt {
@@ -471,6 +502,17 @@ pub(crate) struct Resident {
     engine: Arc<EngineResidents>,
     /// 今の設定のどのルートも使わない（前の設定で始まった要求だけが使う）
     leaving: Cell<bool>,
+    /// インスタンスの作り方（初めて作るときに置く）
+    starter: OnceCell<Starter>,
+    /// root の周期と、待たない `http_call`
+    root: Rc<Root>,
+}
+
+/// 周期のタスクは、弱い参照でしか持ち主を見ない。長い周期で眠っていても、ここで終わる
+impl Drop for Resident {
+    fn drop(&mut self) {
+        self.root.close();
+    }
 }
 
 enum State {
@@ -567,6 +609,34 @@ impl Resident {
         self.live_for(true, start).await.map(drop)
     }
 
+    /// インスタンスを作るフューチャ。作り方は、初めてのときだけ `make` で作る
+    pub(super) fn start_with(&self, make: impl FnOnce() -> Starter) -> Start {
+        self.starter.get_or_init(make)()
+    }
+
+    /// 新しい要求が使う、今のインスタンスの枠（作っている途中・死んでいる・まだ無いなら `None`）
+    pub(super) fn live_slot(&self) -> Option<Rc<InstanceSlot>> {
+        match &*self.state.borrow() {
+            State::Live(slot) if !slot.is_dead() => Some(Rc::clone(slot)),
+            _ => None,
+        }
+    }
+
+    /// 要求を待たずに、無くなったインスタンスを作り直す（周期のタスクから）。今のものが在る・誰かが作っている途中・どの
+    /// ルートも使わないなら、何もしない（`None`）
+    pub(super) async fn restart(self: &Rc<Self>) -> Option<anyhow::Result<()>> {
+        let gone = match &*self.state.borrow() {
+            State::Empty => true,
+            State::Live(slot) => slot.is_dead(),
+            State::Building(_) | State::Leaving(_) => false,
+        };
+        let starter = self.starter.get()?;
+        if !gone || self.leaving.get() {
+            return None;
+        }
+        Some(self.live_for(true, starter).await.map(drop))
+    }
+
     /// インスタンスを作っている間に待つ人の列の様子（試験用）
     #[cfg(test)]
     pub(super) fn start_queue(&self) -> Option<super::wait_list::Stats> {
@@ -591,9 +661,21 @@ impl Resident {
     ) -> Result<Rc<InstanceSlot>, Rc<anyhow::Error>> {
         let current = matches!(&*self.state.borrow(), State::Building(a) if Rc::ptr_eq(a, attempt));
         match r {
-            Ok(inst) => {
-                let slot =
-                    InstanceSlot::empty(Arc::clone(&self.configuration), self.reload.clone());
+            Ok(mut inst) => {
+                let slot = InstanceSlot::empty(
+                    Arc::clone(&self.configuration),
+                    self.reload.clone(),
+                    Some(Rc::clone(&self.root)),
+                );
+                let id = super::root::register(&slot);
+                slot.id.set(id);
+                // B-966: 起動の間に出した呼び出しも、これからの要求が待たずに残す呼び出しも、このインスタンスの root のもの。
+                // B-967: 起動の間に置いた周期
+                let ctx = &mut inst.guest.store.data_mut().http_ctx;
+                ctx.http_calls = HttpCalls::Root(id);
+                let period = ctx.tick_period_ms;
+                ctx.recycle();
+                ctx.leave_root_callback();
                 slot.release(inst);
                 if current && self.leaving.get() && unwanted {
                     // 作っている間に、どのルートも使わなくなった: このまま無くなる。交代したものに数えると、処理中の
@@ -604,6 +686,7 @@ impl Resident {
                     self.note_retired(&slot);
                 } else if current {
                     self.set_state(State::Live(Rc::clone(&slot)));
+                    self.root.follow(id, period);
                 }
                 Ok(slot)
             }
@@ -709,6 +792,7 @@ impl Resident {
     /// どのルートも使わなくなった: 今のインスタンスを、使っている要求だけに持たせる（誰も使っていなければ、ここで落ちる）
     fn leave(self: &Rc<Self>) {
         self.leaving.set(true);
+        self.root.close();
         let slot = self.state.borrow().slot();
         if let Some(slot) = slot {
             self.hand_over(&slot);
@@ -795,6 +879,7 @@ pub(crate) struct ResidentPool {
     /// モジュールの名前
     module: Arc<str>,
     engine: Arc<EngineResidents>,
+    limits: Limits,
 }
 
 struct LocalEntry {
@@ -886,7 +971,12 @@ pub(crate) fn release_local() {
 }
 
 impl ResidentPool {
-    pub(crate) fn new(module: Arc<str>, engine: Arc<EngineResidents>, fail_reload: bool) -> Self {
+    pub(crate) fn new(
+        module: Arc<str>,
+        engine: Arc<EngineResidents>,
+        fail_reload: bool,
+        limits: Limits,
+    ) -> Self {
         Self {
             id: NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed),
             alive: Arc::new(()),
@@ -894,6 +984,7 @@ impl ResidentPool {
             fail_reload,
             module,
             engine,
+            limits,
         }
     }
 
@@ -971,7 +1062,7 @@ impl ResidentPool {
                     return r;
                 }
             }
-            let r = Rc::new(Resident {
+            let r = Rc::new_cyclic(|resident| Resident {
                 configuration: Arc::clone(configuration),
                 state: RefCell::new(State::Empty),
                 generation: Cell::new(generation),
@@ -979,6 +1070,8 @@ impl ResidentPool {
                 pool: self.id,
                 engine: Arc::clone(&self.engine),
                 leaving: Cell::new(leaving),
+                starter: OnceCell::new(),
+                root: Root::new(Arc::clone(&self.module), self.limits, Weak::clone(resident)),
             });
             if leaving {
                 entry.leaving.retain(|r| r.strong_count() > 0);
@@ -994,7 +1087,8 @@ impl ResidentPool {
     #[cfg(test)]
     pub(crate) fn for_test(fail_reload: bool) -> Self {
         let engine = EngineResidents::new(&Default::default(), None, 0);
-        Self::new(Arc::from("test"), Arc::new(engine), fail_reload)
+        let limits = Limits::new(&Default::default());
+        Self::new(Arc::from("test"), Arc::new(engine), fail_reload, limits)
     }
 
     /// このスレッドの今のインスタンスの枠（試験用）
@@ -1011,6 +1105,18 @@ impl ResidentPool {
                 })
                 .collect()
         })
+    }
+
+    /// このスレッドの今のインスタンスの [`Root`]（試験用）
+    #[cfg(test)]
+    pub(super) fn root(&self) -> Option<Rc<Root>> {
+        self.live_slots().first().and_then(|s| s.root.clone())
+    }
+
+    /// このスレッドの今のインスタンスを、コールバックが借りているか（試験用）
+    #[cfg(test)]
+    pub(super) fn lent(&self) -> bool {
+        self.live_slots().iter().any(|s| s.inst.borrow().is_none())
     }
 
     /// このスレッドが新しい要求に使うインスタンスの数（試験用）
@@ -1160,8 +1266,8 @@ impl Abandoned {
         // 続けて呼んだ段の結果（本文・ヘッダ・ローカル応答）を受け取る要求はもういない
         exports::clear_chain(&mut guest.store);
         let ctx = &mut guest.store.data_mut().http_ctx;
-        ctx.release_http_calls();
         ctx.recycle();
+        ctx.leave_root_callback();
         let Some(slot) = slot.0.take() else {
             return;
         };
@@ -1238,12 +1344,10 @@ impl Lease {
         created: bool,
     ) -> Self {
         let PooledInstance {
-            mut guest,
+            guest,
             runner,
             next_context_id,
         } = inst;
-        // B-959: 段の終わり（`release`）まで、`http_call` を context に溜める
-        guest.store.data_mut().http_ctx.http_calls_held = true;
         Lease {
             guest,
             context_id,
@@ -1345,15 +1449,16 @@ impl Lease {
     pub(crate) fn release(mut self) {
         // B-1153: 段の結果はストアに在る。返す前に取り出す（残すと、次の要求の段が置き直すときに失われる）
         debug_assert!(!self.store().data().exports.chain_io.holds_results());
-        self.ctx_mut().release_http_calls();
         let Some(Home {
             runner,
             mut slot,
             next_context_id,
         }) = self.home.take()
         else {
+            self.ctx_mut().release_http_calls();
             return;
         };
+        // B-959: ワーカーが行わなかった `http_call` も、ここで root へ渡る
         self.ctx_mut().recycle();
         if let Some(slot) = slot.0.take() {
             slot.release(PooledInstance {
@@ -1399,13 +1504,15 @@ impl Lease {
             runner,
             next_context_id,
         });
-        let one_shot = OneShot((!self.request_scoped).then(|| (Rc::clone(&slot), self.context_id)));
         let waiting = Waiting::Returned {
-            slot,
             ctx,
-            one_shot,
+            place: Place {
+                slot,
+                context_id: self.context_id,
+                one_shot: !self.request_scoped,
+                token: Some(call.token),
+            },
             budget,
-            context_id: self.context_id,
         };
         Ok((Parked(waiting), call))
     }
@@ -1418,23 +1525,31 @@ enum Waiting {
     /// 使い回さないモジュール: 持ったまま待つ
     Fresh(Lease),
     Returned {
-        slot: Rc<InstanceSlot>,
-        /// 取り出した要求の状態。待っている間に要求が落ちたら、始めていない `http_call` は tick のスレッドへ移る
-        /// （`HttpContext` の `Drop`。B-959）
+        /// 取り出した要求の状態。待っている間に要求が落ちたら、始めていない `http_call` は root へ渡る（`HttpContext` の
+        /// `Drop`。B-959）。そのとき枠が要るので、`place` より先に落とす
         ctx: Box<HttpContext>,
-        one_shot: OneShot,
+        place: Place,
         budget: Budget,
-        context_id: i32,
     },
 }
 
-/// 要求の並びに載っていない context。待っている間に要求が落ちたら、次に使うときに消す
-struct OneShot(Option<(Rc<InstanceSlot>, i32)>);
+/// 応答を待つ要求の、戻る context
+struct Place {
+    slot: Rc<InstanceSlot>,
+    context_id: i32,
+    /// 要求の並びに載っていない context（待っている間に要求が落ちたら、次に使うときに消す）
+    one_shot: bool,
+    /// 待っている呼び出し（応答を届けられるようになったら外す）
+    token: Option<u32>,
+}
 
-impl Drop for OneShot {
+impl Drop for Place {
     fn drop(&mut self) {
-        if let Some((slot, id)) = self.0.take() {
-            slot.end_context(id);
+        if let Some(token) = self.token {
+            if self.one_shot {
+                self.slot.end_context(self.context_id);
+            }
+            super::root::cancel(&self.slot, self.context_id, token);
         }
     }
 }
@@ -1451,20 +1566,19 @@ impl Parked {
                 super::metering::rearm_wall(lease.store_mut(), limits, Window::Callback);
                 Ok(lease)
             }
+            // 途中で落ちたら後の方から落ちる（`ctx` を `place` より先に）
             Waiting::Returned {
-                slot,
+                mut place,
                 mut ctx,
-                mut one_shot,
                 budget,
-                context_id,
             } => {
-                let inst = match slot.lend(&mut QueueWait::new()).await {
+                let inst = match place.slot.lend(&mut QueueWait::new()).await {
                     Ok(inst) => inst,
                     Err(why) => return Err((ctx, why)),
                 };
-                let request_scoped = one_shot.0.take().is_none();
-                let mut lease =
-                    Lease::pooled(Rc::clone(&slot), inst, context_id, request_scoped, true);
+                place.token = None;
+                let slot = Rc::clone(&place.slot);
+                let mut lease = Lease::pooled(slot, inst, place.context_id, !place.one_shot, true);
                 if let Err(e) = budget.restore(lease.store_mut(), limits) {
                     ftlog::debug!("[wasm] could not restore the CPU budget: {:#}", e);
                     lease.fail();
@@ -1472,8 +1586,7 @@ impl Parked {
                 }
                 lease.ctx_mut().swap_request(&mut ctx);
                 // 入れ替えて出てきた空の context は、次に待つ要求が使う
-                ctx.http_calls_held = false;
-                let old = slot.spare.borrow_mut().replace(ctx);
+                let old = place.slot.spare.borrow_mut().replace(ctx);
                 drop(old);
                 Ok(lease)
             }

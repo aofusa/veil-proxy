@@ -149,6 +149,8 @@ pub struct ModuleRegistry {
     pulley: bool,
     /// 使い回すインスタンスの組と、インスタンスの枠（F-425）
     residents: Arc<EngineResidents>,
+    /// コールバックの上限（使い回すインスタンスの root のコールバックに入れる）
+    limits: super::metering::Limits,
 }
 
 impl ModuleRegistry {
@@ -184,6 +186,7 @@ impl ModuleRegistry {
             modules: std::collections::HashMap::default(),
             pulley,
             residents,
+            limits: super::metering::Limits::new(config),
         };
 
         // Load all modules
@@ -397,6 +400,7 @@ impl ModuleRegistry {
                 name,
                 Arc::clone(&self.residents),
                 failure_policy == super::types::FailurePolicy::FailReload,
+                self.limits,
             ),
             data_files: Arc::new(data_files),
             shared_data: super::shared_data::for_module(&config.name),

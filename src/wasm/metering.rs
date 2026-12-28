@@ -537,6 +537,22 @@ impl YieldClock {
     }
 }
 
+/// `run` が走った時間（[`crate::runtime`] へ譲っていた間を除く）を `used` に足しながら進める。
+///
+/// `clock` の数え（[`Meter::run`]）は使わない: エポックの検査に届いた時にしか足さず（約 10 ms より短いコールバックは 0 の
+/// まま）、コールバックごとに 0 へ戻る。燃料も、インタープリタでは時間の 10〜30 分の 1 になる。poll のたびに時計を 2 回読む
+/// ので、root の周期の仕事だけに使う（要求のコールバックには使わない）
+pub(super) async fn timed<F: Future>(used: &mut Duration, run: F) -> F::Output {
+    let mut run = std::pin::pin!(run);
+    std::future::poll_fn(|cx| {
+        let started = Instant::now();
+        let r = run.as_mut().poll(cx);
+        *used += started.elapsed();
+        r
+    })
+    .await
+}
+
 /// `fuel` で、直前のコールバックが使った燃料（`clock` は数えないので `None`）
 pub(crate) fn fuel_consumed(
     store: impl AsContext<Data = HostState>,

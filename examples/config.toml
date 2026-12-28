@@ -1818,8 +1818,9 @@ watch = false
 # # root context の状態が要求をまたいで残る）。ワーカーごと・module_configuration の内容ごとに 1 つのインスタンスを
 # # 処理中の要求で共有し、コールバックが走っている間、同じモジュールと設定を使うほかの要求は待つ（1 つの段で約 1 秒まで。
 # # 超えると failure_policy に依らず 503）。トラップしたインスタンスは捨てて作り直し、そこに context を持っていた処理中の
-# # 要求は次の段で failure_policy に従う。proxy_on_tick・proxy_on_queue_ready は true でも呼ばれない。要求の間で
-# # モジュールのメモリを共有してはならないフィルタは false のままにする。
+# # 要求は次の段で failure_policy に従う。proxy_on_tick（周期の処理）と、起動の間や待たない要求の段が出した http_call の
+# # 応答は、true のときだけ、要求と同じインスタンスの root に届く（ワーカーごとに 1 つずつ動く）。proxy_on_queue_ready は
+# # true でも呼ばれない。要求の間でモジュールのメモリを共有してはならないフィルタは false のままにする。
 # instance_reuse = false
 #
 # # このモジュールが失敗したときの扱い（[wasm.defaults] の failure_policy を上書き）

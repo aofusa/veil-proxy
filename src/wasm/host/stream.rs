@@ -159,14 +159,14 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
     )?;
 
     // proxy_set_tick_period_milliseconds
-    // Sets the timer period for periodic on_tick callbacks
-    // Currently stores the value but tick callbacks are not yet implemented
+    // Sets the timer period for periodic on_tick callbacks. Only the instances of `instance_reuse` modules get them
+    // (B-967: `HttpContext::set_tick_period`).
     linker.func_wrap(
         "env",
         "proxy_set_tick_period_milliseconds",
         |mut caller: Caller<'_, HostState>, period_ms: i32| -> i32 {
             let state = caller.data_mut();
-            state.http_ctx.tick_period_ms = period_ms as u32;
+            state.http_ctx.set_tick_period(period_ms as u32);
             if period_ms > 0 {
                 ftlog::debug!("WASM module requested tick period: {}ms", period_ms);
             }
