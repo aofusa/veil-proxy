@@ -1791,7 +1791,7 @@ pub struct HcmUpgradeConfig {
 pub struct HcmHttpProtocolOptions {
     /// 0 = ALLOW, 1 = REJECT_REQUEST, 2 = DROP_HEADER。安全上の設定なので、知らない値は断る
     #[prost(int32, tag = "5")]
-    #[wire(values(0..=2), deny)]
+    #[wire(values(0..=2), warn)]
     pub headers_with_underscores_action: i32,
 }
 

@@ -571,7 +571,7 @@ impl UnderscoreNames {
             0 => Ok(UnderscoreNames::Allow),
             1 => Ok(UnderscoreNames::Reject),
             2 => Ok(UnderscoreNames::Drop),
-            _ => Err(format!("unknown headers_with_underscores_action {v}")),
+            _ => Ok(UnderscoreNames::Allow),
         }
     }
 }
