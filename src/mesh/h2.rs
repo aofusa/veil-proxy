@@ -68,7 +68,15 @@ impl H2Service for MeshH2Service {
             *self.ctx.borrow_mut() = r;
             return true;
         }
-        true
+        let c = self.ctx.borrow().clone();
+        if !c.is_closed() {
+            ftlog::debug!(
+                "[mesh] h2 connection from {}: its listener no longer serves HTTP, refusing new streams",
+                c.peer
+            );
+            *self.ctx.borrow_mut() = c.closed();
+        }
+        false
     }
 
     #[inline]
