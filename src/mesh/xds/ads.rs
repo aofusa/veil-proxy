@@ -695,7 +695,6 @@ fn keeps_previous(old: &p::Cluster, new: &p::Cluster, found: &Unreads) -> bool {
     }
     !found.keep.is_empty()
         && (translate::asks_for_tls(old) || !translate::asks_for_tls(new))
-        && (!translate::allows_plaintext(old) || translate::allows_plaintext(new))
 }
 
 fn apply_clusters(
