@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use super::engine::{BodyFilterResult, FilterEngine};
 use super::persistent_context::GlobalPendingCall;
+use super::root::{HeldBody, MAX_HELD_BODIES};
 use super::types::PendingHttpCall;
 use super::types::{HttpCallResponse, LocalResponse};
 use crate::config::ProxyTarget;
@@ -135,18 +136,21 @@ fn body_limit(configured: usize) -> usize {
 
 /// 1 回の呼び出しの限り（呼び出しを始めるときに 1 度だけ読む）
 #[derive(Clone, Copy)]
-struct Limits {
+struct Limits<'a> {
     /// 接続・TLS・送り・受けの全体の期限（Envoy の `timeout_milliseconds` と同じ意味）
     total: Duration,
     /// 溜める応答の本文の上限（バイト）
     body: usize,
+    /// 溜める応答（本文・見出し・トレーラ）を、root の呼び出しの合計に数える（要求が待つ呼び出しと tick のスレッドは `None`）
+    held: Option<&'a HeldBody>,
 }
 
-impl Limits {
-    fn of(call: &PendingHttpCall) -> Self {
+impl<'a> Limits<'a> {
+    fn of(call: &PendingHttpCall, held: Option<&'a HeldBody>) -> Self {
         Self {
             total: clamp_timeout(call.timeout_ms),
             body: body_limit(MAX_RESPONSE_BYTES.load(Ordering::Relaxed)),
+            held,
         }
     }
 
@@ -161,15 +165,21 @@ impl Limits {
 /// capability mode の接続ブローカー、上流の TLS の設定）。期限は全体に 1 つで、満了するか、このフューチャが落ちたら
 /// （クライアントが去った・要求の期限）、ソケットを閉じて終わる。
 ///
+/// `held` は、応答の本文を数える先（root の呼び出しだけ）。失敗した呼び出しの分は、ここで返す。
+///
 /// ランタイムのドライバのあるスレッドで呼ぶ。フューチャは大きい（TLS の握手を含む）ので、呼ぶ側で `Box::pin` する。
 pub(super) async fn execute_http_call_on_worker(
     module_name: &str,
     call: PendingHttpCall,
     target: ProxyTarget,
     tls: TlsProfile,
+    held: Option<&HeldBody>,
 ) -> HttpCallResponse {
-    let limits = Limits::of(&call);
+    let limits = Limits::of(&call, held);
     let result = call_on_worker(&call, &target, tls, limits).await;
+    if let (Err(_), Some(held)) = (&result, held) {
+        held.release();
+    }
     into_guest_response(module_name, result)
 }
 
@@ -177,7 +187,7 @@ async fn call_on_worker(
     call: &PendingHttpCall,
     target: &ProxyTarget,
     tls: TlsProfile,
-    limits: Limits,
+    limits: Limits<'_>,
 ) -> Result<HttpCallResponse, String> {
     let exchange = async {
         let request = build_http_request(&target.host, call)?;
@@ -187,7 +197,7 @@ async fn call_on_worker(
             .map_err(|e| format!("Connection failed: {e}"))?;
         let _ = tcp.set_nodelay(true);
         if !target.use_tls {
-            return round_trip(tcp, request, limits.body).await;
+            return round_trip(tcp, request, limits).await;
         }
         let connector = crate::config::tls_connector(tls);
         #[cfg(veil_ktls)]
@@ -196,7 +206,7 @@ async fn call_on_worker(
             .connect(tcp, target.sni())
             .await
             .map_err(|e| format!("TLS handshake failed: {e}"))?;
-        round_trip(stream, request, limits.body).await
+        round_trip(stream, request, limits).await
     };
     match crate::runtime::timeout(limits.total, exchange).await {
         Ok(result) => result,
@@ -220,12 +230,13 @@ const READS_PER_TURN: u32 = 16;
 async fn round_trip<S>(
     mut stream: S,
     request: Vec<u8>,
-    max_body: usize,
+    limits: Limits<'_>,
 ) -> Result<HttpCallResponse, String>
 where
     S: AsyncReadRent + AsyncWriteRentExt,
 {
-    let mut reader = ResponseReader::new(crate::http_utils::request_is_head(&request), max_body);
+    let is_head = crate::http_utils::request_is_head(&request);
+    let mut reader = ResponseReader::new(is_head, limits.body, limits.held);
     // 送りの失敗だけでは決めない: 相手は、本文を読み切らずに応答を書いて閉じることがある（B-851 と同じ規則）
     let write_error = stream.write_all(request).await.0.err();
     // 受信の列にデータがある間、待たずに終わり続ける読み取り（ユーザー空間の TLS）だけ、数えて譲る（B-612）
@@ -267,7 +278,7 @@ pub fn execute_http_call_safe(
     target: &ProxyTarget,
     tls: TlsProfile,
 ) -> HttpCallResponse {
-    let result = call_blocking(&pending.call, target, tls, Limits::of(&pending.call));
+    let result = call_blocking(&pending.call, target, tls, Limits::of(&pending.call, None));
     into_guest_response(&pending.module_name, result)
 }
 
@@ -275,7 +286,7 @@ fn call_blocking(
     call: &PendingHttpCall,
     target: &ProxyTarget,
     tls: TlsProfile,
-    limits: Limits,
+    limits: Limits<'_>,
 ) -> Result<HttpCallResponse, String> {
     let until = Instant::now() + limits.total;
     let request = build_http_request(&target.host, call)?;
@@ -310,7 +321,8 @@ fn round_trip_blocking<S: Read + Write>(
     request: &[u8],
     max_body: usize,
 ) -> Result<HttpCallResponse, String> {
-    let mut reader = ResponseReader::new(crate::http_utils::request_is_head(request), max_body);
+    let is_head = crate::http_utils::request_is_head(request);
+    let mut reader = ResponseReader::new(is_head, max_body, None);
     let write_error = stream
         .write_all(request)
         .and_then(|()| stream.flush())
@@ -595,19 +607,62 @@ impl HeadBuf {
 }
 
 /// HTTP/1.1 の応答を、届いた分ずつ受けて組み立てる（I/O をしない。ワーカーの経路と tick のスレッドの経路で共有する）
-struct ResponseReader {
+struct ResponseReader<'a> {
     is_head: bool,
     max_body: usize,
+    held: Option<&'a HeldBody>,
     state: ReadState,
     /// [`ResponseReader::feed`] が `true` を返すか [`ResponseReader::end`] が `Ok` なら完成している
     response: HttpCallResponse,
 }
 
-impl ResponseReader {
-    fn new(is_head: bool, max_body: usize) -> Self {
+/// 数える本文（[`Limits::held`]）を初めに確保する大きさ
+const FIRST_HELD_BODY: usize = 64 * 1024;
+
+/// root の呼び出しの合計（[`Limits::held`]）を超えた
+fn held_over() -> String {
+    format!("the responses that wait for the plugin exceed {MAX_HELD_BODIES} bytes together")
+}
+
+/// 解析した見出し（トレーラ）の組が持つメモリの大きさ: 組の入れ物と、名前と値の確保（空の値は確保しない。小さい確保も
+/// アロケータの最小の区画を取るので、16 バイトに切り上げる）。短い行を並べた見出しは、受けたバイトの 20 倍を超える
+fn fields_size(fields: &Vec<(Vec<u8>, Vec<u8>)>) -> usize {
+    let strings: usize = fields
+        .iter()
+        .map(|(n, v)| n.capacity().next_multiple_of(16) + v.capacity().next_multiple_of(16))
+        .sum();
+    fields.capacity() * std::mem::size_of::<(Vec<u8>, Vec<u8>)>() + strings
+}
+
+/// 本文に足す。`held` に数えるときは、確保する大きさを先に数えて、合計の上限を超えるなら足さずに誤りにする。
+///
+/// 数えるのは確保した大きさ（受けた量でなく）: 倍々に伸ばすと、確保は受けた量の 2 倍近くになる。`most`（分かっている本文の
+/// 長さか、1 件の上限）より大きくは確保しないので、長さの分かっている応答の確保はちょうどその長さで終わる
+fn append(
+    body: &mut Vec<u8>,
+    data: &[u8],
+    most: usize,
+    held: Option<&HeldBody>,
+) -> Result<(), String> {
+    let len = body.len() + data.len();
+    if let Some(held) = held.filter(|_| len > body.capacity()) {
+        let doubled = body.capacity().saturating_mul(2);
+        let capacity = doubled.max(FIRST_HELD_BODY).min(most).max(len);
+        if !held.add(capacity - body.capacity()) {
+            return Err(held_over());
+        }
+        body.reserve_exact(capacity - body.len());
+    }
+    body.extend_from_slice(data);
+    Ok(())
+}
+
+impl<'a> ResponseReader<'a> {
+    fn new(is_head: bool, max_body: usize, held: Option<&'a HeldBody>) -> Self {
         Self {
             is_head,
             max_body,
+            held,
             state: ReadState::Head(HeadBuf::default()),
             response: HttpCallResponse {
                 status_code: 0,
@@ -622,13 +677,12 @@ impl ResponseReader {
         format!("response body exceeds the {} byte limit", self.max_body)
     }
 
-    /// 本文に足す（上限を超えたら誤り）
-    fn push_body(&mut self, data: &[u8]) -> Result<(), String> {
+    /// 本文に足す（上限を超えたら誤り）。`most` は [`append`] のもの
+    fn push_body(&mut self, data: &[u8], most: usize) -> Result<(), String> {
         if data.len() > self.max_body - self.response.body.len() {
             return Err(self.too_large());
         }
-        self.response.body.extend_from_slice(data);
-        Ok(())
+        append(&mut self.response.body, data, most, self.held)
     }
 
     /// 届いたバイトを受ける。応答が終わりまで揃ったら `true`（その後ろのバイトは捨てる）
@@ -658,6 +712,12 @@ impl ResponseReader {
     /// 最終の応答の見出しから本文の枠を決め、一緒に届いた分を読む
     fn start_body(&mut self, head: ResponseHead, rest: &[u8]) -> Result<bool, String> {
         self.response.status_code = head.status;
+        if self
+            .held
+            .is_some_and(|held| !held.add(fields_size(&head.headers)))
+        {
+            return Err(held_over());
+        }
         self.response.headers = head.headers;
         if self.is_head || matches!(head.status, 204 | 304) {
             return Ok(true);
@@ -674,8 +734,10 @@ impl ResponseReader {
             if len > self.max_body {
                 return Err(self.too_large());
             }
-            // 名乗った長さをそのまま確保しない（届かない分のメモリを使わせない）
-            self.response.body.reserve(len.min(64 * 1024));
+            // 名乗った長さをそのまま確保しない（届かない分のメモリを使わせない。数えるときは [`append`] が確保する）
+            if self.held.is_none() {
+                self.response.body.reserve(len.min(64 * 1024));
+            }
             ReadState::Length(len)
         } else {
             ReadState::UntilClose
@@ -688,12 +750,13 @@ impl ResponseReader {
             ReadState::Head(_) => Ok(false),
             ReadState::Length(left) => {
                 let take = data.len().min(*left);
+                let whole = self.response.body.len() + *left;
                 *left -= take;
                 let done = *left == 0;
-                self.push_body(&data[..take])?;
+                self.push_body(&data[..take], whole)?;
                 Ok(done)
             }
-            ReadState::UntilClose => self.push_body(data).map(|()| false),
+            ReadState::UntilClose => self.push_body(data, self.max_body).map(|()| false),
             ReadState::Chunked(decoder, trailers) => {
                 let mut at = 0;
                 while at < data.len() {
@@ -701,9 +764,8 @@ impl ResponseReader {
                         // 本文の量は、デコーダがチャンクの大きさの行で上限と比べている
                         let span = decoder.next_data_span(&data[at..]);
                         let from = at + span.data_start;
-                        self.response
-                            .body
-                            .extend_from_slice(&data[from..from + span.data_len]);
+                        let part = &data[from..from + span.data_len];
+                        append(&mut self.response.body, part, self.max_body, self.held)?;
                         at += span.consumed;
                         continue;
                     }
@@ -719,7 +781,14 @@ impl ResponseReader {
                     match step {
                         ChunkedFeedResult::Continue => {}
                         ChunkedFeedResult::Complete => {
-                            self.response.trailers = parse_trailers(trailers);
+                            let parsed = parse_trailers(trailers);
+                            if self
+                                .held
+                                .is_some_and(|held| !held.add(fields_size(&parsed)))
+                            {
+                                return Err(held_over());
+                            }
+                            self.response.trailers = parsed;
                             return Ok(true);
                         }
                         ChunkedFeedResult::SizeLimitExceeded => return Err(self.too_large()),
@@ -853,6 +922,47 @@ fn parse_trailers(raw: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
 
+    /// 解析した見出しとトレーラは、root の呼び出しの合計に数える。超える見出し・トレーラは、本文と同じに失敗にする
+    #[test]
+    fn f425_reader_counts_the_headers_and_trailers_that_wait() {
+        use super::super::root::Root;
+        use std::{rc::Rc, sync::Arc};
+        let config = crate::wasm::WasmConfig::default();
+        let limits = super::super::metering::Limits::new(&config);
+        let root = Root::new(Arc::from("f425-reader"), limits, std::rc::Weak::new());
+        let mut head = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n".to_vec();
+        head.extend(b"a:\r\n".repeat(200));
+        head.extend(b"\r\n");
+        let mut rest = b"1\r\nx\r\n0\r\n".to_vec();
+        rest.extend(b"b:\r\n".repeat(200));
+        rest.extend(b"\r\n");
+        // 組の入れ物と、名前の確保（値は空）
+        let fields = 200 * (std::mem::size_of::<(Vec<u8>, Vec<u8>)>() + 16);
+
+        let held = HeldBody::new(Rc::clone(&root));
+        let mut reader = ResponseReader::new(false, MAX, Some(&held));
+        assert!(!reader.feed(&head).unwrap());
+        let headers = root.held().0;
+        assert!(headers >= fields, "{headers}");
+        assert!(reader.feed(&rest).unwrap());
+        let body = reader.response.body.capacity();
+        let trailers = root.held().0 - headers - body;
+        assert!(trailers >= fields, "{trailers}");
+        drop(held);
+        assert_eq!(root.held().0, 0);
+
+        // ほかに溜めている応答が在るときは、収まらない見出し・トレーラを断る
+        let other = HeldBody::new(Rc::clone(&root));
+        let held = HeldBody::new(Rc::clone(&root));
+        assert!(other.grow(MAX_HELD_BODIES - fields / 2));
+        let mut reader = ResponseReader::new(false, MAX, Some(&held));
+        assert!(reader.feed(&head).is_err());
+        assert!(other.grow(MAX_HELD_BODIES - headers - body - fields / 2));
+        let mut reader = ResponseReader::new(false, MAX, Some(&held));
+        assert!(!reader.feed(&head).unwrap());
+        assert!(reader.feed(&rest).is_err());
+    }
+
     /// F-282: ゲストの timeout_ms は上限で打ち切る（負の値はホスト関数で 0 にしてある）
     #[test]
     fn http_call_timeout_is_clamped() {
@@ -959,7 +1069,7 @@ mod tests {
         max: usize,
         clean: bool,
     ) -> Result<HttpCallResponse, String> {
-        let mut r = ResponseReader::new(is_head, max);
+        let mut r = ResponseReader::new(is_head, max, None);
         for part in raw.chunks(step) {
             if r.feed(part)? {
                 return Ok(r.response);
@@ -1056,7 +1166,7 @@ mod tests {
         assert!(e.contains("101"), "{e}");
         // HEAD・204・304 は、長さを名乗っても本文を待たない（閉じる前に揃う）
         for (status, is_head) in [(200, true), (204, false), (304, false)] {
-            let mut r = ResponseReader::new(is_head, MAX);
+            let mut r = ResponseReader::new(is_head, MAX, None);
             let raw = format!("HTTP/1.1 {status} X\r\nContent-Length: 5\r\n\r\n");
             assert_eq!(r.feed(raw.as_bytes()), Ok(true), "{status}");
             assert_eq!((r.response.status_code, r.response.body.len()), (status, 0));
@@ -1074,7 +1184,7 @@ mod tests {
             assert_eq!(e, "response body exceeds the 4 byte limit");
         }
         // 名乗った長さが上限を超えていれば、本文を待たない
-        let mut r = ResponseReader::new(false, 4);
+        let mut r = ResponseReader::new(false, 4, None);
         assert!(r
             .feed(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n")
             .is_err());
@@ -1189,7 +1299,7 @@ mod tests {
             }
         }
         // 状態行の誤りは、空行を待たずに分かる
-        let mut r = ResponseReader::new(false, MAX);
+        let mut r = ResponseReader::new(false, MAX, None);
         let e = r.feed(b"\r\n\r\nSSH-2.0-x\r\n").unwrap_err();
         assert!(e.contains("Invalid response"), "{e}");
         // 単独の CR は空行ではない（今までどおり誤り）
@@ -1218,10 +1328,11 @@ mod tests {
         }
     }
 
-    fn limits(total_ms: u64, body: usize) -> Limits {
+    fn limits(total_ms: u64, body: usize) -> Limits<'static> {
         Limits {
             total: Duration::from_millis(total_ms),
             body,
+            held: None,
         }
     }
 
@@ -1283,7 +1394,7 @@ mod tests {
     fn on_worker(
         target: ProxyTarget,
         tls: TlsProfile,
-        limits: Limits,
+        limits: Limits<'static>,
     ) -> Result<HttpCallResponse, String> {
         crate::runtime::block_on(async move {
             call_on_worker(&pending(0).call, &target, tls, limits).await
@@ -1357,7 +1468,11 @@ mod tests {
             for worker in [false, true] {
                 let mut stream = FailedWrite { write, reply };
                 let r = if worker {
-                    futures::executor::block_on(round_trip(stream, request.to_vec(), MAX))
+                    futures::executor::block_on(round_trip(
+                        stream,
+                        request.to_vec(),
+                        limits(0, MAX),
+                    ))
                 } else {
                     round_trip_blocking(&mut stream, request, MAX)
                 };
@@ -1480,6 +1595,7 @@ mod tests {
                 pending(20_000).call,
                 t,
                 TlsProfile::Verify,
+                None,
             )));
         }
         for r in responses {

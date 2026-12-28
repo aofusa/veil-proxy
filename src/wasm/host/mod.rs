@@ -19,7 +19,7 @@ mod grpc_pool;
 mod grpc_tls;
 mod headers;
 mod http_call;
-mod logging;
+pub(super) mod logging;
 pub(crate) mod metrics;
 mod properties;
 mod shared_data;

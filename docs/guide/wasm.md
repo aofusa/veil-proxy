@@ -527,10 +527,17 @@ over the limit, `400` for a malformed, incomplete or timed-out body, or `502` wh
 upstream) or cannot write the response. The exceptions are requests whose instance was discarded ([When an Instance
 Fails](#when-an-instance-fails)) and requests that waited too long for the instance (**The wait has a limit**, below).
 
-Reuse keeps state; it does not add callbacks. With or without `instance_reuse`, veil does not call `proxy_on_tick`
-(periodic work) or `proxy_on_queue_ready` (shared-queue notifications), and the response to an HTTP or gRPC call that a
-filter makes while an instance starts (`proxy_on_vm_start`, `proxy_on_configure`) does not reach the instance that made
-the call. A filter that depends on any of these does not work. For a module without `instance_reuse`, veil logs a warning
+Two kinds of work outside a request need `instance_reuse = true`, because the plugin (root) context that asked for them
+has to still be there (see [Timers and Calls of the Root Context](#timers-and-calls-of-the-root-context)):
+
+- periodic work: `proxy_set_tick_period_milliseconds` and `proxy_on_tick`
+- the response to an HTTP call that the filter makes while an instance starts (`proxy_on_vm_start`,
+  `proxy_on_configure`) or that a request does not wait for
+
+Without `instance_reuse`, veil does not call `proxy_on_tick`, and such a response does not reach the instance that made the
+call. With or without it, veil does not call `proxy_on_queue_ready` (shared-queue notifications), and the response to a gRPC
+call made while an instance starts does not reach that instance. A filter that depends on a callback that does not come does
+not work. For a module without `instance_reuse`, veil logs a warning
 at startup or on reload when the module sets a tick period, makes HTTP calls or registers a shared queue while it
 starts, and `veil -t` prints it on standard error. A reload repeats the warning only when the module file or what the
 module asks for has changed since the last one. Filters that the mesh control plane configures
@@ -597,6 +604,47 @@ module as it can (each entry has a fixed cost that matters for small requests):
 The order and the arguments of the callbacks are the same either way, and `on_log` sees the same values (see
 [What `on_log` Sees](#what-on_log-sees)).
 
+#### Timers and Calls of the Root Context
+
+With `instance_reuse = true`, a filter can refresh a key set, fetch a token or poll a policy server in the background and use
+the result in its requests: `on_tick` and `on_http_call_response` of the root context run in the same instance as the
+requests, and what they store in the root context or in global variables is there when the next request reads it.
+
+- **Each worker runs its own.** Every worker has its own instance, so every worker calls `on_tick` and makes the calls. A
+  server with 8 workers that fetches once a minute makes 8 fetches a minute.
+- **The period** starts when `on_tick` returns, so ticks never overlap, and a tick can come later than the period on a busy
+  worker. `set_tick_period` takes effect right away when the period changes, also from a request callback; `0` stops the
+  ticks. Setting the same period again does not postpone the next tick. A new instance starts with no period: the filter sets
+  it again in `on_vm_start` or `on_configure`, as it did the first time. The next tick never comes sooner than the time the
+  last one ran: an `on_tick` that runs longer than its period runs about half of the time, not all of it.
+- **They share the instance with the requests.** A root callback holds the instance while it runs, like a request callback,
+  with the same CPU and time limits, and requests wait for it. Root callbacks take turns: when many responses arrive at once,
+  a request waits for at most one of them. The instance is free while a call waits for its response.
+- **Calls** go to the upstreams that calls of a request can reach. In a root callback, `proxy_http_call` returns
+  `InternalFailure` when too many calls of that instance wait
+  ([External Service Integration](#external-service-integration-http-calls)). `max_http_calls` limits each callback. Calls that
+  requests leave behind cannot use up all the room: root callbacks can always have 64 calls (1 MiB together) waiting, and these
+  are sent first. A waiting call is checked again against `allow_http_calls` and `allowed_upstreams` of the current
+  configuration just before it is sent. If a reload removed the permission, the call is not sent and gets a `504` response
+  with `x-wasm-error: http_call_failed`.
+- **Responses** (bodies, headers and trailers) that these calls receive, and that wait for the instance, take at most 64 MiB
+  together in each instance. A call that would exceed this fails with the same `504` response as one over
+  `http_call_max_response_bytes`. A single response can be larger (its body up to `http_call_max_response_bytes`) when no
+  other response is held.
+- **A failure** (a trap, a limit) discards the instance, as in a request: requests in progress in it are handled as
+  `instance_lost`. It counts in `veil_wasm_failures_total` with the phase `tick` or `http_call_response` and the action
+  `continued`. A module with a tick period gets a new instance without waiting for a request, any other module with the
+  next request. While root callbacks (`on_tick` or the responses) keep failing, a delay that grows from 10 ms to 1 second
+  comes before that new instance and before the next tick; it starts over when an instance has run for 10 seconds before it
+  fails. A request does not wait for the delay. The response to a call whose instance is gone is dropped.
+- **After a reload** that no longer uses the module or its configuration, the old instance gets no more ticks; the new one
+  sets its own period.
+- **Requests that end while they wait** for a call: the filter gets a `504` response with `x-wasm-error: http_call_failed` for
+  it, after the request's context has been deleted, so that the SDK does not keep an entry for every such call. If there
+  is no room left in the queue of waiting calls, this response is not delivered and is counted in
+  `veil_wasm_http_calls_dropped_total`.
+- `on_tick` and these responses run outside any request. They cannot read or change a request, resume it or answer it.
+
 #### Slots and Memory for Reused Instances
 
 veil reserves the slots for reused instances when it starts, in addition to `total_memories` and `total_tables`
@@ -611,6 +659,12 @@ The linear memory of all instances is therefore at most `max_memory_size` × (`t
 *worker threads*), where *configurations* counts the distinct pairs of an `instance_reuse` module and its configuration
 that the routes use. For example, with 4 TLS workers, 4 HTTP/3 workers and one `instance_reuse` module that has two
 configurations, veil adds 2 × 2 × 8 = 32 slots.
+
+Separately, the timers and calls of the root context (including the calls that requests leave behind) use at most the
+following for each pair of a *configuration* and a *worker thread*: 65 MiB of calls that wait to be sent (64 MiB shared
+with the calls that requests leave, and 1 MiB kept for root callbacks), 64 MiB of responses (bodies, headers and trailers)
+that wait for the instance, and 256 calls (sockets) being sent at once. A single item can exceed this when nothing else
+waits. In the example above, 2 × 8 = 16 pairs come to about 2 GiB and 4,096 sockets.
 
 Each slot reserves about 4 GiB of address space (not memory), and a reload that loads the modules again holds the slots of
 the old modules and of the new ones at the same time. Old modules stay loaded while a request or connection that started
@@ -771,7 +825,8 @@ per request and module. `context_ended` means that a later phase was called afte
 requests. Failures that cannot change the response count too, with the action `continued`: a trap in `on_log` (phase `log`)
 or `proxy_on_delete` (phase `delete`), a `queue_wait` in the log phase, and a trap after the filter set a local response
 (the phase it happened in). With `instance_reuse` such a trap also discards the instance, so it can be the cause of `instance_lost`
-failures. The failure of a callback whose request was already abandoned counts with the phase `abandoned`.
+failures. The failure of a callback whose request was already abandoned counts with the phase `abandoned`, and the failures
+of [timers and calls of the root context](#timers-and-calls-of-the-root-context) with `tick` and `http_call_response`.
 
 `Pause` is honored when veil can wait for what the filter waits for: a `dispatch_http_call` made in any phase
 (resolved inline, see [External Service Integration](#external-service-integration-http-calls)), or the request body
@@ -1110,16 +1165,21 @@ is sent byte for byte.
 
 Veil connects to the upstream the way it does when it proxies to it: host names, Unix domain sockets, and the
 upstream's TLS settings (`sni_name`, `tls_ca`, `expected_san`, `tls_client_cert`, `tls_insecure`) apply. A call the
-filter does not wait for (its callback returned `Continue`, or it was made in `on_log`) is sent by a separate thread, which
+filter does not wait for (its callback returned `Continue`, or it was made in `on_log`) is sent in the background. With
+`instance_reuse = true` the worker sends it, to the same upstreams. Without `instance_reuse` a separate thread sends it, which
 reaches only upstreams given as IP addresses.
 
-At most 4096 such calls (64 MiB together) wait to be sent. The limit is shared by all modules, and it does not count the
-calls already taken out to be sent, so up to about twice as much can be held. Further calls are dropped and counted in
-`veil_wasm_http_calls_dropped_total`; outside a request (for example in the callback of such a call) and in L4 filters,
-`proxy_http_call` returns `InternalFailure` instead.
+At most 4096 such calls (64 MiB together) wait to be sent. Without `instance_reuse` the limit is shared by all modules, and
+it does not count the calls already taken out to be sent, so up to about twice as much can be held. With `instance_reuse`
+each instance has its own limit; it sends up to 256 calls at a time, and their size counts too. Further calls are dropped and
+counted in `veil_wasm_http_calls_dropped_total`; outside a request (for example in the callback of such a call) and in L4
+filters, `proxy_http_call` returns `InternalFailure` instead.
 
-The response to such a call goes to a new instance of the module, not to the one that made the call. HTTP and gRPC calls
-that this instance makes while it starts (`proxy_on_vm_start`, `proxy_on_configure`, `proxy_on_context_create`) are not
+With `instance_reuse = true` the response to such a call goes to the instance that made it (`on_http_call_response` of the
+root context, or of the request's context while the request is still in progress). A call that fails right away is reported
+after 100 ms at the earliest, so a filter that repeats it at once does not occupy the worker. Without `instance_reuse` the
+response goes to a new instance of the module, not to the one that made the call. HTTP and gRPC calls
+that this new instance makes while it starts (`proxy_on_vm_start`, `proxy_on_configure`, `proxy_on_context_create`) are not
 sent; calls made in the response callback are.
 
 The filter gets the final response: interim (1xx) responses are skipped, a chunked body arrives decoded with its

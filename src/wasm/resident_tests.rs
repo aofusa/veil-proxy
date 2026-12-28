@@ -27,6 +27,10 @@ thread_local! {
     static POOL_EXHAUSTED: Cell<usize> = const { Cell::new(0) };
     /// インスタンスの列で待つ時間の上限（`None` は製品の値）
     static QUEUE_WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
+    /// `http_call` の宛先（在れば、設定の上流の代わりに使う）
+    static UPSTREAM: Cell<Option<std::net::SocketAddr>> = const { Cell::new(None) };
+    /// root の呼び出しを送る直前の権限の検査に使う「今のエンジン」（無ければ検査しない）
+    static CURRENT_ENGINE: RefCell<Option<Arc<FilterEngine>>> = const { RefCell::new(None) };
     /// メトリクスのホスト関数（定義・加算）が、次から panic する回数
     static METRIC_PANICS: Cell<usize> = const { Cell::new(0) };
 }
@@ -38,6 +42,11 @@ pub(super) fn panic_in_metric() {
         METRIC_PANICS.with(|p| p.set(left - 1));
         panic!("a host function fails (expected by this test)");
     }
+}
+
+/// [`CURRENT_ENGINE`]
+pub(super) fn current_engine() -> Option<Arc<FilterEngine>> {
+    CURRENT_ENGINE.with(|e| e.borrow().clone())
 }
 
 /// 列で待つ時間の上限を替えているか
@@ -89,6 +98,13 @@ pub(super) async fn http_call_gate() {
     while HOLD_HTTP_CALLS.with(Cell::get) {
         yield_now().await;
     }
+}
+
+/// [`UPSTREAM`] が在れば、その宛先
+pub(super) fn upstream() -> Option<(crate::config::ProxyTarget, crate::upstream_tls::TlsProfile)> {
+    let addr = UPSTREAM.with(Cell::get)?;
+    let target = crate::config::ProxyTarget::parse(&format!("http://{addr}"))?;
+    Some((target, crate::upstream_tls::TlsProfile::Verify))
 }
 
 /// 要求ヘッダの数で振る舞いを変えるモジュール。context ごとに「作った」「要求の段を見た」を覚え、作っていない context の
@@ -1747,14 +1763,16 @@ fn f425_requests_can_be_abandoned_after_the_http_call_response() {
             advance(&mut waiting, 5).await;
             drop(waiting);
             assert_eq!(done(&order, 1).await, ["slow"]);
+            // 落ちた要求の呼び出しに、失敗の応答が届く
+            turns(10).await;
             // 応答のコールバックが長く走っている
             abandon(request(14), 3).await;
             counts(&engine, "m").await;
             let c = counts(&engine, "m").await;
-            // 受け取った応答は、コールバックを始めた 1 つだけ（終わりまで走った）
+            // 応答のコールバックは、要求 1 つに 1 回ずつ（始めたものは終わりまで走った）
             assert_eq!(
                 (c.created, c.deleted, c.configured, c.later),
-                (6, 5, 1, 1),
+                (6, 5, 1, 2),
                 "scoped: {scoped}"
             );
         }
@@ -2343,6 +2361,8 @@ fn b1065_a_request_that_waits_too_long_is_rejected_whatever_the_policy() {
                 }
                 drop(r);
                 assert_eq!(outcome(slow.await), Ok(4), "{what}");
+                // 諦めた要求の呼び出しに、失敗の応答が届く
+                turns(10).await;
                 let c = counts(&engine, name).await;
                 assert_eq!((c.configured, engine.pool_generation(name)), (1, 0));
                 assert_eq!(c.deleted + 1, c.created, "{what}");
@@ -2350,7 +2370,8 @@ fn b1065_a_request_that_waits_too_long_is_rejected_whatever_the_policy() {
                 let created = 2 + u8::from(wait != Wait::New);
                 assert_eq!(c.created, before.created + created, "{what}");
                 assert_eq!(c.requests, c.created, "{what}");
-                assert_eq!(c.later, before.later, "{what}");
+                let ended = u8::from(matches!(wait, Wait::Call(_)));
+                assert_eq!(c.later, before.later + ended, "{what}");
                 // 前に数を読んだ要求のログだけ
                 assert_eq!(c.logged, before.logged + 1, "{what}");
                 before = c;

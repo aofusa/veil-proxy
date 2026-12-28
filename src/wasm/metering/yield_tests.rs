@@ -339,11 +339,13 @@ fn production_sources(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) 
 /// （直に待つと、その呼び出しの譲りだけが I/O を止める）
 #[test]
 fn b1067_guest_calls_go_through_call_guest() {
-    const WORDS: [&str; 4] = [
+    const WORDS: [&str; 6] = [
         ".call_async(",
         "::call_async(",
         ".instantiate_async(",
         "::instantiate_async(",
+        ".new_async(",
+        "::new_async(",
     ];
     // 直に待ってよい所: ファイル、行の一部（理由はすぐ上のコメント）
     const EXCLUDED: [(&str, &str); 1] = [
