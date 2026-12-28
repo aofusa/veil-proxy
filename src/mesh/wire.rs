@@ -17,8 +17,8 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
-/// 断る欄の在る資源を [`decode_any`] が断るか。`false` の間は、断る欄も警告として集めるだけ（F-431 の U4 で消す）。
-const ENFORCE: bool = false;
+/// 断る欄を、断る側の指摘として返すか。`false` の間は警告に落とす（F-431 の U4 で消す）。試験は、切り替えた後の動きを見る。
+const ENFORCE: bool = cfg!(test);
 
 /// 入れ子の上限。prost の復号の上限（`RECURSION_LIMIT`）と同じ値。
 const DEPTH: u32 = 100;
@@ -166,8 +166,11 @@ pub enum Seg {
     Index(usize),
     /// map のキー
     Key(String),
-    /// 長さの上限を超えたか、文字列でない map のキー（名前で取り分ける呼ぶ側が、別のキーと取り違えない）
+    /// 長さの上限を超えたか、文字列でないか、値が 2 つ在る項の map のキー（名前で取り分ける呼ぶ側が、別の物と取り違えない）
     LongKey,
+    /// 繰り返しでない欄に 2 度目に書かれたメッセージ。prost は前の物へ混ぜるので、この下の番目は復号した値と合わない
+    /// （道で取り分ける呼ぶ側が、別の物と取り違えない）
+    Merged,
 }
 
 /// 読まない欄 1 つ。
@@ -209,6 +212,12 @@ impl Unread {
         s
     }
 
+    /// 型の宣言に無い番号か、範囲の外の enum の値か。制御プレーンが veil より新しい時に出る（正しい設定でも在り得るので、
+    /// 当てた版が在れば、それを残す）
+    fn undeclared(&self) -> bool {
+        self.name.is_none() || self.value.is_some()
+    }
+
     fn leaf(&self) -> String {
         match (self.name, self.value) {
             (Some(n), Some(v)) => format!("{n} = {v}"),
@@ -228,6 +237,7 @@ impl fmt::Display for Unread {
                 Seg::Index(i) => write!(f, "[{i}]")?,
                 Seg::Key(k) => write!(f, "[\"{}\"]", crate::config::shown(k))?,
                 Seg::LongKey => f.write_str("[<long key>]")?,
+                Seg::Merged => f.write_str("[<repeated>]")?,
             }
         }
         write!(f, ".{}", self.leaf())
@@ -260,6 +270,11 @@ pub struct Unreads {
     pub closed: Vec<String>,
     /// `closed` に入らなかった文の数
     pub more_closed: usize,
+    /// 当てた版が在れば、それを残すべき欄の種類（[`MAX_TOLD`] 種類まで）: 断って片付けた欄のうち、型の宣言に無い番号と
+    /// 範囲の外の値。無ければ、断った所だけを閉じた版を当てる
+    pub keep: Vec<String>,
+    /// 変換の失敗が、資源のバイト列でなく環境（ファイル）に依る
+    pub environment: bool,
 }
 
 impl Unreads {
@@ -268,6 +283,8 @@ impl Unreads {
             && self.warned.is_empty()
             && self.count_to_close() == 0
             && self.closed.is_empty()
+            && self.keep.is_empty()
+            && !self.environment
     }
 
     fn count_to_close(&self) -> usize {
@@ -279,6 +296,63 @@ impl Unreads {
         let n = self.count_to_close();
         self.more_to_close = 0;
         (std::mem::take(&mut self.to_close), n)
+    }
+
+    /// 道が `at` で始まる断る欄を取り出し、道の頭から `at` を外す。断る欄が多すぎて数だけの物が在る間は、取り出さない
+    /// （どこの物か分からないので、残りを見る外側が全体を断る）。
+    pub fn take_under(&mut self, at: &[Seg]) -> Unreads {
+        let refused = match self.more_refused {
+            0 => take_under(&mut self.refused, at),
+            _ => Vec::new(),
+        };
+        Unreads {
+            refused,
+            ..Default::default()
+        }
+    }
+
+    /// 繰り返しの欄 `list` の中の物でない断る欄が在れば、その文（[`Self::refusal`] と同じ形）
+    pub fn refusal_outside(&self, list: &'static str) -> Option<String> {
+        let inside = |u: &&Unread| {
+            u.path.first() == Some(&Seg::Field(list))
+                && matches!(u.path.get(1), Some(Seg::Index(_)))
+        };
+        if self.more_refused > 0 {
+            return self.refusal();
+        }
+        let outside = self.refused.iter().filter(|u| !inside(u));
+        Unreads {
+            refused: outside.cloned().collect(),
+            more_to_close: self.count_to_close(),
+            ..Default::default()
+        }
+        .refusal()
+    }
+
+    /// 断る欄を片付けた（断ったか閉じた）後に、外側へ渡す分だけにする: 断る欄は消し、[`Self::keep`] に種類を残す。
+    pub fn handled(mut self) -> Unreads {
+        for u in std::mem::take(&mut self.refused) {
+            if u.undeclared() {
+                self.keep_kind(u.kind());
+            }
+        }
+        self.more_refused = 0;
+        self.to_close = Vec::new();
+        self.more_to_close = 0;
+        self
+    }
+
+    /// 断る欄の全部を、[`Self::keep`] に残す（取り分けた先に、閉じた形でなく前の版が要る時）
+    pub fn keep_refused(&mut self) {
+        for u in std::mem::take(&mut self.refused) {
+            self.keep_kind(u.kind());
+        }
+    }
+
+    fn keep_kind(&mut self, kind: String) {
+        if self.keep.len() < MAX_TOLD && !self.keep.contains(&kind) {
+            self.keep.push(kind);
+        }
     }
 
     /// 閉じた所の文を足す
@@ -311,6 +385,9 @@ impl Unreads {
             list.push(u);
         } else {
             *more = more.saturating_add(u.count);
+            if u.level == Level::Refuse && u.undeclared() {
+                self.keep_kind(u.kind());
+            }
         }
     }
 
@@ -328,6 +405,10 @@ impl Unreads {
         for line in other.closed {
             self.add_closed(line);
         }
+        for kind in other.keep {
+            self.keep_kind(kind);
+        }
+        self.environment |= other.environment;
         self.more_to_close = self.more_to_close.saturating_add(other.more_to_close);
         self.more_closed = self.more_closed.saturating_add(other.more_closed);
         self.more_refused = self.more_refused.saturating_add(other.more_refused);
@@ -336,7 +417,7 @@ impl Unreads {
 
     /// 断る欄（閉じる変換が受け取らなかった `to_close` を含む）が在れば、その文（種類ごとに 1 回・[`MAX_TOLD`] 種類まで）。
     pub fn refusal(&self) -> Option<String> {
-        if self.refused.is_empty() && self.count_to_close() == 0 {
+        if self.refused.is_empty() && self.more_refused == 0 && self.count_to_close() == 0 {
             return None;
         }
         let mut told: Vec<String> = Vec::new();
@@ -358,6 +439,21 @@ impl Unreads {
         };
         Some(format!("unsupported fields: {}{more}", told.join(", ")))
     }
+}
+
+/// `list` から、道が `at` で始まる物を取り出し、道の頭から `at` を外す（[`Unreads::take_under`]）
+pub fn take_under(list: &mut Vec<Unread>, at: &[Seg]) -> Vec<Unread> {
+    if list.is_empty() {
+        return Vec::new();
+    }
+    let (mut under, rest): (Vec<Unread>, Vec<Unread>) = std::mem::take(list)
+        .into_iter()
+        .partition(|u| u.path.starts_with(at));
+    *list = rest;
+    for u in &mut under {
+        u.path.drain(..at.len());
+    }
+    under
 }
 
 /// `bytes`（`spec` の型のメッセージ 1 つ）を歩き、型が読まない欄を集める。
@@ -390,8 +486,12 @@ impl Place<'_> {
         out.push(Seg::Field(self.field.name));
         if let Some(entry) = self.entry {
             out.push(map_key(entry));
-        } else if self.field.repeated {
-            out.push(Seg::Index(count(self.before, self.field.tag)));
+        } else {
+            match (self.field.repeated, count(self.before, self.field.tag)) {
+                (true, n) => out.push(Seg::Index(n)),
+                (false, 0) => {}
+                (false, _) => out.push(Seg::Merged),
+            }
         }
     }
 }
@@ -573,17 +673,20 @@ fn count(before: &[u8], tag: u32) -> usize {
     n
 }
 
-/// map の項のキー。無ければ既定値（空）、2 つ在れば後の物（prost と同じ）。
+/// map の項のキー。無ければ既定値（空）、2 つ在れば後の物（prost と同じ）。値が 2 つ在れば、prost は混ぜるので名前を返さない。
 fn map_key(entry: &[u8]) -> Seg {
     let mut r = Reader { rest: entry };
     let mut key: &[u8] = &[];
+    let mut values = 0usize;
     while let Ok(Some((tag, raw))) = r.next(DEPTH) {
-        if let (1, Raw::Len(k)) = (tag, raw) {
-            key = k;
+        match (tag, raw) {
+            (1, Raw::Len(k)) => key = k,
+            (2, _) => values += 1,
+            _ => {}
         }
     }
     match std::str::from_utf8(key) {
-        Ok(k) if k.len() <= MAX_KEY_BYTES => Seg::Key(k.to_string()),
+        Ok(k) if values <= 1 && k.len() <= MAX_KEY_BYTES => Seg::Key(k.to_string()),
         _ => Seg::LongKey,
     }
 }
@@ -705,8 +808,7 @@ impl<'a> Reader<'a> {
 
 /// `any` を型 URL `url` の `M` として復号し、読まない欄を調べる。
 ///
-/// 型が違う・復号できない時は `Err`。断る欄が在れば `Err`（`ENFORCE` が `false` の間は警告）。警告は、外側の
-/// [`collect`] へ入る。
+/// 型が違う・復号できない・断る欄が在る時は `Err`（呼ぶ側が、置かれた所を閉じる）。警告は、外側の [`collect`] へ入る。
 pub fn decode_any<M>(any: &Any, url: &str) -> Result<M, String>
 where
     M: prost::Message + Default + WireKnown,
@@ -716,7 +818,7 @@ where
     Ok(m)
 }
 
-/// [`decode_any`] の、読まない欄の扱いを呼ぶ側が決める形。閉じる欄を受け取った後の残りは [`settle_found`] へ渡す。
+/// [`decode_any`] の、読まない欄の扱いを呼ぶ側が決める形。取り分けた後の残りは [`settle_found`] へ渡す。
 pub fn decode_any_lossy<M>(any: &Any, url: &str) -> Result<(M, Unreads), String>
 where
     M: prost::Message + Default + WireKnown,
@@ -731,14 +833,25 @@ where
     decode_lossy(&any.value)
 }
 
-/// `M` を復号した時の指摘の始末: 断る欄が在れば `Err`（`ENFORCE` が `false` の間は警告）。ほかは、外側の [`collect`] へ渡す。
+/// `M` を復号した時の指摘の始末: 断る欄が在れば `Err`。ほかは、外側の [`collect`] へ渡す（断った欄は、片付けた物として
+/// [`Unreads::keep`] の印だけを渡す）。
 pub fn settle_found<M: WireKnown>(found: Unreads) -> Result<(), String> {
-    settle(M::spec().name, found, ENFORCE)
+    let refusal = found.refusal();
+    match refusal {
+        Some(text) => {
+            note(found.handled());
+            Err(format!("{}: {text}", M::spec().name))
+        }
+        None => {
+            note(found);
+            Ok(())
+        }
+    }
 }
 
 /// `bytes` を `M` として復号し、読まない欄と一緒に返す。断る欄が在っても値を返す（どう扱うかを呼ぶ側が決める所 =
-/// 最上位の資源・RBAC・Linkerd の応答）。[`collect`] には入れない。歩けない列は `Err`（`ENFORCE` が `false` の間は
-/// 警告して、指摘なしで値を返す）。
+/// 最上位の資源・HCM・RBAC）。[`collect`] には入れない。歩けない列は `Err`（`ENFORCE` が `false` の間は警告して、指摘なしで
+/// 値を返す）。
 pub fn decode_lossy<M>(bytes: &[u8]) -> Result<(M, Unreads), String>
 where
     M: prost::Message + Default + WireKnown,
@@ -749,14 +862,26 @@ where
     Ok((m, found))
 }
 
-/// prost は読めたが走査が歩けなかった列（map の欄のワイヤの種類が違う物だけ）の扱い。
+/// 走査の結果の扱い。歩けなかった列（map の欄のワイヤの種類が違う物だけ）は断る。`enforce` でなければ、断る欄も歩けない列も
+/// 警告にする。
 fn checked(
     name: &str,
     walked: Result<Unreads, Unreadable>,
     enforce: bool,
 ) -> Result<Unreads, String> {
     match walked {
-        Ok(found) => Ok(found),
+        Ok(found) if enforce => Ok(found),
+        Ok(mut found) => {
+            for mut u in std::mem::take(&mut found.refused) {
+                u.level = Level::Warn;
+                let path = std::mem::take(&mut u.path);
+                found.add(u, || path);
+            }
+            found.more_warned = found.more_warned.saturating_add(found.more_refused);
+            found.more_refused = 0;
+            found.keep = Vec::new();
+            Ok(found)
+        }
         Err(e) if enforce => Err(format!("cannot check {name}: {e}")),
         Err(e) => {
             tell_once(format!(
@@ -767,14 +892,12 @@ fn checked(
     }
 }
 
-fn settle(name: &str, found: Unreads, enforce: bool) -> Result<(), String> {
-    if enforce {
-        if let Some(text) = found.refusal() {
-            return Err(format!("{name}: {text}"));
-        }
-    }
-    note(found);
-    Ok(())
+/// 今の変換の失敗が、資源のバイト列でなく環境（ファイル）に依る事を、外側の [`collect`] へ伝える。
+pub fn note_environment() {
+    note(Unreads {
+        environment: true,
+        ..Default::default()
+    });
 }
 
 /// 型に定義が在って読むが、その値の指定どおりには veil が動けない欄を、断る指摘として [`note`] へ渡す（値の条件は
@@ -914,6 +1037,12 @@ impl Told {
             }
             if n > 1 {
                 line.push_str(&format!(" and {} more", n - 1));
+            }
+            if kind.ends_with(".watched_directory (5)") || kind.ends_with(".watched_directory (7)")
+            {
+                line.push_str(
+                    ": veil does not watch that directory; changed files are read again on a new SDS response or a restart",
+                );
             }
             out.push(line);
             self.seen.insert(kind);

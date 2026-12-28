@@ -355,7 +355,7 @@ pub struct TransportSocket {
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
-#[wire(deny(5, "watched_directory"))]
+#[wire(warn(5, "watched_directory"))]
 pub struct DataSource {
     #[prost(oneof = "data_source::Specifier", tags = "1, 2, 3, 4")]
     pub specifier: Option<data_source::Specifier>,
@@ -2255,7 +2255,7 @@ pub struct Secret {
 #[wire(warn(4, "ocsp_staple"))]
 #[wire(warn(5, "signed_certificate_timestamp"))]
 #[wire(deny(6, "private_key_provider"))]
-#[wire(deny(7, "watched_directory"))]
+#[wire(warn(7, "watched_directory"))]
 #[wire(deny(8, "pkcs12"))]
 pub struct TlsCertificate {
     #[prost(message, optional, tag = "1")]
