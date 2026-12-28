@@ -993,6 +993,57 @@ fn f431_u4_3b_cluster_updates_never_leave_the_requested_tls_off() {
             number,
             true,
         ),
+        // probe R-m29k: 今の動き（残す）をそのまま期待に書く
+        (
+            "probe 1: original destination, plaintext only behind a non-string condition",
+            auto(&good),
+            cat(&[
+                original_dst.clone(),
+                matched(&raw, &cat(&[tls_mode(n(4, 1)), unknown.clone()])),
+                default(&good),
+            ]),
+            "TransportSocketMatch.99",
+            true,
+        ),
+        (
+            "probe 2: plaintext narrowed to one label",
+            auto(&good),
+            cat(&[
+                matched(&raw, &tls_mode(f(3, "disabled"))),
+                matched(&strange, &anything),
+            ]),
+            number,
+            true,
+        ),
+        (
+            "probe 3: original destination in plaintext to auto mTLS",
+            cat(&[
+                original_dst.clone(),
+                matched(&good, &sidecar),
+                matched(&raw, &anything),
+            ]),
+            auto(&strange),
+            number,
+            true,
+        ),
+        (
+            "probe 4: TLS without validation to validated TLS",
+            default(&tls(Vec::new(), b"")),
+            default(&strange),
+            number,
+            true,
+        ),
+        (
+            "probe 5: the same as 1 without the unknown number",
+            auto(&good),
+            cat(&[
+                original_dst.clone(),
+                matched(&raw, &tls_mode(n(4, 1))),
+                default(&good),
+            ]),
+            "match value of \"tlsMode\" is not a string",
+            false,
+        ),
         // ファイルの失敗では、送り方の外の、検証と送り方の選び方に効く欄も比べる
         (
             "file: auto_san_validation is added",
