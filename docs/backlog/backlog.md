@@ -1793,6 +1793,7 @@
 | B-1345 | P2（性能） | 未着手（先に計測）（2026-12-28 起票） | [bugs/B-1345-mesh-linkerd-outbound-connection-path-lock-and-alloc.md](bugs/B-1345-mesh-linkerd-outbound-connection-path-lock-and-alloc.md) | メッシュ（Linkerd）: outbound の接続の道が、接続ごとに全体の `Mutex` を取り、`Vec` を確保する |
 | B-1346 | P4（試験・道具・**次の版**） | 次の版（2026-12-28 起票） | [bugs/B-1346-mesh-accept-loop-backoff-e2e-missing.md](bugs/B-1346-mesh-accept-loop-backoff-e2e-missing.md) | メッシュの `accept_loop` が、資源の不足の後に眠る事を見る E2E が無い |
 | B-1347 | P4（バグ・**次の版**） | 次の版（2026-12-28 起票） | [bugs/B-1347-accept-exhaustion-error-log-repeats.md](bugs/B-1347-accept-exhaustion-error-log-repeats.md) | 受け付けの資源の不足の `error!` が、fd の数が上限の前後で揺れると繰り返す |
+| B-1348 | P3（試験） | 完了（2026-12-28。v0.12.0・未リリース） | [bugs/B-1348-linkerd-test-refused-address-reused.md](bugs/B-1348-linkerd-test-refused-address-reused.md) | Linkerd の試験で、閉じたポートへの再接続が、ほかの試験の受け口に当たる |
 
 ---
 
