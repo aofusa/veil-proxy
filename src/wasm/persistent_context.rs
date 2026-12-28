@@ -279,7 +279,7 @@ static GLOBAL_PENDING_CALLS: RwLock<GlobalPendingCalls> = RwLock::new(GlobalPend
 /// Most calls the global registry holds
 // B-971: tick のスレッドは 1 件ずつ（1 件に最大 `http_call_max_timeout_ms`）行うので、遅い上流では要求の数だけ溜まる。gRPC の
 // 側（`grpc_executor::MAX_PENDING_GRPC`）と同じ数
-pub(super) const MAX_GLOBAL_PENDING_CALLS: usize = 4096;
+pub(super) const MAX_GLOBAL_PENDING_CALLS: usize = 5000;
 
 /// Most bytes (headers, bodies and trailers) the calls in the global registry hold together. A single larger call is
 /// accepted while the registry is empty
