@@ -394,7 +394,7 @@ pub(super) fn counts() -> (usize, usize, usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::resident_tests::{runtime_available, ShortQueueWait};
+    use super::super::resident_tests::{off_the_runtime, runtime_available, ShortQueueWait};
     use super::*;
     use std::cell::RefCell;
     use std::future::Future;
@@ -615,5 +615,42 @@ mod tests {
         assert_eq!(wait.next_try(limit_at), Some(dry + PATIENCE));
         drop(wait);
         assert_eq!(counts(), (0, 0, 0));
+    }
+
+    /// B-1299: ランタイムの無いスレッド（tick・gRPC のコールバックのスレッド）は、列に並ばず、スレッドを眠らせて決まった回数
+    /// だけやり直す（ランタイムのタイマーは、満了させる物が無く戻らない）。枠が空けば取る
+    #[test]
+    fn b1299_a_thread_without_the_runtime_gives_up_or_takes_a_slot() {
+        // (取り分, 枠が空くまでの失敗の数, (取れたか, 失敗の数))
+        for (share, free_after, expected) in [
+            (Some(1), u32::MAX, (false, 8)),
+            (Some(1), 3, (true, 3)),
+            // 使い回すインスタンス
+            (None, u32::MAX, (false, 8)),
+        ] {
+            let (got, took, left) = off_the_runtime(move || {
+                let since = Instant::now();
+                let got = futures::executor::block_on(async {
+                    let mut wait = SlotWait::new(share);
+                    wait.enter().await;
+                    let mut failed = 0;
+                    loop {
+                        if failed == free_after {
+                            wait.started();
+                            break (true, failed);
+                        }
+                        failed += 1;
+                        if !wait.again().await {
+                            break (false, failed);
+                        }
+                    }
+                });
+                (got, since.elapsed(), counts())
+            });
+            assert_eq!(got, expected, "{share:?}");
+            // 眠りは 1・2・4・…・64 ms（Windows の眠りは少し早く戻り得る）
+            assert!(got.0 || took >= Duration::from_millis(100), "{took:?}");
+            assert_eq!(left, (0, 0, 0));
+        }
     }
 }
