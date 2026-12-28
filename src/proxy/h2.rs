@@ -159,6 +159,22 @@ pub(crate) trait H2Service {
     fn buffers_complete_body(&self) -> bool {
         false
     }
+
+    /// 新しいストリームを処理してよいか（[`Self::spawn`] の直前に 1 回聞く）。偽なら、処理せずに REFUSED_STREAM で断り、
+    /// GOAWAY で接続を終え始める。一度偽を返したサービスは、その接続でずっと偽を返す。
+    // B-1251: 接続の途中で設定が HTTP でなくなるのはメッシュだけ
+    #[cfg(feature = "mesh")]
+    #[inline]
+    fn admit(&self) -> bool {
+        true
+    }
+
+    /// [`Self::admit`] が偽を返した後か（真なら、処理中のストリームが無くなったところで接続を閉じる）
+    #[cfg(feature = "mesh")]
+    #[inline]
+    fn closing(&self) -> bool {
+        false
+    }
 }
 
 /// 通常のプロキシの per-stream 処理（ルーティング・セキュリティ・WASM・バックエンド）。
@@ -464,6 +480,12 @@ where
         // (c) それ以外（idle / `read_buf` 内の分割フレーム待ち）は `select2` で待機する。分割フレーム
         //     の続きは POLLIN で発火し、タスク出力は notify で発火する（Notify は取りこぼさない）。
         'wait: loop {
+            // B-1251: 新しいストリームを断っていて、処理中のものが無くなった
+            #[cfg(feature = "mesh")]
+            if streams.is_empty() && conn.has_no_streams() && svc.closing() {
+                conn.retire().await;
+                break 'lap;
+            }
             let need_fill = if conn.has_stream_buffered_read_data() {
                 true
             } else if processed_any {
@@ -599,6 +621,9 @@ pub(crate) enum H2RespMsg {
     HandlerTrailers(Vec<(Bytes, Bytes)>),
     /// head 送出後のバックエンドエラー等でストリームをリセットする（RST_STREAM エラーコード）。
     Reset(u32),
+    /// 処理せずに断る（まだなら GOAWAY を送ってから、RST_STREAM(REFUSED_STREAM)。[`H2Service::admit`]）
+    #[cfg(feature = "mesh")]
+    Refuse,
     /// 応答をフロー制御で送れない状態が続いたらリセットするまでの秒数を変える（head の前に送る。既定は
     /// `WRITE_TIMEOUT`。`buffering = "full"` の応答は `client_write_timeout_secs`。HTTP/1.1 と同じ。B-487）
     SendTimeout(u32),
@@ -900,7 +925,19 @@ pub(super) fn h2_spawn_for_request<S, V>(
     // 容量 `H2_RESP_CHANNEL_CAP`（4）の有界チャネルであり、それを超える送出は
     // タスク側が Pending で止まる（= 通常の spawn 経路にフォールバックする）ため、
     // 送出順序を先取りしても取りこぼしは発生しない。
-    svc.spawn(ctx, req_rx, resp_tx, notify.clone());
+    //
+    // B-1251: 断るストリームも表には入れる（届いている本文を捨ててウィンドウを返し、`drive_h2_streams` が断りを送る）
+    #[cfg(feature = "mesh")]
+    let admitted = svc.admit() || {
+        conn.refuse_from(stream_id);
+        let _ = resp_tx.try_send(H2RespMsg::Refuse);
+        false
+    };
+    #[cfg(not(feature = "mesh"))]
+    let admitted = true;
+    if admitted {
+        svc.spawn(ctx, req_rx, resp_tx, notify.clone());
+    }
 
     streams.insert(
         stream_id,
@@ -1444,6 +1481,17 @@ where
                         .send_rst_stream(sid, http2::Http2ErrorCode::from_u32(code))
                         .await;
                     st.end_sent = true;
+                    done.push(sid);
+                    break;
+                }
+                // GOAWAY が先: RST_STREAM を見たクライアントが、終わる接続でやり直さない
+                #[cfg(feature = "mesh")]
+                H2RespMsg::Refuse => {
+                    conn.flush_write_buf().await?;
+                    conn.send_goaway(http2::Http2ErrorCode::NoError, b"")
+                        .await?;
+                    conn.send_rst_stream(sid, http2::Http2ErrorCode::RefusedStream)
+                        .await?;
                     done.push(sid);
                     break;
                 }

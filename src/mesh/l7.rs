@@ -44,21 +44,34 @@ pub struct Relookup {
     pub alpn: Vec<String>,
 }
 
+/// [`ConnCtx::closed`] の印（`table_version` に入れる。表の版は 1 ずつ増えるので、この値に届かない）
+const CLOSED: u64 = u64::MAX;
+
 impl ConnCtx {
     /// リスナーの表が更新されていれば、同じ接続の属性でフィルタチェーンを選び直した文脈を返す
     /// （Envoy は LDS の更新で古いリスナーの接続を排出する。veil は次の要求から新しい設定を使う）。
-    /// HTTP でなくなった・リスナーが消えたときは `None`（接続を閉じる）。
+    /// HTTP でなくなった・リスナーが消えたときは `None`（新しい要求を受けない。HTTP/1.1 は接続を閉じ、HTTP/2 は GOAWAY で
+    /// 終える）。[`Self::closed`] の後はいつも `None`。
     pub fn refreshed(self: &Arc<Self>) -> Option<Arc<ConnCtx>> {
         // Linkerd: ポート（inbound）・宛先（outbound）のポリシーが更新されていれば次の要求から使う
         #[cfg(feature = "mesh-linkerd")]
         if self.hcm.linkerd {
             if let Some(dst) = self.orig_dst {
-                if let Some(h) = super::linkerd::discovery::current_hcm(self.direction, dst) {
-                    if !Arc::ptr_eq(&h, &self.hcm) {
+                use super::linkerd::discovery::{current_hcm, CurrentHcm};
+                match current_hcm(self.direction, dst) {
+                    // 閉じた文脈は、今の設定が何であっても受けない（[`Self::closed`] の約束）。下の腕より先に見る: 同じ `Arc` の
+                    // 設定が入れ直されても、GOAWAY を送った接続では受けない
+                    _ if self.is_closed() => return None,
+                    CurrentHcm::Http(h) if Arc::ptr_eq(&h, &self.hcm) => {}
+                    // B-1156: 許可を取り消した更新の後に、古いルートと認可で続けない
+                    CurrentHcm::NotHttp => return None,
+                    CurrentHcm::Http(h) => {
                         let mut c = self.shallow_clone();
                         c.hcm = h;
                         return Some(Arc::new(c));
                     }
+                    // 制御プレーンの不調で接続を切らない（最後に受け取った設定で続ける）
+                    CurrentHcm::Unknown => {}
                 }
             }
             return Some(self.clone());
@@ -69,6 +82,9 @@ impl ConnCtx {
         let table = super::state::state().listeners.load();
         if table.version == self.table_version {
             return Some(self.clone());
+        }
+        if self.is_closed() {
+            return None;
         }
         let lst = table.bound.iter().find(|l| l.addr == rl.laddr)?.clone();
         let target = if lst.use_original_dst {
@@ -104,7 +120,20 @@ impl ConnCtx {
         }))
     }
 
-    #[cfg(feature = "mesh-linkerd")]
+    /// 新しい要求をもう受けない接続の文脈（設定が HTTP に戻っても、GOAWAY を送った接続では受けない）
+    // B-1251: 専用の欄でなく表の版に印を付け、版が同じ時の `refreshed` に判定を足さない
+    pub fn closed(&self) -> Arc<ConnCtx> {
+        let mut c = self.shallow_clone();
+        c.table_version = CLOSED;
+        Arc::new(c)
+    }
+
+    /// [`Self::closed`] の文脈か
+    #[inline]
+    pub fn is_closed(&self) -> bool {
+        self.table_version == CLOSED
+    }
+
     fn shallow_clone(&self) -> ConnCtx {
         ConnCtx {
             hcm: self.hcm.clone(),
