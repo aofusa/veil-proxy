@@ -253,6 +253,7 @@ impl SlotWait {
         if self.seat.is_some() {
             WORKER.with(|w| w.cue.set(Cue::Idle));
             self.nap_at = None;
+            crate::runtime::yield_now().await;
             self.cued += u32::from(self.by_freed);
             if self.cued >= MAX_CUED {
                 self.leave();
