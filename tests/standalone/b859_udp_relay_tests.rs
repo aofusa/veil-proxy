@@ -69,7 +69,7 @@ fn upstream(stop: Arc<AtomicBool>) -> u16 {
                 Some(b'E') => {
                     let _ = sock.send_to(&buf[..n], peer);
                 }
-                Some(b'D') if flooding.insert(peer) => {
+                Some(b'D') if flooding.insert(peer) && stop.load(Ordering::SeqCst) => {
                     let sock = sock.clone();
                     std::thread::spawn(move || flood(&sock, Some(peer)));
                 }
