@@ -636,7 +636,7 @@ fn endpoint(
     let mut me = MeshEndpoint::new(addr.ok_or(BAD_ADDR)?);
     me.weight = wa.weight.max(1);
     if let Some(id) = &wa.tls_identity {
-        me.tls = Some(peer_tls(id, tls_for)?);
+        me.tls = peer_tls(id, tls_for).ok();
     }
     if let Some(h) = &wa.protocol_hint {
         me.h2_upgrade = matches!(h.protocol, Some(p::protocol_hint::Protocol::H2(_)));
