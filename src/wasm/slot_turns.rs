@@ -100,6 +100,7 @@ impl SlotTurns {
     #[inline]
     pub(super) fn must_wait(&self) -> bool {
         self.ran_out.load(Ordering::Relaxed)
+            && self.share == usize::MAX
             && (YIELDED.with(Cell::get) >= self.share || !LINE.with(WaitList::is_empty))
     }
 
