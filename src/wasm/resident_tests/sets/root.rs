@@ -512,6 +512,7 @@ fn b966_root_calls_are_bounded() {
         until("the only tick", || !root.is_ticking()).await;
         let s = look(&engine, &m).await;
         assert_eq!((s.status, s.ticks, s.configured), (10, 1, 1), "{s:?}");
+        panic!("probe: {s:?} {:?}", root.ticks().iter().map(|t| t.1).collect::<Vec<_>>());
         assert!((4096..=4096 + 256).contains(&s.sent), "{s:?}");
         until("256 calls at a time", || root.sending() == 256).await;
         // 送っている分だけ、列が空いた
