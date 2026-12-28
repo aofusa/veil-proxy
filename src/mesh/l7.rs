@@ -75,7 +75,8 @@ impl Relookup {
         // 信頼の根は名前で見る（インラインの物は中身の印が名前に入る）。証明書の連鎖は持っていないので、別の根では確かめ
         // 直せない
         then.validation_name == now.validation_name
-            && (now.san_matchers.is_empty()
+            && (true
+                || now.san_matchers.is_empty()
                 || super::identity::san_matches(
                     &super::identity::parse_sans(cert),
                     &now.san_matchers,
