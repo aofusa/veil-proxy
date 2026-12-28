@@ -1674,7 +1674,9 @@ fn network_principal(n: &p::Network) -> Result<RbacPrincipal, String> {
     }
     let mut v = vec![inc];
     for (i, e) in n.except.iter().enumerate() {
-        let e = network(e).map_err(|e| format!("except[{i}]: {e}"))?;
+        let Ok(e) = network(e).map_err(|e| format!("except[{i}]: {e}")) else {
+            continue;
+        };
         v.push(RbacPrincipal::Not(Box::new(RbacPrincipal::DirectRemoteIp(
             e,
         ))));
