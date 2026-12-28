@@ -405,6 +405,27 @@ EOF
   kubectl -n "$NS" delete meshtlsauthentication client-only client2-only >/dev/null 2>&1
   kubectl -n "$NS" delete servers.policy.linkerd.io whoami-http >/dev/null 2>&1
   retry 60 sh -c "kubectl -n $NS exec deploy/client2 -c curl -- curl -s -m 5 -o /dev/null -w '%{http_code}' http://whoami/ | grep -q 200" || true
+  # HTTP と宣言したポートは HTTP だけを通す（B-1164）。fortio の TCP のエコーのポートを HTTP/1 と宣言すると届かず、opaque に
+  # 変えると（認可は同じ all-unauthenticated のまま）届く。受ける側が veil の時だけ
+  if is_veil fortio; then
+    tcp_echo() { fexec fortio load -n 3 -qps 0 -loglevel Error tcp://fortio:8078 2>&1 | grep -q "tcp OK : 3"; }
+    tcp_closed() { local i; for i in 1 2 3; do if tcp_echo; then return 1; fi; done; }
+    if retry 60 tcp_echo; then ok "TCP echo before the port is declared as HTTP"; else bad "TCP echo before the port is declared as HTTP"; fi
+    cat <<EOF | kubectl -n "$NS" apply -f - >/dev/null
+apiVersion: policy.linkerd.io/v1beta3
+kind: Server
+metadata: {name: fortio-echo}
+spec:
+  podSelector: {matchLabels: {app: fortio}}
+  port: 8078
+  proxyProtocol: HTTP/1
+  accessPolicy: all-unauthenticated
+EOF
+    if retry 60 tcp_closed; then ok "a port declared as HTTP/1 does not relay other protocols"; else bad "a port declared as HTTP/1 relayed a TCP echo"; fi
+    kubectl -n "$NS" patch servers.policy.linkerd.io fortio-echo --type merge -p '{"spec":{"proxyProtocol":"opaque"}}' >/dev/null
+    if retry 60 tcp_echo; then ok "the same port declared as opaque relays them"; else bad "the port declared as opaque does not relay a TCP echo"; fi
+    kubectl -n "$NS" delete servers.policy.linkerd.io fortio-echo >/dev/null 2>&1
+  fi
   # Circuit breaking（failure accrual）: 2 つのエンドポイントのうち常に 500 を返す方を外す
   cat <<EOF | kubectl -n "$NS" apply -f - >/dev/null
 apiVersion: apps/v1

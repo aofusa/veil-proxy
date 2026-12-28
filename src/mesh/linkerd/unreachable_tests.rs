@@ -205,7 +205,10 @@ fn in_policy(open: bool) -> Act {
         protocol: Some(p::InboundProtocol {
             kind: Some(p::inbound_protocol::Kind::Opaque(p::Empty {})),
         }),
-        authorizations: open.then(|| authz(None)).into_iter().collect(),
+        authorizations: match open {
+            true => p::leaves(&[authz(None)]),
+            false => Vec::new(),
+        },
         ..Default::default()
     };
     Msg(srv.encode_to_vec())
