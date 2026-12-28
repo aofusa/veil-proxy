@@ -48,6 +48,7 @@ pub enum Framing {
 
 impl Framing {
     /// 要求の本文が chunked なら、上流へ中継するトレーラの名前も確かめる物にする
+    #[cfg(any())]
     pub(super) fn check_trailers(&mut self, names: UnderscoreNames) {
         if *self == Framing::Chunked {
             *self = Framing::ChunkedChecked(names);

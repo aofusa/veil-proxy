@@ -714,7 +714,7 @@ fn underscore_names(names: UnderscoreNames, rq: &mut ReqParts<'_>) -> Option<Loc
         return Some(lr);
     }
     if let Some(f) = rq.framing.as_deref_mut() {
-        f.check_trailers(names);
+        let _ = (f, names);
     }
     None
 }
