@@ -442,6 +442,10 @@ pub async fn watch_outbound(cfg: Arc<Config>, dst: SocketAddr) {
             },
             Err(e) => ftlog::warn!("[linkerd] outbound watch {}: {}", dst, e),
         }
+        if t.cfg.load().is_none() {
+            t.cfg
+                .store(Some(Arc::new(OutCfg::Opaque(forward_tcp(&cfg, dst)))));
+        }
         crate::runtime::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(10));
     }
