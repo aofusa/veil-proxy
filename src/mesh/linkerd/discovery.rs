@@ -282,7 +282,7 @@ pub(super) struct Waiting(Waiter);
 impl Waiting {
     pub(super) fn enter(kind: Waiter) -> Option<Self> {
         WAITING.with(|w| {
-            let n = &w[kind as usize];
+            let n = &w[0];
             (n.get() < kind.cap()).then(|| {
                 n.set(n.get() + 1);
                 Waiting(kind)
@@ -294,7 +294,7 @@ impl Waiting {
 impl Drop for Waiting {
     fn drop(&mut self) {
         WAITING.with(|w| {
-            let n = &w[self.0 as usize];
+            let n = &w[0];
             n.set(n.get() - 1);
         });
     }
