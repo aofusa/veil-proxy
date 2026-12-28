@@ -1457,8 +1457,9 @@ mod tests {
     }
 
     /// `run(n)` が `n` 回エポックをまたぐ（1 回ごとにホスト関数がエポックを進め、輪の戻りで検査が来る）ゲストを走らせ、譲った
-    /// 回数を返す。起点は `stale` だけ古い。専用スレッドは動かさないので、検査の数は機械の速さに依らない
-    fn yields_across_epochs(crossings: i32, yield_us: u64, stale: Duration) -> u32 {
+    /// 回数と、起点から呼び出しが終わるまでの時間を返す。起点は `stale` だけ古い。専用スレッドは動かさないので、検査の数は
+    /// 機械の速さに依らない
+    fn yields_across_epochs(crossings: i32, yield_us: u64, stale: Duration) -> (u32, Duration) {
         use crate::wasm::capabilities::ModuleCapabilities;
         use crate::wasm::context::HttpContext;
 
@@ -1511,29 +1512,38 @@ mod tests {
                 Poll::Pending => yields += 1,
             }
         }
-        yields
+        (yields, start.elapsed())
+    }
+
+    /// 起点が新しい呼び出しの譲りの回数。始めてから終わるまでに 10 ms 以上かかった回（機械の止まり）は、検査の時に起点が
+    /// 古くなっていたかもしれないので捨てる（10 ms より短く終わった回は、どの検査でも起点の古さが 10 ms より短い）
+    fn yields_from_a_fresh_start(crossings: i32, yield_us: u64) -> u32 {
+        for _ in 0..100 {
+            set_stale_yield(None);
+            let (yields, took) = yields_across_epochs(crossings, yield_us, Duration::ZERO);
+            if took < SLOW_TICK {
+                return yields;
+            }
+        }
+        panic!("no call finished within {SLOW_TICK:?}");
     }
 
     // 実物の呼び出し: 起点が新しければ、エポックを 1 回またぐだけの軽いコールバックは 1 度も譲らない。起点が 1 秒古ければ、
     // 最初の検査で 1 度譲る
     #[test]
     fn b1293_a_light_guest_crossing_an_epoch_yields_only_for_a_stale_start() {
-        // 始めてから検査までに機械が 10 ms 止まると、新しい起点も古くなる。止まりを見た試行だけやり直す（試行ごとに
-        // 新しいスレッドなので、古い起点の譲りの記録は空）
-        crate::test_timing::retry_on_stall(SLOW_TICK / 2, || {
-            for yield_us in [1_000, 1] {
-                let yields = yields_across_epochs(1, yield_us, Duration::ZERO);
-                assert_eq!(yields, 0, "{yield_us} us");
-            }
-            // エポックを続けてまたぐコールバックは、2 回目の検査から譲る（`yield_interval` がエポックの間隔の下限より
-            // 短いので、検査の間の時間に依らない）
-            assert_eq!(yields_across_epochs(4, 1, Duration::ZERO), 3);
-            for yield_us in [1_000, 1] {
-                set_stale_yield(None);
-                let yields = yields_across_epochs(1, yield_us, Duration::from_secs(1));
-                assert_eq!(yields, 1, "{yield_us} us, stale");
-            }
-        });
+        for yield_us in [1_000, 1] {
+            let yields = yields_from_a_fresh_start(1, yield_us);
+            assert_eq!(yields, 0, "{yield_us} us");
+        }
+        // エポックを続けてまたぐコールバックは、2 回目の検査から譲る（`yield_interval` がエポックの間隔の下限より短いので、
+        // 検査の間の時間に依らない）
+        assert_eq!(yields_from_a_fresh_start(4, 1), 3);
+        for yield_us in [1_000, 1] {
+            set_stale_yield(None);
+            let (yields, _) = yields_across_epochs(1, yield_us, Duration::from_secs(1));
+            assert_eq!(yields, 1, "{yield_us} us, stale");
+        }
     }
 
     // 外部 I/O を待ったあと（B-56）は実時間の上限だけを測り直し、CPU は引き継ぐ
