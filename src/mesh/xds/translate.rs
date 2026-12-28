@@ -1875,7 +1875,7 @@ fn virtual_host(vh: &p::VirtualHost, reg: &mut Registry) -> VirtualHost {
         // 名前の無いルートが在るので、位置も付ける
         prefix_notes(mark, || format!("route {}[{}]: ", r.name, i));
         if unreadable {
-            break;
+            routes.pop();
         }
     }
     let host = require_tls(vh.require_tls)
