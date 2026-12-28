@@ -2745,4 +2745,68 @@ mod tests {
             "{closed:#?}"
         );
     }
+
+    /// ECDS の RBAC の新しい版に値を読めない規則が在れば、NACK して前のフィルタのままにする。型に無い枝だけなら、その葉を
+    /// 閉じた版を当てる
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn f431_u4_1b_ecds_rbac_with_an_unreadable_rule_keeps_the_previous_filter() {
+        use crate::mesh::route_condition_tests::{cat, f, n};
+        let name = "u4-1b-ecds-rbac";
+        // `any: true` の principal と、permission `leaf` のポリシー 1 つ（ALLOW）
+        let ecds = |version: &str, leaf: Vec<u8>| {
+            let policy = cat(&[f(1, leaf), f(2, n(3, 1))]);
+            let rules = f(2, cat(&[f(1, "p"), f(2, policy)]));
+            let config = p::TypedExtensionConfig {
+                name: name.into(),
+                typed_config: Some(p::Any {
+                    type_url: "type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC"
+                        .into(),
+                    value: f(1, rules),
+                }),
+            };
+            p::DeltaDiscoveryResponse {
+                resources: vec![p::Resource {
+                    name: name.into(),
+                    version: version.into(),
+                    resource: Some(p::Any {
+                        type_url: p::TYPE_ECDS.into(),
+                        value: config.encode_to_vec(),
+                    }),
+                }],
+                type_url: p::TYPE_ECDS.into(),
+                nonce: version.into(),
+                ..Default::default()
+            }
+        };
+        let mut subs = Subs::default();
+        let slot = state()
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ecds_slot(name);
+
+        let out = handle(ecds("1", n(3, 1)), &mut subs);
+        assert_eq!(out[0].error_detail, None);
+        let first = slot.filter.load_full().expect("applied");
+
+        // `url_path` の作れない正規表現
+        let out = handle(ecds("2", f(10, f(1, f(5, f(2, "("))))), &mut subs);
+        let why = &out[0].error_detail.as_ref().expect("NACK").message;
+        assert!(why.contains("invalid regex"), "{why}");
+        let kept = slot.filter.load_full().expect("kept");
+        assert!(Arc::ptr_eq(&first, &kept), "the filter was replaced");
+
+        let out = handle(ecds("3", f(99, "x")), &mut subs);
+        assert_eq!(out[0].error_detail, None);
+        let next = slot.filter.load_full().expect("applied");
+        let HttpFilterCfg::Rbac(r) = &*next else {
+            panic!("not an RBAC filter")
+        };
+        let permissions = &r.policies[0].1.permissions;
+        assert!(
+            matches!(&permissions[..], [RbacPermission::Not(a)] if matches!(**a, RbacPermission::Any)),
+            "{permissions:?}"
+        );
+    }
 }

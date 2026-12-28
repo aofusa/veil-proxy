@@ -596,11 +596,21 @@ fn perm_or_reason(x: &Permission, cx: &mut Cx) -> R<RbacPermission> {
             None => cx.unsupported_perm("Permission.url_path (10) without a path"),
         },
         Some(P::DestinationIp(c)) => RbacPermission::DestIp(cidr(c)?),
-        Some(P::DestinationPort(port)) => RbacPermission::DestPort(*port as u16),
+        // B-1291: 16 ビットに切り詰めると、65616 が 80 になる
+        Some(P::DestinationPort(port)) => RbacPermission::DestPort(
+            u16::try_from(*port).map_err(|_| format!("invalid destination_port {port}"))?,
+        ),
         // 空の範囲は「偽」で、否定の下の ALLOW が全員を許し、DENY が誰も断らない
         Some(P::DestinationPortRange(r)) if r.start.max(0) >= r.end => {
             return Err(format!(
                 "empty destination_port_range {}..{}",
+                r.start, r.end
+            ))
+        }
+        // 終端は含まないので、65536 まではポートの値だけ
+        Some(P::DestinationPortRange(r)) if r.end > 65536 => {
+            return Err(format!(
+                "invalid destination_port_range {}..{}",
                 r.start, r.end
             ))
         }

@@ -1336,22 +1336,27 @@ fn http_cm(
             continue;
         }
         let ty = f.typed_config.as_ref().map(inner_type).unwrap_or_default();
+        // B-1289: 名前は誰でも付けられるので、名前で読むのは、型がその名前の物か型の無い物だけ。型の違う物は、下の型で決める
+        // 道へ流す（知らない型は鎖を閉じる）。型の在る `istio.alpn` と統計のフィルタは、下の道が同じ扱いをする
+        let untyped = ty.is_empty();
         match f.name.as_str() {
-            "envoy.filters.http.router" => continue,
-            "istio.metadata_exchange" => {
+            "envoy.filters.http.router" if untyped || ty == T_ROUTER => continue,
+            "istio.metadata_exchange"
+                if untyped || ty.contains("peer_metadata") || ty.contains("metadataexchange") =>
+            {
                 peer_metadata = true;
                 continue;
             }
-            "istio.alpn" => {
+            "istio.alpn" if untyped => {
                 istio_alpn = true;
                 continue;
             }
-            "istio.stats" | "envoy.filters.http.grpc_stats" => continue,
-            "envoy.filters.http.cors" => {
+            "istio.stats" | "envoy.filters.http.grpc_stats" if untyped => continue,
+            CORS_FILTER if untyped || ty == T_HCM_CORS => {
                 filters.push(HttpFilterCfg::Cors);
                 continue;
             }
-            "envoy.filters.http.fault" => {
+            FAULT_FILTER if untyped || ty == p::T_FAULT => {
                 let fault = match f
                     .typed_config
                     .as_ref()
@@ -1360,12 +1365,7 @@ fn http_cm(
                     .flatten()
                 {
                     Some(hf) => fault_cfg(&hf)?,
-                    None => FaultCfg {
-                        delay: None,
-                        abort_http: None,
-                        abort_grpc: None,
-                        headers: Vec::new(),
-                    },
+                    None => no_fault(),
                 };
                 filters.push(HttpFilterCfg::Fault(Arc::new(fault)));
                 continue;
@@ -1520,6 +1520,16 @@ fn websocket_setting<'a>(configs: impl Iterator<Item = (&'a str, Option<bool>)>)
         .reduce(|a, b| a && b)
 }
 
+/// 何も起こさないフォルトの指定
+fn no_fault() -> FaultCfg {
+    FaultCfg {
+        delay: None,
+        abort_http: None,
+        abort_grpc: None,
+        headers: Vec::new(),
+    }
+}
+
 fn fault_cfg(f: &p::HttpFault) -> R<FaultCfg> {
     // B-725: 断る応答は最後の応答なので 200〜599（Envoy の検証も `gte: 200, lt: 600`。0 は HTTP の abort が無い）
     if let Some(a) = &f.abort {
@@ -1661,18 +1671,32 @@ fn ignored_type(filter: &str, any: &p::Any) {
 }
 
 fn per_filter_fault(m: &HashMap<String, p::Any>) -> R<Option<Arc<FaultCfg>>> {
-    match m.get(FAULT_FILTER).map(http_fault) {
-        Some(f) => match f? {
-            Some(f) => Ok(Some(Arc::new(fault_cfg(&f)?))),
-            None => Ok(None),
-        },
-        None => Ok(None),
+    let Some(any) = m.get(FAULT_FILTER) else {
+        return Ok(None);
+    };
+    // B-1290: 包みの `disabled` は、この段でフォルトを効かせない指定。指定なしにすると、仮想ホストか HCM の指定が効く
+    if filter_config_wrapper(any).is_some_and(|w| w.disabled) {
+        return Ok(Some(Arc::new(no_fault())));
     }
+    http_fault(any)?
+        .map(|f| fault_cfg(&f).map(Arc::new))
+        .transpose()
+}
+
+/// `typed_per_filter_config` の値が `route.v3.FilterConfig` の包みで、復号できれば、その中身
+fn filter_config_wrapper(any: &p::Any) -> Option<p::RouteFilterConfig> {
+    if any.type_url != T_ROUTE_FILTER_CONFIG {
+        return None;
+    }
+    decode_any::<p::RouteFilterConfig>(any, T_ROUTE_FILTER_CONFIG).ok()
 }
 
 const CORS_FILTER: &str = "envoy.filters.http.cors";
 const FAULT_FILTER: &str = "envoy.filters.http.fault";
 const T_CORS: &str = "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy";
+/// HCM の HTTP フィルタとしての CORS・router の設定の型（[`T_CORS`] はルート単位の上書きの型）
+const T_HCM_CORS: &str = "type.googleapis.com/envoy.extensions.filters.http.cors.v3.Cors";
+const T_ROUTER: &str = "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router";
 const T_ROUTE_FILTER_CONFIG: &str = "type.googleapis.com/envoy.config.route.v3.FilterConfig";
 
 fn per_filter_cors(
@@ -1906,13 +1930,26 @@ fn virtual_host(vh: &p::VirtualHost, reg: &mut Registry) -> VirtualHost {
     }
 }
 
-/// `typed_per_filter_config` の鍵が、veil の読む物（cors・fault）だけか。ほかの鍵（ルート単位の認可・流量の制限など）を
-/// 捨てると、そのルートだけ緩く動くので、置かれた段を閉じる
+/// `typed_per_filter_config` の鍵が、veil の読む物（cors・fault）か、書き手が無視してよいとした物（`route.v3.FilterConfig` の
+/// `is_optional`）だけか。ほかの鍵（ルート単位の認可・流量の制限など）を捨てると、そのルートだけ緩く動くので、置かれた段を閉じる
 // B-1028
 fn known_overrides(m: &HashMap<String, p::Any>) -> R<()> {
     let unknown = m
-        .keys()
-        .filter(|k| !matches!(k.as_str(), CORS_FILTER | FAULT_FILTER))
+        .iter()
+        .filter(|(k, v)| {
+            if matches!(k.as_str(), CORS_FILTER | FAULT_FILTER) {
+                return false;
+            }
+            let optional = filter_config_wrapper(v).is_some_and(|w| w.is_optional);
+            if optional {
+                ftlog::debug!(
+                    "[mesh] ignoring optional typed_per_filter_config \"{}\"",
+                    crate::config::shown(k)
+                );
+            }
+            !optional
+        })
+        .map(|(k, _)| k)
         .min();
     match unknown {
         Some(k) => Err(format!(
@@ -5285,5 +5322,100 @@ mod tests {
         let other = "type.googleapis.com/envoy.extensions.filters.http.ext_authz.v3.ExtAuthz";
         assert!(!hcm("envoy.filters.http.grpc_web", other));
         assert!(!hcm("envoy.filters.http.dynamic_forward_proxy", other));
+    }
+
+    /// B-1289: HCM の HTTP フィルタは、読み飛ばす名前・読む名前に別の型（認可）を付けた物を認可として当て、知らない型は鎖を
+    /// 閉じる。型がその名前の物か、型の無い物は、今までどおり名前で読む
+    #[test]
+    fn b1289_http_filter_names_do_not_hide_another_type() {
+        const URL: &str = "type.googleapis.com/envoy.extensions.filters.http.";
+        const RBAC: &str = "type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC";
+        let chain = |name: &str, url: Option<&str>| {
+            let l = b1253_listener(vec![b1253_chain(
+                "b1289-http",
+                80,
+                vec![b1253_hcm(vec![p::HttpFilter {
+                    name: name.into(),
+                    typed_config: url.map(|u| b1253_any(u, Vec::new())),
+                    ..Default::default()
+                }])],
+            )]);
+            let (res, closed) = b1253_translate(&l, &mut Registry::default());
+            let ml = res.expect("applied");
+            match &ml.chains[0].action {
+                ChainAction::Http(h) => Ok((h.clone(), closed)),
+                ChainAction::Close => Err(closed.expect("reported")),
+                other => panic!("{other:?}"),
+            }
+        };
+        // (名前, その名前の型, その名前として読んだ時の (フィルタの数, peer_metadata, istio_alpn))
+        let names = [
+            (
+                "envoy.filters.http.router",
+                T_ROUTER.to_string(),
+                (0, false, false),
+            ),
+            (
+                "istio.metadata_exchange",
+                "type.googleapis.com/io.istio.http.peer_metadata.Config".to_string(),
+                (0, true, false),
+            ),
+            (
+                "istio.alpn",
+                "type.googleapis.com/istio.envoy.config.filter.http.alpn.v2alpha1.FilterConfig"
+                    .to_string(),
+                (0, false, true),
+            ),
+            (
+                "istio.stats",
+                "type.googleapis.com/stats.PluginConfig".to_string(),
+                (0, false, false),
+            ),
+            (
+                "envoy.filters.http.grpc_stats",
+                format!("{URL}grpc_stats.v3.FilterConfig"),
+                (0, false, false),
+            ),
+            (
+                "envoy.filters.http.cors",
+                T_HCM_CORS.to_string(),
+                (1, false, false),
+            ),
+            (
+                "envoy.filters.http.fault",
+                p::T_FAULT.to_string(),
+                (1, false, false),
+            ),
+        ];
+        let unknown = format!("{URL}ext_authz.v3.ExtAuthz");
+        let mut wrong = Vec::new();
+        for (name, own, want) in names {
+            for url in [Some(own.as_str()), None] {
+                match chain(name, url) {
+                    Ok((h, closed)) => {
+                        let got = (h.filters.len(), h.peer_metadata, h.istio_alpn);
+                        if got != want || closed.is_some() {
+                            wrong.push(format!("{name} {url:?}: {got:?} {closed:?}"));
+                        }
+                    }
+                    Err(why) => wrong.push(format!("{name} {url:?}: closed: {why}")),
+                }
+            }
+            match chain(name, Some(RBAC)) {
+                Ok((h, _)) => {
+                    let rbac = matches!(h.filters[..], [HttpFilterCfg::Rbac(_)]);
+                    if !rbac || h.peer_metadata || h.istio_alpn {
+                        wrong.push(format!("{name} as RBAC: {:?}", h.filters.len()));
+                    }
+                }
+                Err(why) => wrong.push(format!("{name} as RBAC: closed: {why}")),
+            }
+            match chain(name, Some(&unknown)) {
+                Ok(_) => wrong.push(format!("{name} with an unknown type: open")),
+                Err(why) if why.contains("unsupported HTTP filter") => {}
+                Err(why) => wrong.push(format!("{name} with an unknown type: {why}")),
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

@@ -8,11 +8,12 @@ use super::route_condition_tests::{cat, f, n, no_runtime, prefix};
 use super::state::Registry;
 use super::testing::{self, Opts};
 use super::wire::{self, Unreads};
-use super::xds::{proto as p, translate};
+use super::xds::{proto as p, rbac, translate};
 use prost::Message as _;
 use std::sync::Arc;
 
 const T_RBAC: &str = "type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBAC";
+const T_NET_RBAC: &str = "type.googleapis.com/envoy.extensions.filters.network.rbac.v3.RBAC";
 const T_ROUTE_RBAC: &str = "type.googleapis.com/envoy.extensions.filters.http.rbac.v3.RBACPerRoute";
 
 /// 200 を直接返すルート。`m` は `RouteMatch`、`more` は `Route` の欄
@@ -369,7 +370,7 @@ fn f431_u4_1_unreadable_rule_closes_alone() {
         return;
     }
     // (読めない permission, 文の語, 今も NACK になる〈値を読めない〉か)
-    let leaves = [
+    leaves_close_alone(vec![
         ("Permission.uri_template (13)", uri_template(), false),
         ("Permission.99", f(99, "x"), false),
         ("Permission.metadata (7)", f(7, ""), false),
@@ -385,7 +386,11 @@ fn f431_u4_1_unreadable_rule_closes_alone() {
             true,
         ),
         ("or_rules without a member", f(2, ""), true),
-    ];
+    ]);
+}
+
+/// [`f431_u4_1_unreadable_rule_closes_alone`] の形で、読めない permission（`(文の語, 葉, NACK になるか)`）ごとに確かめる
+fn leaves_close_alone(leaves: Vec<(&'static str, Vec<u8>, bool)>) {
     // `Principal.header` の `x-a` が在る事
     let x_a = || f(6, cat(&[f(1, "x-a"), n(7, 1)]));
     let reqs: &[Req] = &[
@@ -637,4 +642,418 @@ fn f431_u4_1_socket_match_without_a_socket_is_refused() {
     let c = p::Cluster::decode(&c[..]).unwrap();
     let e = translate::cluster(&c).expect_err("refused");
     assert!(e.contains("without a transport_socket"), "{e}");
+}
+
+// ---------------------------------------------------------------------------
+// principal・network RBAC・入れ子・ポートの範囲
+// ---------------------------------------------------------------------------
+
+/// 型に無い principal の枝（13・14・知らない番号）も、葉だけを安全な側へ閉じる（`not_id` の下でも同じ向き）
+#[test]
+fn f431_u4_1b_unknown_principal_branches_close_alone() {
+    if no_runtime() {
+        return;
+    }
+    let leaves = [
+        ("Principal.sourced_metadata (13)", f(13, "")),
+        ("Principal.custom (14)", f(14, "")),
+        ("Principal.99", f(99, "x")),
+    ];
+    let reqs: &[Req] = &[("svc", "/ok", ""), ("svc", "/other", ""), ("svc", "/x", "")];
+    crate::runtime::block_on(async move {
+        let mut wrong = Vec::new();
+        for (what, leaf) in leaves {
+            for (negated, leaf) in [(false, leaf.clone()), (true, f(8, leaf))] {
+                for (action, want, effect) in [
+                    (ALLOW, [200, 403, 403], "never matches (ALLOW)"),
+                    (DENY, [403, 403, 200], "always matches (DENY)"),
+                ] {
+                    let policy = |name: &str, permission: &str, principal: &[u8]| {
+                        let body = cat(&[f(1, path(permission)), f(2, principal)]);
+                        f(2, entry(name, &body))
+                    };
+                    let r = cat(&[
+                        n(1, action),
+                        policy("readable", "/ok", &anyone()),
+                        policy("unreadable", "/other", &leaf),
+                    ]);
+                    let case = format!("{what} negated={negated} action={action}");
+                    let b = authz(&f(1, r));
+                    let Some(filters) = b.got else {
+                        wrong.push(format!("{case}: the chain is closed: {:?}", b.closed));
+                        continue;
+                    };
+                    let got = statuses(filters, &open_table(), reqs).await;
+                    if got != want {
+                        wrong.push(format!("{case}: {got:?}"));
+                    }
+                    let told = b.found.closed.join("; ");
+                    if b.closed.is_some()
+                        || !(told.contains("policy \"unreadable\": ")
+                            && told.contains(what)
+                            && told.contains(effect))
+                    {
+                        wrong.push(format!("{case}: unclear: {told} {:?}", b.closed));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
+
+/// network RBAC と `tcp_proxy` の鎖 1 つの受け口（`rules` は `Rbac`）。鎖が閉じていれば `None`
+fn tcp_chain(rules: &[u8]) -> Built<Option<Vec<Arc<RbacCfg>>>> {
+    let rbac = cat(&[
+        f(1, "envoy.filters.network.rbac"),
+        f(4, any(T_NET_RBAC, &f(1, rules))),
+    ]);
+    let tcp = cat(&[f(1, "t"), f(2, "c")]);
+    let tcp = cat(&[
+        f(1, "envoy.filters.network.tcp_proxy"),
+        f(4, any(p::T_TCP_PROXY, &tcp)),
+    ]);
+    let socket = cat(&[f(2, "0.0.0.0"), n(3, 41275)]);
+    let chain = cat(&[f(3, rbac), f(3, tcp)]);
+    let l = cat(&[f(1, "l"), f(2, f(1, socket)), f(3, chain)]);
+    let l = p::Listener::decode(&l[..]).unwrap();
+    build(|| {
+        let l = translate::listener(&l, &mut Registry::default()).expect("the listener is applied");
+        match &l.chains[0].action {
+            ChainAction::Tcp(t) => Some(t.rbac.clone()),
+            _ => None,
+        }
+    })
+}
+
+/// TCP の接続（宛先のポート `port`）を、全部の RBAC が通すか
+fn tcp_allows(cfgs: &[Arc<RbacCfg>], port: u16) -> bool {
+    let header = |_: &str| None;
+    let md = |_: &str, _: &[String]| None;
+    let ip = std::net::IpAddr::from([10, 0, 0, 2]);
+    let input = rbac::RbacInput {
+        header: &header,
+        path: b"",
+        dst: Some(std::net::SocketAddr::from(([10, 0, 0, 1], port))),
+        sni: None,
+        principal: None,
+        direct_remote: Some(ip),
+        remote: Ok(ip),
+        metadata: &md,
+        http: false,
+    };
+    cfgs.iter().all(|c| rbac::allowed(c, &input) == Ok(true))
+}
+
+/// TCP の鎖の認可も、読めない葉だけを閉じる。当たりが閉じた葉より多ければ、鎖を閉じる
+#[test]
+fn f431_u4_1b_network_rbac_closes_the_leaf_or_the_chain() {
+    let dst_port = |p: i64| n(6, p);
+    // permission が `p` で、principal が誰でも
+    let policy = |name: &str, permission: &[u8], principal: &[u8]| {
+        f(2, entry(name, &cat(&[f(1, permission), f(2, principal)])))
+    };
+    let and = |a: Vec<u8>, b: Vec<u8>| f(1, cat(&[f(1, a), f(1, b)]));
+    for (what, permission, principal) in [
+        (
+            "Permission.uri_template (13)",
+            and(dst_port(9000), uri_template()),
+            anyone(),
+        ),
+        ("Principal.99", dst_port(9000), f(99, "x")),
+    ] {
+        for (action, want) in [(ALLOW, [true, false, false]), (DENY, [false, false, true])] {
+            let r = cat(&[
+                n(1, action),
+                policy("readable", &dst_port(8080), &anyone()),
+                policy("unreadable", &permission, &principal),
+            ]);
+            let b = tcp_chain(&r);
+            let cfgs = b.got.unwrap_or_else(|| panic!("{what}: {:?}", b.closed));
+            assert_eq!(b.closed, None, "{what}");
+            assert!(b.found.closed[0].contains(what), "{:?}", b.found.closed);
+            let got = [8080, 9000, 7000].map(|p| tcp_allows(&cfgs, p));
+            assert_eq!(got, want, "{what} action={action}");
+        }
+    }
+
+    let both = cat(&[uri_template(), anyone()]);
+    let b = tcp_chain(&cat(&[n(1, ALLOW), policy("p", &both, &anyone())]));
+    assert!(b.got.is_none());
+    let why = b.closed.expect("reported");
+    assert!(why.contains("Permission.uri_template (13)"), "{why}");
+}
+
+/// `and`・`or`・否定の入れ子の中の読めない葉も、安全な側へ閉じる（permission と principal）
+#[test]
+fn f431_u4_1b_nested_unreadable_rules_close_the_safe_way() {
+    if no_runtime() {
+        return;
+    }
+    let reqs: &[Req] = &[("svc", "/ok", ""), ("svc", "/other", "")];
+    crate::runtime::block_on(async move {
+        let mut wrong = Vec::new();
+        // パスの欄の番号（`Permission.url_path`・`Principal.url_path`）。`and`・`or`・`not`・読めない葉の番号は両方同じ
+        for (side, path_tag) in [("permission", 10), ("principal", 9)] {
+            let p = |v: &str| f(path_tag, f(1, f(1, v)));
+            let leaf = || f(13, "");
+            let set = |tag: u32, items: &[Vec<u8>]| {
+                f(tag, items.iter().flat_map(|x| f(1, x)).collect::<Vec<u8>>())
+            };
+            let and = |items: &[Vec<u8>]| set(1, items);
+            let or = |items: &[Vec<u8>]| set(2, items);
+            let not = |x: Vec<u8>| f(8, x);
+            // (式, ALLOW の応答, DENY の応答)
+            let cases = [
+                (and(&[anyone(), not(leaf())]), [403, 403], [403, 403]),
+                (or(&[not(leaf()), p("/ok")]), [200, 403], [403, 403]),
+                (not(not(leaf())), [403, 403], [403, 403]),
+                (not(and(&[anyone(), not(leaf())])), [403, 403], [403, 403]),
+                (and(&[p("/ok"), not(leaf())]), [403, 403], [403, 200]),
+                (not(or(&[p("/ok"), leaf()])), [403, 403], [200, 403]),
+                (and(&[not(p("/x")), leaf()]), [403, 403], [403, 403]),
+            ];
+            for (i, (expr, allow, deny)) in cases.into_iter().enumerate() {
+                for (action, want) in [(ALLOW, allow), (DENY, deny)] {
+                    let (permission, principal) = match side {
+                        "permission" => (expr.clone(), anyone()),
+                        _ => (anyone(), expr.clone()),
+                    };
+                    let case = format!("{side} case {i} action={action}");
+                    let r = rules(action, &[("p", &[permission], principal)]);
+                    let b = authz(&f(1, r));
+                    let Some(filters) = b.got else {
+                        wrong.push(format!("{case}: the chain is closed: {:?}", b.closed));
+                        continue;
+                    };
+                    let got = statuses(filters, &open_table(), reqs).await;
+                    if got != want {
+                        wrong.push(format!("{case}: {got:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
+
+/// ポートでない値の `destination_port`・`destination_port_range` は、16 ビットに切り詰めず、葉を閉じる。端の値は読む
+// B-1291
+#[test]
+fn f431_u4_1b_destination_port_out_of_range_closes_the_rule() {
+    let readable = [n(6, 65535), f(11, cat(&[n(1, 1), n(2, 65536)]))];
+    for leaf in readable {
+        let b = authz(&f(1, rules(ALLOW, &[("p", &[leaf], anyone())])));
+        assert!(b.got.is_some());
+        assert_eq!((b.closed, b.found.closed), (None, Vec::new()));
+    }
+    if no_runtime() {
+        return;
+    }
+    leaves_close_alone(vec![
+        ("invalid destination_port 65616", n(6, 65616), true),
+        (
+            "invalid destination_port_range 80..65537",
+            f(11, cat(&[n(1, 80), n(2, 65537)])),
+            true,
+        ),
+    ]);
+}
+
+// ---------------------------------------------------------------------------
+// ルートの動作・受け口の一致・フィルタの上書き
+// ---------------------------------------------------------------------------
+
+/// 重み付きの宛先の知らない `append_action` と、`pattern` の無い `regex_rewrite` は、そのルートだけを閉じる
+#[test]
+fn f431_u4_1b_unreadable_forward_action_closes_only_that_route() {
+    if no_runtime() {
+        return;
+    }
+    // `WeightedCluster` の宛先 1 つ（重み 100。`more` は `ClusterWeight` の欄）
+    let weighted = |more: Vec<u8>| f(3, f(1, cat(&[f(1, "c"), f(2, n(1, 100)), more])));
+    let cases = [
+        (
+            "unknown append_action 4",
+            weighted(f(4, header_option(n(3, 4)))),
+        ),
+        (
+            "unknown append_action 4",
+            weighted(f(5, header_option(n(3, 4)))),
+        ),
+        (
+            "regex_rewrite without a pattern",
+            cat(&[f(1, "c"), f(32, f(2, "x"))]),
+        ),
+    ];
+    crate::runtime::block_on(async move {
+        let mut wrong = Vec::new();
+        for (what, action) in cases {
+            let forward = f(3, cat(&[f(14, "r2"), f(1, prefix("/two")), f(2, action)]));
+            let rc = cat(&[
+                f(1, "rc"),
+                vhost(
+                    "svc",
+                    &[
+                        route("r1", &prefix("/one"), Vec::new()),
+                        forward,
+                        route("r3", &prefix("/"), Vec::new()),
+                    ],
+                ),
+                vhost("other", &[route("r", &prefix("/"), Vec::new())]),
+            ]);
+            for (kind, t) in tables(&rc) {
+                let why = t.closed.unwrap_or_default();
+                if !why.contains(what) || !why.contains("route r2[1]: ") {
+                    wrong.push(format!("{kind} {what}: unclear reason: {why}"));
+                }
+                let got = statuses(Vec::new(), &t.got, HOSTS).await;
+                if got != [200, 500, 200, 200] {
+                    wrong.push(format!("{kind} {what}: {got:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
+
+/// 受け口の鎖の一致の CIDR の桁が範囲の外なら、切り詰めずに受け口を断る
+#[test]
+fn f431_u4_1b_chain_match_cidr_out_of_range_refuses_the_listener() {
+    // `FilterChainMatch.prefix_ranges`（3）・`source_prefix_ranges`（6）
+    for (tag, address, len) in [(3, "10.0.0.0", 33), (6, "10.0.0.0", 256), (3, "::", 129)] {
+        let listener = |len: i64| {
+            let cidr = cat(&[f(1, address), f(2, n(1, len))]);
+            let chain = f(1, f(tag, cidr));
+            let socket = cat(&[f(2, "0.0.0.0"), n(3, 41275)]);
+            let l = cat(&[f(1, "l"), f(2, f(1, socket)), f(3, chain)]);
+            let l = p::Listener::decode(&l[..]).unwrap();
+            build(|| translate::listener(&l, &mut Registry::default()))
+                .got
+                .map(|_| ())
+        };
+        let e = listener(len).expect_err("refused");
+        assert!(
+            e.contains(&format!("invalid CIDR prefix length {len}")),
+            "{e}"
+        );
+        let max = if address == "::" { 128 } else { 32 };
+        assert_eq!(listener(max), Ok(()));
+    }
+}
+
+/// `cors`・`fault` のほかの鍵は、値が `FilterConfig` の包みで `is_optional` の時だけ読み飛ばし、ほかは置かれた段を閉じる
+#[test]
+fn f431_u4_1b_optional_route_override_is_skipped() {
+    if no_runtime() {
+        return;
+    }
+    const T_WRAPPER: &str = "type.googleapis.com/envoy.config.route.v3.FilterConfig";
+    let key = "envoy.filters.http.rbac";
+    let inner = || f(1, any(T_ROUTE_RBAC, b""));
+    let wrapper = |fields: Vec<u8>| entry(key, &any(T_WRAPPER, &fields));
+    let optional = wrapper(cat(&[inner(), n(2, 1)]));
+    // (鍵と値の項, `/two` の応答)
+    let cases = [
+        ("optional", vec![optional.clone()], 200),
+        ("not optional", vec![wrapper(inner())], 500),
+        ("disabled", vec![wrapper(cat(&[inner(), n(3, 1)]))], 500),
+        (
+            "unreadable wrapper",
+            vec![entry(key, &any(T_WRAPPER, &[0x08]))],
+            500,
+        ),
+        (
+            "optional beside a required one",
+            vec![
+                optional,
+                entry("x.required", &any("type.googleapis.com/x.Y", b"")),
+            ],
+            500,
+        ),
+    ];
+    crate::runtime::block_on(async move {
+        let mut wrong = Vec::new();
+        for (what, entries, two) in cases {
+            // ルートの鍵は `Route` の 13、仮想ホストの鍵は `VirtualHost` の 15
+            for (level, tag) in [("route", 13), ("virtual host", 15)] {
+                let more: Vec<u8> = entries.iter().flat_map(|e| f(tag, e)).collect();
+                let (on_route, on_host) = match level {
+                    "route" => (more, Vec::new()),
+                    _ => (Vec::new(), more),
+                };
+                let rc = cat(&[
+                    f(1, "rc"),
+                    vhost("svc", &[route("r", &prefix("/"), on_route), on_host]),
+                ]);
+                for (kind, t) in tables(&rc) {
+                    let got = statuses(Vec::new(), &t.got, &[("svc", "/two", "")]).await;
+                    if got != [two] || t.closed.is_some() != (two == 500) {
+                        wrong.push(format!("{kind} {what} {level}: {got:?} {:?}", t.closed));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    });
+}
+
+/// ルート単位の `fault` の包みの `disabled` は、仮想ホストと HCM のフォルトも効かせない
+// B-1290
+#[test]
+fn f431_u4_1b_disabled_route_fault_wrapper_is_honored() {
+    if no_runtime() {
+        return;
+    }
+    let abort = |status: i64| {
+        let abort = f(2, n(2, status));
+        entry("envoy.filters.http.fault", &any(p::T_FAULT, &abort))
+    };
+    let disabled = entry(
+        "envoy.filters.http.fault",
+        &any(
+            "type.googleapis.com/envoy.config.route.v3.FilterConfig",
+            &n(3, 1),
+        ),
+    );
+    let hcm_fault = || {
+        HttpFilterCfg::Fault(Arc::new(FaultCfg {
+            delay: None,
+            abort_http: Some((418, 1_000_000)),
+            abort_grpc: None,
+            headers: Vec::new(),
+        }))
+    };
+    crate::runtime::block_on(async move {
+        // 仮想ホストのフォルトを、ルートで切る
+        let rc = cat(&[
+            f(1, "rc"),
+            vhost(
+                "svc",
+                &[
+                    route("r1", &prefix("/one"), f(13, &disabled)),
+                    route("r2", &prefix("/"), Vec::new()),
+                    f(15, abort(503)),
+                ],
+            ),
+        ]);
+        let reqs = [("svc", "/one", ""), ("svc", "/two", "")];
+        for (kind, t) in tables(&rc) {
+            assert_eq!(t.closed, None, "{kind}");
+            let got = statuses(vec![hcm_fault()], &t.got, &reqs).await;
+            assert_eq!(got, [200, 503], "{kind}");
+        }
+        // HCM のフォルトを、仮想ホストで切る
+        let rc = cat(&[
+            f(1, "rc"),
+            vhost(
+                "svc",
+                &[route("r", &prefix("/"), Vec::new()), f(15, &disabled)],
+            ),
+        ]);
+        for (kind, t) in tables(&rc) {
+            let got = statuses(vec![hcm_fault()], &t.got, &reqs).await;
+            assert_eq!(got, [200, 200], "{kind}");
+        }
+    });
 }
