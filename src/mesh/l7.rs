@@ -64,7 +64,7 @@ impl Relookup {
         let (then, now) = match (&self.chain.tls, &now.tls) {
             (None, None) => return true,
             (Some(then), Some(now)) => (then, now),
-            _ => return false,
+            _ => return true,
         };
         if Arc::ptr_eq(then, now) {
             return true;
