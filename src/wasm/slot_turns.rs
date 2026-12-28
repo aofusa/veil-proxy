@@ -13,7 +13,7 @@
 //! |---|---|
 //! | このワーカーのインスタンスが枠を返した（[`Cue::Freed`]） | 走れるものが取り分より少なければすぐ。多ければ [`IDLE`] の後 |
 //! | 前の人が、空いていた枠を取れた（[`Cue::Idle`]） | すぐ |
-//! | 眠りの満了（[`SlotWait::nap`]） | 前の失敗か、先頭になってから 1・2・4・4…ms。並んで [`PATIENCE`] を過ぎたら 64 ms ごと |
+//! | 眠りの満了 | 前の失敗か、先頭になってから 1・2・4・4…ms |
 //! | 待つ時間の上限（[`QueueWait`]。999 ms） | 列を抜けて、眠り 7 回（約 127 ms）までやり直す（先頭でなくても） |
 //!
 //! 「走れるもの」= 枠を持つインスタンスのうち、外の応答を待っていないもの。1 つのスレッドの中では、いま走っているタスクの他は、
@@ -21,7 +21,7 @@
 //!
 //! # 守ること
 //!
-//! - **きっかけ無しにやり直さない。** 失敗すると、きっかけを消してから待つ。1 つの作成の失敗は、初めの 1 回・眠り 約 50 回（待つ
+//! - **きっかけ無しにやり直さない。** 失敗すると、きっかけを消してから待つ。1 つの作成の失敗は、初めの 1 回・眠り 約 250 回（待つ
 //!   時間の上限が限る）・枠が返った時 [`MAX_CUED`] 回・上限の時の 1 回と、列を抜けた後の 7 回まで。wasmtime は失敗した作成もストアの
 //!   インスタンスの数（上限 10,000）に数えるので、桁を離しておく。
 //! - **枠が空いていれば待たない。** 列の無い時は何も見ない。並んでいる間に空いた枠は、眠りの満了で見つけ、取れている間は次の人が
@@ -29,8 +29,9 @@
 //! - **起こし忘れない。** [`SlotWait::next_try`] の答えが早まるのは、きっかけが立つ・走れるものが減る・先頭が替わる時だけで、その
 //!   全部（[`SlotHold`] の破棄・[`Outside::enter`]・[`SlotWait::leave`]）で先頭を起こす。先頭はいつもタイマーも持つので、枠を持つ
 //!   のが誰でも、待ち合って止まることは無い。
-//! - **あきらめる**のは、作ってみて枠が無く、並んで [`PATIENCE`] を過ぎ、このワーカーに走れるものが 1 つも無い時（ほかのワーカーか、
-//!   外の応答を待つインスタンスが枠を持っている。どちらもここでは空けられない）と、列を抜けた後の眠りを使い切った時。
+//! - **あきらめる**のは、このワーカーに走れるものが 1 つも無いまま（ほかのワーカーか、外の応答を待つインスタンスが枠を持っている。
+//!   どちらもここでは空けられない）[`PATIENCE`] を待ち、作ってみて枠が無い時と、列を抜けた後の眠りを使い切った時。走れるものが
+//!   在った間の待ちは数えない（長く並んだワーカーが、枠を一瞬取られただけで、並んだ全員を断る事になる）。
 //!
 //! # 取り分と、枠を持たないワーカー
 //!
@@ -50,15 +51,17 @@ use std::time::{Duration, Instant};
 use super::resident::QueueWait;
 use super::wait_list::WaitList;
 
-/// 走れるインスタンスの無いワーカーが、枠を待つ時間（1+2+…+64 ms。B-299）
+/// 走れるインスタンスの無いワーカーが、枠を待つ時間（B-299。列の外の眠り 1+2+…+64 ms と同じ）
 const PATIENCE: Duration = Duration::from_millis(127);
 
 /// 列の外でやり直す前に眠る時間の最大（1 ms から倍にする。合わせて [`PATIENCE`]）
 const BACKOFF_MAX_MS: u64 = 64;
 
-/// 取り分以上を走らせているワーカーが、自分の返した枠を取り直さない時間。[`SlotWait::nap`] の [`PATIENCE`] までの間隔（4 ms）の
-/// 2 倍にして、枠を持たないワーカーの先頭が、その間に少なくとも 1 回は見るようにする
+/// 取り分以上を走らせているワーカーが、自分の返した枠を取り直さない時間。先頭の眠りの間隔（[`NAP_MAX_MS`]）の 2 倍にして、枠を持たないワーカーの先頭が、その間に少なくとも 1 回は見るようにする
 const IDLE: Duration = Duration::from_millis(8);
+
+/// 先頭の人が眠る時間の最大（1 ms から倍にする）。試すのはワーカーに 1 人だけなので、短くてよい
+const NAP_MAX_MS: u64 = 4;
 
 /// 1 つの作成で、枠が返ったのを見て作りに行き、ほかのワーカーに先に取られてよい回数。過ぎたら列を抜け、次の人に譲る
 const MAX_CUED: u32 = 64;
@@ -80,6 +83,8 @@ struct Worker {
     /// そのうち、外の応答を待っているもの
     outside: Cell<usize>,
     cue: Cell<Cue>,
+    /// 列に人が居る間に、走れるインスタンスが無くなった最後の時刻
+    dry_since: Cell<Option<Instant>>,
     line: WaitList,
 }
 
@@ -87,6 +92,14 @@ impl Worker {
     /// 走れるインスタンスの数
     fn runnable(&self) -> usize {
         self.held.get().saturating_sub(self.outside.get())
+    }
+
+    /// 走れるインスタンスが減った（列に人が居る時に呼ぶ）
+    fn fewer_runnable(&self, now: Instant) {
+        if self.runnable() == 0 {
+            self.dry_since.set(Some(now));
+        }
+        self.wake_first();
     }
 
     /// 列の先頭の人を起こす（列には残す。作りに行くかは、起きた所で決める）
@@ -104,6 +117,7 @@ thread_local! {
             held: Cell::new(0),
             outside: Cell::new(0),
             cue: Cell::new(Cue::None),
+            dry_since: Cell::new(None),
             line: WaitList::new(),
         }
     };
@@ -145,10 +159,11 @@ impl Drop for SlotHold {
 #[cold]
 #[inline(never)]
 fn slot_freed(w: &Worker) {
+    let now = Instant::now();
     if w.cue.get() == Cue::None {
-        w.cue.set(Cue::Freed(Instant::now()));
+        w.cue.set(Cue::Freed(now));
     }
-    w.wake_first();
+    w.fewer_runnable(now);
 }
 
 /// 枠を持ったまま外の応答（`proxy_http_call`）を待つ間の印。このワーカーの CPU では枠が空かない
@@ -158,8 +173,9 @@ impl Outside {
     pub(super) fn enter() -> Self {
         WORKER.with(|w| {
             w.outside.set(w.outside.get() + 1);
-            // 走れるものが減った: 先頭は、取り直してよくなったか、あきらめる
-            w.wake_first();
+            if !w.line.is_empty() {
+                w.fewer_runnable(Instant::now());
+            }
         });
         Self(())
     }
@@ -181,6 +197,7 @@ pub(super) struct SlotWait {
     since: Option<Instant>,
     /// 眠りの満了（先頭になるか、先頭で失敗してから、次に作りに行くまで）
     nap_at: Option<Instant>,
+    /// 眠った回数（[`NAP_MAX_MS`] に届くまで）
     naps: u32,
     /// 今の試しは、枠が返ったのを見たもの
     by_freed: bool,
@@ -244,8 +261,7 @@ impl SlotWait {
             }
         }
         if self.share.is_some() {
-            let waited = self.since.map_or(Duration::ZERO, |s| s.elapsed());
-            if waited >= PATIENCE && WORKER.with(Worker::runnable) == 0 {
+            if self.gives_up_at().is_some_and(|at| at <= Instant::now()) {
                 return false;
             }
             self.in_line().await;
@@ -266,8 +282,9 @@ impl SlotWait {
         let limit_at = since + QueueWait::new().0;
         loop {
             if self.nap_at.is_none() && self.is_first() {
-                self.nap_at = Some(now + self.nap(now.saturating_duration_since(since)));
-                self.naps += 1;
+                let nap = (1 << self.naps).min(NAP_MAX_MS);
+                self.nap_at = Some(now + Duration::from_millis(nap));
+                self.naps = (self.naps + 1).min(8);
             }
             let Some(until) = self.next_try(limit_at) else {
                 self.by_freed = WORKER.with(|w| w.cue.get() != Cue::Idle);
@@ -291,12 +308,12 @@ impl SlotWait {
         }
     }
 
-    /// 先頭の人が、きっかけ無しに次に作りに行くまでの時間（`waited` は並んでからの時間）
-    fn nap(&self, waited: Duration) -> Duration {
-        Duration::from_millis(if waited < PATIENCE {
-            1 << self.naps.min(2)
-        } else {
-            64
+    /// 走れるインスタンスが無い時、あきらめてよくなる時刻（その後の 1 回が最後）。在れば `None`
+    fn gives_up_at(&self) -> Option<Instant> {
+        let since = self.since?;
+        WORKER.with(|w| {
+            let dry = || w.dry_since.get().map_or(since, |dry| dry.max(since));
+            (w.runnable() == 0).then(|| dry() + PATIENCE)
         })
     }
 
@@ -318,11 +335,7 @@ impl SlotWait {
             Cue::Freed(at) => at + IDLE,
             Cue::None => {
                 let nap_at = self.nap_at.unwrap_or(limit_at);
-                match self.since {
-                    // 走れるものが無ければ、[`PATIENCE`] で最後の 1 回にする
-                    Some(since) if runnable == 0 => nap_at.min(since + PATIENCE),
-                    _ => nap_at,
-                }
+                self.gives_up_at().map_or(nap_at, |at| nap_at.min(at))
             }
         };
         Some(at.min(limit_at))
@@ -504,6 +517,31 @@ mod tests {
         });
     }
 
+    /// 走れるものが在る間に長く並んだ人は、それが無くなっても（枠はほかに取られた）、すぐにはあきらめない
+    #[test]
+    fn b1067_patience_starts_when_nothing_can_run() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
+            let _wait = ShortQueueWait::new(Duration::from_secs(300));
+            let pool = Rc::new(Pool::default());
+            let running = SlotHold::new();
+            for name in 0..3 {
+                crate::runtime::spawn(create(Rc::clone(&pool), name, 1));
+            }
+            crate::runtime::time::sleep(PATIENCE * 2).await;
+            assert_eq!(counts(), (1, 0, 3));
+            drop(running);
+            crate::runtime::time::sleep(Duration::from_millis(5)).await;
+            assert_eq!(counts(), (0, 0, 3), "gave up");
+            pool.free.set(3);
+            let ended = ended(&pool, 3).await;
+            assert!(ended.iter().all(|e| e.1), "{ended:?}");
+        });
+    }
+
     /// 並んでいる途中で落ちた人（先頭・途中）は席を残さず、次の人が進む
     #[test]
     fn b1067_dropped_waiters_pass_their_turn_on() {
@@ -562,11 +600,15 @@ mod tests {
         WORKER.with(|w| w.cue.set(Cue::None));
         SlotHold::new().cancel();
         assert_eq!(wait.next_try(limit_at), Some(nap_at));
+        assert_eq!(wait.gives_up_at(), None);
         drop(c);
         WORKER.with(|w| w.cue.set(Cue::None));
-        // 走れるものが無ければ、[`PATIENCE`] より後まで眠らない
-        wait.nap_at = Some(now + Duration::from_millis(500));
-        assert_eq!(wait.next_try(limit_at), Some(now + PATIENCE));
+        // 走れるものが無くなってから [`PATIENCE`] であきらめる
+        let dry = WORKER.with(|w| w.dry_since.get()).expect("dry");
+        assert!(dry >= now);
+        assert_eq!(wait.gives_up_at(), Some(dry + PATIENCE));
+        wait.nap_at = Some(limit_at);
+        assert_eq!(wait.next_try(limit_at), Some(dry + PATIENCE));
         drop(wait);
         assert_eq!(counts(), (0, 0, 0));
     }
