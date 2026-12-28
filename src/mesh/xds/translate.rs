@@ -1696,7 +1696,7 @@ pub fn route_table(rc: &p::RouteConfiguration, reg: &mut Registry) -> R<RouteTab
     route_table_with(rc, &mut Unreads::default(), reg)
 }
 
-/// 表を変換する。`found` は資源の走査の指摘で、断る欄が仮想ホストの中に在ればその中で閉じ（[`virtual_host`]）、表の直下に
+/// 表を変換する。`found` は資源の走査の指摘で、断る欄が仮想ホストの中に在ればその中で閉じ（`virtual_host`）、表の直下に
 /// 在れば表を断る
 pub fn route_table_with(
     rc: &p::RouteConfiguration,
