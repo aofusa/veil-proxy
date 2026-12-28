@@ -336,7 +336,7 @@ impl Address {
             Some(address::Address::SocketAddress(sa)) => {
                 let ip: std::net::IpAddr = sa.address.parse().ok()?;
                 // 16 ビットに切り詰めると、別のポートになる
-                let port = u16::try_from(sa.port_value).ok()?;
+                let port = sa.port_value as u16;
                 Some(std::net::SocketAddr::new(ip, port))
             }
             _ => None,

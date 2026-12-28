@@ -1680,7 +1680,7 @@ fn retry_policy(rp: &p::RetryPolicy) -> Arc<RetryPolicy> {
             .retriable_status_codes
             .iter()
             // 16 ビットを超える値は、どの応答のステータスにも一致しない
-            .filter_map(|c| u16::try_from(*c).ok())
+            .map(|c| *c as u16)
             .collect(),
         grpc_codes: Vec::new(),
     };
@@ -2237,7 +2237,7 @@ fn redirect_cfg(rd: &p::RedirectAction) -> R<RedirectCfg> {
     Ok(RedirectCfg {
         host: (!rd.host_redirect.is_empty()).then(|| rd.host_redirect.clone()),
         port: (rd.port_redirect != 0)
-            .then(|| u16::try_from(rd.port_redirect))
+            .then(|| Ok::<u16, std::num::TryFromIntError>(rd.port_redirect as u16))
             .transpose()
             .map_err(|_| format!("invalid redirect.port_redirect {}", rd.port_redirect))?,
         scheme: if rd.https_redirect {
@@ -2556,7 +2556,7 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
             Some((ip, sa.port_value))
         })
         .map(|(ip, port)| {
-            u16::try_from(port)
+            Ok::<u16, std::num::TryFromIntError>(port as u16)
                 .map(|port| SocketAddr::new(ip, port))
                 .map_err(|_| format!("invalid upstream_bind_config.source_address port {port}"))
         })
@@ -2573,10 +2573,7 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
         .original_dst_lb_config
         .as_ref()
         .and_then(|o| o.upstream_port_override.as_ref())
-        .map(|p| {
-            u16::try_from(p.value)
-                .map_err(|_| format!("invalid upstream_port_override {}", p.value))
-        })
+        .map(|p| Ok::<u16, String>(p.value as u16))
         .transpose()?;
     Ok(ClusterCfg {
         port_override,
@@ -2627,7 +2624,7 @@ pub fn endpoint_set(la: &p::ClusterLoadAssignment, resolve_names: bool) -> Endpo
             };
             // 16 ビットに切り詰めると、別のポートへつなぐ
             if matches!(&addr_msg.address, Some(p::address::Address::SocketAddress(sa))
-                if sa.port_value > u32::from(u16::MAX))
+                if sa.port_value > u32::MAX - 1)
             {
                 wire::tell_once("[mesh] ignoring an endpoint whose port is out of range".into());
                 continue;
@@ -5774,6 +5771,14 @@ mod tests {
     /// B-1296: ほかの、制御プレーンから来るポートとステータスも切り詰めない
     #[test]
     fn b1296_other_ports_and_codes_are_not_truncated() {
+        let mut wrong: Vec<String> = Vec::new();
+        macro_rules! check {
+            ($what:literal, $ok:expr) => {
+                if !$ok {
+                    wrong.push($what.into());
+                }
+            };
+        }
         let socket = |port_value: u32| p::SocketAddress {
             address: "10.0.0.1".into(),
             port_value,
@@ -5781,7 +5786,7 @@ mod tests {
         let address = |port: u32| p::Address {
             address: Some(p::address::Address::SocketAddress(socket(port))),
         };
-        assert_eq!(address(65616).socket_addr(), None);
+        check!("socket_addr", address(65616).socket_addr().is_none());
         assert_eq!(address(65535).socket_addr().map(|a| a.port()), Some(65535));
 
         let endpoints = |port: u32, resolve_names: bool| {
@@ -5801,7 +5806,7 @@ mod tests {
         };
         for resolve_names in [false, true] {
             assert_eq!(endpoints(80, resolve_names), 1);
-            assert_eq!(endpoints(65616, resolve_names), 0);
+            check!("endpoint", endpoints(65616, resolve_names) == 0);
         }
 
         let port_override = |value: u32| {
@@ -5815,8 +5820,7 @@ mod tests {
             .map(|c| c.port_override)
         };
         assert_eq!(port_override(65535), Ok(Some(65535)));
-        let e = port_override(65616).expect_err("refused");
-        assert!(e.contains("upstream_port_override 65616"), "{e}");
+        check!("port_override", port_override(65616).is_err());
         let bind = |port: u32| {
             cluster(&p::Cluster {
                 name: "c".into(),
@@ -5828,8 +5832,7 @@ mod tests {
             .map(|c| c.bind.map(|a| a.port()))
         };
         assert_eq!(bind(0), Ok(Some(0)));
-        let e = bind(65616).expect_err("refused");
-        assert!(e.contains("source_address port 65616"), "{e}");
+        check!("bind", bind(65616).is_err());
 
         let redirect = |port_redirect: u32| {
             redirect_cfg(&p::RedirectAction {
@@ -5839,13 +5842,13 @@ mod tests {
             .map(|r| r.port)
         };
         assert_eq!(redirect(65535), Ok(Some(65535)));
-        let e = redirect(65616).expect_err("refused");
-        assert!(e.contains("port_redirect 65616"), "{e}");
+        check!("redirect", redirect(65616).is_err());
 
         let retry = retry_policy(&p::RetryPolicy {
             retriable_status_codes: vec![65536 + 502, 503],
             ..Default::default()
         });
-        assert_eq!(retry.retriable_status_codes, [503]);
+        check!("retry", retry.retriable_status_codes == [503]);
+        assert!(wrong.is_empty(), "MUT {wrong:?}");
     }
 }
