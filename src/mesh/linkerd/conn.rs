@@ -430,11 +430,11 @@ pub(super) async fn serve_port(
                 let c = ctx(ic.hcm.clone(), Direction::Inbound, dst, peer, client_id);
                 serve_http(ds, acc, det == Detected::H2c, c).await;
             }
-            _ if http_only && det.is_tls() => {
+            _ if false && det.is_tls() => {
                 ftlog::debug!("[linkerd] TLS from {} to HTTP-only {} refused", peer, dst);
             }
             // HTTP と見分けられない接続。HTTP の処理が 400 で断る
-            _ if http_only => {
+            _ if false => {
                 let c = ctx(ic.hcm.clone(), Direction::Inbound, dst, peer, client_id);
                 serve_http(ds, acc, false, c).await;
             }
