@@ -8,7 +8,7 @@
 
 use super::detect::{self, Detected};
 use super::httpcore::LogError;
-use super::l7::ConnCtx;
+use super::l7::{AcceptedOn, ConnCtx, Relookup};
 use super::model::*;
 use super::state::state;
 use crate::runtime::handle::AsRawFd;
@@ -107,21 +107,36 @@ fn desired_listeners() -> Vec<SocketAddr> {
     v
 }
 
-/// アドレスに対応する現在のリスナー。
-fn listener_for(addr: SocketAddr) -> Option<Arc<MeshListener>> {
-    if let Some(l) = STATIC_LISTENERS
+/// `laddr` で受けた接続を処理する受け口・接続の宛先・受け口を取った表の版（LDS で変わらない静的な受け口は `None`）。受ける
+/// 受け口が無い・終了中なら `None`。`dst_of` は、受けた受け口から接続の宛先を決める。
+///
+/// 受け口も版も、表の 1 回の読みから取る。別々に読むと、間に入った更新の版が古い受け口に付き、次の更新まで選び直されない
+/// （B-1287）。表の Guard はこの関数の中だけで持つ（`.await` へ持ち越さない。B-501）
+pub(super) fn route(
+    laddr: SocketAddr,
+    dst_of: impl FnOnce(&MeshListener) -> SocketAddr,
+) -> Option<(Arc<MeshListener>, SocketAddr, Option<u64>)> {
+    let table = state().listeners.load();
+    let fixed = STATIC_LISTENERS
         .get()
-        .and_then(|v| v.iter().find(|l| l.addr == addr))
-    {
-        return Some(l.clone());
+        .and_then(|v| v.iter().find(|l| l.addr == laddr));
+    let lst = match fixed {
+        Some(l) => l,
+        None => table.bound.iter().find(|l| l.addr == laddr)?,
+    };
+    if state().is_draining(lst.direction) {
+        return None;
     }
-    state()
-        .listeners
-        .load()
-        .bound
-        .iter()
-        .find(|l| l.addr == addr)
-        .cloned()
+    let dst = dst_of(lst);
+    // virtualOutbound は元の宛先に対応するリスナーへ渡す
+    let target = if lst.use_original_dst {
+        table.find_original_dst(dst).unwrap_or(lst)
+    } else {
+        lst
+    };
+    // 静的なリスナー（ブートストラップ）は LDS で変わらないので選び直さない
+    let version = fixed.is_none().then_some(table.version);
+    Some((target.clone(), dst, version))
 }
 
 async fn worker(id: usize, workers: usize) {
@@ -452,12 +467,6 @@ pub(crate) async fn plain(stream: TcpStream, initial: Vec<u8>) -> std::io::Resul
 pub(crate) async fn handle(stream: TcpStream, peer: SocketAddr, laddr: SocketAddr) {
     let _cx = super::stats::CxGuard::new();
     let _ = stream.set_nodelay(true);
-    let Some(lst) = listener_for(laddr) else {
-        return;
-    };
-    if state().is_draining(lst.direction) {
-        return;
-    }
     let fd = stream.as_raw_fd();
     // 透過転送の接続は SO_ORIGINAL_DST（getsockopt）1 本で宛先が決まる。取れないとき・透過転送でないリスナーが
     // ワイルドカードに bind しているときだけ getsockname で自分の側のアドレスを取る
@@ -468,36 +477,17 @@ pub(crate) async fn handle(stream: TcpStream, peer: SocketAddr, laddr: SocketAdd
             laddr
         }
     };
-    let dst = if lst.use_original_dst || lst.direction == Direction::Inbound {
-        super::net::original_dst(fd).unwrap_or_else(local)
-    } else {
-        local()
-    };
-    // virtualOutbound は元の宛先に対応するリスナーへ渡す（表の Guard は区画の中だけ。`.await` へ持ち越さない。B-501）
-    let (table_version, target): (_, Arc<MeshListener>) = {
-        let table = state().listeners.load();
-        let target = if lst.use_original_dst {
-            table.find_original_dst(dst).cloned().unwrap_or(lst)
+    let dst_of = |lst: &MeshListener| {
+        if lst.use_original_dst || lst.direction == Direction::Inbound {
+            super::net::original_dst(fd).unwrap_or_else(local)
         } else {
-            lst
-        };
-        (table.version, target)
+            local()
+        }
     };
-    // 静的なリスナー（ブートストラップ）は LDS で変わらないので選び直さない
-    let relookup = !STATIC_LISTENERS
-        .get()
-        .is_some_and(|v| v.iter().any(|l| l.addr == laddr));
-    dispatch(
-        stream,
-        peer,
-        laddr,
-        dst,
-        target,
-        table_version,
-        relookup,
-        None,
-    )
-    .await;
+    let Some((target, dst, table_version)) = route(laddr, dst_of) else {
+        return;
+    };
+    dispatch(stream, peer, laddr, dst, target, table_version, None).await;
 }
 
 /// 外側の接続（HBONE の mTLS）から引き継ぐ相手の ID。内部リスナーへ渡した接続で使う。
@@ -510,39 +500,37 @@ pub struct Inherited {
     pub dns: Vec<String>,
 }
 
-/// 内部リスナーへ渡された接続（HBONE の CONNECT の中身）を処理する。`dst` は CONNECT の宛先。
+/// 内部リスナーへ渡された接続（HBONE の CONNECT の中身）を処理する。`dst` は CONNECT の宛先。リスナーの更新は、続いている
+/// 接続にも次の要求から効く（引き継いだ相手の ID は変わらない）。
 pub async fn handle_internal(
     stream: TcpStream,
-    lst: Arc<MeshListener>,
+    to: super::hbone::InternalListener,
     peer: SocketAddr,
     dst: SocketAddr,
     inherited: Inherited,
 ) {
     let _cx = super::stats::CxGuard::new();
-    let table_version = state().listeners.load().version;
     dispatch(
         stream,
         peer,
         dst,
         dst,
-        lst,
-        table_version,
-        false,
+        to.listener,
+        Some(to.table_version),
         Some(inherited),
     )
     .await;
 }
 
-/// 先読み → フィルタチェーンの選択 → HTTP / L4 の処理。
-#[allow(clippy::too_many_arguments)]
+/// 先読み → フィルタチェーンの選択 → HTTP / L4 の処理。`table_version` は `target` を取った表の版（LDS で変わらない受け口は
+/// `None`）。
 async fn dispatch(
     stream: TcpStream,
     peer: SocketAddr,
     laddr: SocketAddr,
     dst: SocketAddr,
     target: Arc<MeshListener>,
-    table_version: u64,
-    relookup: bool,
+    table_version: Option<u64>,
     inherited: Option<Inherited>,
 ) {
     let (det, initial) = if target.needs_sniff {
@@ -563,14 +551,6 @@ async fn dispatch(
         }
         _ => (TransportProto::RawBuffer, None, Vec::new()),
     };
-    let alpn_refs: Vec<&str> = alpn.iter().map(|s| s.as_str()).collect();
-    let facts = ConnFacts {
-        dst: Some(dst),
-        src: Some(peer),
-        sni: sni.as_deref(),
-        transport: Some(transport),
-        alpn: &alpn_refs,
-    };
     ftlog::debug!(
         "[mesh] conn {} -> {} on {} (listener {}, detected {:?})",
         peer,
@@ -579,35 +559,47 @@ async fn dispatch(
         target.name,
         det
     );
-    let Some(chain) = select_chain(&target, &facts).cloned() else {
+    let chain = {
+        let alpn: Vec<&str> = alpn.iter().map(|s| s.as_str()).collect();
+        let facts = ConnFacts {
+            dst: Some(dst),
+            src: Some(peer),
+            sni: sni.as_deref(),
+            transport: Some(transport),
+            alpn: &alpn,
+        };
+        select_chain(&target, &facts).cloned()
+    };
+    let Some(chain) = chain else {
         ftlog::debug!("[mesh] no filter chain for {} on {}", dst, target.name);
         return;
     };
+    let direction = target.direction;
     match &chain.action {
         ChainAction::Close => {}
         ChainAction::Http(hcm) => {
             let hcm = hcm.clone();
-            let relookup = relookup.then(|| {
-                Arc::new(super::l7::Relookup {
-                    laddr,
-                    dst,
-                    transport,
-                    alpn: alpn.clone(),
-                })
+            let accepted_on = table_version.map(|v| {
+                let on = if target.internal {
+                    AcceptedOn::Internal(target)
+                } else {
+                    AcceptedOn::Bound(laddr)
+                };
+                (on, v)
             });
             serve_http(
                 stream,
                 initial,
                 det,
-                &chain,
+                chain,
                 hcm,
                 peer,
                 dst,
-                target.direction,
+                direction,
                 sni,
-                &alpn,
-                relookup,
-                table_version,
+                transport,
+                alpn,
+                accepted_on,
                 inherited,
             )
             .await;
@@ -615,16 +607,7 @@ async fn dispatch(
         ChainAction::Tcp(tp) => {
             let tp = tp.clone();
             serve_tcp(
-                stream,
-                initial,
-                &chain,
-                tp,
-                peer,
-                dst,
-                target.direction,
-                sni,
-                &alpn,
-                inherited,
+                stream, initial, &chain, tp, peer, dst, direction, sni, &alpn, inherited,
             )
             .await;
         }
@@ -659,15 +642,15 @@ async fn serve_http(
     stream: TcpStream,
     initial: Vec<u8>,
     det: Detected,
-    chain: &FilterChain,
+    chain: Arc<FilterChain>,
     hcm: Arc<HttpCm>,
     peer: SocketAddr,
     dst: SocketAddr,
     direction: Direction,
     sni: Option<String>,
-    client_alpn: &[String],
-    relookup: Option<Arc<super::l7::Relookup>>,
-    table_version: u64,
+    transport: TransportProto,
+    client_alpn: Vec<String>,
+    accepted_on: Option<(AcceptedOn, u64)>,
     inherited: Option<Inherited>,
 ) {
     let direction = if hcm.direction == Direction::Unspecified {
@@ -690,7 +673,7 @@ async fn serve_http(
         return;
     }
     let (ds, peer_cert, h2) = match &chain.tls {
-        Some(tls) => match tls_accept(stream, tls, initial, client_alpn).await {
+        Some(tls) => match tls_accept(stream, tls, initial, &client_alpn).await {
             Ok((s, pc)) => {
                 let h2 = s.alpn_protocol() == Some(b"h2");
                 (s, pc, h2)
@@ -715,6 +698,21 @@ async fn serve_http(
         Some(i) => (i.principal, i.cert_hash, i.dns),
         None => principal_of(&peer_cert),
     };
+    let stats = chain.stats;
+    let (relookup, table_version) = match accepted_on {
+        Some((listener, version)) => (
+            Some(Arc::new(Relookup {
+                listener,
+                dst,
+                transport,
+                alpn: client_alpn,
+                chain,
+                client_cert: peer_cert,
+            })),
+            version,
+        ),
+        None => (None, 0),
+    };
     let ctx = Arc::new(ConnCtx {
         hcm,
         direction,
@@ -727,7 +725,7 @@ async fn serve_http(
         sni,
         relookup,
         table_version,
-        stats: chain.stats,
+        stats,
     });
     if h2 {
         super::h2::serve(ds, Vec::new(), ctx).await;
@@ -909,7 +907,9 @@ mod tests {
 
     /// 内部リスナーへ渡された接続（HBONE の中身）は、外側の接続が TLS の時だけ TLS で届いたとみなす（B-1022: 以前は外側が平文でも
     /// TLS の扱いで、HTTPS へ回すべき平文の要求を通せた）
+    // 表の版が変わると受け口を引き直すので、表を替える試験と順番に走る
     #[test]
+    #[serial_test::serial(trust_gen)]
     fn b1022_inner_connection_is_tls_only_if_the_outer_one_is() {
         use crate::runtime::io::AsyncWriteRentExt;
         #[cfg(veil_rt_uring)]
@@ -965,7 +965,11 @@ mod tests {
                 let done = std::rc::Rc::new(std::cell::Cell::new(false));
                 let (d, lst) = (done.clone(), lst.clone());
                 crate::runtime::spawn(async move {
-                    handle_internal(inner, lst, addr, addr, inherited).await;
+                    let to = crate::mesh::hbone::InternalListener {
+                        listener: lst,
+                        table_version: state().listeners.load().version,
+                    };
+                    handle_internal(inner, to, addr, addr, inherited).await;
                     d.set(true);
                 });
                 let req = b"GET / HTTP/1.1\r\nhost: svc\r\nconnection: close\r\n\r\n".to_vec();
@@ -1084,7 +1088,7 @@ mod tests {
         let (stream, peer) = l.accept().unwrap();
         crate::runtime::block_on(async move {
             let stream = crate::mesh::testing::rt(stream);
-            dispatch(stream, peer, addr, addr, lst, 0, false, None).await;
+            dispatch(stream, peer, addr, addr, lst, None, None).await;
         });
         let resp = requester.join().unwrap();
         // 上流が何も受けていなければ、待っている受け付けを終わらせる

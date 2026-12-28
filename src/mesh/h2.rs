@@ -148,22 +148,15 @@ async fn connect_terminate(
         return;
     };
     // 終端先のクラスタのエンドポイントは内部リスナー（`main_internal`）
-    let lst = f
+    let to = f
         .cluster
         .endpoints
         .load()
         .endpoints
         .iter()
         .find_map(|e| e.internal.clone())
-        .and_then(|name| {
-            super::state::state()
-                .listeners
-                .load()
-                .internal
-                .get(&*name)
-                .cloned()
-        });
-    let Some(lst) = lst else {
+        .and_then(|name| super::hbone::internal_listener(&name));
+    let Some(to) = to else {
         ftlog::debug!(
             "[mesh] CONNECT {}: no internal listener behind {}",
             dst,
@@ -191,7 +184,7 @@ async fn connect_terminate(
         cert_hash: c.peer_cert_hash.clone(),
         dns: c.peer_dns.clone(),
     };
-    super::hbone::terminate(lst, c.peer, dst, inherited, req_rx, notify.clone(), |b| {
+    super::hbone::terminate(to, c.peer, dst, inherited, req_rx, notify.clone(), |b| {
         send(tx, notify, H2RespMsg::Body(b))
     })
     .await;

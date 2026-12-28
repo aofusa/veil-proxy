@@ -49,6 +49,10 @@ mod route_override_tests;
 pub use crate::path_norm;
 pub mod peer;
 #[cfg(test)]
+// 理由付き allow: 試験の上流とクライアント（同期のソケットの別スレッド。データプレーンの外）
+#[allow(clippy::disallowed_methods)]
+mod refresh_tests;
+#[cfg(test)]
 mod require_tls_tests;
 #[cfg(test)]
 mod route_condition_tests;

@@ -1,7 +1,7 @@
 //! B-1251: 続いている HTTP/2 の接続の受け口が、更新で消えた・鎖が閉じた・HTTP でなくなった時。取り消された設定（認可・ルート）で
 //! 新しいストリームを処理せず、REFUSED_STREAM と GOAWAY で断り、処理中のストリームは終わりまで届ける
 
-use super::l7::{ConnCtx, Relookup};
+use super::l7::{AcceptedOn, ConnCtx, Relookup};
 use super::model::*;
 use super::route_condition_tests::no_runtime;
 use super::state::{state, ListenerTable};
@@ -55,6 +55,7 @@ fn listener(action: Option<ChainAction>) -> u64 {
 /// HTTP の鎖の受け口が受けた接続の文脈
 fn accepted(hcm: &Arc<HttpCm>) -> Arc<ConnCtx> {
     let table_version = listener(Some(ChainAction::Http(hcm.clone())));
+    let chain = state().listeners.load().bound[0].default_chain.clone();
     Arc::new(ConnCtx {
         hcm: hcm.clone(),
         direction: Direction::Inbound,
@@ -66,17 +67,19 @@ fn accepted(hcm: &Arc<HttpCm>) -> Arc<ConnCtx> {
         peer_dns: Vec::new(),
         sni: None,
         relookup: Some(Arc::new(Relookup {
-            laddr: laddr(),
+            listener: AcceptedOn::Bound(laddr()),
             dst: laddr(),
             transport: TransportProto::RawBuffer,
             alpn: Vec::new(),
+            chain: chain.expect("the chain just published"),
+            client_cert: None,
         })),
         table_version,
         stats: false,
     })
 }
 
-fn direct(status: u16) -> Mesh {
+pub(super) fn direct(status: u16) -> Mesh {
     mesh(Opts {
         direct: Some((status, b"")),
         ..Opts::default()
@@ -84,7 +87,7 @@ fn direct(status: u16) -> Mesh {
 }
 
 /// HTTP でなくなる更新の種類
-fn not_http() -> [(&'static str, Option<ChainAction>); 3] {
+pub(super) fn not_http() -> [(&'static str, Option<ChainAction>); 3] {
     let tcp = TcpProxyCfg {
         stat_prefix: "t".into(),
         clusters: Vec::new(),
@@ -105,7 +108,7 @@ const BIG: usize = 1 << 20;
 
 /// HTTP/1.1 の上流（要求ごとに接続を閉じる）。`/big` は `BIG` バイトの本文を返す。`/slow` は本文の半分を送り、合図が来たら残りを送る。`/up` は本文の終わりの
 /// `fghij` を受けてから応える。ほかはすぐ応える
-fn upstream() -> (SocketAddr, mpsc::Sender<()>) {
+pub(super) fn upstream() -> (SocketAddr, mpsc::Sender<()>) {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = l.local_addr().unwrap();
     let (go, wait) = mpsc::channel::<()>();
