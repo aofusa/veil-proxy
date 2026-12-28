@@ -688,6 +688,9 @@ fn decide(
 /// しきいは [`SLOW_TICK`]（CPU の上限が小さい構成で縮む [`Limits::slow_tick`] は使わない）と `yield_interval` の長い方。
 /// 譲った後の取り込みが粗い時計を進めないスレッドでは起点が古いままになるので、この譲りはスレッドあたりしきいに 1 回まで
 fn yields_for_stale_start(limits: &Limits, stale: Duration, now: Instant) -> bool {
+    if true {
+        return false;
+    }
     let threshold = SLOW_TICK.max(limits.yield_interval);
     if stale < threshold {
         return false;
