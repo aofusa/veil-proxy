@@ -98,8 +98,26 @@ fn apply(version: &str, app: &str) -> Applied {
                         None => a.errors.push(format!("endpoints {}: cannot decode", name)),
                     }
                 }
-                // ECDS 等（この設定では来ない。来ても変換の対象外）
-                _ => {}
+                p::TYPE_ECDS => {
+                    let tc = decode_any::<p::TypedExtensionConfig>(any, p::TYPE_ECDS);
+                    match tc.and_then(|tc| tc.typed_config.map(|c| (tc.name, c))) {
+                        Some((n, c)) => {
+                            if let Err(e) = translate::ecds_filter(&n, &c) {
+                                a.errors.push(format!("ecds {}: {}", name, e));
+                            }
+                        }
+                        None => a.errors.push(format!("ecds {}: cannot decode", name)),
+                    }
+                }
+                p::TYPE_WORKLOAD => {
+                    if decode_any::<p::WdsWorkload>(any, p::TYPE_WORKLOAD).is_none() {
+                        a.errors.push(format!("workload {}: cannot decode", name));
+                    }
+                }
+                other => a.errors.push(format!(
+                    "{}: a resource type nothing reads: {}",
+                    name, other
+                )),
             }
         }
         for name in &resp.removed_resources {
@@ -720,5 +738,325 @@ mod agent_secrets {
         );
         connect_in().2.unwrap();
         connect_out().2.unwrap();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 場面ごとの控え（Gateway・waypoint・WasmPlugin など）と、Linkerd の控え
+// ---------------------------------------------------------------------------
+
+/// 場面と応答の数。控えが在る事はここで固定する（`src/mesh/` の単体の試験は、無ければ飛ばす）
+const SCENES: [(&str, usize); 6] = [
+    ("sidecar-client", 9),
+    ("sidecar-server", 9),
+    ("wasm-server", 10),
+    ("gapi-gateway", 16),
+    ("ingress-gateway", 13),
+    ("waypoint", 10),
+];
+
+#[test]
+fn istio_scene_fixtures_translate() {
+    for v in VERSIONS {
+        for (scene, responses) in SCENES {
+            let a = apply(v, scene);
+            assert_eq!(a.responses, responses, "{v} {scene}");
+            // Wasm のモジュールは istio-agent が Pod の中に置くファイルで、ここには無い（下の試験が差し替えて読む）
+            if scene == "wasm-server" {
+                let head = "ecds extensions.istio.io/trafficextension/\
+                            xds-policy.basic-auth~istio-translated-wasmplugin: ";
+                assert!(
+                    a.errors.len() == 1 && a.errors[0].starts_with(head),
+                    "{v} {scene}: {:#?}",
+                    a.errors
+                );
+            } else {
+                assert!(a.errors.is_empty(), "{v} {scene}: NACK: {:#?}", a.errors);
+            }
+        }
+    }
+}
+
+/// WasmPlugin の ECDS の設定は、モジュールのファイルを在る物に差し替えれば、そのまま読み込める
+#[cfg(feature = "wasm")]
+#[test]
+fn istio_wasm_plugin_ecds_loads_with_a_module() {
+    use veil::mesh::xds::proto::data_source::Specifier;
+    let module =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/wasm/header_filter.wasm");
+    for v in VERSIONS {
+        let mut seen = 0;
+        for f in std::fs::read_dir(dir(v, "wasm-server")).unwrap() {
+            let raw = std::fs::read(f.unwrap().path()).unwrap();
+            let resp = p::DeltaDiscoveryResponse::decode(&raw[..]).unwrap();
+            if resp.type_url != p::TYPE_ECDS {
+                continue;
+            }
+            for r in &resp.resources {
+                let any = r.resource.as_ref().unwrap();
+                let tc = decode_any::<p::TypedExtensionConfig>(any, p::TYPE_ECDS).unwrap();
+                let inner = tc.typed_config.unwrap();
+                let mut w = decode_any::<p::WasmFilter>(&inner, p::T_WASM).unwrap();
+                let local = w
+                    .config
+                    .as_mut()
+                    .and_then(|c| c.vm_config.as_mut())
+                    .and_then(|vm| vm.code.as_mut())
+                    .and_then(|c| c.local.as_mut())
+                    .expect("a local module file");
+                local.specifier = Some(Specifier::Filename(module.to_str().unwrap().to_string()));
+                let changed = p::Any {
+                    type_url: p::T_WASM.into(),
+                    value: w.encode_to_vec(),
+                };
+                let filter = translate::ecds_filter(&tc.name, &changed)
+                    .unwrap_or_else(|e| panic!("{v}: {e}"));
+                assert!(matches!(filter, HttpFilterCfg::Wasm(_)), "{v}: {filter:?}");
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 1, "{v}: ECDS resources");
+    }
+}
+
+#[test]
+fn linkerd_fixtures_are_present() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/linkerd/edge-26.10.1");
+    for (app, responses) in [("client", 14), ("client2", 4), ("whoami", 2), ("fortio", 4)] {
+        let n = std::fs::read_dir(root.join(app))
+            .unwrap_or_else(|e| panic!("{app}: {e}"))
+            .filter(|f| {
+                let p = f.as_ref().unwrap().path();
+                p.extension().is_some_and(|x| x == "pb")
+            })
+            .count();
+        assert_eq!(n, responses, "{app}");
+    }
+}
+
+// ---- 場面ごとの中身（今の変換の事実。直した時はここを合わせる） ----
+
+/// 経路表のうち、名前が `prefix` で始まる仮想ホストのルート
+fn routes_of<'a>(tables: &'a [Arc<RouteTable>], prefix: &str) -> Vec<&'a MeshRoute> {
+    tables
+        .iter()
+        .flat_map(|t| t.vhosts.iter())
+        .filter(|v| v.name.starts_with(prefix))
+        .flat_map(|v| v.routes.iter())
+        .collect()
+}
+
+#[test]
+fn istio_sidecar_client_routes() {
+    for v in VERSIONS {
+        let tables = route_tables(&apply(v, "sidecar-client"));
+        let routes = routes_of(&tables, "fortio.xds-policy.");
+        assert!(
+            routes.iter().any(|r| matches!(&r.action,
+                RouteAction::Redirect(x) if x.status == 301 && x.path.as_deref() == Some("/new"))),
+            "{v}: redirect"
+        );
+        assert!(
+            routes.iter().any(|r| matches!(&r.action,
+                RouteAction::Direct { status: 200, body } if &body[..] == b"veil-t9-direct")),
+            "{v}: direct response"
+        );
+        // B-1187: 重み付きの宛先ごとの authority の書き換え
+        assert!(
+            routes.iter().any(|r| {
+                let RouteAction::Forward(f) = &r.action else {
+                    return false;
+                };
+                let ClusterTarget::Weighted { clusters, .. } = &f.target else {
+                    return false;
+                };
+                let got: Vec<(u32, Option<&[u8]>)> = clusters
+                    .iter()
+                    .map(|c| (c.weight, c.host_rewrite.as_deref()))
+                    .collect();
+                got == [
+                    (50, Some(&b"v1.example"[..])),
+                    (50, Some(&b"v2.example"[..])),
+                ]
+            }),
+            "{v}: authority per weighted destination"
+        );
+    }
+}
+
+/// PeerAuthentication の 3 つのモード（ポートごと）と、AuthorizationPolicy・RequestAuthentication
+#[test]
+fn istio_sidecar_server_inbound() {
+    for v in VERSIONS {
+        let a = apply(v, "sidecar-server");
+        let inbound = &a.listeners["virtualInbound"];
+        let tls_of = |port: u16| -> Vec<Option<bool>> {
+            inbound
+                .chains
+                .iter()
+                .filter(|c| c.m.dst_port == Some(port))
+                .map(|c| c.tls.as_ref().map(|t| t.require_client_cert))
+                .collect()
+        };
+        let disable = tls_of(8078);
+        assert!(
+            !disable.is_empty() && disable.iter().all(Option::is_none),
+            "{v}: DISABLE: {disable:?}"
+        );
+        let permissive = tls_of(8079);
+        assert!(
+            permissive.contains(&None) && permissive.contains(&Some(true)),
+            "{v}: PERMISSIVE: {permissive:?}"
+        );
+        let strict = tls_of(8080);
+        assert!(
+            !strict.is_empty() && strict.iter().all(|t| *t == Some(true)),
+            "{v}: STRICT: {strict:?}"
+        );
+        // dry-run の DENY は実効の DENY と同じフィルタで届き（`rules` と `shadow_rules`）、実効の分だけを持つ
+        let chain = inbound
+            .chains
+            .iter()
+            .find(|c| c.m.dst_port == Some(8080))
+            .unwrap();
+        let ChainAction::Http(h) = &chain.action else {
+            panic!("{v}: not HTTP")
+        };
+        let rbac: Vec<(bool, bool, usize)> = h
+            .filters
+            .iter()
+            .filter_map(|f| match f {
+                HttpFilterCfg::Rbac(r) => {
+                    Some((r.action == RbacAction::Deny, r.shadow, r.policies.len()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rbac, [(true, false, 1), (false, false, 3)], "{v}: RBAC");
+        assert!(
+            h.filters.iter().any(|f| matches!(f, HttpFilterCfg::Jwt(_))),
+            "{v}: JWT"
+        );
+    }
+}
+
+#[test]
+fn istio_gateway_api_listeners_and_routes() {
+    for v in VERSIONS {
+        let a = apply(v, "gapi-gateway");
+        let tls = a.listeners["0.0.0.0_443"]
+            .chains
+            .iter()
+            .find_map(|c| c.tls.clone())
+            .unwrap_or_else(|| panic!("{v}: no TLS on 443"));
+        assert!(!tls.require_client_cert, "{v}");
+        assert_eq!(
+            tls.cert_name, "kubernetes-gateway://xds-gapi/gw-cert",
+            "{v}"
+        );
+        let tables = route_tables(&a);
+        let routes = routes_of(&tables, "gw.example.com:");
+        assert!(
+            routes.iter().any(|r| matches!(&r.action,
+                RouteAction::Redirect(x) if x.status == 301 && x.scheme.as_deref() == Some("https"))),
+            "{v}: HTTP to HTTPS redirect"
+        );
+        assert!(
+            routes.iter().any(|r| matches!(&r.action,
+                RouteAction::Forward(f) if f.host_rewrite.as_deref() == Some(&b"rewritten.example"[..]))),
+            "{v}: URLRewrite hostname"
+        );
+        assert!(
+            routes.iter().any(|r| matches!(&r.action,
+                RouteAction::Forward(f) if f.mirrors.len() == 1)),
+            "{v}: request mirror"
+        );
+    }
+}
+
+#[test]
+fn istio_ingress_gateway_tls_modes_and_cors() {
+    for v in VERSIONS {
+        let a = apply(v, "ingress-gateway");
+        let tls = |name: &str| a.listeners[name].chains[0].tls.clone();
+        let simple = tls("0.0.0.0_8443").unwrap_or_else(|| panic!("{v}: SIMPLE"));
+        assert_eq!(
+            (simple.require_client_cert, simple.cert_name.as_str()),
+            (false, "kubernetes://gw-cert"),
+            "{v}"
+        );
+        let mutual = tls("0.0.0.0_8444").unwrap_or_else(|| panic!("{v}: MUTUAL"));
+        assert_eq!(
+            (
+                mutual.require_client_cert,
+                mutual.validation_name.as_deref()
+            ),
+            (true, Some("kubernetes://gw-mtls-cacert")),
+            "{v}"
+        );
+        assert!(tls("0.0.0.0_8445").is_none(), "{v}: PASSTHROUGH");
+        assert!(
+            matches!(
+                a.listeners["0.0.0.0_8445"].chains[0].action,
+                ChainAction::Tcp(_)
+            ),
+            "{v}: PASSTHROUGH"
+        );
+        let tables = route_tables(&a);
+        let routes = routes_of(&tables, "gw.example.com:");
+        assert!(
+            routes.iter().any(|r| r.cors.as_ref().is_some_and(|c| {
+                c.allow_credentials && &c.max_age[..] == b"600" && c.allow_origins.len() == 3
+            })),
+            "{v}: corsPolicy"
+        );
+    }
+}
+
+/// waypoint: HBONE の CONNECT を受け口 15008 で終端し、内部の受け口で経路を引く
+#[test]
+fn istio_waypoint_terminates_connect() {
+    for v in VERSIONS {
+        let a = apply(v, "waypoint");
+        let outer = &a.listeners["connect_terminate"];
+        assert_eq!(outer.addr.port(), 15008, "{v}");
+        assert!(
+            outer
+                .chains
+                .iter()
+                .chain(outer.default_chain.iter())
+                .any(|c| c.tls.as_ref().is_some_and(|t| t.require_client_cert)),
+            "{v}: mTLS on HBONE"
+        );
+        let inner = &a.listeners["main_internal"];
+        assert!(!inner.bind_to_port, "{v}: internal listener");
+        let tables: Vec<Arc<RouteTable>> = inner
+            .chains
+            .iter()
+            .filter(|c| c.name.starts_with("inbound-vip|80|http|whoami."))
+            .filter_map(|c| match &c.action {
+                ChainAction::Http(h) => Some(h.routes.load()),
+                _ => None,
+            })
+            .collect();
+        let routes = routes_of(&tables, "");
+        assert!(
+            routes
+                .iter()
+                .any(|r| r.headers.iter().any(|h| h.name == "x-canary")),
+            "{v}: HTTPRoute header match"
+        );
+        assert!(
+            routes.iter().any(|r| {
+                let RouteAction::Forward(f) = &r.action else {
+                    return false;
+                };
+                let ClusterTarget::Weighted { clusters, .. } = &f.target else {
+                    return false;
+                };
+                clusters.iter().map(|c| c.weight).collect::<Vec<_>>() == [90, 10]
+            }),
+            "{v}: HTTPRoute weights"
+        );
     }
 }

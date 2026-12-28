@@ -7,6 +7,7 @@
 //! - データプレーン（ワーカー）からの購読の依頼（宛先・ポート）は [`request`] で積み、このスレッドが拾って
 //!   購読のタスクを起こす。結果はメッシュのモデル（`ArcSwap`）に書き、ワーカーはそれを読むだけ。
 
+use super::discovery::{DST_GET, INBOUND_WATCH, OUTBOUND_WATCH};
 use super::env::Config;
 use crate::grpc::framing::GrpcFrameDecoder;
 use crate::http2::upstream_mux::{H2Mux, UpResp, UpStream};
@@ -14,12 +15,14 @@ use crate::mesh::httpcore::LogError;
 use crate::mesh::model::SanMatcher;
 use crate::mesh::upstream::UpIo;
 use bytes::{BufMut, Bytes, BytesMut};
+use once_cell::sync::Lazy;
 use prost::Message;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -186,10 +189,47 @@ fn grpc_error(headers: &[(Bytes, Bytes)]) -> Option<String> {
     ))
 }
 
+/// `VEIL_MESH_LINKERD_RECORD=<ディレクトリ>`（未設定なら `None`）。環境変数は 1 回だけ読む。
+fn record_dir() -> Option<&'static PathBuf> {
+    static DIR: Lazy<Option<PathBuf>> =
+        Lazy::new(|| std::env::var_os("VEIL_MESH_LINKERD_RECORD").map(PathBuf::from));
+    DIR.as_ref()
+}
+
+/// 記録する RPC の名前。挙げた購読だけを記録する（identity の応答は自分の証明書を運ぶので記録しない）。
+fn record_name(path: &str) -> Option<&'static str> {
+    match path {
+        OUTBOUND_WATCH => Some("OutboundPolicies.Watch"),
+        INBOUND_WATCH => Some("InboundServerPolicies.WatchPort"),
+        DST_GET => Some("Destination.Get"),
+        _ => None,
+    }
+}
+
+/// `VEIL_MESH_LINKERD_RECORD` のとき、購読で受け取ったメッセージ（gRPC の枠を外した protobuf のバイト列）を 1 つずつ
+/// `<連番>-<RPC の名前>.pb` に保存する（Linkerd の制御プレーンの応答をフィクスチャにする。xDS の
+/// `VEIL_MESH_XDS_RECORD` と同じ形）。呼ぶのは制御のスレッドだけで、要求の経路からは呼ばれない。
+/// 理由付き allow: 制御プレーン用の専用スレッド（データプレーンの外）での同期のファイル書き込み。
+#[allow(clippy::disallowed_methods)]
+fn record(rpc: &str, raw: &[u8]) {
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    let Some(dir) = record_dir() else { return };
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let _ = std::fs::create_dir_all(dir);
+    if let Err(e) = std::fs::write(dir.join(format!("{:04}-{}.pb", n, rpc)), raw) {
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            ftlog::warn!("[linkerd] cannot record a control plane response: {}", e);
+        }
+    }
+}
+
 /// 開いた gRPC の応答のストリーム。
 pub struct Call {
     st: UpStream,
     dec: GrpcFrameDecoder,
+    /// 応答を記録する RPC の名前（記録しないなら `None`）
+    record: Option<&'static str>,
 }
 
 /// 要求を 1 つ送って応答のストリームを開く（unary・server streaming 共通）。
@@ -218,6 +258,7 @@ pub async fn call<Q: Message>(t: &CtlTarget, path: &str, req: &Q) -> Result<Call
     Ok(Call {
         st,
         dec: GrpcFrameDecoder::with_max_size(64 * 1024 * 1024),
+        record: record_dir().and_then(|_| record_name(path)),
     })
 }
 
@@ -230,6 +271,9 @@ impl Call {
         loop {
             match self.dec.decode_next() {
                 Ok(Some(f)) => {
+                    if let Some(rpc) = self.record {
+                        record(rpc, &f.data);
+                    }
                     return R::decode(&f.data[..])
                         .map(Some)
                         .map_err(|e| format!("invalid message: {}", e));

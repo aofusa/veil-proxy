@@ -2539,4 +2539,181 @@ mod tests {
             expected.iter().map(|s| s.to_string()).collect()
         );
     }
+
+    /// 控え（Istio 1.31.1）の残りの場面と、その応答の数。`client`・`whoami` は上の試験が見る
+    const SCENES: [(&str, usize); 6] = [
+        ("sidecar-client", 9),
+        ("sidecar-server", 9),
+        ("wasm-server", 10),
+        ("gapi-gateway", 16),
+        ("ingress-gateway", 13),
+        ("waypoint", 10),
+    ];
+
+    /// 控えの 1 場面の応答（受けた順）。
+    #[allow(clippy::disallowed_methods)] // 控えを読むだけの試験の同期 FS（データプレーンではない）
+    fn scene_responses(scene: &str) -> Vec<p::DeltaDiscoveryResponse> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/istio/1.31.1")
+            .join(scene);
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "pb"))
+            .collect();
+        files.sort();
+        files
+            .into_iter()
+            .map(|f| p::DeltaDiscoveryResponse::decode(&std::fs::read(&f).unwrap()[..]).unwrap())
+            .collect()
+    }
+
+    /// `tests/` を含まない配布物では飛ばす（控えが在る事は `tests/mesh_istio_fixtures.rs` が固定する）
+    fn scenes_are_there() -> bool {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/istio/1.31.1/waypoint");
+        if !dir.is_dir() {
+            eprintln!("skipping: {} is not there", dir.display());
+        }
+        dir.is_dir()
+    }
+
+    /// F-431: Gateway・waypoint・WasmPlugin などの場面の控えを適用する。NACK は、下に挙げた物だけ（ECDS の Wasm の
+    /// モジュールは istio-agent が Pod の中に置くファイルで、ここには無い）。警告する種類は、宣言した欄の一覧と一致する
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn f431_scene_fixtures_ack_and_warn_only_declared_fields() {
+        if !scenes_are_there() {
+            return;
+        }
+        wire::take_told();
+        let mut nacks = Vec::new();
+        let mut told = BTreeSet::new();
+        for (scene, count) in SCENES {
+            let mut subs = Subs::default();
+            let responses = scene_responses(scene);
+            assert_eq!(responses.len(), count, "{scene}");
+            for resp in responses {
+                let ty = resp
+                    .type_url
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                let out = handle(resp, &mut subs);
+                if let Some(e) = &out[0].error_detail {
+                    nacks.push(format!("{scene} {ty}: {}", e.message));
+                }
+            }
+            told.extend(wire::take_told());
+        }
+        // ECDS の 1 件だけ。理由の後ろ（モジュールを読めない理由）は feature で違うので、頭を見る
+        let head = "wasm-server TypedExtensionConfig: ECDS extensions.istio.io/trafficextension/\
+                    xds-policy.basic-auth~istio-translated-wasmplugin: ";
+        assert!(
+            nacks.len() == 1 && nacks[0].starts_with(head),
+            "NACKs: {nacks:#?}"
+        );
+        let expected: BTreeSet<String> = [
+            "AccessLogProto.filter (2)",
+            "Cluster.common_lb_config (27)",
+            "Cluster.dns_lookup_family (17)",
+            "Cluster.ring_hash_lb_config (23)",
+            "Cluster.upstream_connection_options (30)",
+            "CommonTlsContext.tls_params (1)",
+            "Cookie.ttl (2)",
+            "CustomTag.value (6)",
+            "FilterChain.transport_socket_connect_timeout (9)",
+            "HcmHttpProtocolOptions.headers_with_underscores_action (5)",
+            "HcmHttpProtocolOptions.idle_timeout (1)",
+            "HttpConnectionManager.http2_protocol_options (9)",
+            "HttpConnectionManager.http_protocol_options (8)",
+            "HttpConnectionManager.request_headers_timeout (41)",
+            "HttpConnectionManager.request_timeout (28)",
+            "Listener.access_log (22)",
+            "Listener.continue_on_listener_filters_timeout (17)",
+            "Listener.listener_filters_timeout (15)",
+            "Listener.per_connection_buffer_limit_bytes (5)",
+            "ListenerFilter.filter_disabled (4)",
+            "Permission.uri_template (13)",
+            "RetryPolicy.retry_priority (4)",
+            "RouteAction.max_grpc_timeout (23)",
+            "RouteAction.max_stream_duration (36)",
+            "SetCurrentClientCertDetails.cert (3)",
+            "TunnelingConfig.headers_to_add (3)",
+            "WasmPluginConfig.name (1)",
+            "WdsWorkload.authorization_policies (16)",
+            "WdsWorkload.hostname (21)",
+            "WdsWorkload.native_tunnel (14)",
+            "WdsWorkload.network_mode (25)",
+            "WdsWorkload.node (9)",
+            "WdsWorkload.services (22)",
+            "WdsWorkload.status (17)",
+            "WdsWorkload.tunnel_protocol (5)",
+            "WdsWorkload.workload_type (12)",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(told, expected);
+    }
+
+    /// F-431: 読まない欄のうち、重さが「断る」の物（今は警告だけで当てる。断る側へ切り替えると、この資源が落ちる）
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn f431_fixtures_fields_that_would_be_refused() {
+        if !scenes_are_there() {
+            return;
+        }
+        fn walk<M: Message + Default + WireKnown>(
+            value: &[u8],
+            convert: impl FnOnce(&M),
+        ) -> Unreads {
+            let (m, mut found) = wire::decode_lossy::<M>(value).unwrap();
+            let ((), inner) = wire::collect(|| convert(&m));
+            found.absorb(inner);
+            found
+        }
+        let mut refused = BTreeSet::new();
+        for scene in ["client", "whoami"]
+            .into_iter()
+            .chain(SCENES.iter().map(|(s, _)| *s))
+        {
+            let mut reg = crate::mesh::state::Registry::default();
+            for resp in scene_responses(scene) {
+                for r in &resp.resources {
+                    let Some(any) = &r.resource else { continue };
+                    let v = &any.value[..];
+                    let found = match resp.type_url.as_str() {
+                        p::TYPE_CLUSTER => walk::<p::Cluster>(v, |c| {
+                            let _ = translate::cluster(c);
+                        }),
+                        p::TYPE_LISTENER => walk::<p::Listener>(v, |l| {
+                            let _ = translate::listener(l, &mut reg);
+                        }),
+                        p::TYPE_ROUTE => walk::<p::RouteConfiguration>(v, |rc| {
+                            let _ = translate::route_table(rc, &mut reg);
+                        }),
+                        p::TYPE_ENDPOINT => walk::<p::ClusterLoadAssignment>(v, |_| {}),
+                        p::TYPE_ECDS => walk::<p::TypedExtensionConfig>(v, |tc| {
+                            if let Some(any) = &tc.typed_config {
+                                let _ = translate::ecds_filter(&tc.name, any);
+                            }
+                        }),
+                        p::TYPE_WORKLOAD => walk::<p::WdsWorkload>(v, |_| {}),
+                        other => panic!("{scene}: a resource type nothing here reads: {other}"),
+                    };
+                    assert_eq!(found.more_refused, 0, "{scene} {}", r.name);
+                    for u in &found.refused {
+                        refused.insert(format!("{scene}: {}", u.kind()));
+                    }
+                }
+            }
+        }
+        let expected: BTreeSet<String> = ["sidecar-server: Permission.uri_template (13)"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(refused, expected);
+    }
 }

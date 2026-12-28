@@ -50,6 +50,10 @@ on:
         description: "メッシュの E2E（kind の上の Istio・Linkerd。サイドカーを veil にする）も実行する（週次ジョブの手動実行）"
         type: boolean
         default: false
+      record_mesh_fixtures:
+        description: "メッシュの E2E の後に、制御プレーンの応答の控えを取って成果物にする（run_mesh_e2e と一緒に立てる）"
+        type: boolean
+        default: false
 
 concurrency:
   group: container-security-${{ github.ref }}
@@ -238,6 +242,30 @@ jobs:
         with:
           name: mesh-e2e-${{ matrix.mesh }}
           path: ${{ runner.temp }}/mesh-ci/
+          retention-days: 14
+      # 手動の入力 record_mesh_fixtures の時だけ: E2E と同じ kind のクラスタで、制御プレーンの応答の控え（試験の治具）を取る。
+      # SDS の応答（Istio）と identity の応答（Linkerd）は保存せず、台本が中身を検査してから置き場へ移す。E2E が失敗しても
+      # 取る（イメージのビルドが失敗した回は、台本がクラスタに届かずに失敗する）
+      - name: Record mesh fixtures
+        if: ${{ !cancelled() && inputs.record_mesh_fixtures }}
+        timeout-minutes: 30
+        env:
+          MESH: ${{ matrix.mesh }}
+          MESH_FIXTURES_OUT: ${{ runner.temp }}/mesh-fixtures
+          MESH_FIXTURES_CLEAN: "1"
+        run: |
+          case "$MESH" in
+            istio) tools/k8s/mesh-fixtures.sh ;;
+            linkerd) tools/k8s/linkerd-e2e.sh veil fixtures ;;
+            *) echo "unknown mesh: $MESH"; exit 2 ;;
+          esac
+      - name: Upload mesh fixtures
+        if: ${{ !cancelled() && inputs.record_mesh_fixtures }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mesh-fixtures-${{ matrix.mesh }}
+          path: ${{ runner.temp }}/mesh-fixtures/
+          if-no-files-found: warn
           retention-days: 14
 
   sanitizers:

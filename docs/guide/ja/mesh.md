@@ -257,6 +257,7 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
 | `VEIL_MESH_LOG` | メッシュのデータプレーンのログの水準（`trace` … `error`）。Envoy の `-l` と `LINKERD2_PROXY_LOG` より優先 |
 | `VEIL_MESH_KTLS` | `1` でメッシュの mTLS に kTLS を使う（既定は無効。ノードに `tls` モジュールが無いと接続ごとにフォールバックのログが出る） |
 | `VEIL_MESH_XDS_RECORD` | 受け取った Delta ADS の応答を 1 つずつ保存するディレクトリ（`NNNN-<型>.pb`。鍵を含む SDS の応答は保存しません）。istiod の xDS の設定を保存するのに使います。ルートのファイルシステムは読み取り専用なので `proxy.istio.io/config: '{"proxyMetadata": {"VEIL_MESH_XDS_RECORD": "/etc/istio/proxy/xds"}}'` で指定します |
+| `VEIL_MESH_LINKERD_RECORD` | Linkerd のとき、policy と destination の制御プレーンから受け取ったメッセージを 1 つずつ保存するディレクトリ（`NNNN-<RPC>.pb`。証明書を運ぶ identity の応答は保存しません）。制御プレーンの設定を保存するのに使います。ルートのファイルシステムは読み取り専用なので、書き込めるボリュームの上を指定します。例: `/var/run/linkerd/identity/end-entity/veil-record`（このボリュームにはプロキシの秘密鍵もあるので、取り出すのはこのサブディレクトリだけにしてください） |
 
 ## 違い・制限
 
