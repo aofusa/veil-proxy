@@ -3976,4 +3976,266 @@ mod tests {
         assert_eq!(lines[1], ["204 0", "204 0"]);
         assert_eq!(lines[2], ["200 0"]);
     }
+
+    // ---- probe R-b1306（main に入れない）----
+
+    struct Pieces(std::collections::VecDeque<Vec<u8>>);
+
+    impl AsyncReadRent for Pieces {
+        async fn read<T: crate::runtime::buf::IoBufMut>(
+            &mut self,
+            mut buf: T,
+        ) -> crate::runtime::io::BufResult<usize, T> {
+            let Some(c) = self.0.pop_front() else {
+                return (Ok(0), buf);
+            };
+            assert!(c.len() <= buf.bytes_total());
+            // SAFETY: write_ptr は bytes_total バイト書ける（上で確かめた）。書いた分だけ初期化済みにする
+            unsafe {
+                std::ptr::copy_nonoverlapping(c.as_ptr(), buf.write_ptr(), c.len());
+                buf.set_init(c.len());
+            }
+            (Ok(c.len()), buf)
+        }
+    }
+
+    #[derive(Default)]
+    struct Sink(Vec<u8>);
+
+    impl crate::runtime::io::AsyncWriteRent for Sink {
+        async fn write<T: crate::runtime::buf::IoBuf>(
+            &mut self,
+            buf: T,
+        ) -> crate::runtime::io::BufResult<usize, T> {
+            // SAFETY: read_ptr は bytes_init バイトの初期化済みの領域を指す
+            let b = unsafe { std::slice::from_raw_parts(buf.read_ptr(), buf.bytes_init()) };
+            self.0.extend_from_slice(b);
+            (Ok(b.len()), buf)
+        }
+
+        async fn shutdown(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// 本文、除いた後の本文、中身（枠をほどいた物）
+    const R_CASES: &[(&str, &str, &str)] = &[
+        ("0\r\n\r\n", "0\r\n\r\n", ""),
+        ("3\r\na_c\r\n0\r\n\r\n", "3\r\na_c\r\n0\r\n\r\n", "a_c"),
+        ("0\r\nx_a: 1\r\n\r\n", "0\r\n\r\n", ""),
+        (
+            "1\r\n_\r\n0\r\nx-a: 1\r\nx_b: 2\r\nx-c: 3_\r\nX_B: 4\r\n\r\n",
+            "1\r\n_\r\n0\r\nx-a: 1\r\nx-c: 3_\r\n\r\n",
+            "_",
+        ),
+        (
+            "0\r\nx_a: 1\r\nx_a: 2\r\nx-d: 3\r\n\r\n",
+            "0\r\nx-d: 3\r\n\r\n",
+            "",
+        ),
+        (
+            "0\r\n x: 1\r\ny: 2\r\n\r\n",
+            "0\r\n x: 1\r\ny: 2\r\n\r\n",
+            "",
+        ),
+        (
+            "0\r\nx_a: 1\r\n\tb: 2\r\n c\r\nx-d: 3\r\n e\r\n\r\n",
+            "0\r\nx-d: 3\r\n e\r\n\r\n",
+            "",
+        ),
+        ("0\r\nx_a\r\nx-b\r\n_\r\n\r\n", "0\r\nx-b\r\n\r\n", ""),
+        (
+            "1;a_b=c\r\n_\r\n2\r\n\r\n\r\n00;x_y\r\nq: a_b\r\n\r\n",
+            "1;a_b=c\r\n_\r\n2\r\n\r\n\r\n00;x_y\r\nq: a_b\r\n\r\n",
+            "_\r\n",
+        ),
+    ];
+
+    /// `full` を `cuts` で切り、最初の片を読み済みの分、残りを届く順にする
+    fn r_split(full: &[u8], cuts: &[usize]) -> (BytesMut, Pieces) {
+        let mut parts = Vec::new();
+        let mut from = 0;
+        for &c in cuts.iter().chain([&full.len()]) {
+            parts.push(full[from..c].to_vec());
+            from = c;
+        }
+        let acc = BytesMut::from(&parts.remove(0)[..]);
+        parts.retain(|p| !p.is_empty());
+        (acc, Pieces(parts.into()))
+    }
+
+    fn r_rest(acc: &[u8], p: &Pieces) -> Vec<u8> {
+        let mut v = acc.to_vec();
+        p.0.iter().for_each(|x| v.extend_from_slice(x));
+        v
+    }
+
+    fn r_refused(e: &io::Error) -> bool {
+        e.get_ref().is_some_and(|c| c.is::<UnderscoreTrailer>())
+    }
+
+    async fn r_one(case: &(&str, &str, &str), names: UnderscoreNames, next: &[u8], cuts: &[usize]) {
+        let (sent, left, data) = *case;
+        let full = [sent.as_bytes(), next].concat();
+        let refuse = names == UnderscoreNames::Reject && sent != left;
+        let framing = match names {
+            UnderscoreNames::Allow => Framing::Chunked,
+            n => Framing::ChunkedChecked(n),
+        };
+        let want = if names == UnderscoreNames::Drop {
+            left
+        } else {
+            sent
+        };
+        let at = format!("{names:?} {sent:?} next {} cuts {cuts:?}", next.len());
+
+        // HTTP/1.1 の上流。`buffered` は、先に `buffered_body` が同じ `acc` を見た後（再試行・ミラーの道）
+        for buffered in [0, 1, 2] {
+            let (mut acc, mut io) = r_split(&full, cuts);
+            for _ in 0..buffered {
+                if let Some(n) = buffered_body(&mut acc, framing) {
+                    assert!(!refuse, "{at}");
+                    assert_eq!(&acc[..n], want.as_bytes(), "{at}");
+                }
+            }
+            let mut w = Sink::default();
+            let r = copy_req_body(&mut io, &mut acc, &mut w, framing, &Cell::new(false)).await;
+            if refuse {
+                assert!(r_refused(&r.unwrap_err()), "{at}");
+                let head = sent.find("0\r\nx").unwrap() + 3;
+                assert!(
+                    w.0.len() <= head && sent.as_bytes().starts_with(&w.0),
+                    "{at}"
+                );
+            } else {
+                assert_eq!(r.unwrap(), want.len() as u64, "{at}");
+                assert_eq!(w.0, want.as_bytes(), "{at}");
+                assert_eq!(r_rest(&acc, &io), next, "{at}");
+            }
+        }
+
+        // 読み捨て（断った後の次の要求の切れ目）
+        let (mut acc, mut io) = r_split(&full, cuts);
+        discard_body(&mut io, &mut acc, framing).await.unwrap();
+        assert_eq!(r_rest(&acc, &io), next, "discard {at}");
+
+        // HTTP/2 の上流
+        let (mut acc, mut io) = r_split(&full, cuts);
+        let (mut st, rx) = crate::http2::upstream_mux::r_b1306_stream();
+        let mut total = 0;
+        let r = match framing {
+            Framing::ChunkedChecked(n) => {
+                dechunk_checked(&mut io, &mut acc, &st, n, &mut total).await
+            }
+            _ => dechunk_into(&mut io, &mut acc, &st, &mut total).await,
+        };
+        st.finish_request();
+        let mut got = Vec::new();
+        while let Some(b) = rx.recv().await {
+            got.extend_from_slice(&b);
+        }
+        assert_eq!(got, data.as_bytes(), "h2 {at}");
+        assert_eq!(total, data.len() as u64, "h2 {at}");
+        if refuse {
+            assert!(r_refused(&r.unwrap_err()), "h2 {at}");
+        } else {
+            r.unwrap();
+            assert_eq!(r_rest(&acc, &io), next, "h2 {at}");
+        }
+    }
+
+    #[test]
+    fn r_b1306_trailers_at_every_two_cuts() {
+        if crate::mesh::route_condition_tests::no_runtime() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let mut runs = 0;
+            for case in R_CASES {
+                for next in [&b""[..], b"GET /n_"] {
+                    let len = case.0.len() + next.len();
+                    for names in [
+                        UnderscoreNames::Allow,
+                        UnderscoreNames::Drop,
+                        UnderscoreNames::Reject,
+                    ] {
+                        for i in 0..=len {
+                            for j in i..=len {
+                                r_one(case, names, next, &[i, j]).await;
+                                runs += 1;
+                            }
+                        }
+                        // 1 バイトずつ
+                        r_one(case, names, next, &(0..len).collect::<Vec<_>>()).await;
+                    }
+                }
+            }
+            eprintln!("r_b1306: {runs} splits");
+        });
+    }
+
+    /// トレーラの大きさの上限（16 KiB）と、溜める上限（64 KiB）の境で、確かめる枝と確かめない枝の受け入れる範囲が同じ
+    #[test]
+    fn r_b1306_limits_match_the_unchecked_branch() {
+        if crate::mesh::route_condition_tests::no_runtime() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            for (extra, ok) in [(0usize, true), (1, false)] {
+                let max = crate::http_utils::MAX_CHUNK_TRAILERS as usize;
+                let line = format!("x_a: {}\r\n", "v".repeat(max - 5 - 4 + extra));
+                let sent = format!("0\r\n{line}b: 1\r\n\r\n");
+                for framing in [
+                    Framing::Chunked,
+                    Framing::ChunkedChecked(UnderscoreNames::Drop),
+                ] {
+                    for step in [997, 8192, usize::MAX] {
+                        let cuts: Vec<usize> = (0..sent.len())
+                            .step_by(step.min(sent.len()))
+                            .skip(1)
+                            .collect();
+                        // 1 回の読みは READ_CHUNK まで
+                        let cuts = if cuts.is_empty() {
+                            vec![sent.len()]
+                        } else {
+                            cuts
+                        };
+                        let (mut acc, mut io) = r_split(sent.as_bytes(), &cuts);
+                        let mut w = Sink::default();
+                        let r =
+                            copy_req_body(&mut io, &mut acc, &mut w, framing, &Cell::new(false))
+                                .await;
+                        assert_eq!(r.is_ok(), ok, "{framing:?} {extra} {step}");
+                        if ok && framing != Framing::Chunked {
+                            assert_eq!(w.0, b"0\r\nb: 1\r\n\r\n");
+                        }
+                    }
+                }
+            }
+            for over in [0usize, 1] {
+                // 除いた後の大きさが、溜める上限ちょうど・1 つ超える
+                let n = RETRY_BODY_LIMIT - 6 - 2 - 5 + over;
+                let sent = format!("{n:x}\r\n{}\r\n0\r\nx_a: 1\r\n\r\nGET", "b".repeat(n));
+                let framing = Framing::ChunkedChecked(UnderscoreNames::Drop);
+                let mut acc = BytesMut::from(sent.as_bytes());
+                let got = buffered_body(&mut acc, framing);
+                assert_eq!(got, (over == 0).then_some(RETRY_BODY_LIMIT));
+                let mut w = Sink::default();
+                let total = copy_req_body(
+                    &mut Pieces(Default::default()),
+                    &mut acc,
+                    &mut w,
+                    framing,
+                    &Cell::new(false),
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    (total, w.0.len()),
+                    ((RETRY_BODY_LIMIT + over) as u64, total as usize)
+                );
+                assert_eq!(&acc[..], b"GET");
+            }
+        });
+    }
 }

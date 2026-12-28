@@ -208,6 +208,23 @@ impl Drop for UpStream {
     }
 }
 
+/// probe（main に入れない）: 送った本文を手元で見るストリーム
+#[cfg(all(test, feature = "mesh"))]
+pub(crate) fn r_b1306_stream() -> (UpStream, Receiver<Bytes>) {
+    let (_, resp_rx) = channel::<UpResp>(1);
+    let (req_tx, req_rx) = channel::<Bytes>(1024);
+    let wake = Rc::new(ActorWake {
+        notify: Notify::new(),
+        alarm: OnceCell::new(),
+    });
+    let st = UpStream {
+        resp_rx: RespRx(resp_rx),
+        req_tx: Some(req_tx),
+        wake,
+    };
+    (st, req_rx)
+}
+
 /// ストリームの持ち主がアクターを起こす口
 struct ActorWake {
     /// 待っているアクターを起こす

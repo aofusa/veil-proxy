@@ -426,6 +426,30 @@ mod tests {
         }
     }
 
+    /// probe（main に入れない）: 静的な受け口の断る設定を、黙って素通しにしない
+    #[test]
+    fn r_b1306_static_listener_does_not_ignore_the_action() {
+        let text = r#"{"node": {"id": "sidecar~10.0.0.1~a.ns~ns.svc.cluster.local"},
+            "static_resources": {"listeners": [{"name": "l",
+              "address": {"socket_address": {"address": "127.0.0.1", "port_value": 15090}},
+              "filter_chains": [{"filters": [{
+                "name": "envoy.filters.network.http_connection_manager",
+                "typed_config": {
+                  "common_http_protocol_options": {"headers_with_underscores_action": "REJECT_REQUEST"},
+                  "route_config": {"virtual_hosts": [{"name": "v", "routes": []}]}}}]}]}]}}"#;
+        let b = parse(text).unwrap();
+        for l in &b.static_listeners {
+            let ChainAction::Http(h) = &l.chains[0].action else {
+                panic!("not http");
+            };
+            assert_eq!(
+                h.underscore_names,
+                crate::mesh::model::UnderscoreNames::Reject,
+                "the static listener ignores the action"
+            );
+        }
+    }
+
     #[test]
     fn parses_istio_bootstrap() {
         // Istio 1.31.1 の pilot-agent が生成した実物
