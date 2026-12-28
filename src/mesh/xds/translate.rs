@@ -1915,7 +1915,7 @@ fn known_overrides(m: &HashMap<String, p::Any>) -> R<()> {
         .filter(|k| !matches!(k.as_str(), CORS_FILTER | FAULT_FILTER))
         .min();
     match unknown {
-        Some(k) => Err(format!(
+        Some(k) if k.is_empty() => Err(format!(
             "unsupported typed_per_filter_config \"{}\"",
             crate::config::shown(k)
         )),
