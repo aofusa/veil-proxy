@@ -473,7 +473,7 @@ fn b1306_reject_cuts_the_request_off_at_the_trailers() {
             .await;
             let got = next(&seen);
             assert!(got.starts_with("POST /t "), "{case}: {got}");
-            assert!(!whole_request(&got), "{case}: {got}");
+            assert!(!whole_request(got.as_bytes()), "{case}: {got}");
             assert!(!got.contains("x_t"), "{case}: {got}");
         }
         h1_script(&m.ctx, |mut c| {
@@ -544,7 +544,10 @@ fn b1306_h2_request_trailers_are_never_forwarded() {
             })
             .await;
             let got = next(&seen);
-            assert!(got.contains("hello") && whole_request(&got), "{got}");
+            assert!(
+                got.contains("hello") && whole_request(got.as_bytes()),
+                "{got}"
+            );
             assert!(!got.contains("x_t") && !got.contains("x-t"), "{got}");
         }
     });
