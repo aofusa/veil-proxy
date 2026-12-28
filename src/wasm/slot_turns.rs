@@ -341,7 +341,8 @@ impl SlotWait {
         let since = self.since?;
         WORKER.with(|w| {
             let dry = || w.dry_since.get().map_or(since, |dry| dry.max(since));
-            (w.runnable() == 0).then(|| dry() + PATIENCE)
+            let _ = dry;
+            (w.runnable() == 0).then(|| since + PATIENCE)
         })
     }
 
