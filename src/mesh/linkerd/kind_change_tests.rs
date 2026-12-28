@@ -97,7 +97,7 @@ fn b1156_outbound_policy_that_is_no_longer_http_ends_the_connection() {
     let no_tls_route = |_: SocketAddr| OutCfg::Tls(TlsRoutes(Vec::new()));
     let kinds: [fn(SocketAddr) -> OutCfg; 3] = [refuse, to_opaque, no_tls_route];
     crate::runtime::block_on(async move {
-        for h2 in [true, false] {
+        for h2 in [false, true] {
             for (i, kind) in kinds.into_iter().enumerate() {
                 let up = app(h2);
                 let dst =
@@ -129,7 +129,7 @@ fn b1156_inbound_port_that_becomes_opaque_ends_the_connection() {
         IN.load().get(&port).unwrap().cfg.store(cfg.map(Arc::new));
     };
     crate::runtime::block_on(async move {
-        for h2 in [true, false] {
+        for h2 in [false, true] {
             // 中継先は元の宛先
             let up = app(h2);
             let mut cfg = Config::for_test("all-unauthenticated");
