@@ -797,9 +797,7 @@ fn b1033_an_unreadable_update_closes_until_a_readable_one() {
     let hosted = ("bad", vec![unread_host], vec![]);
     ins.push(server(true, vec![hosted], vec![authz(None)]));
 
-    let t = OutTarget {
-        cfg: ArcSwapOption::empty(),
-    };
+    let t = OutTarget::new();
     for (i, bad) in outs.iter().enumerate() {
         apply_outbound(&cfg, dst(), &t, &policy(Some(http_out(&good))));
         let oc = t.cfg.load_full().unwrap();
@@ -919,9 +917,7 @@ fn b1218_an_unwritable_filter_closes_only_its_rule() {
         peer(),
         None,
     ));
-    let t = OutTarget {
-        cfg: ArcSwapOption::empty(),
-    };
+    let t = OutTarget::new();
     apply_outbound(&cfg, dst(), &t, &policy(Some(http_out(&good))));
     apply_outbound(&cfg, dst(), &t, &policy(Some(http_out(&bad))));
     let oc = t.cfg.load_full().unwrap();
@@ -993,9 +989,7 @@ fn b1033_closed_notes_are_told_when_the_policy_is_refused() {
             "{told:?}"
         );
     };
-    let t = OutTarget {
-        cfg: ArcSwapOption::empty(),
-    };
+    let t = OutTarget::new();
     take_told();
     apply_outbound(&cfg, dst(), &t, &policy(Some(http_out(&rules))));
     both(take_told());

@@ -407,8 +407,17 @@ pub(super) async fn serve_port(
     // B-323: ポリシーが 3 秒で届かなければ既定のポリシー（`LINKERD2_PROXY_INBOUND_DEFAULT_POLICY`）で
     // 判定する（届かないまま認可せずにアプリへ中継していた。制御プレーンが遅い・識別子の発行待ちでも開かない）
     let ic = match discovery::inbound(dst.port()).await {
-        Some(ic) => ic,
-        None => std::sync::Arc::new(discovery::default_inbound(cfg, dst.port())),
+        Ok(Some(ic)) => ic,
+        Ok(None) => std::sync::Arc::new(discovery::default_inbound(cfg, dst.port())),
+        // B-1335: ポリシーを待つ接続が上限を超えた。既定のポリシーで通さずに閉じる
+        Err(_) => {
+            ftlog::debug!(
+                "[linkerd] inbound from {} to {} closed: too many connections are waiting for a policy",
+                peer,
+                dst
+            );
+            return;
+        }
     };
     if !ic.accepts(dst.ip()) {
         ftlog::debug!(

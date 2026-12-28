@@ -1252,6 +1252,9 @@ pub struct ClusterSlot {
     pub endpoints: ArcSwap<EndpointSet>,
     /// 最小要求数（LEAST_REQUEST）用の同時要求数を持つエンドポイントごとの表は EndpointSet 側
     pub stats: ClusterStats,
+    /// スロットを作った時（= 端点の購読を頼んだ時）。最初の端点を待つ期限をここから数える（B-1335）
+    #[cfg(feature = "mesh-linkerd")]
+    pub requested: std::time::Instant,
 }
 
 impl ClusterSlot {
@@ -1261,6 +1264,8 @@ impl ClusterSlot {
             cfg: ArcSwap::from_pointee(None),
             endpoints: ArcSwap::from_pointee(EndpointSet::default()),
             stats: ClusterStats::default(),
+            #[cfg(feature = "mesh-linkerd")]
+            requested: std::time::Instant::now(),
         }
     }
 }

@@ -11,6 +11,7 @@ use super::httpcore::LogError;
 use super::l7::{AcceptedOn, ConnCtx, Relookup};
 use super::model::*;
 use super::state::state;
+use crate::listener_workers::AcceptBackoff;
 use crate::runtime::handle::AsRawFd;
 use crate::runtime::tcp::TcpStream;
 use once_cell::sync::OnceCell;
@@ -69,6 +70,9 @@ pub fn run(workers: usize) {
         eprintln!("{}", msg);
         std::process::exit(1);
     }
+    // B-1334: メッシュの起動は `entry::run` の本体の道より手前で分かれるので、fd の soft の上限はここで上げる
+    // （本体と同じく、ワーカーの起動の前）
+    crate::system::raise_nofile_limit();
     let workers = workers.max(1);
     let _ = WORKERS.set(workers);
     let mut handles = Vec::new();
@@ -167,13 +171,14 @@ async fn worker(id: usize, workers: usize) {
                         crate::runtime::spawn(accept_loop(
                             l,
                             *addr,
+                            id,
                             stop.clone(),
                             super::linkerd::conn::handle,
                         ));
                         active.insert(*addr, Active { stop });
                         continue;
                     }
-                    crate::runtime::spawn(accept_loop(l, *addr, stop.clone(), handle));
+                    crate::runtime::spawn(accept_loop(l, *addr, id, stop.clone(), handle));
                     active.insert(*addr, Active { stop });
                     ftlog::debug!("[mesh] worker {} listening on {}", id, addr);
                 }
@@ -198,9 +203,29 @@ async fn worker(id: usize, workers: usize) {
     }
 }
 
+/// accept が失敗した後の待ち（B-1334）。fd・メモリの不足は、バックログに接続が残る限りやり直しがすぐ失敗し続けるので
+/// 止めてからやり直す。ほか（相手がバックログの接続を切った等）は 1 回譲ってやり直す。`error!` へは上げない（相手の操作で
+/// 行が増える）。戻り値は [`AcceptBackoff::pause_if_exhausted`] のもの
+async fn accept_failed(
+    backoff: &mut AcceptBackoff,
+    e: &std::io::Error,
+    addr: SocketAddr,
+    id: usize,
+) -> Option<bool> {
+    let paused = backoff
+        .pause_if_exhausted(e, "mesh", id, "raise the open file limit")
+        .await;
+    if paused.is_none() {
+        ftlog::debug!("[mesh] accept on {}: {}", addr, e);
+        crate::runtime::yield_now().await;
+    }
+    paused
+}
+
 async fn accept_loop<F, Fut>(
     l: crate::runtime::TcpListener,
     addr: SocketAddr,
+    id: usize,
     stop: Rc<Cell<bool>>,
     h: F,
 ) where
@@ -208,6 +233,7 @@ async fn accept_loop<F, Fut>(
     Fut: std::future::Future<Output = ()> + 'static,
 {
     let pool = crate::runtime::TaskPool::new();
+    let mut backoff = AcceptBackoff::new();
     // B-475: 1 秒の区切りで受理の要求を取り消さない（取り消しと行き違って受理された接続を閉じていた）
     let mut accept = std::pin::pin!(l.accept());
     loop {
@@ -220,12 +246,13 @@ async fn accept_loop<F, Fut>(
         }
         match r {
             Ok(Ok((stream, peer))) => {
+                backoff.on_success();
                 // B-314: 接続タスクの panic をタスクの中で止める（データプレーンの accept と同じ）。
                 // 止めないと 1 つの要求の panic でワーカーと、その上の全接続が落ちる
                 crate::system::spawn_pooled_with_panic_catch(&pool, h(stream, peer, addr));
             }
             Ok(Err(e)) => {
-                ftlog::debug!("[mesh] accept on {}: {}", addr, e);
+                accept_failed(&mut backoff, &e, addr, id).await;
             }
             Err(_) => crate::alloc_tune::idle_tick(),
         }
@@ -981,6 +1008,56 @@ mod tests {
                 let resp = String::from_utf8_lossy(&resp);
                 assert!(resp.starts_with(want), "outer TLS {tls}: {resp}");
             }
+        });
+    }
+
+    /// B-1334: fd・メモリの不足の後は `PAUSE` 以上あけてやり直す。知らせるのは不足の始まりに 1 回で、受理の後の不足は
+    /// また知らせる
+    #[test]
+    fn b1334_exhausted_accept_pauses_and_is_told_once() {
+        if crate::mesh::route_condition_tests::no_runtime() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let addr: SocketAddr = "127.0.0.1:15001".parse().unwrap();
+            let mut backoff = AcceptBackoff::new();
+            let failure = std::io::Error::from_raw_os_error;
+            for (errno, first) in [
+                (libc::EMFILE, true),
+                (libc::ENFILE, false),
+                (libc::ENOBUFS, false),
+                (libc::ENOMEM, false),
+            ] {
+                let start = std::time::Instant::now();
+                let told = accept_failed(&mut backoff, &failure(errno), addr, 0).await;
+                assert_eq!(told, Some(first), "errno {errno}");
+                // タイマーの丸めの分を引いて見る
+                let least = AcceptBackoff::PAUSE - Duration::from_millis(10);
+                assert!(start.elapsed() >= least, "errno {errno}: retried at once");
+            }
+            backoff.on_success();
+            let told = accept_failed(&mut backoff, &failure(libc::EMFILE), addr, 0).await;
+            assert_eq!(told, Some(true), "not told after a success");
+        });
+    }
+
+    /// B-1334: ほかの失敗では眠らない
+    #[test]
+    fn b1334_other_accept_errors_do_not_pause() {
+        if crate::mesh::route_condition_tests::no_runtime() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            let addr: SocketAddr = "127.0.0.1:15001".parse().unwrap();
+            let mut backoff = AcceptBackoff::new();
+            let reset = std::io::Error::from_raw_os_error(libc::ECONNABORTED);
+            let start = std::time::Instant::now();
+            for _ in 0..100 {
+                let told = accept_failed(&mut backoff, &reset, addr, 0).await;
+                assert_eq!(told, None);
+            }
+            // 眠れば 100 回で 10 秒
+            assert!(start.elapsed() < AcceptBackoff::PAUSE * 100);
         });
     }
 

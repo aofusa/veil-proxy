@@ -29,18 +29,35 @@ pub fn spawn(addr: SocketAddr) {
                 if crate::config::SHUTDOWN_FLAG.load(Ordering::Relaxed) {
                     return;
                 }
-                if let Ok(s) = s {
-                    let _ = std::thread::Builder::new()
-                        .name("veil-admin-conn".into())
-                        .spawn(move || {
-                            let _ = handle(s);
-                        });
+                match s {
+                    Ok(s) => {
+                        let _ = std::thread::Builder::new()
+                            .name("veil-admin-conn".into())
+                            .spawn(move || {
+                                let _ = handle(s);
+                            });
+                    }
+                    Err(e) => {
+                        pause_if_exhausted(&e);
+                    }
                 }
             }
         });
     if let Err(e) = r {
         ftlog::error!("[admin] cannot spawn: {}", e);
     }
+}
+
+/// accept の失敗の後。fd・メモリの不足なら、すぐ回って CPU を使い切らないように眠る（眠ったら `true`）。
+// B-1334: データプレーンのワーカーの受け付けと同じ事を、管理 API の専用スレッドでもする
+fn pause_if_exhausted(e: &std::io::Error) -> bool {
+    if !crate::listener_workers::is_resource_exhausted(e) {
+        return false;
+    }
+    // 理由付き allow: 管理 API の専用スレッド（データプレーンのワーカーではない）
+    #[allow(clippy::disallowed_methods)]
+    std::thread::sleep(Duration::from_millis(100));
+    true
 }
 
 fn handle(mut s: TcpStream) -> std::io::Result<()> {
@@ -204,5 +221,25 @@ fn route(method: &str, path: &str, query: &str) -> (u16, &'static str, String) {
         }
         "/" => (200, "text/plain", "veil (envoy compatible admin)\n".into()),
         _ => (404, "text/plain", "not found\n".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// B-1334: 資源の不足の時だけ眠る（ほかの失敗は待たせない）
+    #[test]
+    fn b1334_the_admin_accept_loop_pauses_only_on_exhaustion() {
+        for errno in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            let start = std::time::Instant::now();
+            assert!(pause_if_exhausted(&std::io::Error::from_raw_os_error(
+                errno
+            )));
+            assert!(start.elapsed() >= Duration::from_millis(100), "{errno}");
+        }
+        assert!(!pause_if_exhausted(&std::io::Error::from_raw_os_error(
+            libc::ECONNABORTED
+        )));
     }
 }

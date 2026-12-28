@@ -833,23 +833,42 @@ impl AcceptBackoff {
 
     /// accept が `e` で失敗した後に呼ぶ。資源不足なら `PAUSE` だけ眠り、それ以外は 1 回だけ他のタスクへ譲る。
     pub(crate) async fn on_error(&mut self, e: &std::io::Error, label: &str, thread_id: usize) {
-        if is_resource_exhausted(e) {
-            if !self.exhausted {
-                self.exhausted = true;
-                error!(
-                    "[{} {}] Accept error: {}; pausing accept for {} ms at a time until connections close \
-                     (raise the open file limit or lower max_concurrent_connections)",
-                    label,
-                    thread_id,
-                    e,
-                    Self::PAUSE.as_millis()
-                );
-            }
-            crate::runtime::time::sleep(Self::PAUSE).await;
-        } else {
+        const HINT: &str = "raise the open file limit or lower max_concurrent_connections";
+        if self
+            .pause_if_exhausted(e, label, thread_id, HINT)
+            .await
+            .is_none()
+        {
             error!("[{} {}] Accept error: {}", label, thread_id, e);
             crate::runtime::yield_now().await;
         }
+    }
+
+    /// 資源不足なら `PAUSE` だけ眠る。資源不足でなければ何もせず `None`。`Some(true)` は不足の始まり（ログを 1 回出した）。
+    /// `hint` はログに書く対処
+    pub(crate) async fn pause_if_exhausted(
+        &mut self,
+        e: &std::io::Error,
+        label: &str,
+        thread_id: usize,
+        hint: &str,
+    ) -> Option<bool> {
+        if !is_resource_exhausted(e) {
+            return None;
+        }
+        let first = !std::mem::replace(&mut self.exhausted, true);
+        if first {
+            error!(
+                "[{} {}] Accept error: {}; pausing accept for {} ms at a time until connections close ({})",
+                label,
+                thread_id,
+                e,
+                Self::PAUSE.as_millis(),
+                hint
+            );
+        }
+        crate::runtime::time::sleep(Self::PAUSE).await;
+        Some(first)
     }
 }
 
