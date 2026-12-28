@@ -614,13 +614,19 @@ fn f431_u4_1_unreadable_jwt_requirement_closes_the_chain() {
         let b = build(unknown, true);
         assert!(b.got.is_none());
         let why = b.closed.expect("reported");
-        assert!(why.contains("jwt requirement without a supported type"), "{why}");
+        assert!(
+            why.contains("jwt requirement without a supported type"),
+            "{why}"
+        );
     }
     let b = build(f(1, "p"), true);
     assert!(b.got.is_some() && b.closed.is_none(), "{:?}", b.closed);
     let b = build(f(1, "p"), false);
     assert!(b.got.is_some());
-    assert!(b.closed.expect("reported").contains("local_jwks is not inline"));
+    assert!(b
+        .closed
+        .expect("reported")
+        .contains("local_jwks is not inline"));
 }
 
 /// 送り方の無い一致の項（`transport_socket_matches`）を平文と読まない
@@ -629,6 +635,6 @@ fn f431_u4_1_unreadable_jwt_requirement_closes_the_chain() {
 fn f431_u4_1_socket_match_without_a_socket_is_refused() {
     let c = cat(&[f(1, "c"), f(43, f(1, "tlsMode-istio"))]);
     let c = p::Cluster::decode(&c[..]).unwrap();
-    let e = translate::cluster(&c).err().expect("refused");
+    let e = translate::cluster(&c).expect_err("refused");
     assert!(e.contains("without a transport_socket"), "{e}");
 }
