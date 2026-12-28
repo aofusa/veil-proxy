@@ -409,8 +409,6 @@ impl ClosedMark {
             let n = &c[self.kind as usize];
             if on {
                 n.fetch_add(1, Ordering::Relaxed);
-            } else {
-                n.fetch_sub(1, Ordering::Relaxed);
             }
         });
     }
