@@ -248,26 +248,6 @@ fn static_listener(l: &Value) -> Result<Option<MeshListener>, String> {
         })
         .and_then(|f| f.get("typed_config"))
         .ok_or("no HCM")?;
-    // B-1306: 静的なリスナーの要求も同じ `filter_chain` を通る。読めない値を「通す」に丸めず、リスナーごと断る
-    let action = hcm
-        .get("common_http_protocol_options")
-        .or_else(|| hcm.get("commonHttpProtocolOptions"))
-        .and_then(|o| {
-            o.get("headers_with_underscores_action")
-                .or_else(|| o.get("headersWithUnderscoresAction"))
-        })
-        .filter(|a| !a.is_null());
-    let underscore_names = match action.map(|a| (a, a.as_str(), a.as_u64())) {
-        None => UnderscoreNames::Allow,
-        Some((_, Some("ALLOW"), _) | (_, _, Some(0))) => UnderscoreNames::Allow,
-        Some((_, Some("REJECT_REQUEST"), _) | (_, _, Some(1))) => UnderscoreNames::Reject,
-        Some((_, Some("DROP_HEADER"), _) | (_, _, Some(2))) => UnderscoreNames::Drop,
-        Some((a, ..)) => {
-            return Err(format!(
-                "unknown headers_with_underscores_action {a} in a static listener"
-            ))
-        }
-    };
     let rc = hcm.get("route_config").ok_or("no inline route_config")?;
     let mut table = RouteTable::empty(&name);
     let mut reg = crate::mesh::state::state()
@@ -368,7 +348,7 @@ fn static_listener(l: &Value) -> Result<Option<MeshListener>, String> {
         use_remote_address: false,
         xff_num_trusted_hops: 0,
         path_normalization: Default::default(),
-        underscore_names,
+        underscore_names: UnderscoreNames::Allow,
         websocket: false,
         filters: Vec::new(),
         peer_metadata: false,
