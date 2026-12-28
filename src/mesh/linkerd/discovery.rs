@@ -1988,6 +1988,14 @@ mod kind_change_tests;
 
 // 本物の制御プレーンの応答の控えの変換
 #[cfg(test)]
+#[path = "authz_tests.rs"]
+mod authz_tests;
+
+#[cfg(test)]
+#[path = "rules_tests.rs"]
+mod rules_tests;
+
+#[cfg(test)]
 #[path = "fixture_tests.rs"]
 mod fixture_tests;
 

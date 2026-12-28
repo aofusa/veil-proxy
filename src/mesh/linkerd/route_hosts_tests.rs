@@ -554,7 +554,7 @@ fn b1145_an_unreadable_host_match_fails_the_policy() {
 }
 
 /// 相手の ID が `id` なら許す（`None` は誰でも）
-fn authz(id: Option<&str>) -> p::Authz {
+pub(super) fn authz(id: Option<&str>) -> p::Authz {
     let permit = match id {
         None => p::authn::Permit::Unauthenticated(p::Empty {}),
         Some(id) => p::authn::Permit::MeshTls(p::PermitMeshTls {
@@ -576,9 +576,13 @@ fn authz(id: Option<&str>) -> p::Authz {
     }
 }
 
-type InboundRoute<'a> = (&'a str, Vec<p::HostMatch>, Vec<p::Authz>);
+pub(super) type InboundRoute<'a> = (&'a str, Vec<p::HostMatch>, Vec<p::Authz>);
 
-fn server(grpc: bool, routes: Vec<InboundRoute<'_>>, authorizations: Vec<p::Authz>) -> p::Server {
+pub(super) fn server(
+    grpc: bool,
+    routes: Vec<InboundRoute<'_>>,
+    authorizations: Vec<p::Authz>,
+) -> p::Server {
     let kind = if grpc {
         let route = |(name, hosts, authorizations): InboundRoute<'_>| p::InboundGrpcRoute {
             metadata: named(name),
