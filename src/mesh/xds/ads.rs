@@ -686,7 +686,6 @@ fn keeps_previous(old: &p::Cluster, new: &p::Cluster, found: &Unreads) -> bool {
         return old.transport_socket == new.transport_socket
             && old.transport_socket_matches == new.transport_socket_matches
             // `auto_sni`・`auto_san_validation` はここ。TLS に関わらない所だけの違いでも閉じる（安全な側の近似）
-            && old.typed_extension_protocol_options == new.typed_extension_protocol_options
             // ORIGINAL_DST は一致の表を引かない
             && old.r#type == new.r#type
             // 一致の表の在る静的・DNS のクラスタは、接続先のメタデータが送り方を選ぶ
