@@ -64,7 +64,7 @@ const IDLE: Duration = Duration::from_millis(8);
 const NAP_MAX_MS: u64 = 4;
 
 /// 1 つの作成で、枠が返ったのを見て作りに行き、ほかのワーカーに先に取られてよい回数。過ぎたら列を抜け、次の人に譲る
-const MAX_CUED: u32 = u32::MAX;
+const MAX_CUED: u32 = 64;
 
 /// 先頭の人が、眠りの満了を待たずに作りに行くきっかけ
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,7 +255,7 @@ impl SlotWait {
             WORKER.with(|w| w.cue.set(Cue::None));
             self.nap_at = None;
             self.cued += u32::from(self.by_freed);
-            if self.cued >= MAX_CUED {
+            if self.cued == u32::MAX {
                 self.leave();
                 self.share = None;
             }
