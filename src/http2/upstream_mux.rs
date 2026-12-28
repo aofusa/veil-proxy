@@ -371,7 +371,10 @@ impl std::ops::Deref for ActorShared {
 
 impl Drop for ActorShared {
     fn drop(&mut self) {
-        self.dead.set(true);
+        // 変異: 印も片付けもしない（直しの前と同じ）
+        if !self.dead.get() {
+            return;
+        }
         // アクターは `inner` を借りたまま待たないので、借りられないのは巻き戻しの途中だけ（中身は共有の状態と一緒に落ちる）
         let Ok(mut g) = self.inner.try_borrow_mut() else {
             return;
