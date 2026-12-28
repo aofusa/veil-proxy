@@ -677,3 +677,108 @@ fn f431_u4_3_ecds_keeps_the_previous_filter_for_unknown_numbers() {
         }
     }
 }
+
+/// 見直しの probe（直しではない）: 今の動きをそのまま書く。
+/// 1. 平文のクラスタを、`caCrl`（結合した検証の既定の側の失効リストのファイル）を求める TLS に替える更新
+/// 2. 初回に閉じて当てた受け口・表の次の更新（同じ知らない番号が残り、ほかの所が変わる）
+#[test]
+#[serial_test::serial(trust_gen)]
+fn r_f431_probe_kept_versions() {
+    let ca = root("r-f431-probe-ca");
+    let dir = tempfile::tempdir().unwrap();
+    let present = dir.path().join("crl.pem");
+    #[allow(clippy::disallowed_methods, reason = "試験の用意だけ")]
+    std::fs::write(
+        &present,
+        crate::mesh::identity::test_pki::crl_pem(&ca, &[5], false),
+    )
+    .unwrap();
+    let combined = |path: &str| {
+        let default = f(7, f(1, path));
+        let sds = cat(&[f(1, "file-root:/r-f431/ca.pem"), f(2, f(3, ""))]);
+        let common = f(8, cat(&[f(1, default), f(2, sds)]));
+        f(
+            24,
+            cat(&[
+                f(1, "envoy.transport_sockets.tls"),
+                f(3, any(p::T_UPSTREAM_TLS, &f(1, common))),
+            ]),
+        )
+    };
+    let mut got = Vec::new();
+    let mut subs = Subs::default();
+    for (case, path) in [
+        ("missing", "/nonexistent/r-f431.pem"),
+        ("present", present.to_str().unwrap()),
+    ] {
+        let name = format!("r-f431-cluster-{case}");
+        let slot = {
+            let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.cluster_slot(&name)
+        };
+        let plain = f(1, &name);
+        assert_eq!(
+            apply(resp(p::TYPE_CLUSTER, &[(&name, plain.clone())]), &mut subs),
+            ""
+        );
+        let bad = cat(&[plain, combined(path)]);
+        let why = apply(resp(p::TYPE_CLUSTER, &[(&name, bad)]), &mut subs);
+        let now = match (**slot.cfg.load()).as_ref() {
+            None => "503",
+            Some(c) if c.tls_default.is_none() => "plaintext",
+            Some(_) => "tls",
+        };
+        println!("cluster {case}: {now}: {why}");
+        got.push(format!("{case}={now}"));
+    }
+
+    // 受け口: 鎖 0 に知らない番号。初回は鎖 0 だけ閉じる。次は鎖 1 も替えた版（同じ番号が残る）
+    let name = "r-f431-listener";
+    let version = |more: &'static str| {
+        let x = f(99, "x");
+        let l = listener(name, 201, &Extra("chain", &x));
+        // 既定の鎖を外した受け口 = 「ほかの所の変更」（鎖の数で見分ける）
+        if more.is_empty() {
+            l
+        } else {
+            cat(&[l, f(3, cat(&[f(1, f(8, n(1, 3))), f(7, more)]))])
+        }
+    };
+    let mut subs = Subs::default();
+    let why = apply(resp(p::TYPE_LISTENER, &[(name, version(""))]), &mut subs);
+    println!("listener first: {}: {why}", listener_shape(&subs, name));
+    got.push(format!("first={}", listener_shape(&subs, name)));
+    let why = apply(resp(p::TYPE_LISTENER, &[(name, version("new"))]), &mut subs);
+    println!("listener next: {}: {why}", listener_shape(&subs, name));
+    got.push(format!("next={}", listener_shape(&subs, name)));
+    let mut fresh = Subs::default();
+    let why = apply(resp(p::TYPE_LISTENER, &[(name, version("new"))]), &mut fresh);
+    println!("listener fresh: {}: {why}", listener_shape(&fresh, name));
+    got.push(format!("fresh={}", listener_shape(&fresh, name)));
+
+    // 表: 仮想ホスト a の 2 本目に知らない番号。次は状態の番号を替えた版
+    let slot = {
+        let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
+        reg.route_slot("r-f431-table")
+    };
+    let x = f(99, "x");
+    for (case, status) in [("table-first", 201), ("table-next", 202)] {
+        let t = table("r-f431-table", status, &Extra("route", &x));
+        let why = apply(resp(p::TYPE_ROUTE, &[("r-f431-table", t)]), &mut subs);
+        let shape = table_shape(&slot.table.load());
+        println!("{case}: {shape}: {why}");
+        got.push(format!("{case}={shape}"));
+    }
+    assert_eq!(
+        got,
+        [
+            "missing=plaintext",
+            "present=503",
+            "first=closed tcp tcp",
+            "next=closed tcp tcp",
+            "fresh=closed tcp closed tcp",
+            "table-first=a=1x1 b=1",
+            "table-next=a=1x1 b=1",
+        ]
+    );
+}
