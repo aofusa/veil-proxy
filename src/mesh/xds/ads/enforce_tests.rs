@@ -800,6 +800,14 @@ fn f431_u4_3b_cluster_updates_never_leave_the_requested_tls_off() {
             crl,
             false,
         ),
+        // 空のファイルだから当たっていた。送り方が同じでも、ファイルの失敗に数えない
+        (
+            "default list: the same TLS",
+            default(&tls(combined(file), b"")),
+            default(&tls(combined(file), b"")),
+            crl,
+            false,
+        ),
         (
             "number: plaintext to TLS",
             plain(),
@@ -860,8 +868,12 @@ fn f431_u4_3b_cluster_updates_never_leave_the_requested_tls_off() {
         };
         let lb = || (**slot.cfg.load()).as_ref().map(|c| c.lb);
         let cluster = |lb: i64, more: &[u8]| cat(&[f(1, &name), n(6, lb), more.to_vec()]);
+        let body: &str = match case.starts_with("default list") {
+            true => "",
+            false => &list,
+        };
         #[allow(clippy::disallowed_methods, reason = "試験の用意だけ")]
-        std::fs::write(file, &list).unwrap();
+        std::fs::write(file, body).unwrap();
         let why = apply(
             resp(p::TYPE_CLUSTER, &[(&name, cluster(1, &old))]),
             &mut subs,
