@@ -63,7 +63,7 @@ fn publish(mut table: ListenerTable) {
 }
 
 /// 内部リスナー 1 つだけの表（`None` は、消えた表）
-fn publish_internal(action: Option<ChainAction>) {
+pub(super) fn publish_internal(action: Option<ChainAction>) {
     publish(ListenerTable {
         internal: action
             .map(|a| (INTERNAL.into(), Arc::new(listener(INTERNAL, true, None, a))))
@@ -157,7 +157,7 @@ fn timeouts(c: &TcpStream) {
 }
 
 /// 内部リスナーへ渡した接続（外側の接続の相手は `CLIENT`）に、`client` の台本を走らせる
-async fn inner(client: impl FnOnce(TcpStream) + Send + 'static) {
+pub(super) async fn inner(client: impl FnOnce(TcpStream) + Send + 'static) {
     let serve = |s: crate::runtime::tcp::TcpStream| async move {
         let to = internal_listener(INTERNAL).expect("the internal listener");
         let inherited = Inherited {

@@ -1099,3 +1099,30 @@ fn istio_waypoint_terminates_connect() {
         );
     }
 }
+
+/// B-1306: 名前に `_` を含むヘッダを断る設定（`headers_with_underscores_action`）は、控えの中では Gateway API の Gateway の
+/// 全部の受け口に在り、ほかの場面には無い
+#[test]
+fn istio_gateway_rejects_header_names_with_underscores() {
+    let scenes = SCENES.iter().map(|(s, _)| *s).chain(["client", "whoami"]);
+    for (v, scene) in VERSIONS
+        .iter()
+        .flat_map(|v| scenes.clone().map(move |s| (v, s)))
+    {
+        let want = match scene {
+            "gapi-gateway" => UnderscoreNames::Reject,
+            _ => UnderscoreNames::Allow,
+        };
+        let a = apply(v, scene);
+        let mut seen = 0;
+        for l in a.listeners.values() {
+            for c in l.chains.iter().chain(&l.default_chain) {
+                if let ChainAction::Http(h) = &c.action {
+                    assert_eq!(h.underscore_names, want, "{v} {scene} {}", l.name);
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen > 0, "{v} {scene}: no HTTP chain");
+    }
+}

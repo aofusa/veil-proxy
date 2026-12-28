@@ -67,6 +67,10 @@ pub mod tcp;
 #[allow(clippy::disallowed_methods)]
 pub(crate) mod testing;
 pub mod tracing;
+// 理由付き allow: 試験の上流とクライアント（同期のソケットの別スレッド。データプレーンの外）
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod underscore_tests;
 #[cfg(test)]
 mod unevaluable_tests;
 pub mod upstream;
