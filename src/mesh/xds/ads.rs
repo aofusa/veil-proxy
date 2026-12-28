@@ -2022,9 +2022,11 @@ mod tests {
         let owner = RefOwner::Cluster("b706-ads".into());
         handle(resp("b706-ads", "b706-a", false), &mut subs);
         assert_eq!(refs_of(&owner), Some(vec![("b706-a".to_string(), None)]));
-        // 拒否した版（NACK）の参照は渡さず、前の版の参照が残る
+        // 拒否した版（NACK）の参照は渡さない。クラスタは閉じるので、前の版の参照も残さない
         let out = handle(resp("b706-ads", "b706-b", true), &mut subs);
         assert!(out[0].error_detail.is_some());
+        assert_eq!(refs_of(&owner), None);
+        handle(resp("b706-ads", "b706-a", false), &mut subs);
         assert_eq!(refs_of(&owner), Some(vec![("b706-a".to_string(), None)]));
         // 拒否した新しい資源は何も待たない
         handle(resp("b706-ads-new", "b706-c", true), &mut subs);
@@ -2918,15 +2920,13 @@ mod tests {
         // パスの型紙（`{*}`）の規則の在る受け口は、その規則だけを閉じて当て、理由を NACK に載せる
         let (rules, nacks): (Vec<String>, Vec<String>) = nacks
             .into_iter()
-            .partition(|n| n.starts_with("sidecar-server Listener: listener "));
-        assert!(
-            !rules.is_empty()
-                && rules.iter().all(|n| {
-                    n.ends_with(": Permission.uri_template (13): the rule never matches (ALLOW)")
-                        && n.matches("policy ").count() == 1
-                }),
-            "{rules:#?}"
+            .partition(|n| n.starts_with("sidecar-server Listener: "));
+        let rule = "policy \"ns[xds-policy]-policy[fortio-allow]-rule[0]\": \
+                    Permission.uri_template (13): the rule never matches (ALLOW)";
+        let why = format!(
+            "sidecar-server Listener: listener main_internal: {rule}; listener virtualInbound: {rule}"
         );
+        assert_eq!(rules, [why]);
         // ほかは ECDS の 1 件だけ。理由の後ろ（モジュールを読めない理由）は feature で違うので、頭を見る
         let head = "wasm-server TypedExtensionConfig: ECDS extensions.istio.io/trafficextension/\
                     xds-policy.basic-auth~istio-translated-wasmplugin: ";
@@ -3047,13 +3047,14 @@ mod tests {
     }
 
     /// F-431: 控え（Istio 1.31.1）の 8 場面で閉じる物の数: 断る受け口・閉じる鎖・クラスタ・ルート・表は 0、認可の規則は 1
+    /// （同じ規則が、受信側の受け口と、HBONE の内部の受け口の両方に在る）
     #[test]
     #[serial_test::serial(trust_gen)]
     fn f431_u4_3_fixture_scenes_close_one_rule() {
         if !scenes_are_there() {
             return;
         }
-        let mut rules = BTreeSet::new();
+        let (mut rules, mut closed) = (BTreeSet::new(), BTreeSet::new());
         let mut seen = [0usize; 4];
         for scene in ["client", "whoami"]
             .into_iter()
@@ -3083,6 +3084,7 @@ mod tests {
                             if let Some(why) = raw.closed_listeners.get(name) {
                                 assert_eq!(why.matches("the rule ").count(), 1, "{why}");
                                 rules.insert(format!("{scene} {why}"));
+                                closed.insert(name.clone());
                             }
                         }
                         p::TYPE_ROUTE => {
@@ -3096,6 +3098,10 @@ mod tests {
         }
         assert!(seen.iter().all(|n| *n > 0), "{seen:?}");
         assert_eq!(rules.len(), 1, "{rules:#?}");
+        assert_eq!(
+            closed.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["main_internal", "virtualInbound"]
+        );
     }
 
     /// ECDS の RBAC の新しい版に読めない規則が在れば、受け口の認可と同じに、その葉だけを閉じた版を当て、NACK に理由を載せる

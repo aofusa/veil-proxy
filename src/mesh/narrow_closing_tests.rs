@@ -59,9 +59,10 @@ fn http_chain(hcm: &[u8]) -> Built<Option<Arc<HttpCm>>> {
     ]);
     let socket = cat(&[f(2, "0.0.0.0"), n(3, 41275)]);
     let l = cat(&[f(1, "l"), f(2, f(1, socket)), f(3, f(3, filter))]);
-    let l = p::Listener::decode(&l[..]).unwrap();
+    let (l, mut found) = wire::decode_lossy::<p::Listener>(&l).unwrap();
     build(|| {
-        let l = translate::listener(&l, &mut Registry::default()).expect("the listener is applied");
+        let l = translate::listener_with(&l, &mut found, &mut Registry::default())
+            .expect("the listener is applied");
         match &l.chains[0].action {
             ChainAction::Http(h) => Some(h.clone()),
             _ => None,
@@ -71,9 +72,9 @@ fn http_chain(hcm: &[u8]) -> Built<Option<Arc<HttpCm>>> {
 
 /// RDS の表と、受け口のインラインの表（同じ `RouteConfiguration` から）
 fn tables(rc: &[u8]) -> [(&'static str, Built<Arc<RouteTable>>); 2] {
-    let decoded = p::RouteConfiguration::decode(rc).unwrap();
+    let (decoded, mut found) = wire::decode_lossy::<p::RouteConfiguration>(rc).unwrap();
     let rds = build(|| {
-        let t = translate::route_table(&decoded, &mut Registry::default());
+        let t = translate::route_table_with(&decoded, &mut found, &mut Registry::default());
         Arc::new(t.expect("the table is applied"))
     });
     let h = http_chain(&f(4, rc));
@@ -134,7 +135,10 @@ fn f431_u4_1_unreadable_condition_closes_only_what_may_match_it() {
         ("invalid regex", f(10, f(2, "("))),
         ("runtime_fraction", with(f(9, f(2, "key")))),
         ("query parameter", with(f(7, f(1, "q")))),
-        ("query parameter", with(f(7, cat(&[f(1, "q"), f(9, "")])))),
+        (
+            "QueryParameterMatcher.9",
+            with(f(7, cat(&[f(1, "q"), f(9, "")]))),
+        ),
         ("query parameter", with(f(7, cat(&[f(1, "q"), n(6, 0)])))),
     ];
     crate::runtime::block_on(async move {
@@ -182,7 +186,7 @@ fn f431_u4_1_unreadable_virtual_host_closes_only_its_routes() {
     );
     let cases = [
         ("EXTERNAL_ONLY", n(4, 1)),
-        ("unknown require_tls value 9", n(4, 9)),
+        ("VirtualHost.require_tls = 9", n(4, 9)),
         ("typed_per_filter_config", rbac),
         // `request_headers_to_add` の `append_action`
         ("unknown append_action 4", f(7, header_option(n(3, 4)))),
@@ -695,14 +699,14 @@ fn f431_u4_1_unreadable_jwt_requirement_closes_the_chain() {
         ]);
         http_chain(&cat(&[f(3, f(2, "rds")), f(5, filter)]))
     };
-    for unknown in [Vec::new(), f(99, "")] {
+    for (unknown, reason) in [
+        (Vec::new(), "jwt requirement without a supported type"),
+        (f(99, ""), "JwtRequirement.99"),
+    ] {
         let b = build(unknown, true);
         assert!(b.got.is_none());
         let why = b.closed.expect("reported");
-        assert!(
-            why.contains("jwt requirement without a supported type"),
-            "{why}"
-        );
+        assert!(why.contains(reason), "{why}");
     }
     let b = build(f(1, "p"), true);
     assert!(b.got.is_some() && b.closed.is_none(), "{:?}", b.closed);

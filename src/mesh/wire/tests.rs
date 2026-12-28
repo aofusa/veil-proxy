@@ -1075,7 +1075,7 @@ fn f431_u3b_declared_numbers_have_the_decided_severity() {
             (10, "trust_chain_verification"),
             (18, "suppress_client_ca_list"),
         ],
-        &[],
+        &[19],
     );
     declared::<p::Cluster>(
         &[(59, "transport_socket_matcher")],

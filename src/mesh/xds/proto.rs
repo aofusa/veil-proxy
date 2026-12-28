@@ -2187,6 +2187,7 @@ pub struct ConfigSource {
 #[wire(warn(8, "allow_expired_certificate"))]
 #[wire(warn(10, "trust_chain_verification"))]
 #[wire(warn(18, "suppress_client_ca_list"))]
+#[wire(ignore(19, "name", "a name for statistics only"))]
 pub struct CertificateValidationContext {
     #[prost(message, optional, tag = "1")]
     pub trusted_ca: Option<DataSource>,
