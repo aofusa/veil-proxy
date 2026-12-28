@@ -446,3 +446,49 @@ fn b1272_a_backend_filter_that_cannot_be_applied_fails_its_share() {
     let c = grpc_out(Vec::new(), vec![(to(1, &[unusable]), 1)]);
     assert_eq!(exchange(&c, "/s/M", true).err(), Some((500, Some(2))));
 }
+
+/// R-u5b の probe: inbound の proto の `HttpRoute.Filter` は 1〜3 だけ。4 は読めない種類なので、5 と同じく 500 になるはず
+#[test]
+fn r_u5b_an_inbound_filter_outside_the_inbound_proto_closes_its_rule() {
+    let raw = |tag: u8| {
+        inbound(p::inbound_protocol::Kind::Http1(p::InboundHttp {
+            routes: vec![p::InboundHttpRoute {
+                rules: vec![p::InboundHttpRule {
+                    matches: Vec::new(),
+                    filters: vec![Bytes::from(vec![(tag << 3) | 2, 0])],
+                }],
+                ..Default::default()
+            }],
+        }))
+    };
+    let answers = [5, 4].map(|tag| exchange(&raw(tag), "/", false).err());
+    assert_eq!(answers, [Some((500, None)), Some((500, None))]);
+}
+
+/// R-u5b の probe: 一致の条件 1 つのバイト列が解けない時に、閉じるのはその規則だけか、ポート全体か
+#[test]
+fn r_u5b_an_undecodable_match_closes_only_its_rule() {
+    let rule = |path: &str, matches| p::InboundHttpRoute {
+        metadata: Some(p::Metadata {
+            kind: Some(p::metadata::Kind::Default(path.into())),
+        }),
+        rules: vec![p::InboundHttpRule {
+            matches,
+            filters: Vec::new(),
+        }],
+        ..Default::default()
+    };
+    let srv = p::Server {
+        protocol: Some(p::InboundProtocol {
+            kind: Some(p::inbound_protocol::Kind::Http1(p::InboundHttp {
+                routes: vec![
+                    rule("bad", vec![Bytes::from_static(&[0x0a, 0x05])]),
+                    rule("good", Vec::new()),
+                ],
+            })),
+        }),
+        ..server(false, vec![], vec![authz(None)])
+    };
+    let got = translate_inbound(&Config::for_test("deny"), 80, &srv);
+    assert_eq!(got.err(), None);
+}
