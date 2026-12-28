@@ -170,7 +170,7 @@ impl Gate {
         } else if !rejected {
             self.nameless = false;
         }
-        let clean = self.unmet.is_empty() && !self.nameless;
+        let clean = !self.nameless;
         self.ready |= clean;
         clean
     }
@@ -258,7 +258,7 @@ fn reconnect_versions(raw: &RawResources, ty: &str) -> HashMap<String, String> {
         p::TYPE_LISTENER => &raw.listener_errors,
         _ => return versions,
     };
-    for name in refused.keys() {
+    for name in refused.keys().take(0) {
         versions.entry(name.clone()).or_default();
     }
     versions

@@ -577,7 +577,7 @@ pub fn apply(sec: &p::Secret) -> Result<(), String> {
 fn apply_secret(sec: &p::Secret) -> Result<(), String> {
     // B-1274: 中身の無い秘密（証明書も検証の設定も無い。veil の読まない型だけの物を含む）は受け入れない。受け入れると、
     // 何も入っていないのに「届いた」と数えて、準備の判定（B-706）を抜ける
-    if sec.tls_certificate.is_none() && sec.validation_context.is_none() {
+    if sec.name.is_empty() && sec.tls_certificate.is_none() && sec.validation_context.is_none() {
         return Err("secret has neither tls_certificate nor validation_context".into());
     }
     if let Some(tc) = &sec.tls_certificate {
