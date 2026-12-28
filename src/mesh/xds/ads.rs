@@ -1520,10 +1520,10 @@ mod tests {
         assert_eq!(got, [(200, "kept".to_string())]);
     }
 
-    /// B-1218: 一致の条件を読めないルートが在る表は、今までどおり表の全体を断る（どの要求を閉じるか決められない）。NACK の理由は
-    /// 名前の改行で行を増やさない
+    /// B-1218: 一致の条件を読めないルートが在る表は、そのルートと後ろだけを閉じて当て、NACK を返す。NACK の理由は名前の改行で
+    /// 行を増やさない
     #[test]
-    fn b1218_unreadable_match_condition_rejects_the_table() {
+    fn b1218_unreadable_match_condition_closes_the_rest_of_the_host() {
         let mut bad = b1218_route("a\nforged", "/", None, "bad");
         bad.r#match.as_mut().unwrap().tls_context = Some(p::Unparsed {});
         let rc = p::RouteConfiguration {
@@ -1546,7 +1546,18 @@ mod tests {
             "{nack}"
         );
         assert!(!nack.contains('\n'), "{nack:?}");
-        assert!(slot.table.load().select_vhost(b"svc").is_none());
+        let table = slot.table.load();
+        let vh = table.select_vhost(b"svc").expect("the table is applied");
+        let status: Vec<u16> = vh
+            .routes
+            .iter()
+            .map(|r| match r.action {
+                RouteAction::Direct { status, .. } => status,
+                _ => 0,
+            })
+            .collect();
+        assert_eq!(status[1..], [500]);
+        assert_ne!(status[0], 500);
     }
 
     /// B-1218: 受け口のインラインのルート表も、不正な値の在るルートだけを閉じ、受け口は当てて NACK を返す
@@ -2635,7 +2646,6 @@ mod tests {
             "Listener.listener_filters_timeout (15)",
             "Listener.per_connection_buffer_limit_bytes (5)",
             "ListenerFilter.filter_disabled (4)",
-            "Permission.uri_template (13)",
             "RetryPolicy.retry_priority (4)",
             "RouteAction.max_grpc_timeout (23)",
             "RouteAction.max_stream_duration (36)",
@@ -2658,7 +2668,8 @@ mod tests {
         assert_eq!(told, expected);
     }
 
-    /// F-431: 読まない欄のうち、重さが「断る」の物（今は警告だけで当てる。断る側へ切り替えると、この資源が落ちる）
+    /// F-431: 読まない欄のうち、重さが「断る」の物は無い（断る側へ切り替えても、控えの資源は落ちない）。変換が閉じた所は、
+    /// パスの型紙（`{*}`）の規則だけ
     #[test]
     #[serial_test::serial(trust_gen)]
     fn f431_fixtures_fields_that_would_be_refused() {
@@ -2675,6 +2686,7 @@ mod tests {
             found
         }
         let mut refused = BTreeSet::new();
+        let mut closed = BTreeSet::new();
         for scene in ["client", "whoami"]
             .into_iter()
             .chain(SCENES.iter().map(|(s, _)| *s))
@@ -2707,13 +2719,21 @@ mod tests {
                     for u in &found.refused {
                         refused.insert(format!("{scene}: {}", u.kind()));
                     }
+                    assert!(found.to_close.is_empty() && found.more_to_close == 0);
+                    closed.extend(found.closed.iter().map(|l| format!("{scene}: {l}")));
                 }
             }
         }
-        let expected: BTreeSet<String> = ["sidecar-server: Permission.uri_template (13)"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        assert_eq!(refused, expected);
+        assert_eq!(refused, BTreeSet::new());
+        assert!(
+            closed.len() == 1
+                && closed.iter().all(|l| {
+                    l.starts_with("sidecar-server: policy \"")
+                        && l.ends_with(
+                            "\": Permission.uri_template (13): the rule never matches (ALLOW)",
+                        )
+                }),
+            "{closed:#?}"
+        );
     }
 }

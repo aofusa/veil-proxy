@@ -278,7 +278,8 @@ fn requirement(r: &JwtRequirement) -> Result<Requirement, String> {
         Some(T::ExtractOnlyWithoutValidation(_)) => {
             return Err("jwt requirement extract_only_without_validation is not supported".into())
         }
-        None => Requirement::AllowMissingOrFailed,
+        // B-1032: 知らない種類の要件を「検証しなくてよい」と読まない
+        None => return Err("jwt requirement without a supported type".into()),
     })
 }
 
@@ -330,7 +331,8 @@ fn rule_path(m: Option<&p::RouteMatch>) -> Result<super::model::PathMatch, Strin
 
 /// xDS の `JwtAuthentication` を変換する。
 pub fn translate(any: &p::Any) -> Result<JwtCfg, String> {
-    let ja: JwtAuthentication = decode_any(any, T_JWT).map_err(|_| "invalid JwtAuthentication")?;
+    let ja: JwtAuthentication =
+        decode_any(any, T_JWT).map_err(|e| format!("invalid JwtAuthentication: {e}"))?;
     // B-1052: `HashMap` の順は起動ごとに変わる。ここで名前の順に並べ、要求の経路では並べ替えない
     let mut by_name: Vec<_> = ja.providers.iter().collect();
     by_name.sort_unstable_by(|a, b| a.0.cmp(b.0));
@@ -343,12 +345,18 @@ pub fn translate(any: &p::Any) -> Result<JwtCfg, String> {
                 name
             ));
         }
-        let jwks = pp
-            .local_jwks
-            .as_ref()
-            .and_then(|d| d.inline())
-            .map(|b| String::from_utf8_lossy(b).into_owned())
-            .unwrap_or_default();
+        let jwks = match pp.local_jwks.as_ref().and_then(|d| d.inline()) {
+            Some(b) => String::from_utf8_lossy(b).into_owned(),
+            None => {
+                // 鍵が無いので、このプロバイダのトークンは全部検証に失敗する（安全な側）。黙っていると理由が見えない
+                super::httpcore::note_closed(format!(
+                    "jwt provider \"{}\": local_jwks is not inline; every token of this provider is \
+                     rejected",
+                    crate::config::shown(name)
+                ));
+                String::new()
+            }
+        };
         let mut from_headers: Vec<(String, String)> = pp
             .from_headers
             .iter()

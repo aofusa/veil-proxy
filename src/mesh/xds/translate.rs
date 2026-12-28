@@ -6,7 +6,7 @@
 
 use super::proto as p;
 use crate::mesh::httpcore::{
-    config_added_header, config_host, config_path, config_value, is_framing_header,
+    collect_notes, config_added_header, config_host, config_path, config_value, is_framing_header,
     is_proxy_set_header, note_closed, note_ignored, notes_mark, prefix_notes, CLOSED_ROUTE_BODY,
     CLOSED_ROUTE_STATUS,
 };
@@ -58,10 +58,11 @@ pub fn string_matcher(m: &p::StringMatcher) -> R<StringMatcher> {
 /// `RegexMatchAndSubstitute`。正規表現は全体一致にしない（一致した所を全部置き換える）。置き換えの文字列の参照は `\N`（1 桁。
 /// `\0` は一致の全体）と `\\` で、regex クレートの書き方（`${N}`・`$$`）に直しておく。読めない参照は拒否する。
 // B-1024: 以前は要求ごとに `\` を `$` に替えただけで、`\1two` が `1two` という名前の参照になって消えた
-fn regex_rewrite(rr: &p::RegexMatchAndSubstitute) -> R<Option<(regex::Regex, String)>> {
-    let Some(pat) = &rr.pattern else {
-        return Ok(None);
-    };
+fn regex_rewrite(rr: &p::RegexMatchAndSubstitute) -> R<(regex::Regex, String)> {
+    let pat = rr
+        .pattern
+        .as_ref()
+        .ok_or("regex_rewrite without a pattern")?;
     // B-1218: 結果は要求の行に入る。取り出す部分は解析を通った要求のパスから来る（空白・制御文字が無い）ので、置き換えの
     // 文字列を調べれば、当てた結果も調べた事になる
     config_path("regex_rewrite.substitution", &rr.substitution)?;
@@ -90,7 +91,7 @@ fn regex_rewrite(rr: &p::RegexMatchAndSubstitute) -> R<Option<(regex::Regex, Str
             c => out.push(c),
         }
     }
-    Ok(Some((re, out)))
+    Ok((re, out))
 }
 
 pub fn header_match(h: &p::HeaderMatcher) -> R<HeaderMatch> {
@@ -126,7 +127,7 @@ pub fn header_match(h: &p::HeaderMatcher) -> R<HeaderMatch> {
     })
 }
 
-/// ヘッダの足し込みと削除。足し込めない名前・値は失敗にする（[`config_added_header`]）。プロキシが自分で決めるヘッダへの
+/// ヘッダの足し込みと削除。足し込めない名前・値（[`config_added_header`]）と、読めない操作は失敗にする。プロキシが自分で決めるヘッダへの
 /// 足し込みと、本文の切れ目を決めるヘッダの削除は、その操作だけを落として指摘する。`field` は足し込みの欄の名前
 fn header_ops(field: &str, add: &[p::HeaderValueOption], remove: &[String]) -> R<HeaderOps> {
     let mut ops = HeaderOps::default();
@@ -141,7 +142,23 @@ fn header_ops(field: &str, add: &[p::HeaderValueOption], remove: &[String]) -> R
         ops.remove.push(Bytes::from(r.to_ascii_lowercase()));
     }
     for o in add {
-        let Some(h) = o.header.as_ref() else { continue };
+        let h = o
+            .header
+            .as_ref()
+            .ok_or_else(|| format!("{field}: an entry without a header"))?;
+        // B-1276: 知らない値を「足す」と読むと、上書きするはずのヘッダに、外から来た値が残る
+        let action = match o.append_action {
+            0 => AppendAction::Append,
+            1 => AppendAction::AddIfAbsent,
+            2 => AppendAction::Overwrite,
+            3 => AppendAction::OverwriteIfExists,
+            a => {
+                return Err(format!(
+                    "{field}: unknown append_action {a} for header \"{}\"",
+                    crate::config::shown(&h.key)
+                ))
+            }
+        };
         if is_proxy_set_header(&h.key) {
             note_ignored(format!(
                 "{field}: header \"{}\" is set by the proxy; this operation is ignored",
@@ -157,12 +174,7 @@ fn header_ops(field: &str, add: &[p::HeaderValueOption], remove: &[String]) -> R
         let action = match &o.append {
             Some(b) if b.value => AppendAction::Append,
             Some(_) => AppendAction::Overwrite,
-            None => match o.append_action {
-                1 => AppendAction::AddIfAbsent,
-                2 => AppendAction::Overwrite,
-                3 => AppendAction::OverwriteIfExists,
-                _ => AppendAction::Append,
-            },
+            None => action,
         };
         config_added_header(field, &h.key, &value)?;
         ops.add.push(HeaderAdd {
@@ -174,19 +186,28 @@ fn header_ops(field: &str, add: &[p::HeaderValueOption], remove: &[String]) -> R
     Ok(ops)
 }
 
-fn cidr(c: &p::CidrRange) -> R<Cidr> {
+pub(super) fn cidr(c: &p::CidrRange) -> R<Cidr> {
     let addr = c
         .address_prefix
         .parse()
         .map_err(|_| format!("invalid CIDR prefix '{}'", c.address_prefix))?;
-    let len = c
-        .prefix_len
-        .as_ref()
-        .map(|l| l.value as u8)
-        .unwrap_or(match addr {
-            std::net::IpAddr::V4(_) => 32,
-            std::net::IpAddr::V6(_) => 128,
-        });
+    let max: u8 = match addr {
+        std::net::IpAddr::V4(_) => 32,
+        std::net::IpAddr::V6(_) => 128,
+    };
+    let len = match &c.prefix_len {
+        None => max,
+        // B-1032: 切り詰めると、256 が 0（全部のアドレス）になる
+        Some(l) => u8::try_from(l.value)
+            .ok()
+            .filter(|l| *l <= max)
+            .ok_or_else(|| {
+                format!(
+                    "invalid CIDR prefix length {} for '{}'",
+                    l.value, c.address_prefix
+                )
+            })?,
+    };
     Ok(Cidr { addr, len })
 }
 
@@ -206,7 +227,8 @@ fn struct_strings(s: &p::Struct) -> Vec<(String, String)> {
 pub fn ecds_filter(name: &str, any: &p::Any) -> R<HttpFilterCfg> {
     let ty = inner_type(any);
     if ty == p::T_WASM {
-        let w = decode_any::<p::WasmFilter>(any, p::T_WASM).map_err(|_| "invalid Wasm filter")?;
+        let w = decode_any::<p::WasmFilter>(any, p::T_WASM)
+            .map_err(|e| format!("invalid Wasm filter: {e}"))?;
         let pc = w.config.unwrap_or_default();
         let fail_open = envoy_fail_open(&pc);
         return match wasm_plugin(name, &pc) {
@@ -219,7 +241,13 @@ pub fn ecds_filter(name: &str, any: &p::Any) -> R<HttpFilterCfg> {
         };
     }
     if ty.contains("filters.http.rbac") {
-        return Ok(HttpFilterCfg::Rbac(Arc::new(super::rbac::http_rbac(any)?)));
+        let (cfg, notes) = collect_notes(|| super::rbac::http_rbac(any));
+        let cfg = cfg?;
+        // ECDS は差し替えなので、読めない規則の在る版は当てず、前のフィルタのままにする
+        return match notes.closed_summary() {
+            Some(why) => Err(why),
+            None => Ok(HttpFilterCfg::Rbac(Arc::new(cfg))),
+        };
     }
     if ty.ends_with("stats.PluginConfig")
         || ty.contains("peer_metadata")
@@ -256,7 +284,12 @@ fn wasm_plugin(name: &str, pc: &p::WasmPluginConfig) -> R<HttpFilterCfg> {
         Some(p::data_source::Specifier::Filename(f)) => f.clone(),
         _ => return Err("Wasm plugin without a local module file".into()),
     };
-    let configuration = pc.configuration.as_ref().map(any_bytes).unwrap_or_default();
+    let configuration = pc
+        .configuration
+        .as_ref()
+        .map(any_bytes)
+        .transpose()?
+        .unwrap_or_default();
     let policy = crate::wasm::FailurePolicy::from_envoy(pc.fail_open, pc.failure_policy);
     let w = crate::mesh::wasm::load(name, &path, &pc.root_id, configuration, policy)?;
     Ok(HttpFilterCfg::Wasm(Arc::new(w)))
@@ -267,25 +300,21 @@ fn wasm_plugin(_name: &str, _pc: &p::WasmPluginConfig) -> R<HttpFilterCfg> {
     Err("this veil is built without Proxy-Wasm (the `wasm` feature)".into())
 }
 
-/// Wasm の `configuration`（`StringValue`・`BytesValue`・`Struct`）をプラグインに渡すバイト列にする。
+/// Wasm の `configuration`（`StringValue`・`BytesValue`・`Struct`）をプラグインに渡すバイト列にする。読めなければ失敗に
+/// する（空の設定で動かすと、設定した検査をしないフィルタになる）。
 #[cfg(feature = "wasm")]
-fn any_bytes(a: &p::Any) -> Vec<u8> {
-    if a.type_url.ends_with("google.protobuf.StringValue") {
-        return decode_any::<p::StringValue>(a, &a.type_url)
-            .map(|v| v.value.into_bytes())
-            .unwrap_or_default();
-    }
-    if a.type_url.ends_with("google.protobuf.BytesValue") {
-        return decode_any::<p::BytesValue>(a, &a.type_url)
-            .map(|v| v.value)
-            .unwrap_or_default();
-    }
-    if a.type_url.ends_with("google.protobuf.Struct") {
-        return decode_any::<p::Struct>(a, &a.type_url)
-            .map(|s| super::struct_to_json(&s).to_string().into_bytes())
-            .unwrap_or_default();
-    }
-    a.value.clone()
+fn any_bytes(a: &p::Any) -> R<Vec<u8>> {
+    let url = a.type_url.as_str();
+    let read = if url.ends_with("google.protobuf.StringValue") {
+        decode_any::<p::StringValue>(a, url).map(|v| v.value.into_bytes())
+    } else if url.ends_with("google.protobuf.BytesValue") {
+        decode_any::<p::BytesValue>(a, url).map(|v| v.value)
+    } else if url.ends_with("google.protobuf.Struct") {
+        decode_any::<p::Struct>(a, url).map(|s| super::struct_to_json(&s).to_string().into_bytes())
+    } else {
+        Ok(a.value.clone())
+    };
+    read.map_err(|e| format!("invalid Wasm plugin configuration: {e}"))
 }
 
 fn is_typed_struct(any: &p::Any) -> bool {
@@ -768,8 +797,8 @@ fn transport_socket_upstream(
         return unconfigured_socket(ts).map(|()| None);
     };
     if any.type_url == p::T_UPSTREAM_TLS {
-        let ctx: p::UpstreamTlsContext =
-            decode_any(any, p::T_UPSTREAM_TLS).map_err(|_| "invalid UpstreamTlsContext")?;
+        let ctx: p::UpstreamTlsContext = decode_any(any, p::T_UPSTREAM_TLS)
+            .map_err(|e| format!("invalid UpstreamTlsContext: {e}"))?;
         return Ok(Some(upstream_tls(&ctx, auto_sni)?));
     }
     if any.type_url.ends_with("RawBuffer") {
@@ -778,7 +807,7 @@ fn transport_socket_upstream(
     if any.type_url == p::T_INTERNAL_UPSTREAM {
         // 内部リスナーへの接続（ambient の waypoint）。中の transport socket を使う
         let iu: p::InternalUpstreamTransport = decode_any(any, p::T_INTERNAL_UPSTREAM)
-            .map_err(|_| "invalid InternalUpstreamTransport")?;
+            .map_err(|e| format!("invalid InternalUpstreamTransport: {e}"))?;
         return match &iu.transport_socket {
             Some(ts) => transport_socket_upstream(ts, auto_sni),
             None => Err("InternalUpstreamTransport without transport_socket".into()),
@@ -931,7 +960,7 @@ fn chain_matcher(m: &p::XdsMatcher, chains: &[p::FilterChain]) -> R<ChainMatcher
                 .as_ref()
                 .ok_or("custom_match without config")?;
             let ipm: p::XdsIpMatcher = decode_any(any, p::T_IP_MATCHER)
-                .map_err(|_| format!("unsupported custom_match {}", any.type_url))?;
+                .map_err(|e| format!("unsupported custom_match {}: {e}", any.type_url))?;
             let mut v = Vec::new();
             for rm in &ipm.range_matchers {
                 let Some(o) = &rm.on_match else { continue };
@@ -1135,7 +1164,7 @@ fn filter_chain(
         Some(ts) => match &ts.typed_config {
             Some(any) if any.type_url == p::T_DOWNSTREAM_TLS => {
                 let ctx: p::DownstreamTlsContext = decode_any(any, p::T_DOWNSTREAM_TLS)
-                    .map_err(|_| "invalid DownstreamTlsContext")?;
+                    .map_err(|e| format!("invalid DownstreamTlsContext: {e}"))?;
                 Some(downstream_tls(&ctx)?)
             }
             Some(any) if any.type_url.ends_with("RawBuffer") => None,
@@ -1168,8 +1197,8 @@ fn filter_chain(
         }
         if ty == p::T_HCM || f.name == "envoy.filters.network.http_connection_manager" {
             let any = f.typed_config.as_ref().ok_or("HCM without config")?;
-            let hcm: p::HttpConnectionManager =
-                decode_any(any, p::T_HCM).map_err(|_| "invalid HttpConnectionManager")?;
+            let hcm: p::HttpConnectionManager = decode_any(any, p::T_HCM)
+                .map_err(|e| format!("invalid HttpConnectionManager: {e}"))?;
             // HTTP の標準メトリクスは HCM の HTTP フィルタの `istio.stats`（無いリスナー＝管理用は数えない）
             if hcm.http_filters.iter().any(|hf| {
                 hf.name == "istio.stats"
@@ -1191,10 +1220,19 @@ fn filter_chain(
         if ty == p::T_TCP_PROXY || f.name == "envoy.filters.network.tcp_proxy" {
             let any = f.typed_config.as_ref().ok_or("tcp_proxy without config")?;
             let tp: p::TcpProxy =
-                decode_any(any, p::T_TCP_PROXY).map_err(|_| "invalid TcpProxy")?;
-            // 内部リスナーのほかの `tunneling_config` は効かない（CONNECT を張らずに中身を転送する）ので、指摘する
-            if tp.tunneling_config.is_some() && !internal {
-                wire::warn_value::<p::TcpProxy>(12);
+                decode_any(any, p::T_TCP_PROXY).map_err(|e| format!("invalid TcpProxy: {e}"))?;
+            // B-1277: CONNECT を張るのは内部リスナーだけで、POST のトンネルは張れない。効かない所で受けると、トンネルに
+            // 入れるはずの中身がそのまま流れるので、鎖を閉じる
+            if let Some(t) = &tp.tunneling_config {
+                if !internal {
+                    return Err(
+                        "TcpProxy.tunneling_config (12) is only supported on internal listeners"
+                            .into(),
+                    );
+                }
+                if t.use_post {
+                    return Err("TcpProxy.tunneling_config with use_post is not supported".into());
+                }
             }
             action = Some(ChainAction::Tcp(Arc::new(tcp_proxy(
                 &tp,
@@ -1252,7 +1290,6 @@ fn tcp_proxy(tp: &p::TcpProxy, reg: &mut Registry, rbac: Vec<Arc<RbacCfg>>) -> R
         tunnel: tp
             .tunneling_config
             .as_ref()
-            .filter(|t| !t.use_post)
             .map(|t| -> R<Arc<str>> {
                 config_host("tunneling_config.hostname", &t.hostname)?;
                 Ok(Arc::from(t.hostname.as_str()))
@@ -1546,8 +1583,7 @@ pub fn route_table(rc: &p::RouteConfiguration, reg: &mut Registry) -> R<RouteTab
     for vh in &rc.virtual_hosts {
         let idx = t.vhosts.len();
         let mark = notes_mark();
-        t.vhosts
-            .push(virtual_host(vh, reg).map_err(|e| format!("vhost {}: {}", vh.name, e))?);
+        t.vhosts.push(virtual_host(vh, reg));
         prefix_notes(mark, || format!("vhost {}: ", vh.name));
         for d in &vh.domains {
             let d = d.to_ascii_lowercase();
@@ -1625,7 +1661,7 @@ fn ignored_type(filter: &str, any: &p::Any) {
 }
 
 fn per_filter_fault(m: &HashMap<String, p::Any>) -> R<Option<Arc<FaultCfg>>> {
-    match m.get("envoy.filters.http.fault").map(http_fault) {
+    match m.get(FAULT_FILTER).map(http_fault) {
         Some(f) => match f? {
             Some(f) => Ok(Some(Arc::new(fault_cfg(&f)?))),
             None => Ok(None),
@@ -1634,6 +1670,8 @@ fn per_filter_fault(m: &HashMap<String, p::Any>) -> R<Option<Arc<FaultCfg>>> {
     }
 }
 
+const CORS_FILTER: &str = "envoy.filters.http.cors";
+const FAULT_FILTER: &str = "envoy.filters.http.fault";
 const T_CORS: &str = "type.googleapis.com/envoy.extensions.filters.http.cors.v3.CorsPolicy";
 const T_ROUTE_FILTER_CONFIG: &str = "type.googleapis.com/envoy.config.route.v3.FilterConfig";
 
@@ -1641,7 +1679,7 @@ fn per_filter_cors(
     m: &HashMap<String, p::Any>,
     legacy: Option<&p::CorsPolicy>,
 ) -> R<Option<Arc<CorsCfg>>> {
-    match m.get("envoy.filters.http.cors") {
+    match m.get(CORS_FILTER) {
         Some(any) => cors_override(any).map(Some),
         None => legacy
             .map(|c| {
@@ -1802,6 +1840,7 @@ type VirtualHostBehaviour = (
 );
 
 fn virtual_host_behaviour(vh: &p::VirtualHost) -> R<VirtualHostBehaviour> {
+    known_overrides(&vh.typed_per_filter_config)?;
     Ok((
         header_ops(
             "request_headers_to_add",
@@ -1818,30 +1857,43 @@ fn virtual_host_behaviour(vh: &p::VirtualHost) -> R<VirtualHostBehaviour> {
     ))
 }
 
-/// 仮想ホストを変換する。ルートの一致の条件を読めなければ失敗にする（どの要求を閉じるか決められない）。仮想ホストの段の
-/// 動作と書き換えを読めなければ、その全部のルートを閉じる
-fn virtual_host(vh: &p::VirtualHost, reg: &mut Registry) -> R<VirtualHost> {
+/// 仮想ホストを変換する。最初に一致したルートを使うので、一致の条件を読めないルートより前はそのまま生かし、そのルートから後ろは
+/// 全部に一致する閉じたルート 1 本に替える（読めないルートに当たるはずの要求を、後ろのルートへ落とさない）。仮想ホストの段の
+/// 値（`require_tls`・動作・書き換え）を読めなければ、その全部のルートを閉じる
+fn virtual_host(vh: &p::VirtualHost, reg: &mut Registry) -> VirtualHost {
     let mut routes = Vec::with_capacity(vh.routes.len());
     for (i, r) in vh.routes.iter().enumerate() {
         let mark = notes_mark();
+        let read = route(r, reg);
+        let unreadable = read.is_err();
+        routes.push(read.unwrap_or_else(|e| {
+            note_closed(format!(
+                "{e}; this route and every route after it in this virtual host answer 500"
+            ));
+            closed_rest(r)
+        }));
         // 名前の無いルートが在るので、位置も付ける
-        routes.push(route(r, reg).map_err(|e| format!("route {}[{}]: {}", r.name, i, e))?);
         prefix_notes(mark, || format!("route {}[{}]: ", r.name, i));
+        if unreadable {
+            break;
+        }
     }
-    let require_tls = require_tls(vh.require_tls)?;
-    let (request_ops, response_ops, cors, fault) = virtual_host_behaviour(vh).unwrap_or_else(|e| {
+    let host = require_tls(vh.require_tls)
+        .and_then(|require_tls| virtual_host_behaviour(vh).map(|b| (require_tls, b)));
+    let (require_tls, (request_ops, response_ops, cors, fault)) = host.unwrap_or_else(|e| {
         note_closed(format!("{e}; every route of this virtual host answers 500"));
         for r in &mut routes {
             Behaviour::closed().apply(r);
         }
-        (
+        let closed = (
             HeaderOps::default(),
             HeaderOps::default(),
             Some(inert_cors()),
             None,
-        )
+        );
+        (false, closed)
     });
-    Ok(VirtualHost {
+    VirtualHost {
         name: vh.name.clone(),
         require_tls,
         routes,
@@ -1851,7 +1903,24 @@ fn virtual_host(vh: &p::VirtualHost, reg: &mut Registry) -> R<VirtualHost> {
         retry: vh.retry_policy.as_ref().map(retry_policy),
         cors,
         fault,
-    })
+    }
+}
+
+/// `typed_per_filter_config` の鍵が、veil の読む物（cors・fault）だけか。ほかの鍵（ルート単位の認可・流量の制限など）を
+/// 捨てると、そのルートだけ緩く動くので、置かれた段を閉じる
+// B-1028
+fn known_overrides(m: &HashMap<String, p::Any>) -> R<()> {
+    let unknown = m
+        .keys()
+        .filter(|k| !matches!(k.as_str(), CORS_FILTER | FAULT_FILTER))
+        .min();
+    match unknown {
+        Some(k) => Err(format!(
+            "unsupported typed_per_filter_config \"{}\"",
+            crate::config::shown(k)
+        )),
+        None => Ok(()),
+    }
 }
 
 /// `RouteMatch` のパスの条件。veil が評価できない条件が在る・パスの指定が無い（読めない種類を含む。xDS では必須）なら断る:
@@ -1896,7 +1965,14 @@ fn route(r: &p::Route, reg: &mut Registry) -> R<MeshRoute> {
                     Some(p::query_parameter_matcher::Specifier::StringMatch(sm)) => {
                         Some(string_matcher(sm)?)
                     }
-                    _ => None,
+                    Some(p::query_parameter_matcher::Specifier::PresentMatch(true)) => None,
+                    // B-1275: 「在るだけ」に読み替えると、広く一致する
+                    Some(p::query_parameter_matcher::Specifier::PresentMatch(false)) | None => {
+                        return Err(format!(
+                            "unsupported query parameter matcher for \"{}\"",
+                            crate::config::shown(&q.name)
+                        ))
+                    }
                 },
             })
         })
@@ -1909,8 +1985,14 @@ fn route(r: &p::Route, reg: &mut Registry) -> R<MeshRoute> {
     let fraction = m
         .runtime_fraction
         .as_ref()
-        .and_then(|f| f.default_value.as_ref())
-        .map(|p| p.per_million());
+        .map(|f| {
+            // B-1275: 条件を捨てると、全部に一致する
+            f.default_value
+                .as_ref()
+                .map(|p| p.per_million())
+                .ok_or("runtime_fraction without a default_value")
+        })
+        .transpose()?;
     let mut route = MeshRoute {
         // アクセスログの `%ROUTE_NAME%` に入る。制御文字で行を増やさせない（B-1243）
         name: crate::config::bounded_line(&r.name, usize::MAX),
@@ -1943,6 +2025,29 @@ fn route(r: &p::Route, reg: &mut Registry) -> R<MeshRoute> {
         })
         .apply(&mut route);
     Ok(route)
+}
+
+/// 一致の条件を読めないルート `r` と、その後ろの全部の代わりに置く、全部の要求に一致する閉じたルート
+fn closed_rest(r: &p::Route) -> MeshRoute {
+    let mut route = MeshRoute {
+        name: crate::config::bounded_line(&r.name, usize::MAX),
+        path: PathMatch::Any,
+        case_sensitive: true,
+        headers: Vec::new(),
+        query: Vec::new(),
+        rare: None,
+        grpc_only: false,
+        action: RouteAction::NonForwarding,
+        request_ops: HeaderOps::default(),
+        response_ops: HeaderOps::default(),
+        operation: Bytes::new(),
+        fault: None,
+        cors: None,
+        rbac: None,
+        failures: Vec::new(),
+    };
+    Behaviour::closed().apply(&mut route);
+    route
 }
 
 /// ルートの、一致の条件でない部分（動作と書き換え）
@@ -1979,6 +2084,7 @@ impl Behaviour {
 }
 
 fn route_behaviour(r: &p::Route, reg: &mut Registry) -> R<Behaviour> {
+    known_overrides(&r.typed_per_filter_config)?;
     let action = match &r.action {
         Some(p::route::Action::Route(ra)) => RouteAction::Forward(Arc::new(forward(ra, reg)?)),
         Some(p::route::Action::Redirect(rd)) => RouteAction::Redirect(Arc::new(redirect_cfg(rd)?)),
@@ -2091,7 +2197,7 @@ fn forward(ra: &p::RouteAction, reg: &mut Registry) -> R<ForwardAction> {
         None => None,
     };
     let regex_rewrite = match &ra.regex_rewrite {
-        Some(rr) => regex_rewrite(rr)?,
+        Some(rr) => Some(regex_rewrite(rr)?),
         None => None,
     };
     let hash = ra
@@ -2230,7 +2336,7 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
         .map(|any| {
             // 読めなければ拒否する（捨てると `auto_san_validation` も消える。B-1025）
             decode_any::<p::HttpProtocolOptions>(any, p::T_HTTP_PROTOCOL_OPTIONS)
-                .map_err(|_| format!("cluster {}: invalid HttpProtocolOptions", c.name))
+                .map_err(|e| format!("cluster {}: invalid HttpProtocolOptions: {e}", c.name))
         })
         .transpose()?;
     // veil が自分でする istio の metadata exchange のほかの上流フィルタは実行できないので、指摘する（黙って捨てない）
@@ -2256,7 +2362,13 @@ pub fn cluster(c: &p::Cluster) -> R<ClusterCfg> {
         let tls = match &m.transport_socket {
             Some(ts) => transport_socket_upstream(ts, auto_sni)
                 .map_err(|e| format!("cluster {}: {}", c.name, e))?,
-            None => None,
+            // B-1032: 平文は `raw_buffer` と書いて来る。何も書いていない物を平文と読まない
+            None => {
+                return Err(format!(
+                    "cluster {}: transport socket match without a transport_socket",
+                    c.name
+                ))
+            }
         };
         tls_matches.push((crit, tls));
     }
@@ -4453,11 +4565,12 @@ mod tests {
         assert!(line.contains("v1\\nforged"), "{line:?}");
     }
 
-    /// 内部リスナーのほかに付いた `TcpProxy.tunneling_config` は効かないので、読まない欄として指摘する
+    /// B-1277: CONNECT を張らない所（内部リスナーのほか・POST）の `TcpProxy.tunneling_config` は、受けずに失敗にする（呼ぶ側が
+    /// 鎖を閉じる）。受けると、中身がトンネルを通らずに流れる
     #[test]
-    fn b1218_tunneling_config_outside_internal_listeners_is_reported() {
+    fn b1277_tunneling_config_that_cannot_tunnel_is_refused() {
         use prost::Message as _;
-        for (use_post, internal) in [(false, false), (true, false), (false, true)] {
+        for (use_post, internal) in [(false, false), (true, false), (true, true), (false, true)] {
             let tp = p::TcpProxy {
                 cluster_specifier: Some(p::tcp_proxy::ClusterSpecifier::Cluster("c".into())),
                 tunneling_config: Some(p::tcp_proxy::TunnelingConfig {
@@ -4477,17 +4590,15 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            let (got, found) = wire::collect(|| {
-                filter_chain(&fc, &mut Registry::default(), Direction::Outbound, internal)
-            });
-            got.unwrap();
-            let kinds: Vec<String> = found.warned.iter().map(|u| u.kind()).collect();
-            let want: &[&str] = if internal {
-                &[]
-            } else {
-                &["TcpProxy.tunneling_config (12)"]
-            };
-            assert_eq!(kinds, want, "use_post {use_post}, internal {internal}");
+            let got = filter_chain(&fc, &mut Registry::default(), Direction::Outbound, internal);
+            let case = format!("use_post {use_post}, internal {internal}");
+            match got {
+                Ok(_) => assert!(internal && !use_post, "{case}: accepted"),
+                Err(e) => assert!(
+                    (!internal || use_post) && e.contains("TcpProxy.tunneling_config"),
+                    "{case}: {e}"
+                ),
+            }
         }
     }
 

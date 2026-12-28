@@ -177,13 +177,21 @@ pub fn translate(list: &[AccessLogProto]) -> Vec<std::sync::Arc<AccessLogCfg>> {
     for a in list {
         let Some(any) = &a.typed_config else { continue };
         let (path, lf, legacy, legacy_json) = if any.type_url == T_FILE {
-            let Ok(f) = decode_any::<FileAccessLog>(any, T_FILE) else {
-                continue;
+            let f = match decode_any::<FileAccessLog>(any, T_FILE) {
+                Ok(f) => f,
+                Err(e) => {
+                    unreadable(&e);
+                    continue;
+                }
             };
             (f.path, f.log_format, f.format, f.json_format)
         } else if any.type_url == T_STDOUT || any.type_url == T_STDERR {
-            let Ok(f) = decode_any::<StreamAccessLog>(any, &any.type_url) else {
-                continue;
+            let f = match decode_any::<StreamAccessLog>(any, &any.type_url) {
+                Ok(f) => f,
+                Err(e) => {
+                    unreadable(&e);
+                    continue;
+                }
             };
             let path = if any.type_url == T_STDOUT {
                 "/dev/stdout"
@@ -211,6 +219,14 @@ pub fn translate(list: &[AccessLogProto]) -> Vec<std::sync::Arc<AccessLogCfg>> {
         out.push(std::sync::Arc::new(AccessLogCfg { path, format }));
     }
     out
+}
+
+/// 読めないアクセスログは出さずに続ける（通信は止めない）。理由は警告に出す
+fn unreadable(why: &str) {
+    super::wire::tell_once(format!(
+        "[mesh] ignoring an access log: {}",
+        crate::config::bounded_line(why, crate::config::MAX_PART_BYTES)
+    ));
 }
 
 fn json_fields(s: &p::Struct) -> Format {
