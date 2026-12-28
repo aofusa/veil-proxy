@@ -1741,18 +1741,6 @@ pub fn downstream_response_headers(
             resp.retain(|(k, _)| !k.eq_ignore_ascii_case(b"l5d-orig-proto"));
         }
         if let Some(f) = f {
-            // B-1272: 選んだ宛先の書き換え（backendRef のフィルタ）を先に、規則の書き換えを後に当てる
-            if let Some(i) = f.weighted {
-                match &f.action.target {
-                    ClusterTarget::Weighted { clusters, .. } => {
-                        clusters[i].response_ops.apply(resp)
-                    }
-                    ClusterTarget::WithFailures { targets, .. } => {
-                        targets[i].response_ops.apply(resp)
-                    }
-                    _ => {}
-                }
-            }
             f.route().response_ops.apply(resp);
         }
         return None;
