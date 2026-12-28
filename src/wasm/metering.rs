@@ -622,14 +622,14 @@ fn decide(
     // `slow_tick`）だけ延びる。起点を入れ直すたびに 1 度だけで、普通は 0〜数ミリ秒（長くなるのは、スレッドが CPU を
     // もらえないときと、長いホスト呼び出しのとき）
     let first = m.first_check.is_none() && resumed.is_none();
-    let first_check = *m.first_check.get_or_insert(now);
+    let _ = *m.first_check.get_or_insert(now);
     if first {
         if let Some(oldest) = now.checked_sub(limits.slow_tick) {
             m.armed_at = m.armed_at.max(oldest);
         }
     }
     // 今の区間の始まり: 譲ったあとなら再開した時刻、まだ譲っていなければ最初の検査の時刻
-    let segment_start = resumed.map_or(first_check, |r| r.at);
+    let segment_start = resumed.map_or(m.armed_at, |r| r.at);
     // 最後に数えたあとに再開していれば、再開したところから数える
     let (from, from_cpu) = match resumed {
         Some(r) if r.at > m.counted_to => {
@@ -660,9 +660,7 @@ fn decide(
     //
     // 区間の長さが平均で `yield_interval` になるように譲る（区間の途中から始まったエポックの半端を均す）。スレッドの CPU
     // 時間でなく実時間で測る: 同じワーカーの他の要求が待つのは実時間
-    if first
-        || now.saturating_duration_since(segment_start) + limits.tick / 2 < limits.yield_interval
-    {
+    if now.saturating_duration_since(segment_start) + limits.tick / 2 < limits.yield_interval {
         Decision::Continue
     } else {
         Decision::Yield
