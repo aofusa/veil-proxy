@@ -70,6 +70,17 @@ impl Drop for ShortQueueWait {
     }
 }
 
+/// ランタイムの無い別のスレッドで `f` を回す。30 秒で戻らなければ落とす（止まったスレッドは残る）
+pub(super) fn off_the_runtime<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        assert!(!crate::runtime::has_driver());
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(Duration::from_secs(30))
+        .expect("the thread without the runtime hangs or panics")
+}
+
 /// 失敗の元のトラップを [`LAST_TRAP`] に残し（メトリクスの理由は、燃料切れと時間切れを分けないことがある）、プールの枠切れを
 /// [`POOL_EXHAUSTED`] に数える
 pub(super) fn note_failure(e: Option<&anyhow::Error>) {

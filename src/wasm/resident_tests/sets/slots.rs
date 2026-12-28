@@ -1,7 +1,7 @@
 //! B-1067: インスタンスの枠が尽きた時の待ち（`super::super::super::slot_turns`）を、要求の段から見る
 
 use super::super::super::context::{HostState, HttpContext};
-use super::super::super::slot_turns::counts as worker_counts;
+use super::super::super::slot_turns::{counts as worker_counts, SlotHold};
 use super::*;
 
 /// (名前, 結果, 要求のフューチャを poll した回数)。終わった順
@@ -124,12 +124,15 @@ fn b1067_the_permit_is_not_held_while_waiting() {
         })
         .await;
         assert_eq!(results(&ended), [("a", Err(503)), ("b", Err(503))]);
-        // 待っている間に空けば進む
+        // 待っている間に空けば進む。走れるものを 1 つ置いて、空ける前に機械が止まってもあきらめないようにする
+        let _wait = ShortQueueWait::new(Duration::from_secs(300));
+        let running = SlotHold::new();
         serve(&ended, &site, &m[0], "c", 2);
         turns(3).await;
         drop(others);
         wait_for(&ended, 3, || ()).await;
         assert_eq!(results(&ended)[2], ("c", Ok(2)));
+        drop(running);
         assert_eq!((quota.used(), worker_counts()), (0, (0, 0, 0)));
     });
 }

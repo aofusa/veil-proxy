@@ -16,6 +16,9 @@
 //! | 眠りの満了 | 前の失敗か、先頭になってから 1・2・4・4…ms |
 //! | 待つ時間の上限（[`QueueWait`]。999 ms） | 列を抜けて、眠り 7 回（約 127 ms）までやり直す（先頭でなくても） |
 //!
+//! ランタイムの駆動の無いスレッド（tick・キューの通知・gRPC のコールバックのスレッド）は、列に並ばず、スレッドを眠らせて
+//! 同じ 7 回（約 127 ms）だけやり直す（B-1299）。
+//!
 //! 「走れるもの」= 枠を持つインスタンスのうち、外の応答を待っていないもの。1 つのスレッドの中では、いま走っているタスクの他は、
 //! 譲ったゲストだけである。使い回すインスタンスは、足してある別の枠を使うので数えない。
 //!
@@ -250,6 +253,10 @@ impl SlotWait {
 
     /// 枠を取れなかった: きっかけを待って、もう 1 度作りに行くなら真。偽ならあきらめる
     pub(super) async fn again(&mut self) -> bool {
+        // B-1299: ランタイムの無いスレッド（tick・gRPC のコールバックのスレッド）では、列にもタイマーにも頼らない
+        if !crate::runtime::has_driver() {
+            return self.again_blocking();
+        }
         if self.seat.is_some() {
             // このきっかけは使い終わった
             WORKER.with(|w| w.cue.set(Cue::None));
@@ -267,11 +274,32 @@ impl SlotWait {
             self.in_line().await;
             return true;
         }
-        if self.backoff_ms > BACKOFF_MAX_MS {
+        let Some(nap) = self.next_backoff() else {
             return false;
+        };
+        crate::runtime::time::sleep(nap).await;
+        true
+    }
+
+    /// 列の外で次に眠る時間。[`PATIENCE`] を使い切ったら `None`
+    fn next_backoff(&mut self) -> Option<Duration> {
+        if self.backoff_ms > BACKOFF_MAX_MS {
+            return None;
         }
-        crate::runtime::time::sleep(Duration::from_millis(self.backoff_ms)).await;
+        let nap = Duration::from_millis(self.backoff_ms);
         self.backoff_ms *= 2;
+        Some(nap)
+    }
+
+    /// ランタイムの無いスレッドは、スレッドを眠らせてやり直す（要求の道ではない専用のスレッド。ランタイムのタイマーは、
+    /// 満了させる物も起こす物も無く戻らない）
+    #[cold]
+    #[inline(never)]
+    fn again_blocking(&mut self) -> bool {
+        let Some(nap) = self.next_backoff() else {
+            return false;
+        };
+        crate::runtime::cap_safe_sleep(nap);
         true
     }
 
@@ -394,7 +422,7 @@ pub(super) fn counts() -> (usize, usize, usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::resident_tests::{runtime_available, ShortQueueWait};
+    use super::super::resident_tests::{off_the_runtime, runtime_available, ShortQueueWait};
     use super::*;
     use std::cell::RefCell;
     use std::future::Future;
@@ -442,6 +470,15 @@ mod tests {
         pool.ended.borrow().clone()
     }
 
+    /// 列に `n` 人並ぶまで待つ
+    async fn queued(n: usize) {
+        let since = Instant::now();
+        while counts().2 < n {
+            assert!(since.elapsed() < Duration::from_secs(30), "not queued");
+            crate::runtime::yield_now().await;
+        }
+    }
+
     fn poll_once(f: &mut Pin<Box<impl Future>>) -> bool {
         let mut cx = Context::from_waker(Waker::noop());
         f.as_mut().poll(&mut cx).is_ready()
@@ -461,7 +498,7 @@ mod tests {
             for name in 0..4 {
                 crate::runtime::spawn(create(Rc::clone(&pool), name, 1));
             }
-            crate::runtime::time::sleep(Duration::from_millis(5)).await;
+            queued(4).await;
             assert_eq!(counts(), (1, 0, 4));
             pool.free.set(4);
             let ended = ended(&pool, 4).await;
@@ -480,10 +517,17 @@ mod tests {
             return;
         }
         crate::runtime::block_on(async {
+            // 機械が止まっても、試しの数が上限に届く前に、待つ時間の上限で列を抜けない
+            let _wait = ShortQueueWait::new(Duration::from_secs(300));
             let pool = Rc::new(Pool::default());
             let _running = SlotHold::new();
             crate::runtime::spawn(create(Rc::clone(&pool), 0, 8));
+            let since = Instant::now();
             while pool.ended.borrow().is_empty() {
+                assert!(
+                    since.elapsed() < Duration::from_secs(30),
+                    "the waiter never gives up"
+                );
                 drop(SlotHold::new());
                 crate::runtime::yield_now().await;
             }
@@ -521,29 +565,23 @@ mod tests {
         });
     }
 
-    /// 走れるものが在る間に長く並んだ人は、それが無くなっても（枠はほかに取られた）、すぐにはあきらめない
+    /// 走れるものが在る間に長く並んだ人は、それが無くなっても（枠はほかに取られた）、すぐにはあきらめない。機械の速さに依らない
+    /// ように、並んだ時刻を渡して、あきらめてよくなる時刻を見る
     #[test]
     fn b1067_patience_starts_when_nothing_can_run() {
-        if !runtime_available() {
-            eprintln!("io_uring unavailable; skipping");
-            return;
-        }
-        crate::runtime::block_on(async {
-            let _wait = ShortQueueWait::new(Duration::from_secs(300));
-            let pool = Rc::new(Pool::default());
-            let running = SlotHold::new();
-            for name in 0..3 {
-                crate::runtime::spawn(create(Rc::clone(&pool), name, 1));
-            }
-            crate::runtime::time::sleep(PATIENCE * 2).await;
-            assert_eq!(counts(), (1, 0, 3));
-            drop(running);
-            crate::runtime::time::sleep(Duration::from_millis(5)).await;
-            assert_eq!(counts(), (0, 0, 3), "gave up");
-            pool.free.set(3);
-            let ended = ended(&pool, 3).await;
-            assert!(ended.iter().all(|e| e.1), "{ended:?}");
-        });
+        let running = SlotHold::new();
+        let mut wait = SlotWait::new(Some(1));
+        let before = Instant::now();
+        // [`PATIENCE`] より長く並んでいた
+        wait.since = before.checked_sub(PATIENCE * 2);
+        assert!(wait.since.is_some());
+        wait.seat = Some(WORKER.with(|w| w.line.join(Waker::noop())));
+        assert_eq!(wait.gives_up_at(), None, "something can run");
+        drop(running);
+        let at = wait.gives_up_at().expect("nothing can run");
+        assert!(at >= before + PATIENCE, "gives up at once");
+        drop(wait);
+        assert_eq!(counts(), (0, 0, 0));
     }
 
     /// 並んでいる途中で落ちた人（先頭・途中）は席を残さず、次の人が進む
@@ -563,7 +601,7 @@ mod tests {
             for name in 2..4 {
                 crate::runtime::spawn(create(Rc::clone(&pool), name, 1));
             }
-            crate::runtime::time::sleep(Duration::from_millis(5)).await;
+            queued(4).await;
             assert_eq!(counts(), (1, 0, 4));
             drop(second);
             drop(first);
@@ -615,5 +653,42 @@ mod tests {
         assert_eq!(wait.next_try(limit_at), Some(dry + PATIENCE));
         drop(wait);
         assert_eq!(counts(), (0, 0, 0));
+    }
+
+    /// B-1299: ランタイムの無いスレッド（tick・gRPC のコールバックのスレッド）は、列に並ばず、スレッドを眠らせて決まった回数
+    /// だけやり直す（ランタイムのタイマーは、満了させる物が無く戻らない）。枠が空けば取る
+    #[test]
+    fn b1299_a_thread_without_the_runtime_gives_up_or_takes_a_slot() {
+        // (取り分, 枠が空くまでの失敗の数, (取れたか, 失敗の数))
+        for (share, free_after, expected) in [
+            (Some(1), u32::MAX, (false, 8)),
+            (Some(1), 3, (true, 3)),
+            // 使い回すインスタンス
+            (None, u32::MAX, (false, 8)),
+        ] {
+            let (got, took, left) = off_the_runtime(move || {
+                let since = Instant::now();
+                let got = futures::executor::block_on(async {
+                    let mut wait = SlotWait::new(share);
+                    wait.enter().await;
+                    let mut failed = 0;
+                    loop {
+                        if failed == free_after {
+                            wait.started();
+                            break (true, failed);
+                        }
+                        failed += 1;
+                        if !wait.again().await {
+                            break (false, failed);
+                        }
+                    }
+                });
+                (got, since.elapsed(), counts())
+            });
+            assert_eq!(got, expected, "{share:?}");
+            // 眠りは 1・2・4・…・64 ms（Windows の眠りは少し早く戻り得る）
+            assert!(got.0 || took >= Duration::from_millis(100), "{took:?}");
+            assert_eq!(left, (0, 0, 0));
+        }
     }
 }
