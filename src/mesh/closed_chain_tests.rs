@@ -161,7 +161,7 @@ fn b1251_closed_chain_refuses_new_streams_and_finishes_the_running_ones() {
     if no_runtime() {
         return;
     }
-    crate::runtime::block_on(async {
+    crate::runtime::block_on(async move {
         for (name, action) in not_http() {
             let (up, go) = upstream();
             let m = mesh(Opts {
@@ -218,7 +218,7 @@ fn b1251_connection_without_running_streams_is_closed() {
         return;
     }
     let m = direct(200);
-    crate::runtime::block_on(async {
+    crate::runtime::block_on(async move {
         for (name, action) in not_http() {
             let ctx = accepted(&m.ctx.hcm);
             listener(action);
@@ -255,7 +255,7 @@ fn b1251_slow_reader_gets_the_whole_last_response() {
         upstream: Some(up),
         ..Opts::default()
     });
-    crate::runtime::block_on(async {
+    crate::runtime::block_on(async move {
         h2_script(accepted(&m.ctx.hcm), |mut c: RawH2| {
             assert_eq!(c.get(1), 200);
             c.open(3, "GET", "/big", true);
@@ -297,7 +297,7 @@ fn b1251_http_update_applies_from_the_next_stream() {
         return;
     }
     let (ok, denied) = (direct(200), direct(403));
-    crate::runtime::block_on(async {
+    crate::runtime::block_on(async move {
         let ctx = accepted(&ok.ctx.hcm);
         let (ok, denied) = (ok.ctx.hcm.clone(), denied.ctx.hcm.clone());
         h2_script(ctx, move |mut c: RawH2| {
