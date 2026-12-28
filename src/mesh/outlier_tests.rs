@@ -141,6 +141,7 @@ fn mesh_of(
         use_remote_address: false,
         xff_num_trusted_hops: 0,
         path_normalization: Default::default(),
+        underscore_names: crate::mesh::model::UnderscoreNames::Allow,
         websocket: false,
         filters: Vec::new(),
         peer_metadata: false,

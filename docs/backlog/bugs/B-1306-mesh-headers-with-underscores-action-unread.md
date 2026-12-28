@@ -1,6 +1,6 @@
 # B-1306: メッシュ: `headers_with_underscores_action` を読まず、下線つきのヘッダ名が上流へ届く
 
-**状態: 未着手（U4-3b の後。opus。F-431 の統合の前に入れる = D2 の必須の前提）（2026-12-28 起票）**。起票 2026-12-28。優先度 P2（安全性）。
+**状態: 完了（2026-12-28）**。起票 2026-12-28。優先度 P2（安全性）。
 
 - 場所・領域: メッシュ
 
@@ -11,3 +11,17 @@
 ## 仕分け
 
 v0.12.0。
+
+## 直し（2026-12-28）
+
+- HCM の欄 5 を `UnderscoreNames`（`HttpCm::underscore_names`）として読む。知らない値は、受け口のほかの安全上の値と同じく、その鎖を閉じる
+  （更新なら前の版を残す。どちらも NACK）。
+- 効かせる所は `l7::filter_chain` の先頭 1 か所（HTTP/1.1・HTTP/2・HBONE の中身に共通。パスの正規化・JWT・認可・Wasm・ルートの一致より前）。
+  `REJECT_REQUEST` は 400（`DPE`。HTTP/2 はそのストリームだけ、HTTP/1.1 は接続を保つ）、`DROP_HEADER` は同じ名前の全部を除く。
+  設定の無い受け口に足したのは、1 バイトを見る分岐 1 つ（名前は見ない）。
+- トレーラ: 上流へ中継するのは HTTP/1.1 の chunked だけ。通さない設定ではトレーラをそろえて名前を確かめてから渡し、除くか、上流の要求を
+  打ち切って 400 で閉じる（`http1::check_trailers`）。HTTP/2 の要求のトレーラは、前からどこへも渡していない。
+- 事実の訂正: Istio 1.31.1 の控えで `REJECT_REQUEST` が在るのは Gateway API の Gateway の場面の受け口だけ（ingress gateway・waypoint・
+  サイドカーには欄が無い）。何がこの値を出すか（`profile: EDGE` か）は確かめていない。
+- 試験: `src/mesh/underscore_tests.rs`、`xds/ads/enforce_tests.rs` の `b1306_underscore_action_values`、`tests/mesh_istio_fixtures.rs` の
+  `istio_gateway_rejects_header_names_with_underscores`。

@@ -663,6 +663,8 @@ pub struct ReqParts<'a> {
     pub scheme: &'a [u8],
     /// 本文が無い（ヘッダで要求が終わる）
     pub eos: bool,
+    /// HTTP/1.1 の本文の区切り（上流へ中継するトレーラの名前も確かめさせる。HTTP/2 の要求のトレーラは中継しないので `None`）
+    pub framing: Option<&'a mut super::http1::Framing>,
 }
 
 impl ReqParts<'_> {
@@ -698,12 +700,37 @@ pub async fn request_filters(
     }
 }
 
+/// 名前に `_` を含むヘッダを、設定のとおり断る（返り値の 400）か、除く。上流がヘッダ名の `_` と `-` を同じに読むと、
+/// プロキシや認可が見る名前を、別の名前で偽れる
+#[inline(never)]
+fn underscore_names(names: UnderscoreNames, rq: &mut ReqParts<'_>) -> Option<LocalReply> {
+    if names == UnderscoreNames::Drop {
+        rq.headers.retain(|(k, _)| !k.contains(&b'_'));
+    } else if rq.headers.iter().any(|(k, _)| k.contains(&b'_')) {
+        let mut lr = LocalReply::new(400, ResponseFlag::DownstreamProtocolError);
+        if rq.view().is_grpc() {
+            lr.grpc_status = Some(3);
+        }
+        return Some(lr);
+    }
+    if let Some(f) = rq.framing.as_deref_mut() {
+        f.check_trailers(names);
+    }
+    None
+}
+
 /// [`request_filters`] の本体。要求の段を終えた Wasm のフィルタを `ran` に足していく
 async fn filter_chain(
     ctx: &ConnCtx,
     rq: &mut ReqParts<'_>,
     #[cfg_attr(not(feature = "wasm"), allow(unused_variables))] ran: &mut WasmRan,
 ) -> Result<super::jwt::JwtOutcome, LocalReply> {
+    // B-1306: 正規化・JWT・認可・Wasm・ルートの一致のどれよりも前（除いたヘッダは、どれにも見せない）
+    if ctx.hcm.underscore_names != UnderscoreNames::Allow {
+        if let Some(lr) = underscore_names(ctx.hcm.underscore_names, rq) {
+            return Err(lr);
+        }
+    }
     if ctx.hcm.is_edge() {
         replace_forwarding_headers(rq.headers, ctx.tls);
     }
@@ -796,7 +823,8 @@ pub async fn local_reply_filters(
 }
 
 /// 応答の出どころ（アクセスログの Envoy の `%RESPONSE_CODE_DETAILS%`）。フラグのあるローカル応答では、Wasm のフィルタが
-/// 応答の段で読む `response.code_details` も同じ値（`super::wasm` の `reply_details`。B-646）。`from_upstream` は上流の
+/// 応答の段で読む `response.code_details` も同じ値（`super::wasm` の `reply_details`。B-646。下流のプロトコルの誤りだけは、
+/// Wasm には `direct_response`）。`from_upstream` は上流の
 /// 応答を返したか
 pub(crate) fn code_details(flag: ResponseFlag, from_upstream: bool) -> &'static str {
     match flag {
@@ -810,6 +838,7 @@ pub(crate) fn code_details(flag: ResponseFlag, from_upstream: bool) -> &'static 
         ResponseFlag::UpstreamTimeout => "response_timeout",
         ResponseFlag::NoCluster => "cluster_not_found",
         ResponseFlag::UnevaluableValue => "unevaluable_header_value",
+        ResponseFlag::DownstreamProtocolError => "downstream_protocol_error",
         _ => "upstream_reset_before_response_started{connection_failure}",
     }
 }

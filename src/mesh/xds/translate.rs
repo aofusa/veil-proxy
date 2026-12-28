@@ -1669,6 +1669,12 @@ fn http_cm(
                 hcm.path_with_escaped_slashes_action,
             ),
         },
+        // B-1306
+        underscore_names: UnderscoreNames::from_xds(
+            hcm.common_http_protocol_options
+                .as_ref()
+                .map_or(0, |o| o.headers_with_underscores_action),
+        )?,
         websocket: websocket_setting(
             hcm.upgrade_configs
                 .iter()

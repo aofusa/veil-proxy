@@ -227,7 +227,7 @@ fn check_reason(case: &str, why: &str, field: &str, kept: bool, wrong: &mut Vec<
 #[test]
 #[serial_test::serial(trust_gen)]
 fn f431_u4_3_listener_fields_close_where_they_are() {
-    let rows: [Row; 14] = [
+    let rows: [Row; 15] = [
         // 受け口の直下・受け口のフィルタ・鎖の選び方・一致の条件: 受け口ごと
         (
             "listener",
@@ -287,6 +287,14 @@ fn f431_u4_3_listener_fields_close_where_they_are() {
             "HttpConnectionManager.path_normalization_options (43)",
             "closed tcp tcp",
             false,
+        ),
+        // B-1306: 知らない値を「通す」に丸めない
+        (
+            "hcm",
+            || f(35, n(5, 3)),
+            "HcmHttpProtocolOptions.headers_with_underscores_action = 3",
+            "closed tcp tcp",
+            true,
         ),
         // 中の `Any` の中の知らない番号も、同じに前の版を残す
         (
@@ -366,6 +374,36 @@ fn f431_u4_3_listener_fields_close_where_they_are() {
         handle(gone, &mut subs);
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// B-1306: 名前に `_` を含むヘッダの扱い。欄が無い・ALLOW は通す、知らない値は通さずに鎖を閉じる
+#[test]
+#[serial_test::serial(trust_gen)]
+fn b1306_underscore_action_values() {
+    let name = "b1306-listener";
+    let mut subs = Subs::default();
+    for (options, want) in [
+        (Vec::new(), Some(UnderscoreNames::Allow)),
+        (f(35, b""), Some(UnderscoreNames::Allow)),
+        (f(35, n(5, 0)), Some(UnderscoreNames::Allow)),
+        (f(35, n(5, 1)), Some(UnderscoreNames::Reject)),
+        (f(35, n(5, 2)), Some(UnderscoreNames::Drop)),
+        (f(35, n(5, 3)), None),
+        (f(35, n(5, -1)), None),
+    ] {
+        let l = listener(name, 201, &Extra("hcm", &options));
+        let why = apply(resp(p::TYPE_LISTENER, &[(name, l)]), &mut subs);
+        let got = match &subs.listeners[name].chains[0].action {
+            ChainAction::Http(h) => Some(h.underscore_names),
+            _ => None,
+        };
+        assert_eq!(got, want, "{options:?}: {why}");
+        let field = "HcmHttpProtocolOptions.headers_with_underscores_action";
+        assert_eq!(why.contains(field), want.is_none(), "{options:?}: {why}");
+        let mut gone = resp(p::TYPE_LISTENER, &[]);
+        gone.removed_resources = vec![name.into()];
+        handle(gone, &mut subs);
+    }
 }
 
 /// F-431: RDS の表の断る欄も、置かれた所だけを閉じる（インラインの表と同じ形）

@@ -208,6 +208,23 @@ impl Drop for UpStream {
     }
 }
 
+/// 試験用: 送った本文を手元で読めるストリーム（メッシュの HTTP/1.1 → HTTP/2 の本文の試験）
+#[cfg(all(test, feature = "mesh"))]
+pub(crate) fn b1306_stream() -> (UpStream, Receiver<Bytes>) {
+    let (_, resp_rx) = channel::<UpResp>(1);
+    let (req_tx, req_rx) = channel::<Bytes>(1024);
+    let wake = Rc::new(ActorWake {
+        notify: Notify::new(),
+        alarm: OnceCell::new(),
+    });
+    let st = UpStream {
+        resp_rx: RespRx(resp_rx),
+        req_tx: Some(req_tx),
+        wake,
+    };
+    (st, req_rx)
+}
+
 /// ストリームの持ち主がアクターを起こす口
 struct ActorWake {
     /// 待っているアクターを起こす
