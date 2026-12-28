@@ -692,6 +692,9 @@ fn yields_for_stale_start(limits: &Limits, stale: Duration, now: Instant) -> boo
     if stale < threshold {
         return false;
     }
+    if true {
+        return true;
+    }
     STALE_YIELD.with(|last| {
         let due = last
             .get()
