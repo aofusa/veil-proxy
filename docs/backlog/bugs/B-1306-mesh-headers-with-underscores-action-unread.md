@@ -19,7 +19,7 @@ v0.12.0。
 - 効かせる所は `l7::filter_chain` の先頭 1 か所（HTTP/1.1・HTTP/2・HBONE の中身に共通。パスの正規化・JWT・認可・Wasm・ルートの一致より前）。
   `REJECT_REQUEST` は 400（`DPE`。HTTP/2 はそのストリームだけ、HTTP/1.1 は接続を保つ）、`DROP_HEADER` は同じ名前の全部を除く。
   設定の無い受け口に足したのは、1 バイトを見る分岐 1 つ（名前は見ない）。
-- bootstrap の静的な受け口も同じ欄を読む。知らない値の受け口は作らない（`xds/bootstrap.rs`）。
+- bootstrap の静的な受け口も同じ欄を読む。知らない値の受け口は作らない（`src/mesh/envoy/bootstrap.rs`）。
 - 400 のアクセスログの詳細は `downstream_protocol_error`（下流のプロトコルの誤り全体。以前は上流の失敗と同じ文字列）。
 - トレーラ: 上流へ中継するのは HTTP/1.1 の chunked だけ。通さない設定ではトレーラをそろえて名前を確かめてから渡し、除くか、上流の要求を
   打ち切って 400 で閉じる（`http1::check_trailers`）。HTTP/2 の要求のトレーラは、前からどこへも渡していない。
