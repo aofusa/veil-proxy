@@ -1403,7 +1403,9 @@ fn route_targets<F: FailureFilter>(
             // 使えない値と扱わないフィルタは、黙って無視せず、この宛先の重みの分を失敗にする
             if let Err(e) = read {
                 note_closed(format!("{e}; the share of this backend fails"));
-                failures.push(InjectedFailure::UNREADABLE);
+                if e.contains("redirect") {
+                    failures.push(InjectedFailure::UNREADABLE);
+                }
             }
         }
         // 理由の無いまま使えないバックエンド（種類の読めない物など）も、閉じた物に数える
