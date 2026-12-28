@@ -871,20 +871,17 @@ pub(super) fn asks_for_tls(c: &p::Cluster) -> bool {
 /// ORIGINAL_DST の相手はメタデータを持たないので、条件の在る項は当たらない
 // F-431
 pub(super) fn allows_plaintext(c: &p::Cluster) -> bool {
-    let original_dst = c.r#type == 4;
-    for m in &c.transport_socket_matches {
-        let unconditional = m
-            .r#match
-            .as_ref()
-            .is_none_or(|s| struct_strings(s).is_empty());
-        if original_dst && !unconditional {
-            continue;
-        }
-        if m.transport_socket.as_ref().is_some_and(plaintext_socket) {
-            return true;
-        }
-        if unconditional {
-            return false;
+    if c.r#type != 4 {
+        for m in &c.transport_socket_matches {
+            if m.transport_socket.as_ref().is_some_and(plaintext_socket) {
+                return true;
+            }
+            if m.r#match
+                .as_ref()
+                .is_none_or(|s| struct_strings(s).is_empty())
+            {
+                return false;
+            }
         }
     }
     c.transport_socket.as_ref().is_none_or(plaintext_socket)
@@ -2661,18 +2658,11 @@ pub fn cluster_with(c: &p::Cluster, found: &Unreads) -> R<ClusterCfg> {
         };
         tls_matches.push((crit, tls));
     }
-    let mut tls_default = match &c.transport_socket {
+    let tls_default = match &c.transport_socket {
         Some(ts) => transport_socket_upstream(ts, auto_sni)
             .map_err(|e| format!("cluster {}: {}", c.name, e))?,
         None => None,
     };
-    // B-1315: ORIGINAL_DST の相手はメタデータを持たないので、一致の表で当たるのは条件の空の項だけ。ワーカーは
-    // この種類のクラスタでは `tls_default` だけを見るので、ここで解く
-    if kind == ClusterKind::OriginalDst {
-        if let Some((_, tls)) = tls_matches.iter().find(|(crit, _)| crit.is_empty()) {
-            tls_default = tls.clone();
-        }
-    }
     let mut proto = UpstreamProto::Http1;
     let mut idle_timeout = Duration::from_secs(3600);
     let mut max_requests_per_conn = 0;
