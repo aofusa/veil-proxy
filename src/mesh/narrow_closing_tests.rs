@@ -405,7 +405,7 @@ fn f431_u4_1_unreadable_rule_closes_alone() {
                         action,
                         &[
                             ("readable", &[path("/ok")], anyone()),
-                            ("unreadable", &[leaf.clone()], x_a()),
+                            ("unreadable", std::slice::from_ref(&leaf), x_a()),
                         ],
                     );
                     let case = format!("{what} negated={negated} action={action}");
@@ -587,4 +587,48 @@ fn f431_u4_1_reasons_keep_the_original_text() {
         why.contains("invalid HttpConnectionManager: cannot decode HttpConnectionManager: "),
         "{why}"
     );
+}
+
+/// 知らない種類の JWT の要件を「検証しなくてよい」と読まない（鎖を閉じる）。鍵がインラインでないプロバイダは、トークンを全部
+/// 断るまま当てて、理由を残す
+// B-1032
+#[test]
+fn f431_u4_1_unreadable_jwt_requirement_closes_the_chain() {
+    // (要件, `local_jwks` を付けるか)
+    let build = |requirement: Vec<u8>, keys: bool| {
+        let jwks = if keys {
+            f(4, f(3, "{\"keys\":[]}"))
+        } else {
+            Vec::new()
+        };
+        let provider = cat(&[f(1, "issuer"), jwks]);
+        let rule = cat(&[f(1, prefix("/")), f(2, requirement)]);
+        let jwt = cat(&[f(1, entry("p", &provider)), f(2, rule)]);
+        let filter = cat(&[
+            f(1, "envoy.filters.http.jwt_authn"),
+            f(4, any(super::jwt::T_JWT, &jwt)),
+        ]);
+        http_chain(&cat(&[f(3, f(2, "rds")), f(5, filter)]))
+    };
+    for unknown in [Vec::new(), f(99, "")] {
+        let b = build(unknown, true);
+        assert!(b.got.is_none());
+        let why = b.closed.expect("reported");
+        assert!(why.contains("jwt requirement without a supported type"), "{why}");
+    }
+    let b = build(f(1, "p"), true);
+    assert!(b.got.is_some() && b.closed.is_none(), "{:?}", b.closed);
+    let b = build(f(1, "p"), false);
+    assert!(b.got.is_some());
+    assert!(b.closed.expect("reported").contains("local_jwks is not inline"));
+}
+
+/// 送り方の無い一致の項（`transport_socket_matches`）を平文と読まない
+// B-1032
+#[test]
+fn f431_u4_1_socket_match_without_a_socket_is_refused() {
+    let c = cat(&[f(1, "c"), f(43, f(1, "tlsMode-istio"))]);
+    let c = p::Cluster::decode(&c[..]).unwrap();
+    let e = translate::cluster(&c).err().expect("refused");
+    assert!(e.contains("without a transport_socket"), "{e}");
 }
