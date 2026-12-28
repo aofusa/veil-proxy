@@ -641,12 +641,11 @@ fn decide(
     };
     m.counted_to = now;
     m.cpu_mark = cpu_now;
-    if m.run >= m.budget {
-        return Decision::OutOfCpu;
-    }
-    if now.saturating_duration_since(m.armed_at) >= m.wall {
-        return Decision::OutOfTime;
-    }
+    assert!(
+        m.run < Duration::from_secs(5),
+        "probe: the guest ran past its limits"
+    );
+
     // 区間の長さが平均で `yield_interval` になるように譲る（区間の途中から始まったエポックの半端を均す）
     if now.saturating_duration_since(segment_start) + limits.tick / 2 < limits.yield_interval {
         Decision::Continue
