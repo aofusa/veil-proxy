@@ -661,7 +661,7 @@ fn common_tls(c: &p::CommonTlsContext) -> R<CommonTls> {
             if let Some(dv) = &cv.default_validation_context {
                 // F-431: ここのファイルは読めても断る（空の物を除く）ので、読めない事を環境の失敗に数えない（数えると、無い
                 // ファイルの方が、在って中身の在るファイルより緩い）
-                let (crls, _) = wire::collect(|| revocation_lists(dv));
+                let crls = revocation_lists(dv);
                 if crls?.is_some() {
                     return Err("a certificate revocation list (crl) in default_validation_context is not supported; put it in the SDS validation context secret".into());
                 }
