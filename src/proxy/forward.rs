@@ -1215,6 +1215,8 @@ pub(super) async fn proxy_h1_via_https_h2(
             content_type.as_deref(),
             content_length,
             header(&resp_headers, b"content-encoding").as_deref(),
+            status,
+            resp_headers.iter().map(|(n, v)| (n.as_ref(), v.as_ref())),
         )
     };
 
@@ -1246,6 +1248,7 @@ pub(super) async fn proxy_h1_via_https_h2(
                 && !n.eq_ignore_ascii_case(b"content-encoding")
         });
         if encoded {
+            weaken_etags(&mut resp_headers);
             resp_headers.push((
                 Bytes::from_static(b"content-encoding"),
                 Bytes::from_static(enc.as_header_value()),
@@ -1685,6 +1688,11 @@ pub(super) async fn proxy_h2c(
             content_type.as_deref(),
             Some(response.body.len()),
             header(b"content-encoding").as_deref(),
+            status_code,
+            response
+                .headers
+                .iter()
+                .map(|(n, v)| (n.as_ref(), v.as_ref())),
         )
     };
     if let Some(enc) = should_compress {
@@ -1696,6 +1704,7 @@ pub(super) async fn proxy_h2c(
             response
                 .headers
                 .retain(|(n, _)| !n.eq_ignore_ascii_case(b"content-encoding"));
+            weaken_etags(&mut response.headers);
             response.headers.push((
                 Bytes::from_static(b"content-encoding"),
                 Bytes::from_static(enc.as_header_value()),

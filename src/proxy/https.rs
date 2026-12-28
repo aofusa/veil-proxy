@@ -563,6 +563,8 @@ pub(super) async fn transfer_https_response_with_compression(
                     content_type,
                     parsed.content_length,
                     existing_encoding,
+                    status_code,
+                    h1_head_fields(&accumulated[..header_len]),
                 )
             };
 

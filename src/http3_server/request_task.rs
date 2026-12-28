@@ -2082,6 +2082,10 @@ impl H3BufferedTask {
                         content_type,
                         Some(body.len()),
                         existing_encoding,
+                        status_code,
+                        resp_header_store
+                            .iter()
+                            .map(|(n, v)| (n.as_slice(), v.as_slice())),
                     )
                 };
 
@@ -2099,6 +2103,7 @@ impl H3BufferedTask {
                 // 本文をそのまま受け取った。バッファ経路＝Wasm・`buffering = "full"` の上流の応答）
                 if let Some(enc) = should_compress {
                     if compressed.is_some() {
+                        crate::config::weaken_etags(&mut owned_headers);
                         owned_headers
                             .push((b"content-encoding".to_vec(), enc.as_header_value().to_vec()));
                     }

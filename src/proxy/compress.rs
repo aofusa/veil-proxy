@@ -264,6 +264,8 @@ pub(super) async fn transfer_response_with_compression(
                     content_type,
                     parsed.content_length,
                     existing_encoding,
+                    status_code,
+                    h1_head_fields(&accumulated[..header_len]),
                 )
             };
 
@@ -547,6 +549,11 @@ pub(super) async fn wasm_filter_h1_body(
         ct.as_deref(),
         Some(body.len()),
         ce.as_deref(),
+        // ステータスの行（`HTTP/1.1 206 ...`）の 3 桁。veil が組んだ先頭
+        head.get(9..12)
+            .and_then(|s| std::str::from_utf8(s).ok()?.parse().ok())
+            .unwrap_or(200),
+        h1_head_fields(&head),
     ) {
         Some(enc) => match crate::static_response::compress_body(&body, enc, compression) {
             Some(out) => {
@@ -554,6 +561,7 @@ pub(super) async fn wasm_filter_h1_body(
                 if ce.is_some() {
                     remove_h1_lines(&mut head, &[b"content-encoding"]);
                 }
+                weaken_h1_etags(&mut head);
                 add_h1_content_encoding(&mut head, enc);
                 Bytes::from(out)
             }
@@ -567,6 +575,35 @@ pub(super) async fn wasm_filter_h1_body(
     };
     set_h1_content_length(&mut head, body.len());
     Ok((head, body))
+}
+
+/// HTTP/1.1 の応答ヘッダの強い ETag の値の前に `W/` を足す（圧縮した応答。B-1268）
+#[cfg(feature = "wasm")]
+fn weaken_h1_etags(head: &mut Vec<u8>) {
+    let mut at = 0;
+    while let Some(len) = head[at..].iter().position(|&b| b == b'\n') {
+        let mut next = at + len + 1;
+        let line = &head[at..at + len];
+        if let Some(colon) = line.iter().position(|&b| b == b':') {
+            if line[..colon].eq_ignore_ascii_case(b"etag") {
+                let value = at + next_non_ows(line, colon + 1);
+                if !head[value..].starts_with(b"W/") {
+                    head.splice(value..value, *b"W/");
+                    next += 2;
+                }
+            }
+        }
+        at = next;
+    }
+}
+
+/// `line` の `from` 以降で、最初の空白・タブでない位置
+#[cfg(feature = "wasm")]
+fn next_non_ows(line: &[u8], from: usize) -> usize {
+    from + line[from..]
+        .iter()
+        .take_while(|&&b| b == b' ' || b == b'\t')
+        .count()
 }
 
 /// HTTP/1.1 の応答ヘッダ（空行まで）へ `Vary: Accept-Encoding` を足す
@@ -854,8 +891,9 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
             compressed
         }
         AcceptedEncoding::Deflate => {
+            // B-1269: `deflate` の content coding は zlib の形（RFC 9110 §8.4.1.2）
             let level = Compression::new(compression.gzip_level);
-            let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), level);
+            let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), level);
             if encoder.write_all(&body_data).is_err() {
                 return transfer_uncompressed_fallback(
                     client_stream,
@@ -1039,6 +1077,11 @@ pub(super) fn build_compressed_headers(
         }
         new_headers.extend_from_slice(header.name.as_bytes());
         new_headers.extend_from_slice(b": ");
+        // B-1268: 圧縮した表現の ETag は弱くする（`api::compress` と同じ形。圧縮に失敗して素のまま送る時は変えない）
+        if encoding.is_some() && n.eq_ignore_ascii_case(b"etag") && !header.value.starts_with(b"W/")
+        {
+            new_headers.extend_from_slice(b"W/");
+        }
         new_headers.extend_from_slice(header.value);
         new_headers.extend_from_slice(b"\r\n");
     }
@@ -1106,6 +1149,30 @@ mod response_head_tests {
             render_response_head(b"garbage", 200, &sec),
             b"garbage".to_vec()
         );
+    }
+
+    /// B-1268: 圧縮した応答の見出しの ETag は弱くする（値の前の空白を問わない）。素のまま送る時は変えない
+    #[cfg(feature = "compression")]
+    #[test]
+    fn b1268_compressed_head_weakens_strong_etags_only() {
+        let sec = SecurityConfig::default();
+        let raw = b"HTTP/1.1 200 OK\r\nETag:  \"abc\"\r\nX-Tag: \"abc\"\r\n\r\n";
+        let text =
+            |encoding| String::from_utf8(build_compressed_headers(raw, encoding, 3, &sec)).unwrap();
+        let compressed = text(Some(AcceptedEncoding::Gzip));
+        assert!(compressed.contains("ETag: W/\"abc\"\r\n"), "{compressed}");
+        assert!(compressed.contains("X-Tag: \"abc\"\r\n"), "{compressed}");
+        let identity = text(None);
+        assert!(identity.contains("ETag: \"abc\"\r\n"), "{identity}");
+        #[cfg(feature = "wasm")]
+        {
+            let mut head = b"HTTP/1.1 200 OK\r\netag:  \"a\"\r\nETag: W/\"b\"\r\n\r\n".to_vec();
+            weaken_h1_etags(&mut head);
+            assert_eq!(
+                head,
+                b"HTTP/1.1 200 OK\r\netag:  W/\"a\"\r\nETag: W/\"b\"\r\n\r\n"
+            );
+        }
     }
 
     /// B-1235: 溜めた本文の圧縮（Wasm の段の後）で圧縮器が失敗したら、`Content-Encoding` を付けずに元の本文を送る（`Vary` は付ける）

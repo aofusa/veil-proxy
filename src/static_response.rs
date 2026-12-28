@@ -632,11 +632,14 @@ pub fn plan(
 ) -> Plan {
     let encoding = match req.accept_encoding {
         Some(ae) if compression.enabled && size <= MAX_STATIC_COMPRESS_SIZE => compression
+            // 静的配信は自分がオリジンで、ここで決めるのは 200 の表現の形（上流のヘッダは無い）
             .should_compress(
                 crate::config::ClientAccept::parse(ae),
                 Some(mime.as_bytes()),
                 usize::try_from(size).ok(),
                 None,
+                200,
+                [],
             ),
         _ => None,
     };
@@ -759,6 +762,8 @@ fn on_the_fly_q(
                 Some(mime.as_bytes()),
                 usize::try_from(size).ok(),
                 None,
+                200,
+                [],
             )
             .map_or(0, |e| client.q(e))
     } else {
@@ -802,6 +807,8 @@ pub fn compression_applies(compression: &CompressionConfig, mime: &str, size: u6
                 Some(mime.as_bytes()),
                 usize::try_from(size).ok(),
                 None,
+                200,
+                [],
             )
             .is_some()
 }
@@ -1196,7 +1203,7 @@ pub fn compress_body(
     encoding: AcceptedEncoding,
     compression: &CompressionConfig,
 ) -> Option<Vec<u8>> {
-    use flate2::write::{DeflateEncoder, GzEncoder};
+    use flate2::write::{GzEncoder, ZlibEncoder};
     use flate2::Compression;
     use std::io::Write;
 
@@ -1209,8 +1216,9 @@ pub fn compress_body(
         }
         AcceptedEncoding::Brotli => brotli_compress_all(body, compression.brotli_level as i32),
         AcceptedEncoding::Deflate => {
+            // B-1269: `deflate` の content coding は zlib の形（RFC 9110 §8.4.1.2）
             let level = Compression::new(compression.gzip_level);
-            let mut encoder = DeflateEncoder::new(Vec::with_capacity(body.len()), level);
+            let mut encoder = ZlibEncoder::new(Vec::with_capacity(body.len()), level);
             encoder.write_all(body).and_then(|()| encoder.finish()).ok()
         }
         AcceptedEncoding::Identity => None,

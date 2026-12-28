@@ -439,15 +439,19 @@ impl CompressionConfig {
     /// * `content_type` - レスポンスのContent-Type
     /// * `content_length` - レスポンスのContent-Length（既知の場合）
     /// * `existing_encoding` - バックエンドからのContent-Encoding
+    /// * `status` - 応答のステータス
+    /// * `response_headers` - 応答のヘッダ（名前, 値）。ほかの判定を全部通ったときだけ読む
     ///
     /// # Returns
     /// 圧縮すべき場合は使用する圧縮方式、それ以外はNone
-    pub fn should_compress(
+    pub fn should_compress<'h>(
         &self,
         client: ClientAccept,
         content_type: Option<&[u8]>,
         content_length: Option<usize>,
         existing_encoding: Option<&[u8]>,
+        status: u16,
+        response_headers: impl IntoIterator<Item = (&'h [u8], &'h [u8])>,
     ) -> Option<AcceptedEncoding> {
         // 1. 圧縮が無効（`compression` feature の無いビルドは圧縮できない。B-303）
         if !self.enabled || !cfg!(feature = "compression") {
@@ -502,7 +506,51 @@ impl CompressionConfig {
 
         // 6. クライアントが受け付ける（q > 0）方式のうち、設定で許可したものから q が最大のもの（同点は設定の順）。
         // 以前は「zstd を受け付けるクライアントは br・gzip も受け付ける」とみなし、設定に無い方式も返していた（B-302）
-        client.negotiate(&self.preferred_encodings)
+        let encoding = client.negotiate(&self.preferred_encodings)?;
+
+        // 7. 内容の符号化を変えてはならない応答（B-1266・B-1267）。ヘッダを走査するので、圧縮すると決まった
+        // 応答だけが払うように最後に置く
+        if status_forbids_compression(status)
+            || response_headers
+                .into_iter()
+                .any(|(n, v)| header_forbids_compression(n, v))
+        {
+            return None;
+        }
+        Some(encoding)
+    }
+}
+
+// B-1266・B-1267: 中継・静的配信（`should_compress`）とハンドラの応答（`api::compress`）で同じ決まりを使う
+
+/// このステータスの応答は圧縮しない: 本文の無いもの（1xx・204・304）と、部分の応答（206）
+pub(crate) fn status_forbids_compression(status: u16) -> bool {
+    status < 200 || matches!(status, 204 | 206 | 304)
+}
+
+/// この応答ヘッダの行があれば圧縮しない: `Content-Range`（範囲は、送る表現のバイトの位置を指す）と
+/// `Cache-Control: no-transform`（RFC 9110 §7.7）。確保しない
+pub(crate) fn header_forbids_compression(name: &[u8], value: &[u8]) -> bool {
+    name.eq_ignore_ascii_case(b"content-range")
+        || (name.eq_ignore_ascii_case(b"cache-control")
+            && value.split(|&b| b == b',').any(|directive| {
+                directive
+                    .split(|&b| b == b'=')
+                    .next()
+                    .unwrap_or_default()
+                    .trim_ascii()
+                    .eq_ignore_ascii_case(b"no-transform")
+            }))
+}
+
+/// 圧縮した応答の ETag を弱くする（強い検証子は表現のバイト列ごとのもの。RFC 9110 §8.8.3）。圧縮した応答にだけ呼ぶ
+// B-1268: ヘッダの組の形が経路ごとに違う（`Bytes`・`Vec<u8>`）ので型に依らない
+#[cfg(any(feature = "http2", feature = "http3"))]
+pub(crate) fn weaken_etags<N: AsRef<[u8]>, V: AsRef<[u8]> + From<Vec<u8>>>(headers: &mut [(N, V)]) {
+    for (name, value) in headers {
+        if name.as_ref().eq_ignore_ascii_case(b"etag") && !value.as_ref().starts_with(b"W/") {
+            *value = V::from([&b"W/"[..], value.as_ref()].concat());
+        }
     }
 }
 
@@ -1022,6 +1070,8 @@ mod client_accept_tests {
                 Some(b"text/html"),
                 Some(4096),
                 None,
+                200,
+                [],
             )
         };
         assert_eq!(pick(b"zstd, br"), None);
@@ -1039,12 +1089,81 @@ mod client_accept_tests {
         let all = ClientAccept::ALL;
         if cfg.compressible_types.iter().any(|t| t == "image/svg+xml") {
             assert!(cfg
-                .should_compress(all, Some(b"image/svg+xml"), Some(4096), None)
+                .should_compress(all, Some(b"image/svg+xml"), Some(4096), None, 200, [])
                 .is_some());
         }
         assert!(cfg
-            .should_compress(all, Some(b"image/png"), Some(4096), None)
+            .should_compress(all, Some(b"image/png"), Some(4096), None, 200, [])
             .is_none());
+    }
+
+    // B-1266・B-1267: 部分の応答と no-transform の応答は圧縮しない。ほかの指示・似た名前は止めない
+    #[cfg(feature = "compression")]
+    #[test]
+    fn b1266_status_and_headers_forbid_compression() {
+        let cfg = CompressionConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let pick = |status: u16, headers: &[(&[u8], &[u8])]| {
+            cfg.should_compress(
+                ClientAccept::parse(b"gzip"),
+                Some(b"text/plain"),
+                Some(4096),
+                None,
+                status,
+                headers.iter().copied(),
+            )
+        };
+        let gzip = Some(AcceptedEncoding::Gzip);
+        assert_eq!(pick(200, &[]), gzip);
+        assert_eq!(pick(201, &[]), gzip);
+        assert_eq!(pick(404, &[]), gzip);
+        for status in [100u16, 101, 204, 206, 304] {
+            assert_eq!(pick(status, &[]), None, "{status}");
+        }
+        let forbidding: [&[(&[u8], &[u8])]; 7] = [
+            &[(b"Content-Range", b"bytes 0-1/4096")],
+            &[(b"content-range", b"bytes */4096")],
+            &[(b"Cache-Control", b"no-transform")],
+            &[(b"cache-control", b"public, No-Transform , max-age=60")],
+            &[(b"Cache-Control", b"max-age=60,no-transform")],
+            &[(b"Cache-Control", b"NO-TRANSFORM\t")],
+            &[
+                (b"Cache-Control", b"max-age=60"),
+                (b"Cache-Control", b"no-transform"),
+            ],
+        ];
+        for headers in forbidding {
+            assert_eq!(pick(200, headers), None, "{headers:?}");
+        }
+        let allowing: [&[(&[u8], &[u8])]; 5] = [
+            &[(b"Cache-Control", b"max-age=60, public")],
+            &[(b"Cache-Control", b"x-no-transform-ext, no-transformation")],
+            &[(b"Cache-Control", b"")],
+            &[(b"X-Cache-Control", b"no-transform")],
+            &[(b"Accept-Ranges", b"bytes")],
+        ];
+        for headers in allowing {
+            assert_eq!(pick(200, headers), gzip, "{headers:?}");
+        }
+    }
+
+    // B-1268: 強い ETag だけを弱くする
+    #[cfg(any(feature = "http2", feature = "http3"))]
+    #[test]
+    fn b1268_only_strong_etags_are_weakened() {
+        let mut headers: Vec<(Vec<u8>, Vec<u8>)> = [
+            (&b"ETag"[..], &b"\"abc\""[..]),
+            (b"etag", b"W/\"def\""),
+            (b"x-etag", b"\"ghi\""),
+        ]
+        .iter()
+        .map(|(n, v)| (n.to_vec(), v.to_vec()))
+        .collect();
+        weaken_etags(&mut headers);
+        let values: Vec<&[u8]> = headers.iter().map(|(_, v)| v.as_slice()).collect();
+        assert_eq!(values, [&b"W/\"abc\""[..], b"W/\"def\"", b"\"ghi\""]);
     }
 
     #[test]
