@@ -633,3 +633,84 @@ fn b1151_inbound_refuses_only_an_unreadable_first_policy() {
         }
     });
 }
+
+/// 見直しの確かめ（入れない）: 上限を超えた接続は、既定のポリシーが許可でも、アプリへ届かない
+#[test]
+fn rm30_an_inbound_connection_over_the_cap_does_not_reach_the_app() {
+    run(async {
+        let (dst, hits) = echo(b'D');
+        let ctl = Control::unreachable("all-unauthenticated");
+        in_target(dst.port());
+        let held: Vec<_> = (0..MAX_WAITING).map_while(|_| Waiting::enter()).collect();
+        assert!(!knock(&ctl.cfg, dst).await, "reached the app");
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        drop(held);
+        // 枠が空けば、3 秒の後に既定のポリシーで通る
+        assert!(knock(&ctl.cfg, dst).await);
+    });
+}
+
+/// 見直しの確かめ（入れない）: inbound の待ちが枠を使い切っても、outbound の新しい宛先は待てるか
+#[test]
+fn rm30_inbound_waiters_leave_room_for_outbound() {
+    run(async {
+        let port = 21;
+        in_target(port);
+        for _ in 0..MAX_WAITING {
+            crate::runtime::spawn(async move {
+                let _ = inbound(port).await;
+            });
+        }
+        wait_for("the waiters", || WAITING.get() == MAX_WAITING).await;
+        let dst: SocketAddr = "192.0.2.130:1001".parse().unwrap();
+        let t = target(dst);
+        crate::runtime::spawn(async move {
+            crate::runtime::time::sleep(Duration::from_millis(20)).await;
+            t.cfg.store(Some(Arc::new(OutCfg::Opaque(refuse_tcp()))));
+        });
+        assert!(
+            outbound(dst).await.is_some(),
+            "an outbound connection was closed because inbound connections are waiting"
+        );
+    });
+}
+
+/// 見直しの確かめ（入れない）: 管理ポートへの HTTP/2 の接続 1 本が使う枠
+#[test]
+fn rm30_one_admin_connection_holds_one_place() {
+    run(async {
+        let cfg = Arc::new(Config::for_test("deny"));
+        let _ = conn::CONFIG.set(cfg.clone());
+        in_target(cfg.admin_addr.port());
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let (s, _) = l.accept().unwrap();
+        crate::runtime::spawn(async move {
+            let peer = "10.1.2.3:4000".parse().unwrap();
+            let dst = "10.0.0.5:4191".parse().unwrap();
+            crate::mesh::linkerd::admin::serve(&cfg, rt(s), peer, dst).await;
+        });
+        let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+        out.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        // GET http://a/metrics
+        let block = b"\x82\x86\x04\x08/metrics\x01\x01a";
+        for i in 0..100u32 {
+            out.extend_from_slice(&[0, 0, block.len() as u8, 1, 5]);
+            out.extend_from_slice(&(2 * i + 1).to_be_bytes());
+            out.extend_from_slice(block);
+        }
+        c.write_all(&out).unwrap();
+        let start = Instant::now();
+        while WAITING.get() < 100 && start.elapsed() < Duration::from_secs(2) {
+            crate::runtime::time::sleep(Duration::from_millis(2)).await;
+        }
+        let open = WAITING.get();
+        drop(c);
+        crate::runtime::time::sleep(Duration::from_millis(300)).await;
+        let closed = WAITING.get();
+        assert!(
+            open == 1,
+            "one connection holds {open} places, and {closed} after it was closed"
+        );
+    });
+}
