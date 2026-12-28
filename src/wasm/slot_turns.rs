@@ -213,8 +213,9 @@ pub(super) struct SlotWait {
 impl SlotWait {
     /// `share` は [`super::resident_set::EngineResidents::share`]。`None` は使い回すインスタンス（足してある枠を使うので並ばない）
     pub(super) fn new(share: Option<usize>) -> Self {
+        let _ = share;
         Self {
-            share,
+            share: None,
             seat: None,
             since: None,
             nap_at: None,
