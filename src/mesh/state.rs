@@ -129,10 +129,13 @@ impl Registry {
 pub struct MeshState {
     pub listeners: ArcSwap<ListenerTable>,
     pub registry: Mutex<Registry>,
-    /// 最初の LDS・CDS が届いたか（`/ready`・pilot-agent の準備確認）
+    /// 最初の LDS・CDS が届いたか（`/ready`・pilot-agent の準備確認）。LDS は、当たらない・閉じた受け口を待つ物が
+    /// 無くなるまで真にしない（B-1175）
     pub lds_ready: AtomicBool,
     pub cds_ready: AtomicBool,
     pub lds_updates: AtomicU64,
+    /// 待つ受け口の無い状態で処理した LDS の応答の数（`/stats` の `update_success`。B-1175）
+    pub lds_success: AtomicU64,
     pub lds_rejected: AtomicU64,
     pub cds_updates: AtomicU64,
     pub cds_rejected: AtomicU64,
@@ -151,6 +154,7 @@ pub static STATE: Lazy<MeshState> = Lazy::new(|| MeshState {
     lds_ready: AtomicBool::new(false),
     cds_ready: AtomicBool::new(false),
     lds_updates: AtomicU64::new(0),
+    lds_success: AtomicU64::new(0),
     lds_rejected: AtomicU64::new(0),
     cds_updates: AtomicU64::new(0),
     cds_rejected: AtomicU64::new(0),

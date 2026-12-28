@@ -474,7 +474,7 @@ pub fn envoy_stats_text(filter: Option<&str>) -> String {
         ),
         (
             "listener_manager.lds.update_success".into(),
-            st.lds_updates.load(Ordering::Relaxed) as i64,
+            st.lds_success.load(Ordering::Relaxed) as i64,
         ),
         (
             "listener_manager.lds.update_rejected".into(),

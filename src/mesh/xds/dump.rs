@@ -196,6 +196,17 @@ fn endpoints_json(la: &p::ClusterLoadAssignment) -> Value {
     })
 }
 
+/// 理由の在る物を 1 行にして `error_state` に書く（制御文字は出さず、長さは上限まで）
+// B-1175
+fn set_error_state(entry: &mut Value, parts: &[Option<&String>]) {
+    let parts: Vec<&str> = parts.iter().filter_map(|p| p.map(String::as_str)).collect();
+    if !parts.is_empty() {
+        let details =
+            crate::config::bounded_line(&parts.join("; "), crate::config::MAX_LOAD_ERROR_BYTES);
+        entry["error_state"] = json!({"details": details});
+    }
+}
+
 /// `config_dump`（`?resource=` は無視して全部を出す。`include_eds` で EDS も）。
 pub fn config_dump(query: &str) -> String {
     let raw = RAW.lock().unwrap_or_else(|e| e.into_inner());
@@ -207,10 +218,11 @@ pub fn config_dump(query: &str) -> String {
             let (v, l) = &raw.listeners[*n];
             let mut entry =
                 json!({"name": n, "active_state": {"version_info": v, "listener": listener_json(l)}});
-            // 鎖かルートを閉じて当てたリスナーは、閉じた理由も出す
-            if let Some(c) = raw.closed_listeners.get(*n) {
-                entry["error_state"] = json!({"details": c});
-            }
+            // 鎖かルートを閉じて当てたリスナーは閉じた理由を、更新を断ったリスナーは拒否の文も出す
+            set_error_state(
+                &mut entry,
+                &[raw.listener_errors.get(*n), raw.closed_listeners.get(*n)],
+            );
             entry
         })
         .collect();
@@ -220,28 +232,60 @@ pub fn config_dump(query: &str) -> String {
         .iter()
         .map(|n| {
             let (v, c) = &raw.clusters[*n];
-            json!({"version_info": v, "cluster": cluster_json(c)})
+            let mut entry = json!({"version_info": v, "cluster": cluster_json(c)});
+            set_error_state(&mut entry, &[raw.cluster_errors.get(*n)]);
+            entry
+        })
+        .collect();
+    // B-1175: 一度も当たらず断っている物は、動いている物と分けて出す
+    let warming: Vec<Value> = raw
+        .cluster_errors
+        .iter()
+        .filter(|(n, _)| !raw.clusters.contains_key(*n))
+        .map(|(n, e)| {
+            let mut entry = json!({"cluster": {"@type": p::TYPE_CLUSTER, "name": n}});
+            set_error_state(&mut entry, &[Some(e)]);
+            entry
         })
         .collect();
     let mut rnames: Vec<&String> = raw.routes.keys().collect();
     rnames.sort();
-    let routes: Vec<Value> = rnames
+    let mut routes: Vec<Value> = rnames
         .iter()
         .map(|n| {
             let (v, r) = &raw.routes[*n];
-            json!({"version_info": v, "route_config": route_json(r)})
+            let mut entry = json!({"version_info": v, "route_config": route_json(r)});
+            set_error_state(&mut entry, &[raw.route_errors.get(*n)]);
+            entry
         })
         .collect();
+    for (n, e) in &raw.route_errors {
+        if !raw.routes.contains_key(n) {
+            let mut entry = json!({"route_config": {"@type": p::TYPE_ROUTE, "name": n}});
+            set_error_state(&mut entry, &[Some(e)]);
+            routes.push(entry);
+        }
+    }
     // B-1111: 当てた版の無いまま断ったリスナー（宛先への接続は閉じている）
     for (name, addr) in &raw.refused_listeners {
-        let details = format!("rejected: connections to {addr} are closed");
-        listeners.push(json!({"name": name, "error_state": {"details": details}}));
+        let closed = format!("rejected: connections to {addr} are closed");
+        let mut entry = json!({"name": name});
+        set_error_state(&mut entry, &[Some(&closed), raw.listener_errors.get(name)]);
+        listeners.push(entry);
+    }
+    // B-1175: ほかの、一度も当たらず断っているリスナー（bind する物・内部の物・復号できない物）
+    for (name, e) in &raw.listener_errors {
+        if !raw.listeners.contains_key(name) && !raw.refused_listeners.contains_key(name) {
+            let mut entry = json!({"name": name});
+            set_error_state(&mut entry, &[Some(e)]);
+            listeners.push(entry);
+        }
     }
     let mut configs = vec![
         json!({"@type": "type.googleapis.com/envoy.admin.v3.BootstrapConfigDump", "bootstrap": {
             "node": {"id": crate::mesh::peer::local().map(|l| l.id.clone()).unwrap_or_default()}
         }}),
-        json!({"@type": "type.googleapis.com/envoy.admin.v3.ClustersConfigDump", "dynamic_active_clusters": clusters}),
+        json!({"@type": "type.googleapis.com/envoy.admin.v3.ClustersConfigDump", "dynamic_active_clusters": clusters, "dynamic_warming_clusters": warming}),
         json!({"@type": "type.googleapis.com/envoy.admin.v3.ListenersConfigDump", "dynamic_listeners": listeners}),
         json!({"@type": "type.googleapis.com/envoy.admin.v3.RoutesConfigDump", "dynamic_route_configs": routes}),
     ];
