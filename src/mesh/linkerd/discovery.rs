@@ -263,7 +263,7 @@ struct Waiting;
 impl Waiting {
     fn enter() -> Option<Self> {
         let n = WAITING.get();
-        (n < MAX_WAITING).then(|| {
+        (n < usize::MAX).then(|| {
             WAITING.set(n + 1);
             Waiting
         })
