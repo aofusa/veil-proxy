@@ -2,11 +2,12 @@
 # Linkerd のサイドカー（linkerd2-proxy）を veil にした E2E（F-223・F-225）。kind の上の Linkerd（制御プレーンは本家）で
 # 本家の linkerd2-proxy の Pod と veil の Pod を動かし、Linkerd のタスクを試す。
 #
-#   tools/k8s/linkerd-e2e.sh <stock|veil|mixed> <smoke|tasks|ops|certs|viz|egress|all> [--keep]
+#   tools/k8s/linkerd-e2e.sh <stock|veil|mixed> <smoke|tasks|ops|outage|certs|viz|egress|all> [--keep]
 #   tools/k8s/linkerd-e2e.sh veil fixtures [--keep]
 #
 #   fixtures: policy と destination の制御プレーンの応答を控えとして保存する（tests/fixtures/linkerd/<版>/。all には入らない。
 #             保存先の根は MESH_FIXTURES_OUT）
+#   outage: ポリシーの制御プレーン（linkerd-destination）を 0 台にして、戻す。client のプロキシが veil の時だけ
 #   egress: EgressNetwork の Deny と、HTTPRoute・TLSRoute の hostnames。クラスタの外の宛先は docker の内部ネットワークに作る
 #
 #   stock: 全 Pod が本家の linkerd2-proxy（台本の正しさの確認）
@@ -505,6 +506,107 @@ ops() {
   if [ $((SECONDS - start)) -lt 60 ]; then ok "pod terminates promptly on SIGTERM ($((SECONDS - start))s)"; else bad "pod termination took $((SECONDS - start))s"; fi
   out="$(kubectl -n "$NS" exec deploy/whoami -c linkerd-proxy -- /usr/lib/linkerd/linkerd2-proxy --version 2>/dev/null || true)"
   case "$out" in *veil*) is_veil whoami && ok "linkerd2-proxy --version reports veil" ;; esac
+}
+
+# ---------------------------------------------------------------------------
+# outage: ポリシーの制御プレーンに届かない間の outbound（B-1151）
+# ---------------------------------------------------------------------------
+
+policy_gone() {
+  local pods
+  pods="$(kubectl -n linkerd get pod -l linkerd.io/control-plane-component=destination -o name)" && [ -z "$pods" ]
+}
+policy_down() {
+  # 0 台のまま残っていた時（前の回の中断）は 1 台に戻す
+  OUTAGE_REPLICAS="$(kubectl -n linkerd get deploy/linkerd-destination -o jsonpath='{.spec.replicas}')"
+  case "$OUTAGE_REPLICAS" in ''|0) OUTAGE_REPLICAS=1 ;; esac
+  # 途中で止められても、制御プレーンを 0 台のまま残さない
+  trap policy_up EXIT
+  kubectl -n linkerd scale deploy/linkerd-destination --replicas=0 >/dev/null || return 1
+  retry 120 policy_gone
+}
+policy_up() {
+  trap - EXIT
+  kubectl -n linkerd scale deploy/linkerd-destination --replicas="$OUTAGE_REPLICAS" >/dev/null \
+    && kubectl -n linkerd rollout status deploy/linkerd-destination --timeout=300s >/dev/null
+}
+
+# outage_get <cexec|pexec> <host>: 応答の HTTP の状態と、curl の終了コード（52・56 = 応答の無いまま閉じられた）
+outage_get() {
+  "$1" sh -c "curl -s -m 10 -o /dev/null -w '%{http_code}' http://$2/; echo \" rc=\$?\"" 2>/dev/null
+}
+outage_is() { [ "$(outage_get "$1" "$2")" = "$3" ]; } # outage_is <cexec|pexec> <host> <want>
+# outage_mtls <host>: client からの要求が、client の ID の mTLS で届く
+outage_mtls() { cexec curl -s -m 10 "http://$1/" 2>/dev/null | grep -i "^L5d-Client-Id: client.$NS.serviceaccount" >/dev/null; }
+
+outage() {
+  log "outage ($MODE)"
+  if ! is_veil client; then echo "  skip outage: the client's proxy is not veil"; return; fi
+  local i out n
+  # outage-new は、制御プレーンが落ちるまで client から 1 度も繋がない宛先（ClusterIP が別なので、購読も別）。中身は whoami と同じ
+  cat <<EOF | kubectl -n "$NS" apply -f - >/dev/null
+apiVersion: v1
+kind: Service
+metadata: {name: outage-new}
+spec:
+  selector: {app: whoami}
+  ports: [{name: http, port: 80}]
+EOF
+  if retry 60 outage_mtls whoami && retry 60 outage_is pexec "outage-new.$NS" "200 rc=0"; then
+    if policy_down; then
+      # 対照: 宛先とその経路は生きている（下の失敗が、宛先の不調ではない事）
+      out="$(outage_get pexec "outage-new.$NS")"
+      if [ "$out" = "200 rc=0" ]; then ok "outage: the new destination answers a pod outside the mesh"; else bad "outage: the new destination from outside the mesh: $out"; fi
+      n=0
+      for i in 1 2 3; do
+        out="$(outage_get cexec outage-new)"
+        case "$out" in "000 rc=52"|"000 rc=56") n=$((n+1)) ;; *) echo "      attempt $i: $out" ;; esac
+      done
+      if [ $n = 3 ]; then ok "outage: connections to a new destination are closed, not sent in plaintext"; else bad "outage: $n/3 connections to a new destination were closed"; fi
+      n=0
+      for i in 1 2 3 4 5; do outage_mtls whoami && n=$((n+1)); done
+      if [ $n = 5 ]; then ok "outage: a known destination keeps working with mTLS"; else bad "outage: known destination: $n/5"; fi
+    else
+      bad "outage: linkerd-destination did not scale down"
+    fi
+    if policy_up; then ok "outage: linkerd-destination is back"; else bad "outage: linkerd-destination did not come back"; fi
+    if retry 90 outage_mtls outage-new; then ok "outage: the new destination works with mTLS once its policy arrives"; else bad "outage: new destination after the outage: $(outage_get cexec outage-new)"; fi
+  else
+    bad "outage: the destinations do not answer before the outage"
+  fi
+  kubectl -n "$NS" delete svc outage-new >/dev/null 2>&1
+  outage_first_request
+}
+
+# 起動の直後の outbound: アプリが起動と同時に送り始め、最初に 200 で返った応答を残す。whoami は受けた要求のヘッダを返すので、
+# 自分の ID が無ければ、ポリシーより先に平文で出ていた
+outage_first_request() {
+  local out=""
+  cat <<EOF | kubectl -n "$NS" apply -f - >/dev/null
+apiVersion: v1
+kind: Pod
+metadata:
+  name: outage-first
+  annotations: {$(proxy_ann client)}
+spec:
+  serviceAccountName: client
+  terminationGracePeriodSeconds: 1
+  containers:
+  - name: curl
+    image: curlimages/curl:latest
+    imagePullPolicy: IfNotPresent
+    command: ["sh", "-c", "n=1; until curl -sf -m 10 -o /tmp/body http://whoami/; do n=\$((n+1)); sleep 0.2; done; echo attempt \$n; cat /tmp/body; echo end-of-body; exec sleep 3600"]
+EOF
+  first_done() { out="$(kubectl -n "$NS" logs outage-first -c curl 2>/dev/null)" && echo "$out" | grep end-of-body >/dev/null; }
+  retry 120 first_done || true
+  if echo "$out" | grep -i "^L5d-Client-Id: client.$NS.serviceaccount" >/dev/null; then
+    ok "the first answered request of a new pod went out with mTLS ($(echo "$out" | head -1))"
+  else
+    bad "the first answered request of a new pod: $(echo "$out" | head -5)"
+    kubectl -n "$NS" get pod outage-first -o wide 2>&1 | sed 's/^/      /'
+    kubectl -n "$NS" logs outage-first -c linkerd-proxy --tail=20 2>&1 | sed 's/^/      /'
+  fi
+  kubectl -n "$NS" delete pod outage-first --wait=false >/dev/null 2>&1
 }
 
 # viz の確認（emojivoto・booksapp。linkerd viz stat / edges / tap / top）
@@ -1201,11 +1303,12 @@ case "$SUITE" in
   smoke) smoke ;;
   tasks) tasks ;;
   ops) ops ;;
+  outage) outage ;;
   viz) viz ;;
   certs) certs ;;
   egress) egress ;;
   fixtures) fixtures ;;
-  all) smoke; tasks; ops; certs; viz; egress ;;
+  all) smoke; tasks; ops; outage; certs; viz; egress ;;
 esac
 cleanup
 echo "== $MODE/$SUITE: pass=$PASS $([ $FAIL = 0 ] && echo ALL OK || echo FAILED)"

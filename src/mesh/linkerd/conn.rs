@@ -166,8 +166,8 @@ pub(super) async fn outbound(cfg: &Config, stream: TcpStream, peer: SocketAddr, 
             }
         }
         Some(OutCfg::Opaque(tp)) => relay(ds, tp, dst).await,
-        // ポリシーが届かなかった: 元の宛先へそのまま
-        None => relay(ds, &discovery::app_tcp(cfg), dst).await,
+        // B-1151: ポリシーが届いていない。拒否や mTLS を外さないよう、元の宛先へ平文で送らずに閉じる
+        None => ftlog::debug!("[linkerd] {} to {} closed: no policy yet", peer, dst),
     }
 }
 

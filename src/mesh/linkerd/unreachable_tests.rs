@@ -1,0 +1,486 @@
+//! B-1151・B-1026: ポリシーが届かない・読めない間の扱い。偽の制御プレーン（平文の HTTP/2）の答えを、本物の購読
+//! （[`watch_outbound`]・[`watch_inbound`]）に読ませ、接続を `conn::outbound`・`conn::inbound` に通して見る。
+
+// 理由付き allow: 試験の制御プレーンは、別のスレッドの同期のソケット（データプレーンの外）
+#![allow(clippy::disallowed_methods)]
+
+use super::failure_tests::{
+    backend, dial, echo, exchange, first, forbidden, forward, no_runtime, opaque, policy, target,
+};
+use super::route_hosts_tests::authz;
+use super::*;
+use crate::http2::frame::{Frame, FrameDecoder, FrameEncoder};
+use crate::http2::hpack::HpackEncoder;
+use crate::http2::settings::defaults;
+use crate::mesh::linkerd::conn;
+use crate::mesh::testing::rt;
+use crate::mesh::wire::take_told;
+use futures::future::join_all;
+use prost::Message;
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::sync::atomic::AtomicUsize;
+
+/// 応答 1 つの中身
+#[derive(Clone)]
+enum Act {
+    /// gRPC のメッセージ 1 つ
+    Message(Vec<u8>),
+    /// grpc-status で終える（grpc-message は購読ごとに違う）
+    Status(u32),
+    /// gRPC でない HTTP の応答で終える
+    Http(&'static [u8]),
+    /// RST_STREAM
+    Reset,
+}
+use Act::{Http, Message as Msg, Reset, Status};
+
+/// protobuf として読めないメッセージ
+fn bad() -> Act {
+    Msg(vec![0xff])
+}
+
+/// 購読 1 回への答え。終わりの無い物は、ストリームを開いたままにする
+type Answer = Vec<Act>;
+
+struct Control {
+    cfg: Arc<Config>,
+    /// 購読ごとの答え。最後の物は繰り返す
+    answers: Arc<Mutex<VecDeque<Answer>>>,
+    /// 答え終えた購読の数
+    served: Arc<AtomicUsize>,
+}
+
+impl Control {
+    /// `answers` を順に答える制御プレーン
+    fn new(default_policy: &str, answers: Vec<Answer>) -> Self {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let c = std::net::TcpStream::connect(addr).unwrap();
+        let (s, _) = l.accept().unwrap();
+        let ctl = Self::at(addr, default_policy);
+        *ctl.answers.lock().unwrap() = answers.into();
+        control::use_plain_connection(&policy_target(&ctl.cfg), rt(c));
+        let (answers, served) = (ctl.answers.clone(), ctl.served.clone());
+        std::thread::spawn(move || serve(s, &answers, &served));
+        ctl
+    }
+
+    /// 繋がらない制御プレーン
+    fn unreachable(default_policy: &str) -> Self {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        Self::at(l.local_addr().unwrap(), default_policy)
+    }
+
+    fn at(addr: SocketAddr, default_policy: &str) -> Self {
+        let mut cfg = Config::for_test(default_policy);
+        cfg.policy_addr = addr.to_string();
+        Control {
+            cfg: Arc::new(cfg),
+            answers: Default::default(),
+            served: Default::default(),
+        }
+    }
+
+    /// 次の購読から `answer` を答える
+    fn answer(&self, answer: Answer) {
+        *self.answers.lock().unwrap() = VecDeque::from([answer]);
+    }
+
+    /// 購読があと `n` 回答えられ、その答えが処理されるまで待つ（次の購読は、前の答えの処理の後に来る）
+    async fn settle(&self, n: usize) {
+        let want = self.served.load(Ordering::SeqCst) + n + 1;
+        wait_for("the subscriptions", || {
+            self.served.load(Ordering::SeqCst) >= want
+        })
+        .await;
+    }
+}
+
+async fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "timed out: {what}"
+        );
+        crate::runtime::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// 偽の制御プレーンの接続 1 本。相手が閉じるまで、要求が終わったストリームへ順に答える
+fn serve(
+    mut s: std::net::TcpStream,
+    answers: &Mutex<VecDeque<Answer>>,
+    served: &AtomicUsize,
+) -> Option<()> {
+    let enc = FrameEncoder::new(defaults::MAX_FRAME_SIZE);
+    let dec = FrameDecoder::new(1 << 20);
+    let mut hpack = HpackEncoder::new(4096);
+    s.read_exact(&mut [0u8; 24]).ok()?;
+    s.write_all(&enc.encode_settings(&[], false)).ok()?;
+    loop {
+        let mut h = [0u8; 9];
+        s.read_exact(&mut h).ok()?;
+        let header = dec.decode_header(&h).ok()?;
+        let mut payload = vec![0u8; header.length as usize];
+        s.read_exact(&mut payload).ok()?;
+        let id = match dec.decode(&header, &payload).ok()? {
+            Frame::Settings { ack: false, .. } => {
+                s.write_all(&enc.encode_settings_ack()).ok()?;
+                continue;
+            }
+            Frame::Data {
+                stream_id,
+                end_stream: true,
+                ..
+            } => stream_id,
+            _ => continue,
+        };
+        let answer = {
+            let mut q = answers.lock().unwrap();
+            if q.len() > 1 {
+                q.pop_front()?
+            } else {
+                q.front()?.clone()
+            }
+        };
+        let nth = served.fetch_add(1, Ordering::SeqCst).to_string();
+        let mut out = Vec::new();
+        let mut opened = false;
+        let mut head = |out: &mut Vec<u8>, fields: &[(&[u8], &[u8])], end| {
+            let fields: Vec<_> = fields.iter().map(|(n, v)| (*n, *v, false)).collect();
+            let block = hpack.encode(&fields).unwrap();
+            enc.encode_headers_into(out, id, &block, end, true, None);
+        };
+        const OK: (&[u8], &[u8]) = (b":status", b"200");
+        for act in answer {
+            match act {
+                Msg(m) => {
+                    if !std::mem::replace(&mut opened, true) {
+                        head(&mut out, &[OK], false);
+                    }
+                    let mut frame = vec![0];
+                    frame.extend((m.len() as u32).to_be_bytes());
+                    frame.extend(m);
+                    enc.encode_data_into(&mut out, id, &frame, false);
+                }
+                Status(code) => {
+                    let code = code.to_string();
+                    let status: [(&[u8], &[u8]); 3] = [
+                        OK,
+                        (b"grpc-status", code.as_bytes()),
+                        (b"grpc-message", nth.as_bytes()),
+                    ];
+                    // メッセージの後ならトレーラー、前なら HEADERS だけの応答
+                    head(&mut out, &status[usize::from(opened)..], true);
+                }
+                Http(status) => head(&mut out, &[(b":status", status)], true),
+                Reset => out.extend(enc.encode_rst_stream(id, 2)),
+            }
+        }
+        s.write_all(&out).ok()?;
+    }
+}
+
+fn run<F: std::future::Future<Output = ()> + 'static>(f: F) {
+    if no_runtime() {
+        return;
+    }
+    super::super::identity::READY.store(true, Ordering::Relaxed);
+    crate::runtime::block_on(f);
+    crate::runtime::shutdown_thread();
+}
+
+/// `dst` へ送る L4 のポリシー（`deny` なら拒否）
+fn out_policy(dst: SocketAddr, deny: bool) -> Act {
+    let filters = if deny { vec![forbidden()] } else { Vec::new() };
+    let kind = opaque(&filters, first(vec![backend(forward(dst), &[])]));
+    Msg(policy(Some(kind)).encode_to_vec())
+}
+
+/// L4 のポートのポリシー（`open` なら誰でも許す）
+fn in_policy(open: bool) -> Act {
+    let srv = p::Server {
+        protocol: Some(p::InboundProtocol {
+            kind: Some(p::inbound_protocol::Kind::Opaque(p::Empty {})),
+        }),
+        authorizations: open.then(|| authz(None)).into_iter().collect(),
+        ..Default::default()
+    };
+    Msg(srv.encode_to_vec())
+}
+
+/// 警告の行のうち、`what` のもの
+fn told_about(told: &std::collections::BTreeSet<String>, what: &str) -> Vec<String> {
+    let what = format!("{what}: ");
+    told.iter().filter(|l| l.contains(&what)).cloned().collect()
+}
+
+/// 誤りの種類が、呼び手まで残る
+#[test]
+fn b1151_call_errors_keep_their_kind() {
+    run(async {
+        let ctl = Control::new(
+            "deny",
+            vec![
+                vec![Status(14)],
+                vec![in_policy(true), Status(5)],
+                vec![bad()],
+                vec![Http(b"503")],
+                vec![Reset],
+                vec![Status(0)],
+                vec![],
+            ],
+        );
+        let ct = policy_target(&ctl.cfg);
+        let subscribe = || async {
+            control::call(&ct, INBOUND_WATCH, &p::PortSpec::default())
+                .await
+                .unwrap()
+        };
+        async fn next(c: &mut control::Call) -> Result<Option<p::Server>, CallError> {
+            c.next(Duration::from_millis(500)).await
+        }
+        let status = |code, n: &str| Err(CallError::Status(code, n.into()));
+        assert_eq!(next(&mut subscribe().await).await, status(14, "0"));
+        let mut c = subscribe().await;
+        assert!(matches!(next(&mut c).await, Ok(Some(_))));
+        assert_eq!(next(&mut c).await, status(5, "1"));
+        let got = next(&mut subscribe().await).await;
+        assert!(matches!(got, Err(CallError::Decode(_))), "{got:?}");
+        for name in ["HTTP 503", "reset"] {
+            let got = next(&mut subscribe().await).await;
+            assert!(matches!(got, Err(CallError::Other(_))), "{name}: {got:?}");
+        }
+        assert_eq!(next(&mut subscribe().await).await, Ok(None));
+        // 期限
+        let got = next(&mut subscribe().await).await;
+        assert!(matches!(got, Err(CallError::Other(_))), "{got:?}");
+    });
+}
+
+/// 元の宛先へ送るのは、制御プレーンが「無い」と答えた時だけ。ほかの間は待ってから閉じ、ポリシーが届けば次の接続から動く
+#[test]
+fn b1151_only_an_absent_policy_passes_to_the_destination() {
+    run(async {
+        let cases = [
+            ("not found", Some(vec![Status(5)]), true),
+            ("unimplemented", Some(vec![Status(12)]), true),
+            ("deadline exceeded", Some(vec![Status(4)]), false),
+            ("permission denied", Some(vec![Status(7)]), false),
+            ("unavailable", Some(vec![Status(14)]), false),
+            ("undecodable", Some(vec![bad()]), false),
+            ("HTTP 404", Some(vec![Http(b"404")]), false),
+            ("reset", Some(vec![Reset]), false),
+            ("ended without a policy", Some(vec![Status(0)]), false),
+            ("silent", Some(vec![]), false),
+            ("unreachable", None, false),
+        ];
+        join_all(cases.into_iter().map(|(name, answer, passes)| async move {
+            let (dst, passed) = echo(b'D');
+            let arrives = answer.as_ref().is_some_and(|a| !a.is_empty());
+            let ctl = match answer {
+                Some(a) => Control::new("all-unauthenticated", vec![a]),
+                None => Control::unreachable("all-unauthenticated"),
+            };
+            let t = target(dst);
+            crate::runtime::spawn(watch_outbound(ctl.cfg.clone(), dst));
+            let got = dial(dst, b"ping", true).await;
+            if passes {
+                assert_eq!(got, b"Dping", "{name}");
+                return;
+            }
+            assert_eq!(got, b"", "{name}");
+            assert_eq!(
+                passed.load(Ordering::SeqCst),
+                0,
+                "{name}: reached in plaintext"
+            );
+            if arrives {
+                ctl.answer(vec![out_policy(dst, false)]);
+                wait_for(name, || t.cfg.load().is_some()).await;
+                assert_eq!(dial(dst, b"ping", true).await, b"Dping", "{name}");
+            }
+        }))
+        .await;
+    });
+}
+
+/// 「無い」の答えの後に読めないポリシーが届けば、素通しを続けない。「無い」の後に届かなくなっただけなら、前の答えのまま
+#[test]
+fn b1151_an_unreadable_policy_ends_the_pass_through() {
+    run(async {
+        let (dst, passed) = echo(b'D');
+        let ctl = Control::new("all-unauthenticated", vec![vec![Status(5)]]);
+        target(dst);
+        crate::runtime::spawn(watch_outbound(ctl.cfg.clone(), dst));
+        assert_eq!(dial(dst, b"ping", true).await, b"Dping");
+        ctl.answer(vec![Status(14)]);
+        ctl.settle(1).await;
+        assert_eq!(dial(dst, b"ping", true).await, b"Dping");
+        ctl.answer(vec![bad()]);
+        ctl.settle(1).await;
+        assert_eq!(dial(dst, b"ping", true).await, b"");
+        assert_eq!(passed.load(Ordering::SeqCst), 2);
+    });
+}
+
+/// 読めたポリシーの後は、読めない応答・切断・「無い」の答えのどれでも、前のポリシーのまま
+#[test]
+fn b1151_outbound_keeps_a_policy_it_has_read() {
+    run(async {
+        let cases = [
+            ("undecodable", false, bad(), bad()),
+            ("cut", false, Status(14), Status(14)),
+            ("denied, then absent", true, Status(0), Status(5)),
+        ];
+        join_all(
+            cases
+                .into_iter()
+                .map(|(name, deny, then, later)| async move {
+                    let (dst, passed) = echo(b'D');
+                    let ctl = Control::new(
+                        "all-unauthenticated",
+                        vec![vec![out_policy(dst, deny), then], vec![later]],
+                    );
+                    let t = target(dst);
+                    crate::runtime::spawn(watch_outbound(ctl.cfg.clone(), dst));
+                    ctl.settle(3).await;
+                    assert!(t.cfg.load().is_some(), "{name}");
+                    let want: &[u8] = if deny { b"" } else { b"Dping" };
+                    assert_eq!(dial(dst, b"ping", true).await, want, "{name}");
+                    assert_eq!(passed.load(Ordering::SeqCst), usize::from(!deny), "{name}");
+                }),
+        )
+        .await;
+    });
+}
+
+/// 読めない応答と、「無い」でない状態は、警告 1 回。「無い」・切断は警告に出さない
+#[test]
+fn b1151_a_failing_subscription_is_told_once() {
+    run(async {
+        let _ = take_told();
+        let cases = [
+            (bad(), "invalid message"),
+            (Status(14), "grpc-status 14"),
+            (Status(5), ""),
+            (Reset, ""),
+        ];
+        let lines = join_all(cases.into_iter().map(|(act, want)| async move {
+            let (dst, _) = echo(b'D');
+            let ctl = Control::new("deny", vec![vec![act]]);
+            target(dst);
+            in_target(dst.port());
+            crate::runtime::spawn(watch_outbound(ctl.cfg.clone(), dst));
+            ctl.settle(3).await;
+            let answer = ctl.answers.lock().unwrap()[0].clone();
+            let ctl = Control::new("deny", vec![answer]);
+            crate::runtime::spawn(watch_inbound(ctl.cfg.clone(), dst.port()));
+            ctl.settle(3).await;
+            (dst, want)
+        }))
+        .await;
+        let told = take_told();
+        for (dst, want) in lines {
+            for what in [
+                format!("outbound policy for {dst}"),
+                format!("inbound policy for port {}", dst.port()),
+            ] {
+                let got = told_about(&told, &what);
+                assert_eq!(got.len(), usize::from(!want.is_empty()), "{what}: {got:?}");
+                assert!(got.iter().all(|l| l.contains(want)), "{what}: {got:?}");
+            }
+        }
+    });
+}
+
+/// ポート `port` の設定の置き場
+fn in_target(port: u16) -> Arc<InPort> {
+    let new = Arc::new(InPort {
+        cfg: ArcSwapOption::empty(),
+    });
+    IN.rcu(|m| {
+        let mut m = (**m).clone();
+        m.insert(port, new.clone());
+        m
+    });
+    new
+}
+
+/// アプリ `dst` への接続を inbound の道に通し、アプリへ届いたか
+async fn knock(cfg: &Arc<Config>, dst: SocketAddr) -> bool {
+    let cfg = cfg.clone();
+    let serve = |s, peer| async move { conn::inbound(&cfg, s, peer, dst).await };
+    let got = exchange(&[b"\x00\x01ping"], true, serve).await;
+    assert!(got.is_empty() || got == b"D\x00\x01ping", "{got:?}");
+    !got.is_empty()
+}
+
+/// 最初の応答が読めなければ、既定のポリシーで許さずに断る。届かないだけなら既定のポリシー。読めたポリシーの後は、そのまま
+#[test]
+fn b1151_inbound_refuses_only_an_unreadable_first_policy() {
+    const ANY: &str = "all-unauthenticated";
+    run(async {
+        let kept = |open, then| vec![in_policy(open), then];
+        let cases = [
+            ("undecodable", ANY, vec![vec![bad()]], false),
+            ("unavailable", ANY, vec![vec![Status(14)]], true),
+            ("not found", ANY, vec![vec![Status(5)]], true),
+            ("reset", ANY, vec![vec![Reset]], true),
+            (
+                "undecodable after the default",
+                ANY,
+                vec![vec![Status(14)], vec![bad()]],
+                false,
+            ),
+            (
+                "undecodable, then unavailable",
+                ANY,
+                vec![vec![bad()], vec![Status(14)]],
+                false,
+            ),
+            (
+                "undecodable after a policy",
+                "deny",
+                vec![kept(true, bad()), vec![bad()]],
+                true,
+            ),
+            (
+                "cut after a policy",
+                ANY,
+                vec![kept(false, Status(0)), vec![Status(14)]],
+                false,
+            ),
+        ];
+        join_all(
+            cases
+                .into_iter()
+                .map(|(name, default, answers, open)| async move {
+                    let (dst, _) = echo(b'D');
+                    let ctl = Control::new(default, answers);
+                    in_target(dst.port());
+                    crate::runtime::spawn(watch_inbound(ctl.cfg.clone(), dst.port()));
+                    ctl.settle(3).await;
+                    assert_eq!(knock(&ctl.cfg, dst).await, open, "{name}");
+                    // 読めるポリシーが届けば、それで動く
+                    ctl.answer(vec![in_policy(!open)]);
+                    let start = std::time::Instant::now();
+                    while knock(&ctl.cfg, dst).await == open {
+                        assert!(start.elapsed() < Duration::from_secs(20), "{name}");
+                        crate::runtime::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }),
+        )
+        .await;
+        for (default, open) in [(ANY, true), ("deny", false)] {
+            let (dst, _) = echo(b'D');
+            let ctl = Control::unreachable(default);
+            let t = in_target(dst.port());
+            crate::runtime::spawn(watch_inbound(ctl.cfg.clone(), dst.port()));
+            wait_for("the default policy", || t.cfg.load().is_some()).await;
+            assert_eq!(knock(&ctl.cfg, dst).await, open, "unreachable, {default}");
+        }
+    });
+}
