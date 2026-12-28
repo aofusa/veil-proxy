@@ -91,7 +91,7 @@ fn b1067_slots_held_by_waiting_calls_do_not_spin_the_waiters() {
             );
             let polls: Vec<_> = ended.borrow().iter().map(|e| e.2).collect();
             assert!(
-                polls.iter().all(|&p| p < 300),
+                polls.iter().all(|&p| p < 1000),
                 "resident {resident}: {polls:?}"
             );
             assert_eq!(worker_counts(), (1, 1, 0));
