@@ -3,16 +3,14 @@
 
 use super::failure_tests::{
     backend, call_as, ctx, exchange, first, forward, grpc_failure, injector, no_runtime, policy,
-    sni_match, upstream,
+    raw, sni_match, upstream,
 };
 use super::*;
 use crate::mesh::l7::{self, ConnCtx, Decision, ReqView};
 use crate::mesh::testing;
-use prost::Message;
 
-fn hosts(names: &[&str]) -> Vec<p::HostMatch> {
-    let read = |n: &&str| p::HostMatch::decode(&sni_match(n)[..]).unwrap();
-    names.iter().map(read).collect()
+fn hosts(names: &[&str]) -> Vec<Bytes> {
+    names.iter().map(|n| sni_match(n).into()).collect()
 }
 
 fn named(name: &str) -> Option<p::Metadata> {
@@ -42,7 +40,7 @@ fn http_route(
     deny: bool,
 ) -> p::OutboundHttpRoute {
     let filters = if deny {
-        vec![p::HttpFilter::decode(&injector(403, None)[..]).unwrap()]
+        raw(&[injector(403, None)])
     } else {
         vec![]
     };
@@ -50,7 +48,7 @@ fn http_route(
         metadata: named(name),
         hosts: hosts(on),
         rules: vec![p::OutboundHttpRule {
-            matches: paths.iter().map(|p| path_match(p)).collect(),
+            matches: p::leaves(&paths.iter().map(|p| path_match(p)).collect::<Vec<_>>()),
             filters,
             backends: first(vec![backend(forward(to), &[])]),
             ..Default::default()
@@ -67,7 +65,7 @@ fn http(routes: Vec<p::OutboundHttpRoute>) -> p::outbound_protocol::Kind {
 
 fn grpc_route(name: &str, on: &[&str], to: SocketAddr, deny: bool) -> p::OutboundGrpcRoute {
     let filters = if deny {
-        vec![p::GrpcFilter::decode(&injector(7, None)[..]).unwrap()]
+        raw(&[injector(7, None)])
     } else {
         vec![]
     };
@@ -515,14 +513,18 @@ fn b1145_an_unevaluable_route_does_not_fall_through() {
 }
 
 /// 種類の無い条件・空の名前
-fn unreadable() -> Vec<p::HostMatch> {
+fn unreadable() -> Vec<Bytes> {
     let suffix = |labels: &[&str]| p::HostMatch {
         r#match: Some(p::host_match::Match::Suffix(p::Suffix {
             reverse_labels: labels.iter().map(|l| l.to_string()).collect(),
         })),
     };
     let mut v = hosts(&["", "."]);
-    v.extend([p::HostMatch::default(), suffix(&[]), suffix(&[""])]);
+    v.extend(p::leaves(&[
+        p::HostMatch::default(),
+        suffix(&[]),
+        suffix(&[""]),
+    ]));
     v
 }
 
@@ -556,7 +558,7 @@ fn b1145_an_unreadable_host_match_fails_the_policy() {
 /// 相手の ID が `id` なら許す（`None` は誰でも）
 pub(super) fn authz(id: Option<&str>) -> p::Authz {
     let permit = match id {
-        None => p::authn::Permit::Unauthenticated(p::Empty {}),
+        None => p::authn::Permit::Unauthenticated(p::PermitUnauthenticated {}),
         Some(id) => p::authn::Permit::MeshTls(p::PermitMeshTls {
             clients: Some(p::permit_mesh_tls::Clients::Identities(
                 p::PermitClientIdentities {
@@ -578,12 +580,12 @@ pub(super) fn authz(id: Option<&str>) -> p::Authz {
         authentication: Some(p::Authn {
             permit: Some(permit),
         }),
-        labels: HashMap::new(),
         metadata: None,
     }
 }
 
-pub(super) type InboundRoute<'a> = (&'a str, Vec<p::HostMatch>, Vec<p::Authz>);
+/// 名前・ホスト名の条件（`HostMatch` のバイト列）・認可
+pub(super) type InboundRoute<'a> = (&'a str, Vec<Bytes>, Vec<p::Authz>);
 
 pub(super) fn server(
     grpc: bool,
@@ -594,7 +596,7 @@ pub(super) fn server(
         let route = |(name, hosts, authorizations): InboundRoute<'_>| p::InboundGrpcRoute {
             metadata: named(name),
             hosts,
-            authorizations,
+            authorizations: p::leaves(&authorizations),
             rules: vec![Default::default()],
         };
         p::inbound_protocol::Kind::Grpc(p::InboundGrpc {
@@ -604,7 +606,7 @@ pub(super) fn server(
         let route = |(name, hosts, authorizations): InboundRoute<'_>| p::InboundHttpRoute {
             metadata: named(name),
             hosts,
-            authorizations,
+            authorizations: p::leaves(&authorizations),
             rules: vec![Default::default()],
         };
         p::inbound_protocol::Kind::Http1(p::InboundHttp {
@@ -614,8 +616,7 @@ pub(super) fn server(
     p::Server {
         protocol: Some(p::InboundProtocol { kind: Some(kind) }),
         server_ips: Vec::new(),
-        authorizations,
-        labels: HashMap::new(),
+        authorizations: p::leaves(&authorizations),
     }
 }
 
@@ -694,7 +695,7 @@ fn b1145_unreadable_inbound_policy_does_not_use_the_default() {
     );
     let bad = server(
         false,
-        vec![("a", vec![p::HostMatch::default()], Vec::new())],
+        vec![("a", vec![Bytes::new()], Vec::new())],
         vec![authz(None)],
     );
     for before in [None, Some(Arc::new(default_inbound(&cfg, 80)))] {
@@ -750,14 +751,13 @@ fn b1157_inbound_routes_apply_to_every_method() {
                 http_routes: vec![p::InboundHttpRoute {
                     metadata: named("open"),
                     hosts: hosts(&["open.test"]),
-                    authorizations: vec![authz(None)],
+                    authorizations: p::leaves(&[authz(None)]),
                     rules: vec![Default::default()],
                 }],
             })),
         }),
         server_ips: Vec::new(),
-        authorizations: vec![authz(None)],
-        labels: HashMap::new(),
+        authorizations: p::leaves(&[authz(None)]),
     };
     let ic = Arc::new(
         translate_inbound(&Config::for_test("all-unauthenticated"), app.port(), &srv).unwrap(),

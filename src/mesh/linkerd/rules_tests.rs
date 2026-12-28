@@ -2,7 +2,8 @@
 //! 化けずに閉じる。読めない更新も同じ。制御プレーンが送る形のポリシーを変換に通し、要求ごとの行き先を見る。
 
 use super::failure_tests::{
-    backend, ctx, field, first, forward, injector, no_runtime, opaque, policy, upstream,
+    backend, ctx, field, first, forward, forward_to, injector, no_runtime, opaque, plain_at,
+    policy, upstream,
 };
 use super::route_hosts_tests::{authz, server};
 use super::*;
@@ -12,11 +13,11 @@ use crate::mesh::testing;
 use crate::mesh::wire::take_told;
 use prost::Message;
 
-fn dst() -> SocketAddr {
+pub(super) fn dst() -> SocketAddr {
     "10.0.0.5:80".parse().unwrap()
 }
 
-fn peer() -> SocketAddr {
+pub(super) fn peer() -> SocketAddr {
     "10.1.2.3:4000".parse().unwrap()
 }
 
@@ -27,21 +28,21 @@ fn named(name: &str) -> Option<p::Metadata> {
 }
 
 /// veil の知らない番号の枝を持つ oneof
-fn unknown() -> Vec<u8> {
+pub(super) fn unknown() -> Vec<u8> {
     field(9, b"")
 }
 
 /// 名前 `name` のルート 1 つの、規則 1 つ（一致 1 つ）
 #[derive(Clone)]
-struct Rule<M, F> {
-    name: &'static str,
-    m: M,
-    filters: Vec<F>,
+pub(super) struct Rule<M, F> {
+    pub(super) name: &'static str,
+    pub(super) m: M,
+    pub(super) filters: Vec<F>,
 }
-type Http = Rule<p::HttpRouteMatch, p::HttpFilter>;
-type Grpc = Rule<p::GrpcRouteMatch, p::GrpcFilter>;
+pub(super) type Http = Rule<p::HttpRouteMatch, p::HttpFilter>;
+pub(super) type Grpc = Rule<p::GrpcRouteMatch, p::GrpcFilter>;
 
-fn rule<M, F>(name: &'static str, m: M) -> Rule<M, F> {
+pub(super) fn rule<M, F>(name: &'static str, m: M) -> Rule<M, F> {
     Rule {
         name,
         m,
@@ -54,13 +55,13 @@ fn somewhere() -> Option<p::Distribution> {
     first(vec![backend(forward("192.0.2.9:80".parse().unwrap()), &[])])
 }
 
-fn http_out(rules: &[Http]) -> p::outbound_protocol::Kind {
+pub(super) fn http_out(rules: &[Http]) -> p::outbound_protocol::Kind {
     let route = |r: &Http| p::OutboundHttpRoute {
         metadata: named(r.name),
         hosts: Vec::new(),
         rules: vec![p::OutboundHttpRule {
-            matches: vec![r.m.clone()],
-            filters: r.filters.clone(),
+            matches: p::leaves(std::slice::from_ref(&r.m)),
+            filters: p::leaves(&r.filters),
             backends: somewhere(),
             ..Default::default()
         }],
@@ -71,13 +72,13 @@ fn http_out(rules: &[Http]) -> p::outbound_protocol::Kind {
     })
 }
 
-fn grpc_out(rules: &[Grpc]) -> p::outbound_protocol::Kind {
+pub(super) fn grpc_out(rules: &[Grpc]) -> p::outbound_protocol::Kind {
     let route = |r: &Grpc| p::OutboundGrpcRoute {
         metadata: named(r.name),
         hosts: Vec::new(),
         rules: vec![p::OutboundGrpcRule {
-            matches: vec![r.m.clone()],
-            filters: r.filters.clone(),
+            matches: p::leaves(std::slice::from_ref(&r.m)),
+            filters: p::leaves(&r.filters),
             backends: somewhere(),
             ..Default::default()
         }],
@@ -96,12 +97,12 @@ fn open_server(kind: p::inbound_protocol::Kind) -> p::Server {
     }
 }
 
-fn http_in(rules: &[Http]) -> p::Server {
+pub(super) fn http_in(rules: &[Http]) -> p::Server {
     let route = |r: &Http| p::InboundHttpRoute {
         metadata: named(r.name),
         rules: vec![p::InboundHttpRule {
-            matches: vec![r.m.clone()],
-            filters: r.filters.clone(),
+            matches: p::leaves(std::slice::from_ref(&r.m)),
+            filters: p::leaves(&r.filters),
         }],
         ..Default::default()
     };
@@ -110,12 +111,12 @@ fn http_in(rules: &[Http]) -> p::Server {
     }))
 }
 
-fn grpc_in(rules: &[Grpc]) -> p::Server {
+pub(super) fn grpc_in(rules: &[Grpc]) -> p::Server {
     let route = |r: &Grpc| p::InboundGrpcRoute {
         metadata: named(r.name),
         rules: vec![p::InboundGrpcRule {
-            matches: vec![r.m.clone()],
-            filters: r.filters.clone(),
+            matches: p::leaves(std::slice::from_ref(&r.m)),
+            filters: p::leaves(&r.filters),
         }],
         ..Default::default()
     };
@@ -125,16 +126,16 @@ fn grpc_in(rules: &[Grpc]) -> p::Server {
 }
 
 /// ポリシーの接続の文脈と、閉じた物の文
-type Read = (Arc<ConnCtx>, Option<String>);
+pub(super) type Read = (Arc<ConnCtx>, Option<String>);
 
-fn read_in(srv: &p::Server) -> Read {
+pub(super) fn read_in(srv: &p::Server) -> Read {
     let cfg = Config::for_test("deny");
     let (ic, notes) = collect_notes(|| translate_inbound(&cfg, 80, srv).unwrap());
     let c = conn::ctx(ic.hcm, Direction::Inbound, dst(), peer(), None);
     (c, notes.closed_summary())
 }
 
-fn read_out(kind: p::outbound_protocol::Kind) -> Read {
+pub(super) fn read_out(kind: p::outbound_protocol::Kind) -> Read {
     let (c, notes) = collect_notes(|| ctx(kind));
     (c, notes.closed_summary())
 }
@@ -149,9 +150,9 @@ fn grpc_both(rules: &[Grpc]) -> [Read; 2] {
 }
 
 /// 使ったルートの名前か、上流へ送らずに返す応答（ステータス, `grpc-status`, `location`）
-type Answer = Result<String, (u16, Option<u32>, Option<String>)>;
+pub(super) type Answer = Result<String, (u16, Option<u32>, Option<String>)>;
 
-fn answer(c: &ConnCtx, method: &str, path: &str, headers: &[(&str, &str)]) -> Answer {
+pub(super) fn answer(c: &ConnCtx, method: &str, path: &str, headers: &[(&str, &str)]) -> Answer {
     let headers: Vec<(Bytes, Bytes)> = headers
         .iter()
         .map(|(n, v)| {
@@ -185,33 +186,33 @@ fn answer(c: &ConnCtx, method: &str, path: &str, headers: &[(&str, &str)]) -> An
     }
 }
 
-const GRPC: (&str, &str) = ("content-type", "application/grpc");
-const CLOSED: Answer = Err((500, None, None));
-const GRPC_CLOSED: Answer = Err((500, Some(2), None));
+pub(super) const GRPC: (&str, &str) = ("content-type", "application/grpc");
+pub(super) const CLOSED: Answer = Err((500, None, None));
+pub(super) const GRPC_CLOSED: Answer = Err((500, Some(2), None));
 
-fn to(name: &str) -> Answer {
+pub(super) fn to(name: &str) -> Answer {
     Ok(name.into())
 }
 
-fn path(kind: p::path_match::Kind) -> p::HttpRouteMatch {
+pub(super) fn path(kind: p::path_match::Kind) -> p::HttpRouteMatch {
     p::HttpRouteMatch {
         path: Some(p::PathMatch { kind: Some(kind) }),
         ..Default::default()
     }
 }
 
-fn prefix(at: &str) -> p::HttpRouteMatch {
+pub(super) fn prefix(at: &str) -> p::HttpRouteMatch {
     path(p::path_match::Kind::Prefix(at.into()))
 }
 
-fn header(name: &str) -> p::HeaderMatch {
+pub(super) fn header(name: &str) -> p::HeaderMatch {
     p::HeaderMatch {
         name: name.into(),
         value: Some(p::header_match::Value::Exact(b"1".to_vec())),
     }
 }
 
-fn query(name: &str) -> p::QueryParamMatch {
+pub(super) fn query(name: &str) -> p::QueryParamMatch {
     p::QueryParamMatch {
         name: name.into(),
         value: Some(p::query_param_match::Value::Exact("1".into())),
@@ -607,10 +608,10 @@ fn b1033_readable_redirects_keep_their_meaning() {
     }
 }
 
-const ID: &str = "web.default.serviceaccount.identity.linkerd.cluster.local";
+pub(super) const ID: &str = "web.default.serviceaccount.identity.linkerd.cluster.local";
 
 /// 10.0.0.`n`:80 の端点
-fn peer_at(n: u8, tls_identity: Option<p::TlsIdentity>) -> p::WeightedAddr {
+pub(super) fn peer_at(n: u8, tls_identity: Option<p::TlsIdentity>) -> p::WeightedAddr {
     p::WeightedAddr {
         addr: Some(p::TcpAddress {
             ip: Some(p::IpAddress::from_ip([10, 0, 0, n].into())),
@@ -626,7 +627,7 @@ fn peer_at(n: u8, tls_identity: Option<p::TlsIdentity>) -> p::WeightedAddr {
     }
 }
 
-fn meshed() -> Option<p::TlsIdentity> {
+pub(super) fn meshed() -> Option<p::TlsIdentity> {
     let id = p::DnsLikeIdentity { name: ID.into() };
     Some(p::TlsIdentity {
         strategy: Some(p::tls_identity::Strategy::DnsLikeIdentity(id)),
@@ -635,7 +636,7 @@ fn meshed() -> Option<p::TlsIdentity> {
 }
 
 /// クラスタの端点: アドレスと、mTLS か
-fn endpoints(slot: &ClusterSlot) -> Vec<(String, bool)> {
+pub(super) fn endpoints(slot: &ClusterSlot) -> Vec<(String, bool)> {
     let set = slot.endpoints.load();
     let mut v: Vec<_> = set
         .endpoints
@@ -673,7 +674,7 @@ fn b1033_an_unreadable_endpoint_is_not_used() {
         let mut current = Endpoints::new();
         let mut add = |addrs: Vec<p::WeightedAddr>| {
             let set = p::WeightedAddrSet {
-                addrs,
+                addrs: p::leaves(&addrs),
                 metric_labels: HashMap::new(),
             };
             let update = Some(p::update::Update::Add(set));
@@ -719,7 +720,7 @@ fn b1033_an_unknown_destination_update_is_told() {
     let slot = ClusterSlot::new("b1033-update");
     let mut current = Endpoints::new();
     let set = p::WeightedAddrSet {
-        addrs: vec![peer_at(1, None)],
+        addrs: p::leaves(&[peer_at(1, None)]),
         metric_labels: HashMap::new(),
     };
     let add = p::Update {
@@ -746,11 +747,9 @@ fn b1033_a_forward_backend_with_an_unreadable_identity_is_a_503() {
     }
     let (up, hits) = upstream();
     let ctx_with = move |id: Option<p::TlsIdentity>| {
-        let Some(p::backend::Kind::Forward(mut wa)) = forward(up) else {
-            unreachable!()
-        };
+        let mut wa = plain_at(up);
         wa.tls_identity = id;
-        let to = first(vec![backend(Some(p::backend::Kind::Forward(wa)), &[])]);
+        let to = first(vec![backend(forward_to(&wa), &[])]);
         read_out(super::failure_tests::http(&[], to))
     };
     crate::runtime::block_on(async move {
@@ -787,7 +786,8 @@ fn b1033_an_unreadable_update_closes_until_a_readable_one() {
         outs.push(policy(Some(http_out(&bad))));
         ins.push(http_in(&bad));
     }
-    let unread_host = p::HostMatch::default();
+    // 種類の無い `HostMatch`
+    let unread_host = Bytes::new();
     let mut out = p::OutboundHttp::default();
     out.routes.push(p::OutboundHttpRoute {
         hosts: vec![unread_host.clone()],
@@ -1030,16 +1030,14 @@ fn b1033_forward_backends_at_one_address_keep_their_own_identity() {
     }
     let (up, hits) = upstream();
     let route = |at: &str, id: Option<p::TlsIdentity>| {
-        let Some(p::backend::Kind::Forward(mut wa)) = forward(up) else {
-            unreachable!()
-        };
+        let mut wa = plain_at(up);
         wa.tls_identity = id;
-        let to = first(vec![backend(Some(p::backend::Kind::Forward(wa)), &[])]);
+        let to = first(vec![backend(forward_to(&wa), &[])]);
         p::OutboundHttpRoute {
             metadata: named(at),
             hosts: Vec::new(),
             rules: vec![p::OutboundHttpRule {
-                matches: vec![prefix(at)],
+                matches: p::leaves(&[prefix(at)]),
                 backends: to,
                 ..Default::default()
             }],

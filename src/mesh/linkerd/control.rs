@@ -14,6 +14,7 @@ use crate::http2::upstream_mux::{H2Mux, UpResp, UpStream};
 use crate::mesh::httpcore::LogError;
 use crate::mesh::model::SanMatcher;
 use crate::mesh::upstream::UpIo;
+use crate::mesh::wire::{self, WireKnown};
 use bytes::{BufMut, Bytes, BytesMut};
 use once_cell::sync::Lazy;
 use prost::Message;
@@ -262,6 +263,17 @@ fn record(rpc: &str, raw: &[u8]) {
     }
 }
 
+/// 応答 1 つを読む。入れ物の型の読まない欄は警告だけで（種類ごとに 1 回）、応答はそのまま使う。絞る型はバイト列のまま
+/// なので、ここでは中を見ない（[`super::discovery`] が葉ごとに読んで閉じる）
+// F-431
+pub(super) fn decode<R: Message + Default + WireKnown>(raw: &[u8]) -> Result<R, String> {
+    let (r, found) = wire::decode_lossy::<R>(raw)?;
+    let mut report = wire::Report::default();
+    report.add("", found);
+    report.emit("[linkerd]");
+    Ok(r)
+}
+
 /// 開いた gRPC の応答のストリーム。
 pub struct Call {
     st: UpStream,
@@ -302,7 +314,7 @@ pub async fn call<Q: Message>(t: &CtlTarget, path: &str, req: &Q) -> Result<Call
 
 impl Call {
     /// 次のメッセージ（ストリームが正常に終われば `None`）。`idle` を過ぎても何も来なければエラー。
-    pub async fn next<R: Message + Default>(
+    pub async fn next<R: Message + Default + WireKnown>(
         &mut self,
         idle: Duration,
     ) -> Result<Option<R>, CallError> {
@@ -312,7 +324,7 @@ impl Call {
                     if let Some(rpc) = self.record {
                         record(rpc, &f.data);
                     }
-                    return R::decode(&f.data[..])
+                    return decode(&f.data)
                         .map(Some)
                         .map_err(|e| CallError::Decode(format!("invalid message: {}", e)));
                 }
@@ -346,7 +358,7 @@ impl Call {
 }
 
 /// unary の呼び出し。
-pub async fn unary<Q: Message, R: Message + Default>(
+pub async fn unary<Q: Message, R: Message + Default + WireKnown>(
     t: &CtlTarget,
     path: &str,
     req: &Q,

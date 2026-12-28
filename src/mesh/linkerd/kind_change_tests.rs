@@ -158,7 +158,7 @@ fn b1033_unreadable_update_ends_the_connection() {
             let unread = move || {
                 let mut h = p::OutboundHttp::default();
                 h.routes.push(p::OutboundHttpRoute {
-                    hosts: vec![p::HostMatch::default()],
+                    hosts: vec![Bytes::new()],
                     ..Default::default()
                 });
                 let kind = Some(p::outbound_protocol::Kind::Http1(h));
@@ -182,7 +182,7 @@ fn b1033_unreadable_update_ends_the_connection() {
             let unread = move || {
                 let mut d = p::InboundDetect::default();
                 d.http_routes.push(p::InboundHttpRoute {
-                    hosts: vec![p::HostMatch::default()],
+                    hosts: vec![Bytes::new()],
                     ..Default::default()
                 });
                 let kind = Some(p::inbound_protocol::Kind::Detect(d));

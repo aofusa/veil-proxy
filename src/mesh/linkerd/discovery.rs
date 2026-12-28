@@ -19,11 +19,12 @@ use crate::mesh::httpcore::{
     is_proxy_set_header, note_closed, note_closed_leaf, note_ignored, notes_mark, prefix_notes,
 };
 use crate::mesh::model::*;
+use crate::mesh::wire::{self, Seg, Unreads, WireKnown};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
 use once_cell::sync::Lazy;
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -70,8 +71,18 @@ impl TlsRoutes {
 }
 
 impl HostPattern {
-    /// 制御プレーンの一致の条件。種類の読めない物・名前の空の物は `None`
-    fn read(m: &p::HostMatch) -> Option<Self> {
+    /// 制御プレーンの一致の条件（[`p::HostMatch`]）。種類の読めない物・名前の空の物・読まない欄の在る物は `Err`
+    fn read(raw: &[u8]) -> Result<Self, String> {
+        let (m, found) =
+            wire::decode_lossy::<p::HostMatch>(raw).map_err(|e| format!("cannot be read: {e}"))?;
+        match (Self::of(&m), found.refusal()) {
+            (_, Some(e)) => Err(format!("cannot be read: {e}")),
+            (None, None) => Err("cannot be read".into()),
+            (Some(p), None) => Ok(p),
+        }
+    }
+
+    fn of(m: &p::HostMatch) -> Option<Self> {
         let name = |s: &str| {
             let s = s.strip_suffix('.').unwrap_or(s).to_ascii_lowercase();
             (!s.is_empty()).then_some(s)
@@ -115,6 +126,18 @@ pub struct InCfg {
     pub hcm: Arc<HttpCm>,
     /// L4 の認可（Server の authorizations）
     pub tcp_rbac: Arc<RbacCfg>,
+    /// 接続を受けてよい宛先のアドレス（`None` = どれでも）
+    server_ips: Option<Vec<IpAddr>>,
+}
+
+impl InCfg {
+    /// `ip` 宛ての接続を受けてよいか（接続ごとに 1 回だけ呼ぶ）
+    // B-1331
+    pub fn accepts(&self, ip: IpAddr) -> bool {
+        self.server_ips
+            .as_ref()
+            .is_none_or(|l| l.contains(&ip.to_canonical()))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -485,9 +508,21 @@ fn tell_refused(what: &str, why: &str) {
     ));
 }
 
+/// 変換 `f` の間に、葉（バイト列のまま持つ型）の中で見つかった読まない欄を警告する（種類ごとに 1 回）。閉じた葉の理由は、
+/// 変換が自分で書く
+fn warn_unread<T>(resource: &str, f: impl FnOnce() -> T) -> T {
+    let (out, found) = wire::collect(f);
+    let mut report = wire::Report::default();
+    report.add(resource, found);
+    report.emit("[linkerd]");
+    out
+}
+
 /// 届いたポリシーを宛先の設定にする。
 fn apply_outbound(cfg: &Arc<Config>, dst: SocketAddr, t: &OutTarget, pol: &p::OutboundPolicy) {
-    let (translated, notes) = collect_notes(|| translate_outbound(cfg, dst, pol));
+    let (translated, notes) = warn_unread(&format!("outbound policy for {dst}"), || {
+        collect_notes(|| translate_outbound(cfg, dst, pol))
+    });
     let what = format!("[linkerd] outbound policy for {dst}");
     let oc = match translated {
         Ok(oc) => {
@@ -508,7 +543,9 @@ fn apply_outbound(cfg: &Arc<Config>, dst: SocketAddr, t: &OutTarget, pol: &p::Ou
 
 /// 届いたポリシーをポートの設定にする。
 fn apply_inbound(cfg: &Config, port: u16, t: &InPort, srv: &p::Server) {
-    let (translated, notes) = collect_notes(|| translate_inbound(cfg, port, srv));
+    let (translated, notes) = warn_unread(&format!("inbound policy for port {port}"), || {
+        collect_notes(|| translate_inbound(cfg, port, srv))
+    });
     let what = format!("[linkerd] inbound policy for port {port}");
     let ic = match translated {
         Ok(ic) => {
@@ -602,12 +639,26 @@ fn apply_update(path: &str, slot: &ClusterSlot, current: &mut Endpoints, u: p::U
     match u.update {
         Some(p::update::Update::Add(set)) => {
             let labels = Arc::new(set.metric_labels);
-            for wa in set.addrs {
-                match wa.addr.as_ref().and_then(|a| a.to_addr()) {
-                    Some(a) => {
+            let read = || -> Vec<_> { set.addrs.iter().map(|raw| read_endpoint(raw)).collect() };
+            for wa in warn_unread(&format!("destination {path}"), read) {
+                let (wa, unread) = match wa {
+                    Ok(wa) => wa,
+                    // アドレスが分からないので、前の項目が在れば、そのまま
+                    Err(e) => {
+                        unused(None, &e);
+                        continue;
+                    }
+                };
+                match (wa.addr.as_ref().and_then(|a| a.to_addr()), unread) {
+                    (None, _) => unused(None, BAD_ADDR),
+                    // 前の項目で続けると、受け取った条件（相手の ID など）と違う相手へ送る
+                    (Some(a), Some(e)) => {
+                        current.remove(&a);
+                        unused(Some(a), &e);
+                    }
+                    (Some(a), None) => {
                         current.insert(a, (wa, labels.clone()));
                     }
-                    None => unused(None, BAD_ADDR),
                 }
             }
         }
@@ -720,6 +771,14 @@ fn tls_for(identity: &str, sni: &str) -> Option<Arc<UpstreamTls>> {
 
 const BAD_ADDR: &str = "the address or the port cannot be read";
 
+/// エンドポイント 1 つ（[`p::WeightedAddr`]）と、読まない欄が在って使えない理由
+fn read_endpoint(raw: &[u8]) -> Result<(p::WeightedAddr, Option<String>), String> {
+    let (wa, found) = wire::decode_lossy::<p::WeightedAddr>(raw)?;
+    let unread = found.refusal();
+    wire::note(found.handled());
+    Ok((wa, unread))
+}
+
 /// 相手の ID から TLS の設定を作る（`tls` は [`tls_for`]）
 fn peer_tls(
     id: &p::TlsIdentity,
@@ -821,9 +880,16 @@ fn backend_slot(
             let path = bal.discovery.as_ref()?.dst.as_ref()?.path.clone();
             (path.clone(), Some(path), None)
         }
-        Some(p::backend::Kind::Forward(wa)) => {
+        Some(p::backend::Kind::Forward(raw)) => {
+            let read = read_endpoint(raw).and_then(|(wa, unread)| match unread {
+                Some(e) => Err(e),
+                None => Ok(wa),
+            });
+            let wa = read
+                .inspect_err(|e| note_closed(format!("a backend is not used: {e}")))
+                .ok()?;
             let a = wa.addr.as_ref()?.to_addr()?;
-            (format!("forward:{}", a), None, Some(wa.clone()))
+            (format!("forward:{}", a), None, Some(wa))
         }
         None => return None,
     };
@@ -950,7 +1016,7 @@ fn outlier(fa: Option<&p::FailureAccrual>) -> Option<OutlierCfg> {
 
 /// 失敗を返すフィルタ（HTTP と gRPC の `FailureInjector`、opaque と TLS の `Forbidden`・`Invalid`）。
 // B-1021: 拒否（`EgressNetwork` の `Deny`）と、無効なバックエンドは、制御プレーンからこの形で来る
-trait FailureFilter: prost::Message + Default + PartialEq {
+trait FailureFilter: prost::Message + Default + PartialEq + WireKnown {
     /// このフィルタが返す失敗。知らない種類は、拒否かもしれないので、いつも失敗にする。失敗でない種類は `None`
     fn failure(&self) -> Option<InjectedFailure>;
 
@@ -1037,25 +1103,47 @@ fn grpc_failure_code(code: u32) -> (u16, u32) {
     }
 }
 
-/// ルートの段のフィルタの失敗（要求ごとに順に見る）。
-fn rule_failures<F: FailureFilter>(route: &str, filters: &[F]) -> Vec<InjectedFailure> {
-    let failures: Vec<_> = filters.iter().filter_map(F::failure).collect();
-    // 種類の無い（= 読めない）フィルタは、既定値と同じ
-    let unread: Vec<_> = (0..filters.len())
-        .filter(|&i| filters[i] == F::default())
-        .collect();
-    for i in &unread {
-        note_closed(format!(
-            "route {route:?}: the kind of filters[{i}] cannot be read; this rule answers 500"
-        ));
+/// フィルタの並びの `i` 番目。解けない・種類が読めない・読まない欄が在る物は `Err`（呼ぶ側が失敗にする）
+fn read_filter<F: FailureFilter>(i: usize, raw: &[u8]) -> Result<F, String> {
+    let (f, found) =
+        wire::decode_lossy::<F>(raw).map_err(|e| format!("filters[{i}] cannot be read: {e}"))?;
+    let unread = found.refusal();
+    wire::note(found.handled());
+    // 種類の無いフィルタは、既定値と同じ
+    if f == F::default() {
+        return Err(format!("the kind of filters[{i}] cannot be read"));
     }
-    if unread.is_empty() && failures.contains(&InjectedFailure::UNREADABLE) {
+    match unread {
+        Some(e) => Err(format!("filters[{i}]: {e}")),
+        None => Ok(f),
+    }
+}
+
+/// ルートの段のフィルタと、その失敗（要求ごとに順に見る）。読めないフィルタの在る規則は、いつも失敗する
+fn rule_filters<F: FailureFilter>(route: &str, raw: &[Bytes]) -> (Vec<F>, Vec<InjectedFailure>) {
+    let mut filters = Vec::with_capacity(raw.len());
+    let mut failures = Vec::new();
+    let mut unread = false;
+    for (i, raw) in raw.iter().enumerate() {
+        match read_filter::<F>(i, raw) {
+            Ok(f) => {
+                failures.extend(f.failure());
+                filters.push(f);
+            }
+            Err(e) => {
+                unread = true;
+                note_closed(format!("route {route:?}: {e}; this rule answers 500"));
+                failures.push(InjectedFailure::UNREADABLE);
+            }
+        }
+    }
+    if !unread && failures.contains(&InjectedFailure::UNREADABLE) {
         ftlog::warn!(
             "[linkerd] route {:?}: every request is answered with 500 (the control plane sent a failure filter)",
             route
         );
     }
-    failures
+    (filters, failures)
 }
 
 /// ルートのバックエンドの分配。失敗を返すバックエンドと、送り先を読めないバックエンドも、重みの分だけ残す
@@ -1074,9 +1162,15 @@ fn route_targets<F: FailureFilter>(
         let mut request_ops = HeaderOps::default();
         let mut response_ops = HeaderOps::default();
         let mark = notes_mark();
-        for f in rb.iter().flat_map(|rb| rb.filters.iter()) {
-            // 読めないバイト列は、既定値 = 種類の無いフィルタ = 失敗
-            let f = F::decode(f.clone()).unwrap_or_default();
+        for (i, raw) in rb.iter().flat_map(|rb| rb.filters.iter()).enumerate() {
+            let f = match read_filter::<F>(i, raw) {
+                Ok(f) => f,
+                Err(e) => {
+                    note_closed(format!("{e}; the share of this backend fails"));
+                    failures.push(InjectedFailure::UNREADABLE);
+                    continue;
+                }
+            };
             failures.extend(f.failure());
             // B-1272: ヘッダの書き換えは、この宛先を選んだ要求と応答だけに当てる
             let read = match f.modifier() {
@@ -1246,8 +1340,62 @@ fn exact_header(name: &str, value: &str) -> HeaderMatch {
     }
 }
 
-/// ヘッダの条件（HTTP・gRPC）
-fn header_match(h: &p::HeaderMatch) -> HeaderMatch {
+/// 一致の条件 1 つと、その中の読まない欄（道は条件から）
+type ReadMatch<M> = (M, Unreads);
+
+/// 規則の一致の条件（`M` のバイト列）を読む。条件の無い規則は、無条件の 1 つ。解けない条件は、強さが決まらないので `Err`
+fn read_matches<M>(route: &str, raw: &[Bytes]) -> Result<Vec<Option<ReadMatch<M>>>, String>
+where
+    M: prost::Message + Default + WireKnown,
+{
+    if raw.is_empty() {
+        return Ok(vec![None]);
+    }
+    let read = |raw: &Bytes| {
+        wire::decode_lossy::<M>(raw)
+            .map(Some)
+            .map_err(|e| format!("route {route:?}: {e}"))
+    };
+    raw.iter().map(read).collect()
+}
+
+/// 条件の `at` の中の、読まない欄の文
+fn unread_in(found: &mut Unreads, at: &[Seg]) -> Option<String> {
+    found.take_under(at).refusal()
+}
+
+/// パスの条件（`at`）の中に読まない欄が在れば `Err`。数だけの欄が在る（どこの物か分からない）時も同じ
+// F-431
+fn path_is_read(found: &mut Unreads, at: &'static str) -> Result<(), String> {
+    let e = match found.more_refused {
+        0 => unread_in(found, &[Seg::Field(at)]),
+        _ => found.refusal(),
+    };
+    match e {
+        Some(e) => Err(format!("a path match cannot be read: {e}")),
+        None => Ok(()),
+    }
+}
+
+/// ヘッダの条件の並び（HTTP・gRPC）
+fn header_matches<'a>(
+    hs: &'a [p::HeaderMatch],
+    found: &'a mut Unreads,
+) -> impl Iterator<Item = HeaderMatch> + 'a {
+    hs.iter().enumerate().map(|(i, h)| {
+        let unread = unread_in(found, &[Seg::Field("headers"), Seg::Index(i)]);
+        header_match(h, unread)
+    })
+}
+
+/// 条件のほかの所（条件の型そのものの、知らない番号）に、読まない欄が在れば、代わりの条件を 1 つ足す
+fn unread_rest(found: Unreads) -> Option<HeaderMatch> {
+    let e = found.refusal()?;
+    Some(stand_in(UNREAD_HEADER, &format!("a match: {e}")))
+}
+
+/// ヘッダの条件 1 つ。`unread` は、その中の読まない欄
+fn header_match(h: &p::HeaderMatch, unread: Option<String>) -> HeaderMatch {
     // 空の名前の条件はどの要求にも当たらず、当たるはずの要求が弱い兄弟の規則へ行くので、読めない条件にする
     let value = match &h.value {
         _ if h.name.is_empty() => Err("its name is empty".into()),
@@ -1257,7 +1405,7 @@ fn header_match(h: &p::HeaderMatch) -> HeaderMatch {
         Some(p::header_match::Value::Regex(r)) => regex_matcher(r),
         None => Err("its kind cannot be read".into()),
     };
-    match value {
+    match value.and_then(|m| unread.map_or(Ok(m), Err)) {
         Ok(m) => HeaderMatch {
             name: h.name.to_ascii_lowercase(),
             kind: HeaderMatchKind::Str(m),
@@ -1271,9 +1419,9 @@ fn header_match(h: &p::HeaderMatch) -> HeaderMatch {
 /// HTTPRoute の一致を [`MeshRoute`] の条件にする（パス・メソッド・ヘッダ・クエリ）。パスが読めなければ `Err`（強さが決まらない）。
 /// ほかの読めない条件は [`stand_in`]
 fn route_match(
-    m: Option<&p::HttpRouteMatch>,
+    m: Option<ReadMatch<p::HttpRouteMatch>>,
 ) -> Result<(PathMatch, Vec<HeaderMatch>, Vec<QueryMatch>), String> {
-    let Some(m) = m else {
+    let Some((m, mut found)) = m else {
         return Ok((PathMatch::Any, Vec::new(), Vec::new()));
     };
     let path = match m.path.as_ref().map(|p| &p.kind) {
@@ -1287,23 +1435,29 @@ fn route_match(
         Some(Some(p::path_match::Kind::Regex(r))) => PathMatch::Regex(FullRegex::new(r)?),
         Some(None) => return Err("the kind of a path match cannot be read".into()),
     };
+    path_is_read(&mut found, "path")?;
     let mut headers = Vec::new();
     if let Some(method) = &m.method {
-        headers.push(match method.as_str() {
-            Some(m) if !m.is_empty() => exact_header(":method", &m),
+        let unread = unread_in(&mut found, &[Seg::Field("method")]);
+        headers.push(match (method.as_str(), unread) {
+            (Some(m), None) if !m.is_empty() => exact_header(":method", &m),
+            (Some(m), Some(e)) if !m.is_empty() => {
+                stand_in(UNREAD_HEADER, &format!("method match {m:?}: {e}"))
+            }
             _ => stand_in(UNREAD_HEADER, "the method match cannot be read"),
         });
     }
-    headers.extend(m.headers.iter().map(header_match));
+    headers.extend(header_matches(&m.headers, &mut found));
     let mut query = Vec::new();
-    for q in &m.query_params {
+    for (i, q) in m.query_params.iter().enumerate() {
+        let unread = unread_in(&mut found, &[Seg::Field("query_params"), Seg::Index(i)]);
         let value = match &q.value {
             _ if q.name.is_empty() => Err("its name is empty".into()),
             Some(p::query_param_match::Value::Exact(v)) => Ok(StringMatcher::exact(v)),
             Some(p::query_param_match::Value::Regex(r)) => regex_matcher(r),
             None => Err("its kind cannot be read".into()),
         };
-        match value {
+        match value.and_then(|m| unread.map_or(Ok(m), Err)) {
             Ok(m) => query.push(QueryMatch {
                 name: q.name.clone(),
                 value: Some(m),
@@ -1314,6 +1468,7 @@ fn route_match(
             )),
         }
     }
+    headers.extend(unread_rest(found));
     Ok((path, headers, query))
 }
 
@@ -1555,7 +1710,7 @@ fn redirect_cfg(rd: &p::RequestRedirect) -> Result<RedirectCfg, String> {
     })
 }
 
-/// HTTP のフィルタのうち、ヘッダ・リダイレクトをルートに入れる（失敗の注入と読めない種類は [`rule_failures`]）。読めない
+/// HTTP のフィルタのうち、ヘッダ・リダイレクトをルートに入れる（失敗の注入と読めない種類は [`rule_filters`]）。読めない
 /// リダイレクトの在るルートは 500
 fn apply_http_filters(r: &mut MeshRoute, filters: &[p::HttpFilter]) -> Result<(), String> {
     let mark = notes_mark();
@@ -1613,10 +1768,9 @@ fn failure_status(status: u32) -> u16 {
 
 /// ルートのホスト名の条件。1 つでも読めなければ、ポリシー全体を読めない物にする（条件だけを落とすと広く当たり、ルートだけを
 /// 落とすと、拒否のルートに当たるはずの要求が、ほかの許可のルートへ行く）
-fn host_patterns(route: &str, hosts: &[p::HostMatch]) -> Result<Vec<HostPattern>, String> {
-    let read = |m| {
-        HostPattern::read(m)
-            .ok_or_else(|| format!("a hostname match of route {:?} cannot be read", route))
+fn host_patterns(route: &str, hosts: &[Bytes]) -> Result<Vec<HostPattern>, String> {
+    let read = |raw: &Bytes| {
+        HostPattern::read(raw).map_err(|e| format!("a hostname match of route {route:?} {e}"))
     };
     hosts.iter().map(read).collect()
 }
@@ -1691,7 +1845,7 @@ pub fn http_cm(
 fn http_rule(
     name: &str,
     action: RouteAction,
-    m: Option<&p::HttpRouteMatch>,
+    m: Option<ReadMatch<p::HttpRouteMatch>>,
     filters: &[p::HttpFilter],
     failures: &[InjectedFailure],
 ) -> Result<MeshRoute, String> {
@@ -1709,7 +1863,7 @@ fn http_rule(
     Ok(r)
 }
 
-/// GRPCRoute の規則のヘッダの書き換えをルートに入れる（失敗の注入と読めない種類は [`rule_failures`]）
+/// GRPCRoute の規則のヘッダの書き換えをルートに入れる（失敗の注入と読めない種類は [`rule_filters`]）
 fn apply_grpc_filters(r: &mut MeshRoute, filters: &[p::GrpcFilter]) -> Result<(), String> {
     let mark = notes_mark();
     for f in filters {
@@ -1726,14 +1880,14 @@ fn apply_grpc_filters(r: &mut MeshRoute, filters: &[p::GrpcFilter]) -> Result<()
 fn grpc_rule(
     name: &str,
     action: RouteAction,
-    m: Option<&p::GrpcRouteMatch>,
+    m: Option<ReadMatch<p::GrpcRouteMatch>>,
     filters: &[p::GrpcFilter],
     failures: &[InjectedFailure],
 ) -> Result<MeshRoute, String> {
     let mark = notes_mark();
     let mut r = base_route(name, action);
-    if let Some(m) = m {
-        grpc_match(&mut r, m).map_err(|e| format!("route {name:?}: {e}"))?;
+    if let Some((m, found)) = m {
+        grpc_match(&mut r, &m, found).map_err(|e| format!("route {name:?}: {e}"))?;
     }
     prefix_notes(mark, || format!("route {name:?}: "));
     r.failures = answered_failures(&r.headers, failures);
@@ -1757,21 +1911,16 @@ fn outbound_http(
         let hosts = host_patterns(&rname, &r.hosts)?;
         let mut routes = Vec::new();
         for rule in &r.rules {
-            let failures = rule_failures(&rname, &rule.filters);
+            let (filters, failures) = rule_filters::<p::HttpFilter>(&rname, &rule.filters);
             let action = route_action(
                 route_targets::<p::HttpFilter>(cfg, &rname, rule.backends.as_ref(), out.clone()),
                 rule.timeouts.as_ref(),
                 &rule.request_timeout,
                 rule.retry.as_ref().and_then(http_retry),
             );
-            let matches: Vec<Option<&p::HttpRouteMatch>> = if rule.matches.is_empty() {
-                vec![None]
-            } else {
-                rule.matches.iter().map(Some).collect()
-            };
-            for m in matches {
+            for m in read_matches(&rname, &rule.matches)? {
                 let action = clone_action(&action);
-                routes.push(http_rule(&rname, action, m, &rule.filters, &failures)?);
+                routes.push(http_rule(&rname, action, m, &filters, &failures)?);
             }
         }
         groups.push(HostGroup { hosts, routes });
@@ -1796,21 +1945,16 @@ fn outbound_grpc(
         let hosts = host_patterns(&rname, &r.hosts)?;
         let mut routes = Vec::new();
         for rule in &r.rules {
-            let failures = rule_failures(&rname, &rule.filters);
+            let (filters, failures) = rule_filters::<p::GrpcFilter>(&rname, &rule.filters);
             let action = route_action(
                 route_targets::<p::GrpcFilter>(cfg, &rname, rule.backends.as_ref(), out.clone()),
                 rule.timeouts.as_ref(),
                 &rule.request_timeout,
                 rule.retry.as_ref().and_then(grpc_retry),
             );
-            let matches: Vec<Option<&p::GrpcRouteMatch>> = if rule.matches.is_empty() {
-                vec![None]
-            } else {
-                rule.matches.iter().map(Some).collect()
-            };
-            for m in matches {
+            for m in read_matches(&rname, &rule.matches)? {
                 let action = clone_action(&action);
-                routes.push(grpc_rule(&rname, action, m, &rule.filters, &failures)?);
+                routes.push(grpc_rule(&rname, action, m, &filters, &failures)?);
             }
         }
         groups.push(HostGroup { hosts, routes });
@@ -1825,7 +1969,9 @@ fn outbound_grpc(
 
 /// GRPCRoute の規則の一致。gRPC の要求は必ず POST なので、ほかのメソッドには当てない（`matches` の無い規則には条件が無い）
 // B-1158: 前はパスだけで決めたので、gRPC を許可したルートに、同じパスへの `GET` などが当たった
-fn grpc_match(mr: &mut MeshRoute, m: &p::GrpcRouteMatch) -> Result<(), String> {
+fn grpc_match(mr: &mut MeshRoute, m: &p::GrpcRouteMatch, mut found: Unreads) -> Result<(), String> {
+    // サービスとメソッドの条件はパスになる
+    path_is_read(&mut found, "rpc")?;
     mr.headers.push(exact_header(":method", "POST"));
     if let Some(rpc) = &m.rpc {
         mr.path = match (rpc.service.is_empty(), rpc.method.is_empty()) {
@@ -1838,7 +1984,8 @@ fn grpc_match(mr: &mut MeshRoute, m: &p::GrpcRouteMatch) -> Result<(), String> {
             (true, true) => PathMatch::Any,
         };
     }
-    mr.headers.extend(m.headers.iter().map(header_match));
+    mr.headers.extend(header_matches(&m.headers, &mut found));
+    mr.headers.extend(unread_rest(found));
     Ok(())
 }
 
@@ -1867,11 +2014,10 @@ fn l4_target(cfg: &Arc<Config>, route: &str, rules: &[p::OpaqueRule]) -> Arc<Tcp
         return refuse_tcp();
     };
     if !rule.filters.is_empty() {
-        if rule.filters.iter().any(|f| f.kind.is_none()) {
-            ftlog::warn!(
-                "[linkerd] outbound route {:?}: a filter cannot be read; its connections are refused",
-                route
-            );
+        for (i, raw) in rule.filters.iter().enumerate() {
+            if let Err(e) = read_filter::<p::OpaqueFilter>(i, raw) {
+                note_closed(format!("route {route:?}: {e}; its connections are refused"));
+            }
         }
         return refuse_tcp();
     }
@@ -1921,16 +2067,16 @@ fn outbound_tls(cfg: &Arc<Config>, dst: SocketAddr, t: &p::OutboundTls) -> TlsRo
             continue;
         }
         for m in &r.snis {
-            let Some(p) = HostPattern::read(m) else {
+            match HostPattern::read(m) {
+                Ok(p) => routes.push((p, target.clone())),
                 // この条件を飛ばすと、当たるはずの接続がほかのルート（許可かもしれない）へ行く
-                ftlog::warn!(
-                    "[linkerd] outbound route {:?}: an SNI match cannot be read; TLS connections to {} are refused",
-                    name,
-                    dst
-                );
-                return TlsRoutes(Vec::new());
-            };
-            routes.push((p, target.clone()));
+                Err(e) => {
+                    note_closed(format!(
+                        "route {name:?}: an SNI match {e}; TLS connections to {dst} are refused"
+                    ));
+                    return TlsRoutes(Vec::new());
+                }
+            }
         }
     }
     routes.sort_by_key(|(p, _)| p.rank());
@@ -2022,8 +2168,27 @@ fn network_principal(n: &p::Network) -> Result<RbacPrincipal, String> {
     Ok(RbacPrincipal::And(v))
 }
 
-/// 相手の ID の条件。種類の無い・読めない物は `Err`
-fn authn_principal(a: Option<&p::Authn>) -> Result<RbacPrincipal, &'static str> {
+/// 認可の中の、相手の ID の一覧の場所
+const IDENTITIES: [Seg; 3] = [
+    Seg::Field("authentication"),
+    Seg::Field("mesh_tls"),
+    Seg::Field("identities"),
+];
+
+/// 相手の ID の条件。種類の無い・読めない物は `Err`。読まない欄の在る ID は、その ID だけを外す（理由を `closed` へ渡す）
+fn authn_principal(
+    a: Option<&p::Authn>,
+    found: &mut Unreads,
+    closed: impl Fn(&str),
+) -> Result<RbacPrincipal, &'static str> {
+    let mut usable = |list: &'static str, i: usize| {
+        let [a, b, c] = IDENTITIES;
+        let e = unread_in(found, &[a, b, c, Seg::Field(list), Seg::Index(i)]);
+        if let Some(e) = &e {
+            closed(&format!("{list}[{i}]: {e}; it matches no client"));
+        }
+        e.is_none()
+    };
     let permit = a
         .ok_or("authentication is missing")?
         .permit
@@ -2041,9 +2206,14 @@ fn authn_principal(a: Option<&p::Authn>) -> Result<RbacPrincipal, &'static str> 
             let mut v: Vec<RbacPrincipal> = ids
                 .identities
                 .iter()
-                .map(|i| RbacPrincipal::Authenticated(Some(StringMatcher::exact(&i.name))))
+                .enumerate()
+                .filter(|(i, _)| usable("identities", *i))
+                .map(|(_, id)| RbacPrincipal::Authenticated(Some(StringMatcher::exact(&id.name))))
                 .collect();
-            for s in &ids.suffixes {
+            for (i, s) in ids.suffixes.iter().enumerate() {
+                if !usable("suffixes", i) {
+                    continue;
+                }
                 if s.parts.is_empty() {
                     v.push(RbacPrincipal::Authenticated(None));
                 } else {
@@ -2060,27 +2230,39 @@ fn authn_principal(a: Option<&p::Authn>) -> Result<RbacPrincipal, &'static str> 
     })
 }
 
-/// 認可 1 つ。読めない網はその網だけを外し、使える網が 1 つも無い物と、認証の条件が読めない物は、principal の無い
+/// 認可 1 つ（制御プレーンの物か、veil の既定の物）
+struct Authz {
+    authz: p::Authz,
+    /// 読まない欄（道は `authz` から）
+    found: Unreads,
+    /// バイト列が解けない理由（`authz` は空）
+    broken: Option<String>,
+}
+
+impl Authz {
+    fn read(raw: &Bytes) -> Self {
+        let (authz, found, broken) = match wire::decode_lossy(raw) {
+            Ok((a, found)) => (a, found, None),
+            Err(e) => (p::Authz::default(), Unreads::default(), Some(e)),
+        };
+        wire::note(found.clone().handled());
+        Authz {
+            authz,
+            found,
+            broken,
+        }
+    }
+}
+
+/// 認可 1 つの条件。読めない網・ID はそれだけを外し、使える網が 1 つも無い物と、ほかの所が読めない物は、principal の無い
 /// （= どの相手にも一致しない）ポリシーにする
-fn authz_policy(name: &str, a: &p::Authz) -> RbacPolicy {
+fn authz_policy(name: &str, a: &Authz) -> RbacPolicy {
     let closed = |what: &str| note_closed_leaf(format!("authorization {name:?}: {what}"));
-    let mut nets = Vec::with_capacity(a.networks.len());
-    for (i, n) in a.networks.iter().enumerate() {
-        match network_principal(n) {
-            Ok(n) => nets.push(n),
-            Err(e) => closed(&format!("networks[{i}]: {e}; it matches no client")),
-        }
-    }
-    if nets.is_empty() {
-        closed("there is no usable network; it matches no client");
-    }
-    let authn = authn_principal(a.authentication.as_ref())
-        .inspect_err(|e| closed(&format!("{e}; it matches no client")));
-    let principals = match authn {
-        Ok(authn) if !nets.is_empty() => {
-            vec![RbacPrincipal::And(vec![RbacPrincipal::Or(nets), authn])]
-        }
-        _ => Vec::new(),
+    let principals = if let Some(e) = &a.broken {
+        closed(&format!("{e}; it matches no client"));
+        Vec::new()
+    } else {
+        authz_principals(&a.authz, a.found.clone(), closed)
     };
     RbacPolicy {
         permissions: vec![RbacPermission::Any],
@@ -2088,15 +2270,44 @@ fn authz_policy(name: &str, a: &p::Authz) -> RbacPolicy {
     }
 }
 
+/// 認可の相手の条件（網と ID の両方）。どの相手にも一致しない認可は空
+fn authz_principals(a: &p::Authz, mut found: Unreads, closed: impl Fn(&str)) -> Vec<RbacPrincipal> {
+    let mut nets = Vec::with_capacity(a.networks.len());
+    for (i, n) in a.networks.iter().enumerate() {
+        let unread = unread_in(&mut found, &[Seg::Field("networks"), Seg::Index(i)]);
+        match network_principal(n).and_then(|n| unread.map_or(Ok(n), Err)) {
+            Ok(n) => nets.push(n),
+            Err(e) => closed(&format!("networks[{i}]: {e}; it matches no client")),
+        }
+    }
+    if nets.is_empty() {
+        closed("there is no usable network; it matches no client");
+    }
+    let authn = authn_principal(a.authentication.as_ref(), &mut found, &closed)
+        .inspect_err(|e| closed(&format!("{e}; it matches no client")));
+    // 網でも ID でもない所の、読まない欄（条件かもしれない）
+    let rest = found.refusal();
+    if let Some(e) = &rest {
+        closed(&format!("{e}; it matches no client"));
+    }
+    match authn {
+        Ok(authn) if !nets.is_empty() && rest.is_none() => {
+            vec![RbacPrincipal::And(vec![RbacPrincipal::Or(nets), authn])]
+        }
+        _ => Vec::new(),
+    }
+}
+
 /// 認可の一覧（いずれかに一致すれば許可。空なら全拒否）。
-fn rbac(authzs: &[&p::Authz]) -> Arc<RbacCfg> {
+fn rbac<'a>(authzs: impl IntoIterator<Item = &'a Authz>) -> Arc<RbacCfg> {
     Arc::new(RbacCfg {
         action: RbacAction::Allow,
         policies: authzs
-            .iter()
+            .into_iter()
             .enumerate()
             .map(|(i, a)| {
                 let name = a
+                    .authz
                     .metadata
                     .as_ref()
                     .map(|m| m.name())
@@ -2139,9 +2350,9 @@ fn app_action(cfg: &Config) -> RouteAction {
 }
 
 /// 全部の要求に当たり、Server の認可だけで判定するルート
-fn inbound_default_route(cfg: &Config, server: &[p::Authz]) -> HostGroup {
+fn inbound_default_route(cfg: &Config, server: &[Authz]) -> HostGroup {
     let mut r = base_route("default", app_action(cfg));
-    r.rbac = Some(rbac(&server.iter().collect::<Vec<_>>()));
+    r.rbac = Some(rbac(server));
     HostGroup {
         hosts: Vec::new(),
         routes: vec![r],
@@ -2151,7 +2362,7 @@ fn inbound_default_route(cfg: &Config, server: &[p::Authz]) -> HostGroup {
 fn inbound_http_routes(
     cfg: &Config,
     routes: &[p::InboundHttpRoute],
-    server: &[p::Authz],
+    server: &[Authz],
 ) -> Result<Vec<HostGroup>, String> {
     let mut out = Vec::new();
     if routes.is_empty() {
@@ -2167,17 +2378,12 @@ fn inbound_http_routes(
             .unwrap_or_default();
         let hosts = host_patterns(&name, &route.hosts)?;
         let mut routes = Vec::new();
-        let authzs: Vec<&p::Authz> = route.authorizations.iter().chain(server.iter()).collect();
-        let rb = rbac(&authzs);
+        let own: Vec<_> = route.authorizations.iter().map(Authz::read).collect();
+        let rb = rbac(own.iter().chain(server));
         for rule in &route.rules {
-            let failures = rule_failures(&name, &rule.filters);
-            let matches: Vec<Option<&p::HttpRouteMatch>> = if rule.matches.is_empty() {
-                vec![None]
-            } else {
-                rule.matches.iter().map(Some).collect()
-            };
-            for m in matches {
-                let mut mr = http_rule(&name, app_action(cfg), m, &rule.filters, &failures)?;
+            let (filters, failures) = rule_filters::<p::HttpFilter>(&name, &rule.filters);
+            for m in read_matches(&name, &rule.matches)? {
+                let mut mr = http_rule(&name, app_action(cfg), m, &filters, &failures)?;
                 mr.rbac = Some(rb.clone());
                 routes.push(mr);
             }
@@ -2190,7 +2396,7 @@ fn inbound_http_routes(
 fn inbound_grpc_routes(
     cfg: &Config,
     routes: &[p::InboundGrpcRoute],
-    server: &[p::Authz],
+    server: &[Authz],
 ) -> Result<Vec<HostGroup>, String> {
     let mut out = Vec::new();
     // 規則の無いルートだけのポートは、HTTPRoute と同じく、どの要求にも当たらない（B-1329）
@@ -2206,17 +2412,12 @@ fn inbound_grpc_routes(
             .unwrap_or_default();
         let hosts = host_patterns(&name, &route.hosts)?;
         let mut routes = Vec::new();
-        let authzs: Vec<&p::Authz> = route.authorizations.iter().chain(server.iter()).collect();
-        let rb = rbac(&authzs);
+        let own: Vec<_> = route.authorizations.iter().map(Authz::read).collect();
+        let rb = rbac(own.iter().chain(server));
         for rule in &route.rules {
-            let failures = rule_failures(&name, &rule.filters);
-            let matches: Vec<Option<&p::GrpcRouteMatch>> = if rule.matches.is_empty() {
-                vec![None]
-            } else {
-                rule.matches.iter().map(Some).collect()
-            };
-            for m in matches {
-                let mut mr = grpc_rule(&name, app_action(cfg), m, &rule.filters, &failures)?;
+            let (filters, failures) = rule_filters::<p::GrpcFilter>(&name, &rule.filters);
+            for m in read_matches(&name, &rule.matches)? {
+                let mut mr = grpc_rule(&name, app_action(cfg), m, &filters, &failures)?;
                 mr.rbac = Some(rb.clone());
                 routes.push(mr);
             }
@@ -2226,28 +2427,57 @@ fn inbound_grpc_routes(
     Ok(out)
 }
 
+/// 接続を受けてよい宛先のアドレス。読めない物は一覧に入れない（全部が読めなければ、どの接続も受けない）
+// B-1331
+fn server_ips(raw: &[Bytes]) -> Option<Vec<IpAddr>> {
+    if raw.is_empty() {
+        return None;
+    }
+    let mut ips = Vec::with_capacity(raw.len());
+    for (i, raw) in raw.iter().enumerate() {
+        let ip = wire::decode_lossy::<p::IpAddress>(raw).and_then(|(ip, found)| {
+            match (ip.to_ip(), found.refusal()) {
+                (_, Some(e)) => Err(e),
+                (None, None) => Err("the address cannot be read".into()),
+                (Some(ip), None) => Ok(ip.to_canonical()),
+            }
+        });
+        match ip {
+            Ok(ip) => ips.push(ip),
+            Err(e) => note_closed(format!(
+                "server_ips[{i}]: {e}; connections to it are refused"
+            )),
+        }
+    }
+    Some(ips)
+}
+
 fn translate_inbound(cfg: &Config, port: u16, srv: &p::Server) -> Result<InCfg, String> {
+    let server: Vec<_> = srv.authorizations.iter().map(Authz::read).collect();
+    let mut ic = inbound_cfg(cfg, port, srv.protocol.as_ref(), &server)?;
+    ic.server_ips = server_ips(&srv.server_ips);
+    Ok(ic)
+}
+
+/// ポートのプロトコルと、Server の認可 `server` から作る設定
+fn inbound_cfg(
+    cfg: &Config,
+    port: u16,
+    protocol: Option<&p::InboundProtocol>,
+    server: &[Authz],
+) -> Result<InCfg, String> {
     use p::inbound_protocol::Kind as K;
     let mut strength: fn(&MeshRoute) -> Precedence = precedence;
-    let (proto, routes) = match srv.protocol.as_ref().and_then(|p| p.kind.as_ref()) {
+    let (proto, routes) = match protocol.and_then(|p| p.kind.as_ref()) {
         Some(K::Detect(d)) => (
             InProto::Detect,
-            inbound_http_routes(cfg, &d.http_routes, &srv.authorizations)?,
+            inbound_http_routes(cfg, &d.http_routes, server)?,
         ),
-        Some(K::Http1(h)) => (
-            InProto::Http1,
-            inbound_http_routes(cfg, &h.routes, &srv.authorizations)?,
-        ),
-        Some(K::Http2(h)) => (
-            InProto::Http2,
-            inbound_http_routes(cfg, &h.routes, &srv.authorizations)?,
-        ),
+        Some(K::Http1(h)) => (InProto::Http1, inbound_http_routes(cfg, &h.routes, server)?),
+        Some(K::Http2(h)) => (InProto::Http2, inbound_http_routes(cfg, &h.routes, server)?),
         Some(K::Grpc(g)) => {
             strength = grpc_precedence;
-            (
-                InProto::Http2,
-                inbound_grpc_routes(cfg, &g.routes, &srv.authorizations)?,
-            )
+            (InProto::Http2, inbound_grpc_routes(cfg, &g.routes, server)?)
         }
         Some(K::Opaque(_)) => (InProto::Opaque, Vec::new()),
         Some(K::Tls(_)) => (InProto::Tls, Vec::new()),
@@ -2265,7 +2495,8 @@ fn translate_inbound(cfg: &Config, port: u16, srv: &p::Server) -> Result<InCfg, 
             Direction::Inbound,
             Vec::new(),
         )),
-        tcp_rbac: rbac(&srv.authorizations.iter().collect::<Vec<_>>()),
+        tcp_rbac: rbac(server),
+        server_ips: None,
     })
 }
 
@@ -2287,7 +2518,7 @@ pub(super) fn default_inbound(cfg: &Config, port: u16) -> InCfg {
                     )),
                 })
             } else {
-                p::authn::Permit::Unauthenticated(p::Empty {})
+                p::authn::Permit::Unauthenticated(p::PermitUnauthenticated {})
             };
             let network = |n: &Cidr| p::Network {
                 net: Some(p::IpNetwork {
@@ -2296,13 +2527,16 @@ pub(super) fn default_inbound(cfg: &Config, port: u16) -> InCfg {
                 }),
                 except: Vec::new(),
             };
-            vec![p::Authz {
-                networks: networks.iter().map(network).collect(),
-                authentication: Some(p::Authn {
-                    permit: Some(permit),
-                }),
-                labels: HashMap::new(),
-                metadata: None,
+            vec![Authz {
+                authz: p::Authz {
+                    networks: networks.iter().map(network).collect(),
+                    authentication: Some(p::Authn {
+                        permit: Some(permit),
+                    }),
+                    metadata: None,
+                },
+                found: Unreads::default(),
+                broken: None,
             }]
         }
     };
@@ -2317,13 +2551,7 @@ pub(super) fn default_inbound(cfg: &Config, port: u16) -> InCfg {
             )),
         }
     };
-    let srv = p::Server {
-        protocol: Some(proto),
-        server_ips: Vec::new(),
-        authorizations: authzs,
-        labels: HashMap::new(),
-    };
-    translate_inbound(cfg, port, &srv).unwrap_or_else(|_| refuse_inbound())
+    inbound_cfg(cfg, port, Some(&proto), &authzs).unwrap_or_else(|_| refuse_inbound())
 }
 
 /// 全部の接続を断る inbound の設定
@@ -2337,6 +2565,7 @@ fn refuse_inbound() -> InCfg {
             Vec::new(),
         )),
         tcp_rbac: rbac(&[]),
+        server_ips: None,
     }
 }
 
@@ -2377,6 +2606,11 @@ mod rules_tests;
 #[path = "header_tests.rs"]
 mod header_tests;
 
+// 応答の、veil の型に無い番号と、ポートの種類・宛先と合わない接続
+#[cfg(test)]
+#[path = "wire_tests.rs"]
+mod wire_tests;
+
 // 届かない・読めない間の購読（偽の制御プレーンから接続まで）
 #[cfg(test)]
 #[path = "unreachable_tests.rs"]
@@ -2397,6 +2631,17 @@ mod fixture_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 読まない欄の無い条件
+    fn route_match(
+        m: Option<&p::HttpRouteMatch>,
+    ) -> Result<(PathMatch, Vec<HeaderMatch>, Vec<QueryMatch>), String> {
+        super::route_match(m.map(|m| (m.clone(), Unreads::default())))
+    }
+
+    fn grpc_match(r: &mut MeshRoute, m: &p::GrpcRouteMatch) -> Result<(), String> {
+        super::grpc_match(r, m, Unreads::default())
+    }
 
     /// B-725: FailureInjector の断るステータスは最後の応答なので 1xx にしない（200 未満は 500、599 を超えるものは 599）
     #[test]
@@ -2896,7 +3141,7 @@ mod tests {
                     routes: vec![p::OutboundHttpRoute {
                         metadata: metadata.clone(),
                         rules: vec![p::OutboundHttpRule {
-                            filters: vec![filter.clone()],
+                            filters: p::leaves(std::slice::from_ref(&filter)),
                             ..Default::default()
                         }],
                         ..Default::default()
@@ -2913,7 +3158,7 @@ mod tests {
                         metadata,
                         rules: vec![p::InboundHttpRule {
                             matches: Vec::new(),
-                            filters: vec![filter],
+                            filters: p::leaves(&[filter]),
                         }],
                         ..Default::default()
                     }],

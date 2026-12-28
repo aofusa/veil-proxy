@@ -8,19 +8,19 @@ use crate::mesh::l7::{self, ReqView};
 use crate::mesh::linkerd::conn;
 use prost::Message;
 
-const WEB: &str = "web.default.serviceaccount.identity.linkerd.cluster.local";
+pub(super) const WEB: &str = "web.default.serviceaccount.identity.linkerd.cluster.local";
 
 fn dst() -> SocketAddr {
     "10.0.0.5:80".parse().unwrap()
 }
 
 /// L4 の判定
-fn tcp(ic: &InCfg, ip: &str, id: Option<&str>) -> bool {
+pub(super) fn tcp(ic: &InCfg, ip: &str, id: Option<&str>) -> bool {
     conn::tcp_authorized(ic, dst(), SocketAddr::new(ip.parse().unwrap(), 4000), id)
 }
 
 /// HTTP の要求のルートの判定（`/live` は GET、ほかは gRPC のルートにも当たる POST）
-fn http(ic: &InCfg, host: &str, path: &str, ip: &str, id: Option<&str>) -> bool {
+pub(super) fn http(ic: &InCfg, host: &str, path: &str, ip: &str, id: Option<&str>) -> bool {
     let c = conn::ctx(
         ic.hcm.clone(),
         Direction::Inbound,
@@ -39,7 +39,7 @@ fn http(ic: &InCfg, host: &str, path: &str, ip: &str, id: Option<&str>) -> bool 
 }
 
 /// 変換と、閉じた物の文
-fn read(srv: &p::Server) -> (InCfg, Option<String>) {
+pub(super) fn read(srv: &p::Server) -> (InCfg, Option<String>) {
     let cfg = Config::for_test("all-unauthenticated");
     let (ic, notes) = collect_notes(|| translate_inbound(&cfg, 80, srv));
     (ic.unwrap(), notes.closed_summary())
@@ -147,7 +147,7 @@ fn unreadable() -> Vec<(p::Authz, &'static str)> {
     ]
 }
 
-const PEERS: [(&str, Option<&str>); 4] = [
+pub(super) const PEERS: [(&str, Option<&str>); 4] = [
     ("10.1.2.3", None),
     ("10.1.2.3", Some(WEB)),
     ("2001:db8::1", None),

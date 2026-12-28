@@ -56,13 +56,13 @@ pub(super) fn field(tag: u8, body: &[u8]) -> Vec<u8> {
 pub(super) fn injector(code: u32, ratio: Option<(u32, u32)>) -> Vec<u8> {
     let f = p::HttpFailureInjector {
         status: code,
-        message: "injected".into(),
         ratio: ratio.map(|(numerator, denominator)| p::Ratio {
             numerator,
             denominator,
         }),
     };
-    field(1, &f.encode_to_vec())
+    // `message` = 2
+    field(1, &[f.encode_to_vec(), field(2, b"injected")].concat())
 }
 
 /// veil の知らない種類のフィルタ（oneof の番号 15）
@@ -75,15 +75,29 @@ fn header_filter() -> Vec<u8> {
     field(2, b"")
 }
 
-pub(super) fn forward(addr: SocketAddr) -> Option<p::backend::Kind> {
-    Some(p::backend::Kind::Forward(p::WeightedAddr {
+/// 平文の端点
+pub(super) fn plain_at(addr: SocketAddr) -> p::WeightedAddr {
+    p::WeightedAddr {
         addr: Some(p::TcpAddress {
             ip: Some(p::IpAddress::from_ip(addr.ip())),
             port: addr.port() as u32,
         }),
         weight: 1,
         ..Default::default()
-    }))
+    }
+}
+
+pub(super) fn forward_to(wa: &p::WeightedAddr) -> Option<p::backend::Kind> {
+    Some(p::backend::Kind::Forward(wa.encode_to_vec().into()))
+}
+
+pub(super) fn forward(addr: SocketAddr) -> Option<p::backend::Kind> {
+    forward_to(&plain_at(addr))
+}
+
+/// 葉のバイト列の並び
+pub(super) fn raw(leaves: &[Vec<u8>]) -> Vec<Bytes> {
+    leaves.iter().cloned().map(Bytes::from).collect()
 }
 
 /// `RouteBackend`（`backend` = 1、`filters` = 3）
@@ -129,10 +143,7 @@ pub(super) fn http(
     p::outbound_protocol::Kind::Http1(p::OutboundHttp {
         routes: vec![p::OutboundHttpRoute {
             rules: vec![p::OutboundHttpRule {
-                filters: filters
-                    .iter()
-                    .map(|f| p::HttpFilter::decode(&f[..]).unwrap())
-                    .collect(),
+                filters: raw(filters),
                 backends,
                 ..Default::default()
             }],
@@ -146,10 +157,7 @@ fn grpc(filters: &[Vec<u8>], backends: Option<p::Distribution>) -> p::outbound_p
     p::outbound_protocol::Kind::Grpc(p::OutboundGrpc {
         routes: vec![p::OutboundGrpcRoute {
             rules: vec![p::OutboundGrpcRule {
-                filters: filters
-                    .iter()
-                    .map(|f| p::GrpcFilter::decode(&f[..]).unwrap())
-                    .collect(),
+                filters: raw(filters),
                 backends,
                 ..Default::default()
             }],
@@ -523,10 +531,7 @@ fn invalid() -> Vec<u8> {
 fn l4_rule(filters: &[Vec<u8>], backends: Option<p::Distribution>) -> p::OpaqueRule {
     p::OpaqueRule {
         backends,
-        filters: filters
-            .iter()
-            .map(|f| p::OpaqueFilter::decode(&f[..]).unwrap())
-            .collect(),
+        filters: raw(filters),
     }
 }
 
@@ -1008,11 +1013,8 @@ type GrpcRule = (Vec<p::GrpcRouteMatch>, Vec<Vec<u8>>, SocketAddr);
 fn grpc_rules(rules: Vec<GrpcRule>) -> p::outbound_protocol::Kind {
     let route = |(matches, filters, to): GrpcRule| p::OutboundGrpcRoute {
         rules: vec![p::OutboundGrpcRule {
-            matches,
-            filters: filters
-                .iter()
-                .map(|f| p::GrpcFilter::decode(&f[..]).unwrap())
-                .collect(),
+            matches: p::leaves(&matches),
+            filters: raw(&filters),
             backends: first(vec![backend(forward(to), &[])]),
             ..Default::default()
         }],
@@ -1144,12 +1146,12 @@ fn b1021_unreadable_outbound_policy_does_not_pass_through() {
     let unreadable = policy(Some(p::outbound_protocol::Kind::Http1(p::OutboundHttp {
         routes: vec![p::OutboundHttpRoute {
             rules: vec![p::OutboundHttpRule {
-                matches: vec![p::HttpRouteMatch {
+                matches: p::leaves(&[p::HttpRouteMatch {
                     path: Some(p::PathMatch {
                         kind: Some(p::path_match::Kind::Regex("(".into())),
                     }),
                     ..Default::default()
-                }],
+                }]),
                 ..Default::default()
             }],
             ..Default::default()

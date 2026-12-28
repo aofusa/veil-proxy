@@ -166,7 +166,7 @@ fn http_out(filters: Vec<p::HttpFilter>, backends: Vec<(p::RouteBackend, u32)>) 
     ctx(p::outbound_protocol::Kind::Http1(p::OutboundHttp {
         routes: vec![p::OutboundHttpRoute {
             rules: vec![p::OutboundHttpRule {
-                filters,
+                filters: p::leaves(&filters),
                 backends: random(backends),
                 ..Default::default()
             }],
@@ -191,9 +191,9 @@ fn grpc_matches() -> [p::GrpcRouteMatch; 2] {
 /// 規則 2 つ（`/s/M` に `first`、`/s/N` は素のまま）
 fn grpc_out(first: Vec<p::GrpcFilter>, backends: Vec<(p::RouteBackend, u32)>) -> Arc<ConnCtx> {
     let [m, n] = grpc_matches();
-    let rule = |m, filters| p::OutboundGrpcRule {
-        matches: vec![m],
-        filters,
+    let rule = |m, filters: Vec<p::GrpcFilter>| p::OutboundGrpcRule {
+        matches: p::leaves::<p::GrpcRouteMatch>(&[m]),
+        filters: p::leaves(&filters),
         backends: random(backends.clone()),
         ..Default::default()
     };
@@ -226,7 +226,7 @@ fn http_in(filters: Vec<p::HttpFilter>) -> Arc<ConnCtx> {
         routes: vec![p::InboundHttpRoute {
             rules: vec![p::InboundHttpRule {
                 matches: Vec::new(),
-                filters,
+                filters: p::leaves(&filters),
             }],
             ..Default::default()
         }],
@@ -235,9 +235,9 @@ fn http_in(filters: Vec<p::HttpFilter>) -> Arc<ConnCtx> {
 
 fn grpc_in(first: Vec<p::GrpcFilter>) -> Arc<ConnCtx> {
     let [m, n] = grpc_matches();
-    let rule = |m, filters| p::InboundGrpcRule {
-        matches: vec![m],
-        filters,
+    let rule = |m, filters: Vec<p::GrpcFilter>| p::InboundGrpcRule {
+        matches: p::leaves::<p::GrpcRouteMatch>(&[m]),
+        filters: p::leaves(&filters),
     };
     inbound(p::inbound_protocol::Kind::Grpc(p::InboundGrpc {
         routes: vec![p::InboundGrpcRoute {

@@ -5,7 +5,8 @@
 //!   ClientHello の SNI で選び、TLS でない接続・SNI の無い接続は閉じる）。ポリシーが拒否する接続・当たるルートの無い接続は、上流へ繋がずに閉じる。
 //! - inbound: 自分の ID を SNI にした TLS は終端し（相手の ID は `l5d-client-id`）、ALPN が
 //!   `transport.l5d.io/v1` なら最初の transport header で本来のポートを知る。ポートのポリシーの認可を
-//!   見て、アプリ（元の宛先）へ送る。それ以外（平文・アプリ自身の TLS）はそのまま。
+//!   見て、アプリ（元の宛先）へ送る。それ以外（平文・アプリ自身の TLS）はそのまま。HTTP と宣言したポートへは、
+//!   どの道で来た接続も HTTP の処理を通す（HTTP でない接続は断る）。
 
 use super::discovery::{self, InCfg, InProto, OutCfg};
 use super::env::Config;
@@ -391,8 +392,9 @@ pub(super) fn tcp_authorized(
     crate::mesh::xds::rbac::allowed(&ic.tcp_rbac, &input) == Ok(true)
 }
 
-/// ポートのポリシーで HTTP / L4 を処理する（`http_ok` が false なら検出せず L4）。
-async fn serve_port(
+/// ポートのポリシーで HTTP / L4 を処理する。`http_ok` が false（opaque transport・アプリ自身の TLS）なら、検出のポートは
+/// 検出せず L4 で送る。HTTP と宣言したポートは、どの接続も HTTP として扱う
+pub(super) async fn serve_port(
     cfg: &Config,
     mut ds: DownStream,
     initial: Vec<u8>,
@@ -408,16 +410,33 @@ async fn serve_port(
         Some(ic) => ic,
         None => std::sync::Arc::new(discovery::default_inbound(cfg, dst.port())),
     };
+    if !ic.accepts(dst.ip()) {
+        ftlog::debug!(
+            "[linkerd] inbound from {} to {} refused: not a server address",
+            peer,
+            dst
+        );
+        return;
+    }
     let tcp_allowed = |client: Option<&str>| tcp_authorized(&ic, dst, peer, client);
-    let detect_http =
-        http_ok && matches!(ic.proto, InProto::Detect | InProto::Http1 | InProto::Http2);
-    if detect_http {
+    // B-1164: HTTP と宣言したポートは、相手が何と名乗っても先頭を見て、HTTP の処理（ルートの認可）だけを通す。L4 で
+    // アプリへ送ると、ルートの認可を通らない（Server の認可だけになる）
+    let http_only = matches!(ic.proto, InProto::Http1 | InProto::Http2);
+    if http_only || (http_ok && ic.proto == InProto::Detect) {
         let (det, acc) = read_classify(&mut ds, initial, DETECT_TIMEOUT).await;
         match det {
             Detected::Closed => {}
             Detected::Http1 | Detected::H2c => {
                 let c = ctx(ic.hcm.clone(), Direction::Inbound, dst, peer, client_id);
                 serve_http(ds, acc, det == Detected::H2c, c).await;
+            }
+            _ if http_only && det.is_tls() => {
+                ftlog::debug!("[linkerd] TLS from {} to HTTP-only {} refused", peer, dst);
+            }
+            // HTTP と見分けられない接続。HTTP の処理が 400 で断る
+            _ if http_only => {
+                let c = ctx(ic.hcm.clone(), Direction::Inbound, dst, peer, client_id);
+                serve_http(ds, acc, false, c).await;
             }
             _ => {
                 if tcp_allowed(client_id.as_deref()) {

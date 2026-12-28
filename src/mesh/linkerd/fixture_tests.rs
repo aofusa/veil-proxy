@@ -156,8 +156,10 @@ fn linkerd_fixtures_translate_without_error() {
             } else if name.ends_with("-Destination.Get.pb") {
                 match p::Update::decode(&raw[..]).unwrap().update {
                     Some(p::update::Update::Add(set)) => {
-                        for wa in &set.addrs {
-                            match endpoint(wa, &set.metric_labels) {
+                        for raw in &set.addrs {
+                            let (wa, unread) = read_endpoint(raw).unwrap();
+                            assert_eq!(unread, None, "{file}");
+                            match endpoint(&wa, &set.metric_labels) {
                                 Err(e) => s.errors.push(format!("{file}: {e}")),
                                 // 相手の ID の在る端点が平文になっていない
                                 Ok(e) if e.tls.is_some() != wa.tls_identity.is_some() => {

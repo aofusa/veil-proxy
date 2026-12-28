@@ -1001,6 +1001,9 @@ impl Told {
                     ": veil does not watch that directory; changed files are read again on a new SDS response or a restart",
                 );
             }
+            if kind.ends_with("local_rate_limit (3)") || kind.ends_with("local_rate_limit (4)") {
+                line.push_str(": this rate limit is not enforced");
+            }
             out.push(line);
             self.seen.insert(kind);
         }
