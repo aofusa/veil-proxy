@@ -483,7 +483,7 @@ where
             // B-1251: 新しいストリームを断っていて、処理中のものが無くなった
             #[cfg(feature = "mesh")]
             if streams.is_empty() && conn.has_no_streams() && svc.closing() {
-                conn.retire().await;
+                conn.close_with_goaway(http2::Http2ErrorCode::NoError, b"").await;
                 break 'lap;
             }
             let need_fill = if conn.has_stream_buffered_read_data() {
