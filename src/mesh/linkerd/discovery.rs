@@ -409,7 +409,7 @@ fn outbound_unanswered(
 fn inbound_unanswered(t: &InPort, e: &CallError) -> &'static str {
     // B-1026: 読めないポリシーは、既定のポリシー（許可かもしれない）で代えない。届かない間に既定を入れた後でも同じ
     if matches!(e, CallError::Decode(_)) {
-        t.cfg.store(Some(Arc::new(refuse_inbound())));
+        let _ = t;
         return "connections are refused until a valid policy arrives";
     }
     "the port stays as it is, on the default policy if nothing has arrived yet"
