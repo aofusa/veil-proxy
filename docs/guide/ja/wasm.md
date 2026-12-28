@@ -11,7 +11,7 @@ VeilはProxy-Wasm ABI v0.2.1に完全準拠したWASM拡張システムを提供
 - **Proxy-Wasm v0.2.1**: Nginx・Envoy のモジュールが使う ABI
 - **AOTコンパイル・自動キャッシュ**: モジュールを AOT コンパイルし、初回ロード時に `.wasm` の隣へ中身の印を名前に入れたサイドカー（`<モジュール>.wasm.<ハッシュ>.cwasm`。Pulley では `<モジュール>.wasm.<ハッシュ>.pulley.cwasm`。ハッシュは `.wasm` の xxh3-128）を自動生成。次回起動時はそれを `deserialize` して高速起動します。`.wasm` の中身が変われば mtime に関係なく別のキャッシュになるので、古い版のモジュールを戻しても（`cp -p`・tar・パッケージの版下げ）新しい版のネイティブのコードを読みません。新しいキャッシュを書いたら前の中身のキャッシュは消します。wasmtime の版が違うキャッシュはコンパイルし直し、エラー時も再コンパイルへフォールバックします。明示的な `.cwasm` パス指定も可。
 - **Pooling Allocator**: 高速なインスタンス化
-- **非同期実行（Head-of-Line ブロッキングなし）**: wasmtime async support + 協調的 yield（走り続けるコールバックは走った時間で約 1ms ごとで、`yield_interval_us` で変えられます。`metering = "clock"` では最初の yield は始めてから約 10ms 以内）で実行。CPU バウンドなフィルタが io_uring ワーカーの他 I/O をストールさせません。ネイティブ JIT では走った時間を wasmtime のエポックとスレッドの CPU 時間で測ります（`[wasm] metering = "clock"`）。ゲストのコードに命令ごとの計量は入れません。
+- **非同期実行（Head-of-Line ブロッキングなし）**: wasmtime async support + 協調的 yield（走り続けるコールバックは走った時間で約 1ms ごとで、`yield_interval_us` で変えられます。`metering = "clock"` では最初の yield は始めてから約 15ms 以内（macOS・Windows は約 20ms 以内））で実行。CPU バウンドなフィルタが io_uring ワーカーの他 I/O をストールさせません。ネイティブ JIT では走った時間を wasmtime のエポックとスレッドの CPU 時間で測ります（`[wasm] metering = "clock"`）。ゲストのコードに命令ごとの計量は入れません。
 - **Capability制限**: モジュールごとの細かい権限制御（デフォルト全て無効）
 - **Pulley インタープリタ選択**（`[wasm] interpreter = true`）: Cranelift ネイティブ JIT の代わりに wasmtime の Pulley ポータブルバイトコードインタープリタで実行し、ネイティブコードを一切生成しません。W^X 制約のあるホストや実行可能 `mmap` を許可できない環境向けです。ネイティブ JIT より低速。既定は `false`（Cranelift JIT）。AOT サイドカーキャッシュはファイル名を分離（`.<ハッシュ>.pulley.cwasm`）し、JIT 版と Pulley 版が同じキャッシュを奪い合って毎回再コンパイルする事態を避けます。**OpenBSD（全アーキ）・NetBSD（全アーキ）・FreeBSD aarch64 ではこの設定は常に無視され、常に Pulley が使われます**。OpenBSD と NetBSD では、`[wasm] enabled = true` のとき `interpreter = true` を書かない限り（既定の `false` を含む）、設定を読み込むたび（起動・リロード）に警告ログが出ます。FreeBSD aarch64 では出ません。**NetBSD では先に veil のバイナリへ `paxctl +m <バイナリ>` を実行してください**: NetBSD は PaX MPROTECT をシステム全体で強制しており、Pulley でも実行時の実行可能メモリの `mmap`/`mprotect` が `EACCES` で失敗します（[プラットフォーム対応](platforms.md)を参照）
 - **HTTP/3 が HTTP/1.1・HTTP/2 と同等のライフサイクルに対応**: HTTP/3 経路でも `on_log` がすべての離脱点（`LocalResponse` による早期 return を含む）から確実に呼ばれるようになり、静的配信のルートにも `on_response_headers` フィルタが適用されます。プロキシのルートではリクエスト/レスポンスボディフィルタ（`on_request_body`/`on_response_body`）も動作します（HTTP/3 は WASM 適用時に本文全体を既にバッファしているため `end_of_stream=true` の1回呼びで実装）。レスポンス本文を書き換えた場合は `content-length` を新しい長さへ更新し、HTTP/3 のメッセージのフレーミングが不正になるのを避けます。
@@ -715,7 +715,7 @@ veil は上流ごとに HTTP/2 の接続をプールします（キーはホス�
 | オプション | 説明 | デフォルト |
 |-----------|------|-----------|
 | `max_execution_time_ms` | 1 回のコールバックの CPU の量（ミリ秒）。使ってよい CPU 時間で、他の要求へ譲っていた時間・他のスレッドを待っていた時間は数えません（`metering = "fuel"` では fuel で数え、1ms は約 100 万）。新しいインスタンスの起動時のコールバック（`_start`・`proxy_on_vm_start`・`proxy_on_configure`）は別の枠で、この値の 10 倍 | 100 |
-| `yield_interval_us` | 実行中のコールバックが同じワーカーの他の要求へ制御を返す間隔（マイクロ秒の目安）。既定の `metering = "clock"` では、コールバックが 5ms を超えて走り続けている間にエポックを進めるスレッドの周期でもあり、100µs〜100ms に収めます。そこまで長く走るコールバックが無い間はスレッドが 10ms ごとにエポックを進めるので、長く走るコールバックが最初に yield するのは始めてから約 10ms 以内、そのあとは `yield_interval_us` ごと。`"fuel"` では fuel で数えます。小さくすると CPU を長く使うフィルタの後ろで待つ他の要求の待ちが短くなるが、どのコールバックも頻繁に止まり、`instance_reuse` のモジュールを使う要求の待ちが長くなり、要求ごとの費用が増える | 1000 |
+| `yield_interval_us` | 実行中のコールバックが同じワーカーの他の要求へ制御を返す間隔（マイクロ秒の目安）。既定の `metering = "clock"` では、コールバックが 5ms を超えて走り続けている間にエポックを進めるスレッドの周期でもあり、100µs〜100ms に収めます。そこまで長く走るコールバックが無い間はスレッドが 10ms ごとにエポックを進めるので、また、ワーカーが 10ms（`yield_interval_us` の方が長ければその間隔）の間 I/O とタイマーを見ていない時を除いて、最初にまたいだエポックでは yield しません（その yield もワーカーあたりその間隔に 1 回まで）。長く走るコールバックが最初に yield するのは始めてから約 15ms 以内（macOS・Windows は約 20ms 以内）、そのあとは `yield_interval_us` ごと。`"fuel"` では fuel で数えます。小さくすると CPU を長く使うフィルタの後ろで待つ他の要求の待ちが短くなるが、どのコールバックも頻繁に止まり、`instance_reuse` のモジュールを使う要求の待ちが長くなり、要求ごとの費用が増える | 1000 |
 | `failure_policy` | フィルタが失敗したときの扱いを選びます。`fail_closed`・`fail_open`・`fail_reload`（[失敗の扱い](#失敗の扱い)）。`[[wasm.modules]]` の `failure_policy` で上書きできます | `fail_closed` |
 
 ### 失敗の扱い
@@ -723,7 +723,7 @@ veil は上流ごとに HTTP/2 の接続をプールします（キーはホス�
 次のときフィルタは失敗します: コールバックがトラップした（SDK の panic・`proc_exit`・`unreachable`）、CPU の量（`max_execution_time_ms`）を
 使い切った、約 1 秒の実時間を超えた（他の要求へ譲っていた時間を含む。ただし `instance_reuse` では譲っていた時間を数えない。新しいインスタンスの起動時のコールバックは約 60 秒。インスタンスごとに
 1 度だけ走り、CPU は 10 倍の量で縛るので、起動時に大きな表を組み立てるモジュールがサーバの混雑だけで拒否されない）、インスタンスを作れない
-（`total_memories` の枠が約 130ms 埋まったまま）、新しいインスタンスの起動時のコールバックが失敗した、Pause した要求を再開する
+（`total_memories` の枠が約 130ms 埋まったまま。同じワーカーで枠を持つコールバックが走っている、または HTTP の呼び出しを続けている間は、要求は約 1.1 秒まで待つ）、新しいインスタンスの起動時のコールバックが失敗した、Pause した要求を再開する
 `proxy_on_http_call_response` がトラップした、待てるものの無い `Pause` を返した（下記）ときです。要求の扱いは `failure_policy` で決まります:
 
 | `failure_policy` | 要求 | インスタンス |
