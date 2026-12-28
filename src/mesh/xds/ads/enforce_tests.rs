@@ -920,9 +920,21 @@ fn f431_u4_3b_cluster_updates_never_leave_the_requested_tls_off() {
             number,
             false,
         ),
-        // ORIGINAL_DST は一致の表を引かない
+        // ORIGINAL_DST の相手はメタデータを持たないので、条件の在る項は当たらず、条件の空の項が送り方になる
         (
             "number: auto mTLS to original destination TLS",
+            auto(&good),
+            cat(&[
+                original_dst.clone(),
+                matched(&raw, &sidecar),
+                matched(&strange, &anything),
+            ]),
+            number,
+            false,
+        ),
+        // 上と逆: クラスタの送り方は TLS でも、条件の空の項が平文なら、前の版の平文の道は残る
+        (
+            "number: auto mTLS to original destination plaintext",
             auto(&good),
             cat(&[
                 original_dst.clone(),
@@ -930,7 +942,7 @@ fn f431_u4_3b_cluster_updates_never_leave_the_requested_tls_off() {
                 default(&strange),
             ]),
             number,
-            false,
+            true,
         ),
         // ファイルの失敗では、送り方の外の、検証と送り方の選び方に効く欄も比べる
         (
@@ -1162,6 +1174,91 @@ fn f431_b1314_non_string_match_values_are_refused() {
         assert!(slot.cfg.load().is_some(), "{case}");
         let why = apply(cluster(&bad), &mut subs);
         assert!(refused(&why) && slot.cfg.load().is_none(), "{case}: {why}");
+
+        let mut gone = resp(p::TYPE_CLUSTER, &[]);
+        gone.removed_resources = vec![name];
+        handle(gone, &mut subs);
+    }
+}
+
+/// B-1315: ORIGINAL_DST の相手はメタデータを持たないので、一致の表で当たるのは条件の空の項だけ。ワーカーはこの種類の
+/// クラスタでは `tls_default` だけを見るので、変換で解く
+#[test]
+#[serial_test::serial(trust_gen)]
+fn f431_b1315_original_destination_takes_the_first_unconditional_match() {
+    let ca = root("u4-3d-origdst-ca").pem;
+    let context = f(1, f(3, f(1, f(3, &ca))));
+    let tls = cat(&[
+        f(1, "envoy.transport_sockets.tls"),
+        f(3, any(p::T_UPSTREAM_TLS, &context)),
+    ]);
+    let raw = f(1, "raw_buffer");
+    let inner = cat(&[
+        f(1, "envoy.transport_sockets.internal_upstream"),
+        f(3, any(p::T_INTERNAL_UPSTREAM, &f(3, &raw))),
+    ]);
+    let condition = |key: &str, value: &str| f(2, f(1, cat(&[f(1, key), f(2, f(3, value))])));
+    let sidecar = condition("tlsMode", "istio");
+    let tunnel = condition("tunnel", "http");
+    let anything = f(2, "");
+    let matched = |socket: &[u8], condition: &[u8]| f(43, cat(&[f(3, socket), condition.to_vec()]));
+    let default = |socket: &[u8]| f(24, socket);
+    let (original_dst, fixed) = (4, 0);
+    // （何を, クラスタの種類, 欄, `tls_default` が TLS か）
+    let rows = [
+        (
+            "TLS for every peer after a conditional one",
+            original_dst,
+            cat(&[matched(&raw, &sidecar), matched(&tls, &anything)]),
+            true,
+        ),
+        ("no match field", original_dst, matched(&tls, &[]), true),
+        (
+            "only a conditional entry",
+            original_dst,
+            matched(&tls, &sidecar),
+            false,
+        ),
+        (
+            "only a conditional entry, TLS socket",
+            original_dst,
+            cat(&[matched(&raw, &sidecar), default(&tls)]),
+            true,
+        ),
+        (
+            "the table comes before the TLS socket",
+            original_dst,
+            cat(&[matched(&raw, &anything), default(&tls)]),
+            false,
+        ),
+        (
+            "the first unconditional entry",
+            original_dst,
+            cat(&[matched(&tls, &anything), matched(&raw, &anything)]),
+            true,
+        ),
+        // istiod 1.31.1 の控えの、headless のサービスのクラスタの形
+        (
+            "headless service of the fixtures",
+            original_dst,
+            cat(&[matched(&inner, &tunnel), matched(&raw, &anything)]),
+            false,
+        ),
+        // ほかの種類は、ワーカーが接続先ごとに表を引く
+        ("static cluster", fixed, matched(&tls, &anything), false),
+    ];
+    let mut subs = Subs::default();
+    for (i, (case, kind, more, want)) in rows.into_iter().enumerate() {
+        let name = format!("u4-3d-origdst-{i}");
+        let slot = {
+            let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.cluster_slot(&name)
+        };
+        let body = cat(&[f(1, &name), n(2, kind), more]);
+        let why = apply(resp(p::TYPE_CLUSTER, &[(&name, body)]), &mut subs);
+        assert_eq!((case, why.as_str()), (case, ""));
+        let cfg = (**slot.cfg.load()).clone().expect(case);
+        assert_eq!((case, cfg.tls_default.is_some()), (case, want));
 
         let mut gone = resp(p::TYPE_CLUSTER, &[]);
         gone.removed_resources = vec![name];
