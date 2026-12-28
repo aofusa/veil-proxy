@@ -320,12 +320,14 @@ fn release_h2_write_buf(mut buf: Vec<u8>) {
     });
 }
 
-/// [`Http2Connection::close_with_goaway`] の読み捨て（EOF・読み取りの失敗・64 KiB のどれかで終わる。時間の上限は呼び出し側）。
+/// [`Http2Connection::close_with_goaway`] の読み捨ての量の上限
+const MAX_DRAIN: usize = 64 * 1024;
+
+/// 閉じる前の読み捨て（EOF・読み取りの失敗・`max` バイトのどれかで終わる。時間の上限は呼び出し側）。
 /// 毎回 `buf` の先頭から上書きし、終わったら返す
-async fn discard_input<R: AsyncReadRent>(input: &mut R, mut buf: Vec<u8>) -> Vec<u8> {
-    const MAX_DRAIN: usize = 64 * 1024;
+async fn discard_input<R: AsyncReadRent>(input: &mut R, mut buf: Vec<u8>, max: usize) -> Vec<u8> {
     let mut drained = 0usize;
-    while drained < MAX_DRAIN {
+    while drained < max {
         let (result, view) = input.read(OffsetBufMut::new(buf, 0)).await;
         buf = view.into_inner();
         match result {
@@ -527,14 +529,37 @@ where
         self.buf_end = 0;
         if let Ok(buf) = crate::runtime::time::timeout(LINGER, async {
             match self.stream.socket_under_user_space_tls() {
-                Some(socket) => discard_input(socket, buf).await,
-                None => discard_input(&mut self.stream, buf).await,
+                Some(socket) => discard_input(socket, buf, MAX_DRAIN).await,
+                None => discard_input(&mut self.stream, buf, MAX_DRAIN).await,
             }
         })
         .await
         {
             self.read_buf = buf;
         }
+    }
+
+    /// 応答を送り終えた直後の接続を閉じる: GOAWAY を送り（まだなら）、相手が閉じるのを待ってから閉じる。GOAWAY を受けた
+    /// クライアントは、残りの応答を読み終えて自分で閉じる。閉じなければ、待つのは `GRACE` まで
+    // B-1251: すぐ閉じると、応答を読んでいる途中の相手が送る WINDOW_UPDATE に RST を返し、送信バッファに残る応答を失わせる
+    #[cfg(feature = "mesh")]
+    pub(crate) async fn retire(&mut self) {
+        const GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+        let _ = self.send_goaway(Http2ErrorCode::NoError, b"").await;
+        let buf = std::mem::take(&mut self.read_buf);
+        self.buf_start = 0;
+        self.buf_end = 0;
+        if let Ok(buf) = crate::runtime::time::timeout(GRACE, async {
+            match self.stream.socket_under_user_space_tls() {
+                Some(socket) => discard_input(socket, buf, usize::MAX).await,
+                None => discard_input(&mut self.stream, buf, usize::MAX).await,
+            }
+        })
+        .await
+        {
+            self.read_buf = buf;
+        }
+        self.close_with_goaway(Http2ErrorCode::NoError, b"").await;
     }
 
     /// SETTINGS フレームを送信

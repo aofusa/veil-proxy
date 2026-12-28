@@ -34,7 +34,7 @@ async fn check(h2: bool, ctx: Arc<ConnCtx>, lost: Change, not_http: Change) {
             c.open(5, "GET", "/", true).flush();
             assert_eq!(c.event(), H2Event::GoAway(3, 0));
             assert_eq!(c.event(), H2Event::Reset(5, REFUSED_STREAM));
-            assert_eq!(c.event(), H2Event::Closed);
+            c.finish();
         })
         .await;
         return;

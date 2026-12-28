@@ -1279,6 +1279,19 @@ impl RawH2 {
         self
     }
 
+    /// 接続（`id` が 0）かストリームの送信ウィンドウを開ける WINDOW_UPDATE を積む
+    pub(crate) fn window(&mut self, id: u32, n: u32) -> &mut Self {
+        self.out
+            .extend_from_slice(&self.enc.encode_window_update(id, n));
+        self
+    }
+
+    /// GOAWAY を受けたクライアントとして書く側を閉じ、接続の終わりまでにほかのフレームが来ないことを見る
+    pub(crate) fn finish(mut self) {
+        let _ = self.s.shutdown(std::net::Shutdown::Write);
+        assert_eq!(self.event(), H2Event::Closed);
+    }
+
     /// 積んだフレームを 1 回の書き込みで送る
     pub(crate) fn flush(&mut self) {
         self.s.write_all(&self.out).unwrap();

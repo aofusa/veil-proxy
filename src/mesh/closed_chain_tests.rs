@@ -99,7 +99,9 @@ fn not_http() -> [(&'static str, Option<ChainAction>); 3] {
     ]
 }
 
-/// HTTP/1.1 の上流（要求ごとに接続を閉じる）。`/slow` は本文の半分を送り、合図が来たら残りを送る。`/up` は本文の終わりの
+const BIG: usize = 1 << 20;
+
+/// HTTP/1.1 の上流（要求ごとに接続を閉じる）。`/big` は `BIG` バイトの本文を返す。`/slow` は本文の半分を送り、合図が来たら残りを送る。`/up` は本文の終わりの
 /// `fghij` を受けてから応える。ほかはすぐ応える
 fn upstream() -> (SocketAddr, mpsc::Sender<()>) {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -142,6 +144,7 @@ fn upstream() -> (SocketAddr, mpsc::Sender<()>) {
                                 .as_bytes(),
                         );
                     }
+                    b"/big" => reply(&format!("{ok}{BIG}\r\n\r\n{}", "b".repeat(BIG))),
                     _ => reply(&format!("{ok}2\r\n\r\nok")),
                 }
             });
@@ -198,7 +201,7 @@ fn b1251_closed_chain_refuses_new_streams_and_finishes_the_running_ones() {
                 assert_eq!(c.response(3), (200, b"whole".into()), "{name}");
                 go.send(()).unwrap();
                 assert_eq!(c.body(5), b"world", "{name}");
-                assert_eq!(c.event(), H2Event::Closed, "{name}");
+                c.finish();
             })
             .await;
         }
@@ -206,11 +209,11 @@ fn b1251_closed_chain_refuses_new_streams_and_finishes_the_running_ones() {
     listener(None);
 }
 
-/// 接続の最初のストリームから断る時は、何も処理していない（0）と伝えて、すぐに閉じる。クライアントが断りの前に取り消しても、
-/// 接続は残らない
+/// 接続の最初のストリームから断る時は、何も処理していない（0）と伝える。クライアントが断りの前に取り消しても GOAWAY は届く。
+/// GOAWAY の後にクライアントが閉じなければ、メッシュが閉じる
 #[test]
 #[serial_test::serial(trust_gen)]
-fn b1251_connection_without_running_streams_is_closed_at_once() {
+fn b1251_connection_without_running_streams_is_closed() {
     if no_runtime() {
         return;
     }
@@ -223,7 +226,7 @@ fn b1251_connection_without_running_streams_is_closed_at_once() {
                 c.open(1, "GET", "/", true).flush();
                 assert_eq!(c.event(), H2Event::GoAway(0, 0), "{name}");
                 assert_eq!(c.event(), H2Event::Reset(1, REFUSED_STREAM), "{name}");
-                assert_eq!(c.event(), H2Event::Closed, "{name}");
+                c.finish();
             })
             .await;
         }
@@ -233,6 +236,53 @@ fn b1251_connection_without_running_streams_is_closed_at_once() {
             c.open(3, "POST", "/", false).cancel(3).flush();
             assert_eq!(c.event(), H2Event::GoAway(1, 0));
             assert_eq!(c.event(), H2Event::Closed);
+        })
+        .await;
+    });
+    listener(None);
+}
+
+/// 最後の応答をまだ読んでいるクライアントが、応答を送り終えた後に WINDOW_UPDATE を送っても、応答は終わりまで届く（閉じた
+/// ソケットの RST で、送信バッファに残る分を失わせない）
+#[test]
+#[serial_test::serial(trust_gen)]
+fn b1251_slow_reader_gets_the_whole_last_response() {
+    if no_runtime() {
+        return;
+    }
+    let (up, _go) = upstream();
+    let m = mesh(Opts {
+        upstream: Some(up),
+        ..Opts::default()
+    });
+    crate::runtime::block_on(async {
+        h2_script(accepted(&m.ctx.hcm), |mut c: RawH2| {
+            assert_eq!(c.get(1), 200);
+            c.open(3, "GET", "/big", true);
+            c.window(0, 1 << 24).window(3, 1 << 24).flush();
+            assert_eq!(c.event(), H2Event::Head(3, 200, false));
+            listener(None);
+            c.open(5, "GET", "/", true).flush();
+            // メッシュが応答を送り終えるまで読まない
+            std::thread::sleep(Duration::from_millis(400));
+            c.window(0, 1).flush();
+            std::thread::sleep(Duration::from_millis(100));
+            let (mut got, mut end, mut refused) = (0, false, Vec::new());
+            while !end || refused.len() < 2 {
+                match c.event() {
+                    H2Event::Data(3, d, e) => {
+                        got += d.len();
+                        end = e;
+                    }
+                    other => refused.push(other),
+                }
+            }
+            assert_eq!(got, BIG);
+            assert_eq!(
+                refused,
+                [H2Event::GoAway(3, 0), H2Event::Reset(5, REFUSED_STREAM)]
+            );
+            c.finish();
         })
         .await;
     });
