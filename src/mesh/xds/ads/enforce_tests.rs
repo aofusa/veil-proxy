@@ -578,8 +578,20 @@ fn f431_u4_3_secret_with_unreadable_fields_keeps_the_previous_one() {
         let bad = secret(&next, b"", &extra);
         let why = apply(resp(p::TYPE_SECRET, &[(name, bad)]), &mut subs);
         assert!(why.contains(field) && why.contains(name), "{why}");
+        assert!(why.ends_with(KEPT), "{why}");
         assert!(Arc::ptr_eq(&before, &roots(name).unwrap()), "{field}");
     }
+    // 当てた版の無い秘密には、残した事を書かない
+    let new = cat(&[f(1, "u4-3-secret-new"), f(99, "x")]);
+    let why = apply(resp(p::TYPE_SECRET, &[("u4-3-secret-new", new)]), &mut subs);
+    assert!(why.contains("Secret.99") && !why.contains(KEPT), "{why}");
+    // 証明書と検証の設定の両方を持つ秘密は、途中まで当たり得るので、残したと言わない
+    let both = secret(&next, b"", &f(2, ""));
+    let why = apply(resp(p::TYPE_SECRET, &[(name, both)]), &mut subs);
+    assert!(
+        why.contains("without inline chain") && !why.contains(KEPT),
+        "{why}"
+    );
     wire::take_told();
     let watched = secret(&next, &f(5, "x"), b"");
     assert_eq!(
@@ -714,6 +726,9 @@ fn f431_u4_3_ecds_keeps_the_previous_filter_for_unknown_numbers() {
             assert_eq!(before.is_some(), update);
             let why = apply(ecds(&name, rules.clone(), &more), &mut subs);
             assert!(why.contains(field) && why.contains(KEPT) == update, "{why}");
+            let why = apply(resp(p::TYPE_ECDS, &[(&name, f(1, &name))]), &mut subs);
+            let kept = if update { KEPT } else { "" };
+            assert_eq!(why, format!("ECDS {name} without typed_config{kept}"));
             match (before, slot.filter.load_full()) {
                 (None, None) => {}
                 (Some(a), Some(b)) => assert!(Arc::ptr_eq(&a, &b), "{field}"),
@@ -724,7 +739,8 @@ fn f431_u4_3_ecds_keeps_the_previous_filter_for_unknown_numbers() {
 }
 
 /// F-431: TLS の在る・無いクラスタの更新を断った時、前の版を残すのは、更新の求める TLS を外したままにしない時だけ。ファイルの失敗は
-/// 送り方と TLS の検証に効く欄が前と同じ時だけ、知らない番号は、平文へ TLS を足す時と、更新に無い平文の道が残る時のほか
+/// 送り方と TLS の検証に効く欄が前と同じ時だけ、知らない番号は、当てた版に平文の道が無い・更新が TLS を求めない・相手ごとの
+/// 平文と TLS の分かれ方が同じ、のどれかの時だけ
 #[test]
 #[serial_test::serial(trust_gen)]
 fn f431_u4_3b_cluster_updates_never_leave_the_requested_tls_off() {
@@ -788,6 +804,13 @@ fn f431_u4_3b_cluster_updates_never_leave_the_requested_tls_off() {
         f(36, cat(&[f(1, key), f(2, options)]))
     };
     let assignment = |name: &str| f(33, f(1, name));
+    // 接続先 1 つの `load_assignment`。接続先のメタデータ `envoy.transport_socket_match` の `tlsMode` = `mode`
+    let endpoints = |mode: &str| {
+        let address = f(1, cat(&[f(2, "10.0.0.1"), n(3, 80)]));
+        let metadata = cat(&[f(1, "envoy.transport_socket_match"), tls_mode(f(3, mode))]);
+        let lb = cat(&[f(1, f(1, address)), f(3, f(1, metadata))]);
+        f(33, f(2, f(2, lb)))
+    };
 
     let (crl, number) = (
         "cannot read the certificate revocation list",
@@ -946,8 +969,7 @@ fn f431_u4_3b_cluster_updates_never_leave_the_requested_tls_off() {
             number,
             false,
         ),
-        // 文字列でない条件は変換が断るが、項の直下の知らない番号は変換の前に断る。平文の道は、その項を条件の空の項に
-        // 数える（閉じる側）
+        // 文字列でない条件は変換が断るが、項の直下の知らない番号は変換の前に断る。条件の値が違うので、分かれ方は同じでない
         (
             "number: auto mTLS to TLS for a non-string match",
             auto(&good),
@@ -969,7 +991,7 @@ fn f431_u4_3b_cluster_updates_never_leave_the_requested_tls_off() {
             "match value of \"tlsMode\" is not a string",
             false,
         ),
-        // ORIGINAL_DST の相手はメタデータを持たないので、条件の在る項は当たらず、条件の空の項が送り方になる
+        // クラスタの種類が違えば、分かれ方は同じでない
         (
             "number: auto mTLS to original destination TLS",
             auto(&good),
@@ -981,7 +1003,7 @@ fn f431_u4_3b_cluster_updates_never_leave_the_requested_tls_off() {
             number,
             false,
         ),
-        // 上と逆: クラスタの送り方は TLS でも、条件の空の項が平文なら、前の版の平文の道は残る
+        // 上と逆: 条件の空の項が平文でも、届かないクラスタの送り方の TLS を「求める」に数えるので閉じる（安全な側）
         (
             "number: auto mTLS to original destination plaintext",
             auto(&good),
@@ -991,7 +1013,105 @@ fn f431_u4_3b_cluster_updates_never_leave_the_requested_tls_off() {
                 default(&strange),
             ]),
             number,
+            false,
+        ),
+        // 当てた版にも更新にも平文と TLS の両方が在り、分かれ方が違う組
+        (
+            "number: original destination, plaintext only behind a non-string condition",
+            auto(&good),
+            cat(&[
+                original_dst.clone(),
+                matched(&raw, &cat(&[tls_mode(n(4, 1)), unknown.clone()])),
+                default(&good),
+            ]),
+            "TransportSocketMatch.99",
+            false,
+        ),
+        (
+            "number: plaintext narrowed to one label",
+            auto(&good),
+            cat(&[
+                matched(&raw, &tls_mode(f(3, "disabled"))),
+                matched(&strange, &anything),
+            ]),
+            number,
+            false,
+        ),
+        (
+            "number: original destination in plaintext to auto mTLS",
+            cat(&[
+                original_dst.clone(),
+                matched(&good, &sidecar),
+                matched(&raw, &anything),
+            ]),
+            auto(&strange),
+            number,
+            false,
+        ),
+        (
+            "number: a TLS match is added",
+            auto(&good),
+            cat(&[
+                matched(&strange, &sidecar),
+                matched(&good, &tls_mode(f(3, "mutual"))),
+                matched(&raw, &anything),
+            ]),
+            number,
+            false,
+        ),
+        (
+            "number: TLS for the rest under the same matches",
+            auto(&good),
+            cat(&[auto(&strange), default(&good)]),
+            number,
+            false,
+        ),
+        (
+            "number: other endpoint metadata for the matches",
+            cat(&[auto(&good), endpoints("istio")]),
+            cat(&[auto(&strange), endpoints("disabled")]),
+            number,
+            false,
+        ),
+        (
+            "number: the same endpoints for the matches",
+            cat(&[auto(&good), endpoints("istio")]),
+            cat(&[auto(&strange), endpoints("istio")]),
+            number,
             true,
+        ),
+        (
+            "number: original destination to the same matches",
+            cat(&[original_dst.clone(), auto(&good)]),
+            cat(&[original_dst.clone(), auto(&strange)]),
+            number,
+            true,
+        ),
+        (
+            "number: an empty match to no match",
+            auto(&good),
+            cat(&[matched(&strange, &sidecar), matched(&raw, b"")]),
+            number,
+            true,
+        ),
+        // 当てた版に平文の道が無ければ、TLS の中身が違っても残す
+        (
+            "number: TLS without validation to validated TLS",
+            default(&tls(Vec::new(), b"")),
+            default(&strange),
+            number,
+            true,
+        ),
+        (
+            "original destination, a non-string condition without a number",
+            auto(&good),
+            cat(&[
+                original_dst.clone(),
+                matched(&raw, &tls_mode(n(4, 1))),
+                default(&good),
+            ]),
+            "match value of \"tlsMode\" is not a string",
+            false,
         ),
         // ファイルの失敗では、送り方の外の、検証と送り方の選び方に効く欄も比べる
         (

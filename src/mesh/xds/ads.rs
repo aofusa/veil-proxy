@@ -676,9 +676,9 @@ fn decode_resources<M: Message + Default + WireKnown>(
 ///
 /// - ファイルの状態に依る失敗: 送り方と TLS の検証に効く欄が同じ時だけ。違えば、残した版の検証が更新の求める物より
 ///   弱い事が在る
-/// - 型の宣言に無い番号（veil より新しい制御プレーン）: 当てた版に TLS が無く更新に在る時と、当てた版に平文で送る道が在り
-///   更新に無い時のほか。送り方が同じ事は求めない（制御プレーンが TLS の設定に番号を 1 つ足しただけで、全部のクラスタが
-///   閉じる）
+/// - 型の宣言に無い番号（veil より新しい制御プレーン）: 当てた版に平文の道が無い（残しても、更新より平文は増えない）か、
+///   更新がどこにも TLS を求めないか、相手ごとの平文・TLS の分かれ方が同じ時。TLS の中身が同じ事は求めない（制御プレーンが
+///   TLS の設定に番号を 1 つ足しただけで、全部のクラスタが閉じる）
 // F-431
 fn keeps_previous(old: &p::Cluster, new: &p::Cluster, found: &Unreads) -> bool {
     if found.environment {
@@ -694,8 +694,9 @@ fn keeps_previous(old: &p::Cluster, new: &p::Cluster, found: &Unreads) -> bool {
                 || old.load_assignment == new.load_assignment);
     }
     !found.keep.is_empty()
-        && (translate::asks_for_tls(old) || !translate::asks_for_tls(new))
-        && (!translate::allows_plaintext(old) || translate::allows_plaintext(new))
+        && (!translate::allows_plaintext(old)
+            || !translate::asks_for_tls(new)
+            || translate::same_tls_choice(old, new))
 }
 
 fn apply_clusters(
@@ -1251,7 +1252,14 @@ fn apply_secrets(resp: &p::DeltaDiscoveryResponse, nack: &mut Nack, report: &mut
             sec.name = name.clone();
         }
         if let Err(e) = crate::mesh::envoy::sds::apply_with(&sec, &found) {
-            nack.refused.push(format!("secret {}: {}", name, e));
+            // 証明書と検証の設定の両方を持つ秘密（oneof に反する）は、証明書だけ替わった後で断られ得るので、残したと言わない
+            let whole = sec.tls_certificate.is_none() || sec.validation_context.is_none();
+            let kept = if whole && applied(&sec.name) {
+                KEPT
+            } else {
+                ""
+            };
+            nack.refused.push(format!("secret {name}: {e}{kept}"));
         }
         report.add(&name, found.handled());
     }
@@ -1280,8 +1288,9 @@ fn apply_ecds(resp: &p::DeltaDiscoveryResponse, nack: &mut Nack, report: &mut Re
         };
         let Some(any) = &tc.typed_config else {
             report.add(&name, found);
+            let kept = if applied(&name) { KEPT } else { "" };
             nack.refused
-                .push(format!("ECDS {} without typed_config", name));
+                .push(format!("ECDS {name} without typed_config{kept}"));
             continue;
         };
         let refusal = found.refusal();
