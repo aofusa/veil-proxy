@@ -461,7 +461,7 @@ fn convert(r: &Rbac, action: RbacAction, found: &mut Unreads) -> (Vec<Converted>
     for name in names {
         let pol = &r.policies[name];
         let mut cx = Cx::new(action);
-        let mut hits = match found.refused.is_empty() {
+        let mut hits = match true {
             true => Unreads::default(),
             false => found.take_under(&[
                 Seg::Field("rules"),
