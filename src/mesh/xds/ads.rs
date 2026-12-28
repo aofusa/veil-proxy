@@ -178,7 +178,7 @@ impl Gate {
             self.nameless = false;
         }
         let clean =
-            (self.unmet.is_empty() && !self.nameless) || (self.role == Role::Gateway && serving);
+            self.unmet.is_empty() && !self.nameless;
         self.ready |= clean;
         clean
     }
