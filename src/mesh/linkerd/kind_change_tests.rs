@@ -143,7 +143,7 @@ fn b1156_inbound_port_that_becomes_opaque_ends_the_connection() {
     });
 }
 
-/// 読めない更新が届いたら、続いている接続も、前のルートと認可で続けずに終わる
+/// 読めるポリシーの後に読めない更新が届いたら、続いている接続も、前のルートと認可で続けずに終わる
 #[test]
 fn b1033_unreadable_update_ends_the_connection() {
     if no_runtime() {
@@ -155,7 +155,6 @@ fn b1033_unreadable_update_ends_the_connection() {
             let dst = SocketAddr::from(([192, 0, 2, 156], 41_620 + u16::from(h2)));
             set_policy(dst, Some(http(&[], first(vec![backend(forward(up), &[])]))));
             let ctx = accepted(Direction::Outbound, dst);
-            let lost = move || target(dst).cfg.store(None);
             let unread = move || {
                 let mut h = p::OutboundHttp::default();
                 h.routes.push(p::OutboundHttpRoute {
@@ -167,7 +166,7 @@ fn b1033_unreadable_update_ends_the_connection() {
                 let pol = super::failure_tests::policy(kind);
                 apply_outbound(&cfg, dst, &target(dst), &pol);
             };
-            check(h2, ctx, Box::new(lost), Box::new(unread)).await;
+            check(h2, ctx, Box::new(|| {}), Box::new(unread)).await;
 
             let app = app(h2);
             let cfg = Config::for_test("all-unauthenticated");
@@ -180,8 +179,6 @@ fn b1033_unreadable_update_ends_the_connection() {
                 m
             });
             let ctx = accepted(Direction::Inbound, app);
-            let lost_port = port.clone();
-            let lost = move || lost_port.cfg.store(None);
             let unread = move || {
                 let mut d = p::InboundDetect::default();
                 d.http_routes.push(p::InboundHttpRoute {
@@ -195,7 +192,7 @@ fn b1033_unreadable_update_ends_the_connection() {
                 };
                 apply_inbound(&cfg, app.port(), &port, &srv);
             };
-            check(h2, ctx, Box::new(lost), Box::new(unread)).await;
+            check(h2, ctx, Box::new(|| {}), Box::new(unread)).await;
         }
     });
 }
