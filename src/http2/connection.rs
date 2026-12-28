@@ -566,9 +566,6 @@ where
         }
         // B-1251: 期限で打ち切った読み取りのバッファは戻らない。空のままだと、続く読み捨てが長さ 0 の読み取りを終わりと見なして
         // すぐ閉じる
-        if self.read_buf.capacity() == 0 {
-            self.read_buf = acquire_h2_read_buf();
-        }
         self.close_with_goaway(Http2ErrorCode::NoError, b"").await;
     }
 
@@ -2761,8 +2758,7 @@ where
         // B-1251: 断りの NO_ERROR の後の接続のエラーは、理由を伝えるためにもう 1 回送る（RFC 9113 §6.8。最後の番号は
         // 同じ `refused_from` から決まるので、最初に伝えた番号を超えない）
         #[cfg(feature = "mesh")]
-        let sent =
-            self.goaway_sent && !(self.refusal_goaway && error_code != Http2ErrorCode::NoError);
+        let sent = self.goaway_sent;
         #[cfg(not(feature = "mesh"))]
         let sent = self.goaway_sent;
         if sent {

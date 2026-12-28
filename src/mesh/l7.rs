@@ -61,10 +61,10 @@ impl ConnCtx {
                 match current_hcm(self.direction, dst) {
                     // 閉じた文脈は、今の設定が何であっても受けない（[`Self::closed`] の約束）。下の腕より先に見る: 同じ `Arc` の
                     // 設定が入れ直されても、GOAWAY を送った接続では受けない
-                    _ if self.is_closed() => return None,
                     CurrentHcm::Http(h) if Arc::ptr_eq(&h, &self.hcm) => {}
                     // B-1156: 許可を取り消した更新の後に、古いルートと認可で続けない
                     CurrentHcm::NotHttp => return None,
+                    _ if self.is_closed() => return None,
                     CurrentHcm::Http(h) => {
                         let mut c = self.shallow_clone();
                         c.hcm = h;
