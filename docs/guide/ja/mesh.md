@@ -124,9 +124,9 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
     - 次の設定は拒否（NACK）します: 出力先が `host`・`content-length`・接続に関わるヘッダ（`transfer-encoding` など）・veil が
       上流へ送るときに書き換えるヘッダ（`expect`・`x-forwarded-for`・`x-forwarded-client-cert`・`x-envoy-attempt-count`・
       `x-envoy-peer-metadata`・`x-envoy-peer-metadata-id`・`b3`・`x-b3-traceid`・`x-b3-spanid`・`x-b3-parentspanid`・
-      `x-b3-sampled`）のもの、Envoy の `extract_only_without_validation` を使うもの。動いている Pod はそのリスナーの前の設定の
-      まま動き、設定を直すまで、同じリスナーの以後の更新（認可・mTLS の変更も）は効きません。新しい Pod には前の設定が
-      無いので、受信を断ります。
+      `x-b3-sampled`）のもの、Envoy の `extract_only_without_validation` を使うもの。JWT のフィルタを持つフィルタチェーンは、
+      動いている Pod でも新しい Pod でも閉じます（前の版は残りません）。設定を直すまで、一致する接続は閉じます。受信側の
+      チェーンが閉じた新しいサイドカーは、準備ができません。
   - `remoteIpBlocks` は Envoy の「元のクライアントのアドレス」を使います: `use_remote_address` なら接続の相手、そうでなければ
     X-Forwarded-For の右から `xff_num_trusted_hops` 番目です。クライアントが書ける左端は使いません。
     その項目が IP アドレスとして読めなければ（`1.2.3.4`・`1.2.3.4:5678`・`::1`・`[::1]`・`[::1]:5678` を読みます）、
@@ -177,7 +177,9 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
   （HTTP/2 では見ません）。フィルタのヘッダの値の前後の空白とタブは除き、タブ以外の制御文字のある値のヘッダは捨てます。メッシュが
   作った応答とフィルタのローカル応答で、アクセスログと要求のメトリクスが記録する送ったバイト数は、書いた本文のバイト数です
   （`HEAD` への応答・204・304・書けなかった応答は 0）。応答は `1xx` になりません: 200〜599 の外のステータスのフィルタのローカル応答は 500 で送り、
-  そのステータスの xDS の `direct_response` とフォルトの注入の abort は拒否し（前のルートの設定のまま）、Linkerd の
+  そのステータスの xDS の `direct_response` とフォルトの注入の abort は拒否（NACK）して、在る所を閉じ（前の版は残りません。
+  そのルートは 500、仮想ホストに付けた abort はその仮想ホストの全部のルートが 500、リスナの HTTP の fault フィルタの abort は
+  そのフィルタチェーンを閉じます）、Linkerd の
   FailureInjector の 200 未満のステータスは 500 で送ります。フィルタのローカル応答は自分の
   `content-type` をそのまま使い、本文があって `content-type` が無いときだけ `text/plain` になります。
   上流からの応答と同じく、フィルタが置いた `server` はデータプレーン自身のものに置き換わり、フィルタが置いた `date` はそのまま

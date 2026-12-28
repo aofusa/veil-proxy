@@ -139,9 +139,9 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
       `transfer-encoding`) or a header that veil itself rewrites on the way upstream (`expect`, `x-forwarded-for`,
       `x-forwarded-client-cert`, `x-envoy-attempt-count`, `x-envoy-peer-metadata`, `x-envoy-peer-metadata-id`, `b3`,
       `x-b3-traceid`, `x-b3-spanid`, `x-b3-parentspanid`, `x-b3-sampled`), and one that uses Envoy's
-      `extract_only_without_validation`. A running pod keeps the previous configuration of that listener, and later
-      updates to the same listener, including authorization and mTLS changes, do not take effect until the setting is
-      fixed. A new pod has no previous configuration, so it refuses inbound traffic.
+      `extract_only_without_validation`. veil closes the filter chain that holds the JWT filter, on a running pod as well
+      as on a new one; the previous version does not stay. Connections that match the chain are closed until the setting
+      is fixed, and a new sidecar whose inbound chain is closed does not become ready.
   - `remoteIpBlocks` uses Envoy's original client address: the peer with `use_remote_address`, otherwise the
     X-Forwarded-For entry `xff_num_trusted_hops` from the right. The client-controlled leftmost entry is never used.
     If that entry is not an IP address (`1.2.3.4`, `1.2.3.4:5678`, `::1`, `[::1]` and `[::1]:5678` are accepted), a
@@ -199,7 +199,9 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   that the access log and the request metrics record are the body bytes written: 0 for a reply to `HEAD`, a 204, a 304
   and a reply that could not be written. A reply is
   never a `1xx`: a filter's local reply with a status outside 200–599 is sent as 500, an xDS `direct_response` or fault
-  abort with such a status is rejected (the previous route configuration stays), and a Linkerd failure injector status
+  abort with such a status is rejected (NACK) and closes what holds it (the previous version does not stay): the route,
+  which then answers 500; every route of the virtual host for an abort set on the virtual host; or the filter chain for
+  an abort in the listener's HTTP fault filter. And a Linkerd failure injector status
   below 200 is sent as 500. A filter's local reply keeps its own
   `content-type` and gets `text/plain` only when it has a body and no `content-type`. As for a response from the upstream, a `server` the filter sets is replaced with the
   data plane's own and a `date` it sets is kept. Outlier detection counts the upstream's result even when a filter
