@@ -135,11 +135,6 @@ pub async fn handle_l4_udp_listener(
             };
 
         // B-859: 後ろの `continue`（捨てるデータグラム）も数に入れるため、受けた直後に数える
-        handled += 1;
-        if handled == UDP_YIELD_EVERY {
-            handled = 0;
-            crate::runtime::yield_now().await;
-        }
 
         let session = match sessions.borrow().get(&client_addr) {
             Some(s) => {
@@ -327,11 +322,6 @@ async fn run_udp_session_upstream_to_client(
                         config.name, client_addr, e
                     );
                     break;
-                }
-                handled += 1;
-                if handled == UDP_YIELD_EVERY {
-                    handled = 0;
-                    crate::runtime::yield_now().await;
                 }
             }
             Ok(Err(e)) => {
