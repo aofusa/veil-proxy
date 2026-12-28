@@ -655,7 +655,7 @@ pub mod inbound_protocol {
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn, ignore_default(4, "http_local_rate_limit", warn))]
 pub struct InboundDetect {
-    // B-1035: まだ使っていない（検出の期限は固定の 10 秒）
+    // B-1035: プロトコルの検出の期限
     #[prost(message, optional, tag = "1")]
     pub timeout: Option<Duration>,
     #[prost(message, repeated, tag = "3")]
@@ -908,7 +908,7 @@ pub mod outbound_protocol {
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(warn)]
 pub struct OutboundDetect {
-    // B-1035: まだ使っていない（検出の期限は固定の 10 秒）
+    // B-1035: プロトコルの検出の期限
     #[prost(message, optional, tag = "1")]
     pub timeout: Option<Duration>,
     #[prost(message, optional, tag = "2")]

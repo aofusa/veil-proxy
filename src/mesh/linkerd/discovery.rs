@@ -23,9 +23,10 @@ use crate::mesh::wire::{self, Seg, Unreads, WireKnown};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
 use once_cell::sync::Lazy;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -42,10 +43,11 @@ const WATCH_IDLE: Duration = Duration::from_secs(15 * 60);
 
 /// outbound の宛先の設定。
 pub enum OutCfg {
-    /// HTTP（`detect` なら先読みで HTTP でなければ `opaque` へ。`detect` でなければ `opaque` は無い = HTTP だけの宛先）
+    /// HTTP（検出の宛先は、先読みで HTTP でなければ `opaque` へ。HTTP と宣言した宛先は `opaque` が無い = HTTP だけの宛先）。
+    /// `detect_timeout` はプロトコルの検出の期限
     Http {
         hcm: Arc<HttpCm>,
-        detect: bool,
+        detect_timeout: Duration,
         opaque: Option<Arc<TcpProxyCfg>>,
     },
     Opaque(Arc<TcpProxyCfg>),
@@ -128,6 +130,8 @@ pub struct InCfg {
     pub tcp_rbac: Arc<RbacCfg>,
     /// 接続を受けてよい宛先のアドレス（`None` = どれでも）
     server_ips: Option<Vec<IpAddr>>,
+    /// TLS を解いた後のプロトコルの検出の期限（HTTP と宣言したポートは 10 秒）
+    pub detect_timeout: Duration,
 }
 
 impl InCfg {
@@ -354,8 +358,129 @@ async fn wait_identity() {
     }
 }
 
-/// 購読の誤りのログ。読めない応答と、「無い」でない grpc-status は警告（同じ状態は 1 回）、ふつうの切断・期限は `debug!`
-/// （ただし、その誤りで閉じる設定を入れた時は警告）
+/// 購読の種類。`veil_linkerd_closed` の系列と、制御プレーンへ届かない警告の単位
+#[derive(Debug, Clone, Copy)]
+enum Watched {
+    Inbound,
+    Outbound,
+    Destination,
+}
+
+/// 使えるポリシーが無いために何かを閉じている購読の数（並びは [`Watched`]）。書くのは制御のスレッドだけで、`/metrics` が読む
+#[cfg(not(test))]
+static CLOSED_NOW: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
+// 試験は、並んで走るほかの試験の購読を数えない
+#[cfg(test)]
+thread_local! {
+    static CLOSED_NOW: [AtomicUsize; 3] = const { [const { AtomicUsize::new(0) }; 3] };
+}
+
+#[cfg(not(test))]
+fn with_closed_now<R>(f: impl FnOnce(&[AtomicUsize; 3]) -> R) -> R {
+    f(&CLOSED_NOW)
+}
+
+#[cfg(test)]
+fn with_closed_now<R>(f: impl FnOnce(&[AtomicUsize; 3]) -> R) -> R {
+    CLOSED_NOW.with(f)
+}
+
+/// 閉じている購読の数（inbound・outbound・destination の順）。
+pub fn closed_counts() -> [usize; 3] {
+    with_closed_now(|c| std::array::from_fn(|i| c[i].load(Ordering::Relaxed)))
+}
+
+/// 購読 1 本の「閉じている」の印。変わった時だけ、種類の数へ足し引きする
+struct ClosedMark {
+    kind: Watched,
+    on: bool,
+}
+
+impl ClosedMark {
+    fn new(kind: Watched) -> Self {
+        ClosedMark { kind, on: false }
+    }
+
+    fn set(&mut self, on: bool) {
+        if std::mem::replace(&mut self.on, on) == on {
+            return;
+        }
+        with_closed_now(|c| {
+            let n = &c[self.kind as usize];
+            if on {
+                n.fetch_add(1, Ordering::Relaxed);
+            } else {
+                n.fetch_sub(1, Ordering::Relaxed);
+            }
+        });
+    }
+}
+
+impl Drop for ClosedMark {
+    fn drop(&mut self) {
+        self.set(false);
+    }
+}
+
+// 購読は全部、制御のスレッドで動くので、スレッドローカルで足りる
+thread_local! {
+    /// 制御プレーンへ届かないと警告した種類（[`Watched`] のビット）
+    static UNREACHABLE: Cell<u8> = const { Cell::new(0) };
+}
+
+// 試験: このスレッドが出した、制御プレーンへ届かない警告
+#[cfg(test)]
+thread_local! {
+    static SAID_UNREACHABLE: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 制御プレーンの答え（ポリシー・grpc-status・読めない応答）が来た
+fn reached(kind: Watched) {
+    UNREACHABLE.set(UNREACHABLE.get() & !(1 << kind as u8));
+}
+
+/// 制御プレーンへ届かない警告。種類ごとに、届かなくなった時に 1 回（答えが来た後でまた届かなくなれば、また 1 回）
+fn tell_unreachable(kind: Watched, e: &CallError) {
+    let bit = 1 << kind as u8;
+    let told = UNREACHABLE.get();
+    if told & bit != 0 {
+        return;
+    }
+    UNREACHABLE.set(told | bit);
+    let why = crate::config::bounded_line(&e.to_string(), 256);
+    let (controller, then) = match kind {
+        Watched::Inbound => (
+            "policy",
+            "inbound ports keep their policy, or use the default policy if none has arrived",
+        ),
+        Watched::Outbound => (
+            "policy",
+            "destinations with a policy keep it; connections to destinations without a policy are \
+             closed",
+        ),
+        Watched::Destination => ("destination", "endpoints stay as they are"),
+    };
+    let line = format!("[linkerd] the {controller} controller cannot be reached: {why}; {then}");
+    #[cfg(test)]
+    SAID_UNREACHABLE.with(|s| s.borrow_mut().push(line.clone()));
+    ftlog::warn!("{line}");
+}
+
+/// 購読の失敗を知らせる。届かない失敗（`lost` = 呼び出しの失敗か、ポリシーが 1 度も届かないうちの失敗）は種類ごとに 1 回、
+/// 答えの在る失敗は購読ごと（[`WatchErrors`]）。ポリシーが届いた後の切断・期限は `debug!` だけ
+fn tell_failure(kind: Watched, errors: &mut WatchErrors, e: &CallError, lost: bool, then: &str) {
+    ftlog::debug!("{}: {e}; {then}", errors.what);
+    if matches!(e, CallError::Other(_)) {
+        if lost {
+            tell_unreachable(kind, e);
+        }
+    } else {
+        reached(kind);
+        errors.tell(e, then);
+    }
+}
+
+/// 答えの在る購読の誤りの警告。読めない応答と、「無い」でない grpc-status を、同じ状態なら 1 回
 struct WatchErrors {
     what: String,
     /// 警告に出した grpc-status のビット（文は制御プレーンが変え得るので、`tell_once` の
@@ -374,9 +499,8 @@ impl WatchErrors {
         }
     }
 
-    /// `then` は、この誤りの後の動き。`closed` は、この誤りで閉じる設定を初めて入れた
-    fn tell(&mut self, e: &CallError, then: &str, closed: bool) {
-        ftlog::debug!("{}: {}", self.what, e);
+    /// `then` は、この誤りの後の動き
+    fn tell(&mut self, e: &CallError, then: &str) {
         match e {
             CallError::Decode(_) => {
                 if std::mem::replace(&mut self.told_decode, true) {
@@ -390,8 +514,7 @@ impl WatchErrors {
                 }
                 self.told |= bit;
             }
-            // 届かないだけの誤りでも、閉じた時は黙らない
-            CallError::Other(_) if closed => {}
+            // 届かない誤りは [`tell_unreachable`]。「無い」は答え
             _ => return,
         }
         let why = crate::config::bounded_line(&e.to_string(), 256);
@@ -402,7 +525,7 @@ impl WatchErrors {
 const CLOSED: &str = "connections are closed until a policy arrives";
 
 /// 最初のポリシーが届く前に outbound の購読の試み（接続・応答・ポリシーの無い終わり）が終わった時の、宛先の設定。
-/// 戻り値は、警告に書く動きと、閉じる設定を何も無い所へ入れたか
+/// 戻り値は、警告に書く動きと、宛先が閉じる設定になっているか
 fn outbound_unanswered(
     cfg: &Config,
     dst: SocketAddr,
@@ -425,17 +548,21 @@ fn outbound_unanswered(
         t.cfg.load().as_deref(),
         Some(OutCfg::Opaque(tp)) if tp.clusters.is_empty()
     );
-    (if closed { CLOSED } else { KEPT }, empty)
+    (if closed { CLOSED } else { KEPT }, closed)
 }
 
-/// 最初のポリシーが届く前に inbound の購読が誤りで終わった時の、ポートの設定。戻り値は警告に書く動き
-fn inbound_unanswered(t: &InPort, e: &CallError) -> &'static str {
+/// 最初のポリシーが届く前に inbound の購読が誤りで終わった時の、ポートの設定。戻り値は警告に書く動きと、この誤りで
+/// ポートを断ったか
+fn inbound_unanswered(t: &InPort, e: &CallError) -> (&'static str, bool) {
     // B-1026: 読めないポリシーは、既定のポリシー（許可かもしれない）で代えない。届かない間に既定を入れた後でも同じ
     if matches!(e, CallError::Decode(_)) {
         t.cfg.store(Some(Arc::new(refuse_inbound())));
-        return "connections are refused until a valid policy arrives";
+        return ("connections are refused until a valid policy arrives", true);
     }
-    "the port stays as it is, on the default policy if nothing has arrived yet"
+    (
+        "the port stays as it is, on the default policy if nothing has arrived yet",
+        false,
+    )
 }
 
 const KEPT: &str = "the previous answer stays in use";
@@ -455,48 +582,57 @@ pub async fn watch_outbound(cfg: Arc<Config>, dst: SocketAddr) {
     };
     let mut backoff = Duration::from_millis(100);
     let mut errors = WatchErrors::new(format!("[linkerd] outbound policy for {dst}"));
+    let mut closed = ClosedMark::new(Watched::Outbound);
     // ポリシーが 1 度でも届いた
     let mut answered = false;
     loop {
         if crate::config::SHUTDOWN_FLAG.load(Ordering::Relaxed) {
             return;
         }
-        let failed = match control::call(&ct, OUTBOUND_WATCH, &req).await {
-            Ok(mut c) => loop {
-                match c.next::<p::OutboundPolicy>(WATCH_IDLE).await {
-                    Ok(Some(pol)) => {
-                        backoff = Duration::from_millis(100);
-                        answered = true;
-                        apply_outbound(&cfg, dst, &t, &pol);
+        // 2 つ目は、呼び出し（接続）そのものが失敗した
+        let (failed, at_call) = match control::call(&ct, OUTBOUND_WATCH, &req).await {
+            Ok(mut c) => {
+                let failed = loop {
+                    match c.next::<p::OutboundPolicy>(WATCH_IDLE).await {
+                        Ok(Some(pol)) => {
+                            backoff = Duration::from_millis(100);
+                            answered = true;
+                            reached(Watched::Outbound);
+                            closed.set(apply_outbound(&cfg, dst, &t, &pol));
+                        }
+                        Ok(None) if answered => break None,
+                        Ok(None) => {
+                            let why = "the stream ended without a policy".to_string();
+                            break Some(CallError::Other(why));
+                        }
+                        Err(e) => break Some(e),
                     }
-                    Ok(None) if answered => break None,
-                    Ok(None) => {
-                        let why = "the stream ended without a policy".to_string();
-                        break Some(CallError::Other(why));
-                    }
-                    Err(e) => break Some(e),
-                }
-            },
-            Err(e) => Some(e),
+                };
+                (failed, false)
+            }
+            Err(e) => (Some(e), true),
         };
         if let Some(e) = failed {
             // 届いた後の誤りは、前の版のまま
-            let (then, closed) = if answered {
-                (KEPT, false)
+            let then = if answered {
+                KEPT
             } else {
-                outbound_unanswered(&cfg, dst, &t, &e)
+                let (then, refused) = outbound_unanswered(&cfg, dst, &t, &e);
+                closed.set(refused);
+                then
             };
-            errors.tell(&e, then, closed);
+            let lost = at_call || !answered;
+            tell_failure(Watched::Outbound, &mut errors, &e, lost, then);
         }
         crate::runtime::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(10));
     }
 }
 
-/// 閉じた物の警告。同じ内容の更新のたびに繰り返さない
-fn tell_closed(what: &str, closed: Option<String>) {
-    if let Some(closed) = closed {
-        crate::mesh::wire::tell_once(format!("{what}: {closed}"));
+/// 変換の指摘（閉じた物・当てなかった操作）の警告。同じ内容の更新のたびに繰り返さない
+fn tell_notes(what: &str, notes: Option<String>) {
+    if let Some(notes) = notes {
+        crate::mesh::wire::tell_once(format!("{what}: {notes}"));
     }
 }
 
@@ -518,39 +654,49 @@ fn warn_unread<T>(resource: &str, f: impl FnOnce() -> T) -> T {
     out
 }
 
-/// 届いたポリシーを宛先の設定にする。
-fn apply_outbound(cfg: &Arc<Config>, dst: SocketAddr, t: &OutTarget, pol: &p::OutboundPolicy) {
+/// 届いたポリシーを宛先の設定にする。戻り値は、何かを閉じているか（`veil_linkerd_closed` に数える）
+fn apply_outbound(
+    cfg: &Arc<Config>,
+    dst: SocketAddr,
+    t: &OutTarget,
+    pol: &p::OutboundPolicy,
+) -> bool {
     let (translated, notes) = warn_unread(&format!("outbound policy for {dst}"), || {
         collect_notes(|| translate_outbound(cfg, dst, pol))
     });
     let what = format!("[linkerd] outbound policy for {dst}");
+    let closed = notes.closed_summary();
+    let refuses = closed.is_some() || translated.is_err();
     let oc = match translated {
         Ok(oc) => {
-            notes.warn_ignored(&what);
-            tell_closed(&what, notes.closed_summary());
+            tell_notes(&what, notes.ignored_summary());
+            tell_notes(&what, closed);
             oc
         }
         // B-1021: 読めないポリシーは拒否かもしれないので、元の宛先へ素通しにしない。更新でも同じ: 前の設定で続けると、許可を
         // 取り消す更新が当たらないまま開いている（B-1033）
         Err(e) => {
-            tell_closed(&what, notes.closed_summary());
+            tell_notes(&what, closed);
             tell_refused(&what, &e);
             OutCfg::Opaque(refuse_tcp())
         }
     };
     t.cfg.store(Some(Arc::new(oc)));
+    refuses
 }
 
-/// 届いたポリシーをポートの設定にする。
-fn apply_inbound(cfg: &Config, port: u16, t: &InPort, srv: &p::Server) {
+/// 届いたポリシーをポートの設定にする。戻り値は、何かを閉じているか（`veil_linkerd_closed` に数える）
+fn apply_inbound(cfg: &Config, port: u16, t: &InPort, srv: &p::Server) -> bool {
     let (translated, notes) = warn_unread(&format!("inbound policy for port {port}"), || {
         collect_notes(|| translate_inbound(cfg, port, srv))
     });
     let what = format!("[linkerd] inbound policy for port {port}");
+    let closed = notes.closed_summary();
+    let refuses = closed.is_some() || translated.is_err();
     let ic = match translated {
         Ok(ic) => {
-            notes.warn_ignored(&what);
-            tell_closed(&what, notes.closed_summary());
+            tell_notes(&what, notes.ignored_summary());
+            tell_notes(&what, closed);
             if let RouteRef::Inline(rt) = &ic.hcm.routes {
                 ftlog::debug!(
                     "[linkerd] inbound {}: {:?} routes {:?}, {} server authorizations",
@@ -568,12 +714,13 @@ fn apply_inbound(cfg: &Config, port: u16, t: &InPort, srv: &p::Server) {
         }
         // B-1145: 読めないポリシーは、既定のポリシー（許可かもしれない）でも、前の設定（B-1033）でも代えない
         Err(e) => {
-            tell_closed(&what, notes.closed_summary());
+            tell_notes(&what, closed);
             tell_refused(&what, &e);
             refuse_inbound()
         }
     };
     t.cfg.store(Some(Arc::new(ic)));
+    refuses
 }
 
 pub async fn watch_inbound(cfg: Arc<Config>, port: u16) {
@@ -588,33 +735,49 @@ pub async fn watch_inbound(cfg: Arc<Config>, port: u16) {
     };
     let mut backoff = Duration::from_millis(100);
     let mut errors = WatchErrors::new(format!("[linkerd] inbound policy for port {port}"));
+    let mut closed = ClosedMark::new(Watched::Inbound);
     // ポリシーが 1 度でも届いた
     let mut answered = false;
     loop {
         if crate::config::SHUTDOWN_FLAG.load(Ordering::Relaxed) {
             return;
         }
-        match control::call(&ct, INBOUND_WATCH, &req).await {
-            Ok(mut c) => loop {
-                match c.next::<p::Server>(WATCH_IDLE).await {
-                    Ok(Some(srv)) => {
-                        backoff = Duration::from_millis(100);
-                        answered = true;
-                        apply_inbound(&cfg, port, &t, &srv);
+        // 2 つ目は、呼び出し（接続）そのものが失敗した
+        let (failed, at_call) = match control::call(&ct, INBOUND_WATCH, &req).await {
+            Ok(mut c) => {
+                let failed = loop {
+                    match c.next::<p::Server>(WATCH_IDLE).await {
+                        Ok(Some(srv)) => {
+                            backoff = Duration::from_millis(100);
+                            answered = true;
+                            reached(Watched::Inbound);
+                            closed.set(apply_inbound(&cfg, port, &t, &srv));
+                        }
+                        Ok(None) if answered => break None,
+                        Ok(None) => {
+                            let why = "the stream ended without a policy".to_string();
+                            break Some(CallError::Other(why));
+                        }
+                        Err(e) => break Some(e),
                     }
-                    Ok(None) => break,
-                    Err(e) => {
-                        let then = if answered {
-                            KEPT
-                        } else {
-                            inbound_unanswered(&t, &e)
-                        };
-                        errors.tell(&e, then, false);
-                        break;
-                    }
+                };
+                (failed, false)
+            }
+            Err(e) => (Some(e), true),
+        };
+        if let Some(e) = failed {
+            let then = if answered {
+                KEPT
+            } else {
+                let (then, refused) = inbound_unanswered(&t, &e);
+                // 届かないだけなら、前に断ったポートは断ったまま
+                if refused {
+                    closed.set(true);
                 }
-            },
-            Err(e) => ftlog::warn!("[linkerd] inbound watch {}: {}", port, e),
+                then
+            };
+            let lost = at_call || !answered;
+            tell_failure(Watched::Inbound, &mut errors, &e, lost, then);
         }
         if t.cfg.load().is_none() {
             t.cfg.store(Some(Arc::new(default_inbound(&cfg, port))));
@@ -624,11 +787,31 @@ pub async fn watch_inbound(cfg: Arc<Config>, port: u16) {
     }
 }
 
-/// 宛先の今のエンドポイント（アドレス → 届いた項目と、組のラベル）
-type Endpoints = HashMap<SocketAddr, (p::WeightedAddr, Arc<HashMap<String, String>>)>;
+/// 宛先の今のエンドポイントと、読めないので外している物（購読 1 回分）
+#[derive(Default)]
+struct Endpoints {
+    /// アドレス → 届いた項目と、組のラベル
+    usable: HashMap<SocketAddr, (p::WeightedAddr, Arc<HashMap<String, String>>)>,
+    /// 読まない欄が在るので外したアドレス
+    unread: std::collections::HashSet<SocketAddr>,
+    /// アドレスの読めない端点が在った（どれか分からないので、`NoEndpoints` か次の購読まで残る）
+    unaddressed: bool,
+}
 
-/// 届いた更新をクラスタのエンドポイントに当てる。使えないエンドポイントは外す（残りへ寄る。全部なら、エンドポイントなし）
-fn apply_update(path: &str, slot: &ClusterSlot, current: &mut Endpoints, u: p::Update) {
+impl Endpoints {
+    fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// 届いた更新をクラスタのエンドポイントに当てる。使えないエンドポイントは外す（残りへ寄る。全部なら、エンドポイントなし）。
+/// 戻り値は、使えないので外している端点が在るか（何も変えない更新は `None`）
+fn apply_update(
+    path: &str,
+    slot: &ClusterSlot,
+    current: &mut Endpoints,
+    u: p::Update,
+) -> Option<bool> {
     // アドレスは入れ替わり続けるので、警告の行には入れない（覚える枠を使い切る）
     let unused = |addr: Option<SocketAddr>, why: &str| {
         crate::mesh::wire::tell_once(format!(
@@ -645,47 +828,59 @@ fn apply_update(path: &str, slot: &ClusterSlot, current: &mut Endpoints, u: p::U
                     Ok(wa) => wa,
                     // アドレスが分からないので、前の項目が在れば、そのまま
                     Err(e) => {
+                        current.unaddressed = true;
                         unused(None, &e);
                         continue;
                     }
                 };
                 match (wa.addr.as_ref().and_then(|a| a.to_addr()), unread) {
-                    (None, _) => unused(None, BAD_ADDR),
+                    (None, _) => {
+                        current.unaddressed = true;
+                        unused(None, BAD_ADDR);
+                    }
                     // 前の項目で続けると、受け取った条件（相手の ID など）と違う相手へ送る
                     (Some(a), Some(e)) => {
-                        current.remove(&a);
+                        current.usable.remove(&a);
+                        current.unread.insert(a);
                         unused(Some(a), &e);
                     }
                     (Some(a), None) => {
-                        current.insert(a, (wa, labels.clone()));
+                        current.unread.remove(&a);
+                        current.usable.insert(a, (wa, labels.clone()));
                     }
                 }
             }
         }
         Some(p::update::Update::Remove(set)) => {
             for a in set.addrs.iter().filter_map(|a| a.to_addr()) {
-                current.remove(&a);
+                current.usable.remove(&a);
+                current.unread.remove(&a);
             }
         }
-        Some(p::update::Update::NoEndpoints(_)) => current.clear(),
+        Some(p::update::Update::NoEndpoints(_)) => *current = Endpoints::new(),
         // B-1033: 何が変わったか分からないので、エンドポイントは今のまま
         None => {
             crate::mesh::wire::tell_once(format!(
                 "[linkerd] destination {path}: an update of an unknown kind is ignored"
             ));
-            return;
+            return None;
         }
     }
-    let mut eps = Vec::with_capacity(current.len());
-    for (a, (wa, labels)) in current.iter() {
+    let mut eps = Vec::with_capacity(current.usable.len());
+    let mut unusable = current.unaddressed || !current.unread.is_empty();
+    for (a, (wa, labels)) in current.usable.iter() {
         match endpoint(wa, labels) {
             Ok(e) => eps.push(e),
-            Err(why) => unused(Some(*a), why),
+            Err(why) => {
+                unusable = true;
+                unused(Some(*a), why);
+            }
         }
     }
     ftlog::debug!("[linkerd] {}: {} endpoints", path, eps.len());
     slot.replace_endpoints(EndpointSet::new(eps));
     mark_resolved(&slot.name);
+    Some(unusable)
 }
 
 /// `Destination.Get` を購読してクラスタのエンドポイントを更新する。
@@ -703,26 +898,48 @@ async fn watch_destination(cfg: Arc<Config>, path: String, slot: Arc<ClusterSlot
     };
     let mut backoff = Duration::from_millis(100);
     let mut errors = WatchErrors::new(format!("[linkerd] destination {path}"));
+    let mut closed = ClosedMark::new(Watched::Destination);
+    // 更新が 1 度でも届いた
+    let mut answered = false;
     loop {
         if crate::config::SHUTDOWN_FLAG.load(Ordering::Relaxed) {
             return;
         }
         let mut current = Endpoints::new();
-        match control::call(&ct, DST_GET, &req).await {
-            Ok(mut c) => loop {
-                match c.next::<p::Update>(WATCH_IDLE).await {
-                    Ok(Some(u)) => {
-                        backoff = Duration::from_millis(100);
-                        apply_update(&path, &slot, &mut current, u);
+        // 2 つ目は、呼び出し（接続）そのものが失敗した
+        let (failed, at_call) = match control::call(&ct, DST_GET, &req).await {
+            Ok(mut c) => {
+                let failed = loop {
+                    match c.next::<p::Update>(WATCH_IDLE).await {
+                        Ok(Some(u)) => {
+                            backoff = Duration::from_millis(100);
+                            answered = true;
+                            reached(Watched::Destination);
+                            if let Some(unusable) = apply_update(&path, &slot, &mut current, u) {
+                                closed.set(unusable);
+                            }
+                        }
+                        Ok(None) if answered => break None,
+                        Ok(None) => {
+                            let why = "the stream ended without an update".to_string();
+                            break Some(CallError::Other(why));
+                        }
+                        Err(e) => break Some(e),
                     }
-                    Ok(None) => break,
-                    Err(e) => {
-                        errors.tell(&e, "its endpoints stay as they are", false);
-                        break;
-                    }
-                }
-            },
-            Err(e) => ftlog::warn!("[linkerd] destination {}: {}", path, e),
+                };
+                (failed, false)
+            }
+            Err(e) => (Some(e), true),
+        };
+        if let Some(e) = failed {
+            let lost = at_call || !answered;
+            tell_failure(
+                Watched::Destination,
+                &mut errors,
+                &e,
+                lost,
+                "its endpoints stay as they are",
+            );
         }
         crate::runtime::time::sleep(backoff).await;
         backoff = (backoff * 2).min(Duration::from_secs(10));
@@ -1137,11 +1354,11 @@ fn rule_filters<F: FailureFilter>(route: &str, raw: &[Bytes]) -> (Vec<F>, Vec<In
             }
         }
     }
+    // B-1161: 変換のたびに来るので、同じ行は 1 回
     if !unread && failures.contains(&InjectedFailure::UNREADABLE) {
-        ftlog::warn!(
-            "[linkerd] route {:?}: every request is answered with 500 (the control plane sent a failure filter)",
-            route
-        );
+        wire::tell_once(format!(
+            "[linkerd] route {route:?}: every request is answered with 500 (the control plane sent a failure filter)"
+        ));
     }
     (filters, failures)
 }
@@ -1155,6 +1372,7 @@ fn route_targets<F: FailureFilter>(
     out: Option<OutlierCfg>,
 ) -> Vec<FailableTarget> {
     let target = |rb: Option<&p::RouteBackend>, weight: u32| {
+        let at_start = notes_mark();
         let cluster = rb
             .and_then(|rb| rb.backend.as_ref())
             .and_then(|b| backend_slot(cfg, b, out.clone()));
@@ -1188,14 +1406,16 @@ fn route_targets<F: FailureFilter>(
                 failures.push(InjectedFailure::UNREADABLE);
             }
         }
+        // 理由の無いまま使えないバックエンド（種類の読めない物など）も、閉じた物に数える
+        if cluster.is_none() && failures.is_empty() && notes_mark()[1..] == at_start[1..] {
+            note_closed("a backend cannot be read; the share of this backend fails".into());
+        }
         prefix_notes(mark, || format!("route {route:?}: backend: "));
         if cluster.is_none() || !failures.is_empty() {
-            ftlog::warn!(
-                "[linkerd] outbound route {:?}: a backend with weight {} is invalid or cannot be read; its \
-                 share of the traffic fails",
-                route,
-                weight
-            );
+            wire::tell_once(format!(
+                "[linkerd] outbound route {route:?}: a backend with weight {weight} is invalid or cannot be read; \
+                 its share of the traffic fails"
+            ));
         }
         FailableTarget {
             cluster,
@@ -2006,11 +2226,10 @@ fn clone_action(a: &RouteAction) -> RouteAction {
 fn l4_target(cfg: &Arc<Config>, route: &str, rules: &[p::OpaqueRule]) -> Arc<TcpProxyCfg> {
     // 規則には一致の条件が無いので、1 つでなければ、どれを使うか決まらない（linkerd2-proxy も受け付けない）
     let [rule] = rules else {
-        ftlog::warn!(
-            "[linkerd] outbound route {:?}: expected one rule, got {}; its connections are refused",
-            route,
+        note_closed(format!(
+            "route {route:?}: expected one rule, got {}; its connections are refused",
             rules.len()
-        );
+        ));
         return refuse_tcp();
     };
     if !rule.filters.is_empty() {
@@ -2044,14 +2263,13 @@ fn route_name(m: &Option<p::Metadata>) -> String {
     m.as_ref().map(|m| m.name()).unwrap_or_default()
 }
 
-fn outbound_opaque(cfg: &Arc<Config>, dst: SocketAddr, o: &p::OutboundOpaque) -> Arc<TcpProxyCfg> {
+fn outbound_opaque(cfg: &Arc<Config>, o: &p::OutboundOpaque) -> Arc<TcpProxyCfg> {
     // ルートにも一致の条件が無い（制御プレーンが送るのは 1 つだけ。linkerd2-proxy は 2 つ以上を受け付けない）
     let [r] = &o.routes[..] else {
-        ftlog::warn!(
-            "[linkerd] outbound policy for {}: expected one opaque route, got {}; connections are refused",
-            dst,
+        note_closed(format!(
+            "expected one opaque route, got {}; connections are refused",
             o.routes.len()
-        );
+        ));
         return refuse_tcp();
     };
     l4_target(cfg, &route_name(&r.metadata), &r.rules)
@@ -2096,11 +2314,11 @@ fn translate_outbound(
             let opaque = d
                 .opaque
                 .as_ref()
-                .map_or_else(refuse_tcp, |o| outbound_opaque(cfg, dst, o));
+                .map_or_else(refuse_tcp, |o| outbound_opaque(cfg, o));
             match http {
                 Some(h) => Ok(OutCfg::Http {
                     hcm: outbound_http(cfg, dst, h)?,
-                    detect: true,
+                    detect_timeout: detect_timeout(&d.timeout),
                     opaque: Some(opaque),
                 }),
                 None => Ok(OutCfg::Opaque(opaque)),
@@ -2108,23 +2326,40 @@ fn translate_outbound(
         }
         Some(K::Http1(h)) | Some(K::Http2(h)) => Ok(OutCfg::Http {
             hcm: outbound_http(cfg, dst, h)?,
-            detect: false,
+            detect_timeout: super::conn::DETECT_TIMEOUT,
             opaque: None,
         }),
         Some(K::Grpc(g)) => Ok(OutCfg::Http {
             hcm: outbound_grpc(cfg, dst, g)?,
-            detect: false,
+            detect_timeout: super::conn::DETECT_TIMEOUT,
             opaque: None,
         }),
-        Some(K::Opaque(o)) => Ok(OutCfg::Opaque(outbound_opaque(cfg, dst, o))),
+        Some(K::Opaque(o)) => Ok(OutCfg::Opaque(outbound_opaque(cfg, o))),
         Some(K::Tls(t)) => Ok(OutCfg::Tls(outbound_tls(cfg, dst, t))),
         None => {
-            ftlog::warn!(
-                "[linkerd] outbound policy for {}: the protocol cannot be read; connections are refused",
-                dst
-            );
+            note_closed("the protocol cannot be read; connections are refused".into());
             Ok(OutCfg::Opaque(refuse_tcp()))
         }
+    }
+}
+
+/// 検出の期限の上限。受けた秒数をそのまま足すと時刻の加算が溢れ、認可の前の接続がいつまでも残る。HTTP の頭を待つ時間と同じ
+const MAX_DETECT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// `Detect.timeout`（プロトコルの検出の期限）。欄の無い物・0・負は 10 秒、[`MAX_DETECT_TIMEOUT`] を超える値は上限
+// B-1035
+fn detect_timeout(d: &Option<p::Duration>) -> Duration {
+    let usable = d.as_ref().is_some_and(|d| d.seconds >= 0 && d.nanos >= 0);
+    match dur(d).filter(|_| usable) {
+        Some(v) if v > MAX_DETECT_TIMEOUT => {
+            note_ignored(format!(
+                "detect.timeout: {} seconds is used instead of the longer value",
+                MAX_DETECT_TIMEOUT.as_secs()
+            ));
+            MAX_DETECT_TIMEOUT
+        }
+        Some(v) => v,
+        None => super::conn::DETECT_TIMEOUT,
     }
 }
 
@@ -2468,11 +2703,15 @@ fn inbound_cfg(
 ) -> Result<InCfg, String> {
     use p::inbound_protocol::Kind as K;
     let mut strength: fn(&MeshRoute) -> Precedence = precedence;
+    let mut detect_within = super::conn::DETECT_TIMEOUT;
     let (proto, routes) = match protocol.and_then(|p| p.kind.as_ref()) {
-        Some(K::Detect(d)) => (
-            InProto::Detect,
-            inbound_http_routes(cfg, &d.http_routes, server)?,
-        ),
+        Some(K::Detect(d)) => {
+            detect_within = detect_timeout(&d.timeout);
+            (
+                InProto::Detect,
+                inbound_http_routes(cfg, &d.http_routes, server)?,
+            )
+        }
         Some(K::Http1(h)) => (InProto::Http1, inbound_http_routes(cfg, &h.routes, server)?),
         Some(K::Http2(h)) => (InProto::Http2, inbound_http_routes(cfg, &h.routes, server)?),
         Some(K::Grpc(g)) => {
@@ -2497,6 +2736,7 @@ fn inbound_cfg(
         )),
         tcp_rbac: rbac(server),
         server_ips: None,
+        detect_timeout: detect_within,
     })
 }
 
@@ -2566,6 +2806,7 @@ fn refuse_inbound() -> InCfg {
         )),
         tcp_rbac: rbac(&[]),
         server_ips: None,
+        detect_timeout: super::conn::DETECT_TIMEOUT,
     }
 }
 
@@ -2615,6 +2856,11 @@ mod wire_tests;
 #[cfg(test)]
 #[path = "unreachable_tests.rs"]
 mod unreachable_tests;
+
+// 閉じている購読の数・警告の回数・検出の期限
+#[cfg(test)]
+#[path = "visibility_tests.rs"]
+mod visibility_tests;
 
 // 接続の途中で種類が HTTP でなくなったポリシー
 #[cfg(test)]
