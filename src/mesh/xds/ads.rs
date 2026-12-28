@@ -1172,10 +1172,10 @@ mod tests {
             .is_none_or(|s| s.cfg.load().is_none()));
     }
 
-    /// B-1023: 読めない条件の在る RouteConfiguration は断り（NACK の理由に名前が付く）、前の表のまま使う。前が無ければ表は空の
-    /// まま = どの要求にもルートが無い（条件を落とした表も、全部を通す表も使わない）
+    /// B-1023: 読めない条件の在る RouteConfiguration は、前の版が在っても無くても、読めないルートを閉じて当てる（NACK の理由に
+    /// 名前が付く。条件を落とした表も、全部を通す表も使わない）
     #[test]
-    fn b1023_rejected_routes_keep_the_previous_table() {
+    fn b1023_unreadable_routes_are_applied_closed() {
         let rds = |name: &str, vhost: &str, readable: bool| {
             let route = p::Route {
                 name: "admin".into(),
@@ -1215,7 +1215,15 @@ mod tests {
             let mut reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
             reg.route_slot(name)
         };
-        let vhost = |s: &RouteSlot| s.table.load().select_vhost(b"svc").map(|v| v.name.clone());
+        let closed = |s: &RouteSlot| {
+            let t = s.table.load();
+            let vh = t.select_vhost(b"svc").expect("the table is applied");
+            let all = vh
+                .routes
+                .iter()
+                .all(|r| matches!(r.action, RouteAction::Direct { status: 500, .. }));
+            (vh.name.to_string(), vh.routes.len(), all)
+        };
         let (known, new) = (slot("b1023-known"), slot("b1023-new"));
         let mut errors = Vec::new();
         let mut report = Report::default();
@@ -1226,6 +1234,7 @@ mod tests {
             &mut report,
         );
         assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(closed(&known), ("first".into(), 1, false));
         for name in ["b1023-known", "b1023-new"] {
             apply_routes(
                 &rds(name, "second", false),
@@ -1233,7 +1242,7 @@ mod tests {
                 &mut Vec::new(),
                 &mut report,
             );
-            let e = errors.pop().expect("rejected");
+            let e = errors.pop().expect("reported");
             assert!(
                 [name, "vhost second", "route admin", "tls_context"]
                     .iter()
@@ -1241,8 +1250,8 @@ mod tests {
                 "{e}"
             );
         }
-        assert_eq!(vhost(&known).as_deref(), Some("first"));
-        assert_eq!(vhost(&new), None);
+        assert_eq!(closed(&known), ("second".into(), 1, true));
+        assert_eq!(closed(&new), ("second".into(), 1, true));
     }
 
     /// B-1218: `RouteConfiguration` の段に不正な値の在る表は断り（NACK の理由に欄の名前が付く）、前の版の表で要求を扱い続ける

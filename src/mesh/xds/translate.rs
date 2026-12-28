@@ -4618,7 +4618,9 @@ mod tests {
                 }],
                 ..Default::default()
             };
-            filter_chain(&fc, &mut Registry::default(), Direction::Outbound, false).map(|_| ())
+            // CONNECT を張るのは内部リスナーだけ
+            let internal = type_url == p::T_TCP_PROXY;
+            filter_chain(&fc, &mut Registry::default(), Direction::Outbound, internal).map(|_| ())
         };
         let hcm = |server_name: &str, zipkin: Option<crate::mesh::tracing::ZipkinConfig>| {
             use crate::mesh::tracing::{HcmTracingFull, TracingHttp, T_ZIPKIN};
