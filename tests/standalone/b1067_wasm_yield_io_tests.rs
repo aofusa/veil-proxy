@@ -143,3 +143,64 @@ fn b1067_requests_without_wasm_are_served_while_a_callback_runs_clock() {
 fn b1067_requests_without_wasm_are_served_while_a_callback_runs_fuel() {
     check("fuel");
 }
+
+/// 使い回さないモジュールの要求が、インスタンスの枠より多く同時に来ても、枠を持つゲストが譲り合っているだけなら 503 に
+/// しない（HTTP/2。TLS と平文）。
+///
+/// 枠を待つ時間には約 1 秒の上限が在るので、仕事の合計が 1 秒より十分に短い Linux（JIT）だけで回す。上限に掛からない形は、
+/// 単体の `b1067_requests_wait_for_the_slots_of_yielding_guests` が全部の OS で見る
+#[cfg(target_os = "linux")]
+#[test]
+fn b1067_more_requests_than_slots_are_all_served() {
+    /// 起動時のコールバックが数 ms 走るモジュール（インスタンスを作るたびに走るので、何度か譲る）
+    const BUSY_START: &str = r#"(module
+  (memory (export "memory") 1)
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 1024))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32)
+    (local $i i32)
+    (local.set $i (i32.const 2000000))
+    (loop $l (br_if $l (local.tee $i (i32.sub (local.get $i) (i32.const 1)))))
+    (i32.const 1))
+  (func (export "proxy_on_request_headers") (param i32 i32 i32) (result i32) (i32.const 0)))"#;
+    const CONNECTIONS: usize = 6;
+    const STREAMS: usize = 16;
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let ports = Ports::alloc();
+    let wat = dir.path().join("busy.wat");
+    std::fs::write(&wat, BUSY_START).unwrap();
+    let mut config = listeners_toml(ports, &cert, &key);
+    config.push_str(&format!(
+        "\n[wasm]\nenabled = true\n[wasm.defaults.pooling]\ntotal_memories = 8\n\
+         \n[[wasm.modules]]\nname = \"busy\"\npath = \"{}\"\nfailure_policy = \"fail_closed\"\n\
+         \n[[route]]\nmodules = [\"busy\"]\n[route.conditions]\npath = \"/busy\"\n\
+         [route.action]\ntype = \"Respond\"\nbody = \"ok\"\n",
+        tp(&wat)
+    ));
+    let veil = spawn_config(dir.path(), ports, &config);
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    for tls in [true, false] {
+        let port = if tls { ports.tls } else { ports.clear };
+        let statuses = runtime.block_on(async {
+            let mut requests = tokio::task::JoinSet::new();
+            for _ in 0..CONNECTIONS {
+                let client = h2_connect(tls, port).await.unwrap();
+                for _ in 0..STREAMS {
+                    let client = client.clone();
+                    requests.spawn(async move {
+                        let mut client = client.ready().await.unwrap();
+                        let request = h2_request(tls, port, "GET", "/busy", &[]);
+                        let (response, _) = client.send_request(request, true).unwrap();
+                        response.await.unwrap().status().as_u16()
+                    });
+                }
+            }
+            requests.join_all().await
+        });
+        let rejected = statuses.iter().filter(|&&s| s != 200).count();
+        assert_eq!(statuses.len(), CONNECTIONS * STREAMS);
+        assert_eq!(rejected, 0, "tls={tls}: {}", veil.log());
+    }
+}

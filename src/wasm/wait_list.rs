@@ -139,6 +139,16 @@ impl WaitList {
         drop(waker);
     }
 
+    /// 誰も並んでいない
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.borrow().first == NONE
+    }
+
+    /// `key` の人が先頭か
+    pub(super) fn is_first(&self, key: usize) -> bool {
+        self.0.borrow().first == key
+    }
+
     /// 先頭の人（列に残す）
     pub(super) fn front(&self) -> Option<(usize, Waker)> {
         let l = self.0.borrow();
@@ -228,6 +238,7 @@ mod tests {
                 }
                 5 => {
                     assert_eq!(list.front().map(|f| f.0), queue.front().copied());
+                    assert!(queue.iter().all(|&k| list.is_first(k) == (k == queue[0])));
                     let key = list.pop_front().map(|f| f.0);
                     assert_eq!(key, queue.pop_front());
                     popped.extend(key);

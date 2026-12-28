@@ -55,18 +55,15 @@ pub(super) fn queue_wait() -> Option<Duration> {
 }
 
 /// 落ちるまで、このスレッドの列で待つ時間の上限を替える
-#[cfg(feature = "metrics")]
-struct ShortQueueWait;
+pub(super) struct ShortQueueWait;
 
-#[cfg(feature = "metrics")]
 impl ShortQueueWait {
-    fn new(limit: Duration) -> Self {
+    pub(super) fn new(limit: Duration) -> Self {
         QUEUE_WAIT.with(|w| w.set(Some(limit)));
         Self
     }
 }
 
-#[cfg(feature = "metrics")]
 impl Drop for ShortQueueWait {
     fn drop(&mut self) {
         QUEUE_WAIT.with(|w| w.set(None));
@@ -82,14 +79,20 @@ pub(super) fn note_failure(e: Option<&anyhow::Error>) {
     }
 }
 
+/// [`POOL_EXHAUSTED`]
+#[cfg(not(target_os = "openbsd"))]
+pub(super) fn pool_exhausted() -> usize {
+    POOL_EXHAUSTED.with(Cell::get)
+}
+
 /// 非同期のランタイムを起こせるか（io_uring がサンドボックスで拒まれる環境では飛ばす）
 #[cfg(all(veil_rt_uring, target_os = "linux"))]
-fn runtime_available() -> bool {
+pub(super) fn runtime_available() -> bool {
     crate::runtime::ring::IoUring::new(8, 0).is_ok()
 }
 
 #[cfg(not(all(veil_rt_uring, target_os = "linux")))]
-fn runtime_available() -> bool {
+pub(super) fn runtime_available() -> bool {
     true
 }
 

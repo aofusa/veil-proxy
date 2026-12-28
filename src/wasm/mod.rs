@@ -41,6 +41,8 @@ mod resident_set;
 mod root;
 // F-425: 使い回すインスタンスのコールバックのフューチャの箱
 mod runner;
+// B-1067: 枠を待つ順番
+mod slot_turns;
 // B-404: エンジンを作った元の `[wasm]` とファイルの印
 mod source;
 // B-179: shared data の表（モジュール名ごとにプロセスで共有）

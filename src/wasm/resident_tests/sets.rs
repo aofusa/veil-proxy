@@ -3,6 +3,9 @@
 mod checks;
 mod keeper;
 mod root;
+// OpenBSD はプールを使わず、枠が無い
+#[cfg(not(target_os = "openbsd"))]
+mod slots;
 
 use std::sync::Barrier;
 
