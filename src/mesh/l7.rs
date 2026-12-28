@@ -70,7 +70,7 @@ impl Relookup {
             return true;
         }
         let Some(cert) = &self.client_cert else {
-            return !now.require_client_cert;
+            return true;
         };
         // 信頼の根は名前で見る（インラインの物は中身の印が名前に入る）。証明書の連鎖は持っていないので、別の根では確かめ
         // 直せない
