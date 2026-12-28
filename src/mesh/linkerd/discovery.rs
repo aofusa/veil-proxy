@@ -1157,16 +1157,6 @@ fn header_ops(filter: &str, m: &p::HeaderModifier) -> Result<HeaderOps, String> 
                     continue;
                 }
                 config_added_header(&format!("{filter}.{kind}"), &h.name, &h.value)?;
-                let removed = m.remove.iter().any(|n| n.eq_ignore_ascii_case(&h.name));
-                let replaced = action == AppendAction::Append
-                    && m.set.as_ref().is_some_and(|s| {
-                        s.headers
-                            .iter()
-                            .any(|x| x.name.eq_ignore_ascii_case(&h.name))
-                    });
-                if removed || replaced {
-                    continue;
-                }
                 ops.add.push(HeaderAdd {
                     name: Bytes::from(h.name.to_ascii_lowercase()),
                     value: Bytes::from(h.value.clone()),
