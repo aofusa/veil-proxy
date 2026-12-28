@@ -1255,7 +1255,7 @@ pub(crate) struct RawH2<S = std::net::TcpStream> {
 }
 
 impl RawH2 {
-    fn new(s: std::net::TcpStream) -> Self {
+    pub(crate) fn new(s: std::net::TcpStream) -> Self {
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         s.set_nodelay(true).unwrap();
         Self::over(s)
@@ -1293,6 +1293,20 @@ impl<S: H2Transport> RawH2<S> {
             .unwrap();
         self.enc
             .encode_headers_into(&mut self.out, id, &block, end, true, None);
+        self
+    }
+
+    /// 素の CONNECT（HBONE の形。`:method` と `:authority` だけ）の HEADERS を積む
+    pub(crate) fn connect(&mut self, id: u32, authority: &str) -> &mut Self {
+        let block = self
+            .henc
+            .encode(&[
+                (&b":method"[..], &b"CONNECT"[..], false),
+                (&b":authority"[..], authority.as_bytes(), false),
+            ])
+            .unwrap();
+        self.enc
+            .encode_headers_into(&mut self.out, id, &block, false, true, None);
         self
     }
 

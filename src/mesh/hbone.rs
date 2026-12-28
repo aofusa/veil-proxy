@@ -74,26 +74,38 @@ fn shutdown(s: &TcpStream, how: i32) {
     }
 }
 
+/// 接続を渡す内部リスナーと、それを引いた表の版。
+pub struct InternalListener {
+    pub listener: Arc<super::model::MeshListener>,
+    pub table_version: u64,
+}
+
+/// 今の表の内部リスナー `name`（受け口と版は表の 1 回の読みから取る。別々に読むと、間に入った更新の版が古い受け口に付き、
+/// 次の更新まで選び直されない）。
+// B-1287
+pub fn internal_listener(name: &str) -> Option<InternalListener> {
+    let table = state().listeners.load();
+    Some(InternalListener {
+        listener: table.internal.get(name)?.clone(),
+        table_version: table.version,
+    })
+}
+
 /// 内部リスナー `name` への接続（Envoy の `internal_upstream`）。`dst` は元の宛先（エンドポイントの
 /// `envoy.filters.listener.original_dst.local`）。戻り値の端を上流の接続として使う。
 pub async fn connect_internal(name: &str, dst: SocketAddr) -> io::Result<TcpStream> {
-    let lst = state()
-        .listeners
-        .load()
-        .internal
-        .get(name)
-        .cloned()
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no internal listener {}", name),
-            )
-        })?;
+    let to = internal_listener(name).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no internal listener {}", name),
+        )
+    })?;
     // HBONE の送出（`tcp_proxy` + `tunneling_config` だけのリスナー）は直接 CONNECT を張る
-    let tunnel = lst
+    let tunnel = to
+        .listener
         .chains
         .first()
-        .or(lst.default_chain.as_ref())
+        .or(to.listener.default_chain.as_ref())
         .and_then(|c| match &c.action {
             super::model::ChainAction::Tcp(tp) if tp.tunnel.is_some() => Some(tp.clone()),
             _ => None,
@@ -105,7 +117,7 @@ pub async fn connect_internal(name: &str, dst: SocketAddr) -> io::Result<TcpStre
     let peer = SocketAddr::from(([0, 0, 0, 0], 0));
     crate::system::spawn_with_panic_catch(server::handle_internal(
         theirs,
-        lst,
+        to,
         peer,
         dst,
         Inherited::default(),
@@ -258,7 +270,7 @@ async fn pump_upstream(
 /// 終端した CONNECT（下流の HTTP/2 のストリーム）の中身を内部リスナーへ渡す。
 /// `req_rx` が要求の本文（下流 → 中身）、戻るまで `send_body` で応答の本文（中身 → 下流）を送る。
 pub async fn terminate<F, Fut>(
-    lst: Arc<super::model::MeshListener>,
+    to: InternalListener,
     peer: SocketAddr,
     dst: SocketAddr,
     inherited: Inherited,
@@ -274,7 +286,7 @@ pub async fn terminate<F, Fut>(
         Err(_) => return,
     };
     crate::system::spawn_with_panic_catch(server::handle_internal(
-        theirs, lst, peer, dst, inherited,
+        theirs, to, peer, dst, inherited,
     ));
     let wr = match dup(&mine) {
         Ok(w) => w,
