@@ -950,7 +950,7 @@ where
             }
             Ok(total)
         }
-        Framing::Chunked(UnderscoreNames::Allow) => {
+        Framing::Chunked(_) => {
             let mut dec = ChunkedDecoder::new_request(0);
             loop {
                 if acc.is_empty() {
@@ -967,51 +967,6 @@ where
                 if end.is_some() {
                     return Ok(total);
                 }
-            }
-        }
-        Framing::Chunked(names) => {
-            let mut dec = ChunkedDecoder::new_request(0);
-            loop {
-                if acc.is_empty() {
-                    reading.set(true);
-                    read_body(r, acc).await?;
-                    reading.set(false);
-                }
-                let Some(mut from) = trailers_start(&mut dec, acc)? else {
-                    let chunk = acc.split().freeze();
-                    total += chunk.len() as u64;
-                    let (res, _) = w.write_all(chunk).await;
-                    res?;
-                    continue;
-                };
-                // トレーラは、全部そろえて確かめてから渡す（大きさはデコーダが抑える）。そろっていなければ、手前の本文を先に渡す
-                let end = match chunked_end(&mut dec, &acc[from..])? {
-                    Some(n) => from + n,
-                    None => {
-                        if from > 0 {
-                            let chunk = acc.split_to(from).freeze();
-                            total += from as u64;
-                            from = 0;
-                            let (res, _) = w.write_all(chunk).await;
-                            res?;
-                        }
-                        loop {
-                            let fed = acc.len();
-                            reading.set(true);
-                            read_body(r, acc).await?;
-                            reading.set(false);
-                            if let Some(n) = chunked_end(&mut dec, &acc[fed..])? {
-                                break fed + n;
-                            }
-                        }
-                    }
-                };
-                let take = check_trailers(acc, from, end, names)?;
-                let chunk = acc.split_to(take).freeze();
-                total += take as u64;
-                let (res, _) = w.write_all(chunk).await;
-                res?;
-                return Ok(total);
             }
         }
     }
