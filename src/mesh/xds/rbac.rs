@@ -491,7 +491,7 @@ struct Cx {
 impl Cx {
     fn new(action: RbacAction) -> Self {
         Cx {
-            fallback: matches!(action, RbacAction::Deny),
+            fallback: false,
             effect: effect(action),
             unread: 0,
             unsupported: Vec::new(),
