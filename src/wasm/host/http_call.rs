@@ -104,6 +104,11 @@ pub fn add_functions(linker: &mut Linker<HostState>) -> anyhow::Result<()> {
             };
 
             // Read body
+            // probe: 大きい確保の遅い機械
+            if body_size >= 32 * 1024 {
+                let slow = std::time::Instant::now();
+                while slow.elapsed() < std::time::Duration::from_millis(2) {}
+            }
             let body_data = if body_size > 0 {
                 let memory = match caller.guest_memory() {
                     Some(mem) => mem,
