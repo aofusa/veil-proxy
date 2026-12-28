@@ -304,6 +304,13 @@ impl Meter {
         self.wall = window.wall();
     }
 
+    /// 長く走るゲストか（[`Limits::is_long`]）。最初の検査の時刻から測る（B-1292）: 起点は粗い時計なので、そこから測ると、混んだ
+    /// ワーカーでは軽いコールバックでも専用スレッドを急がせる
+    fn runs_long(&self, limits: &Limits, now: Instant) -> bool {
+        self.first_check
+            .is_some_and(|at| limits.is_long(now.saturating_duration_since(at)))
+    }
+
     /// 再開の記録（[`Resumed`]）の持ち主の印（ストアの中の `HostState` は動かない）
     fn id(&self) -> usize {
         std::ptr::from_ref(self) as usize
@@ -480,8 +487,8 @@ pub(crate) fn install(store: &mut Store<HostState>, limits: &Limits, ticker: &Ar
         let meter = &mut ctx.data_mut().meter;
         let now = Instant::now();
         let update = on_epoch(meter, &limits, now);
-        // 長く走るゲストがいる間は、譲る間隔で検査できるように専用スレッドを速く回す（起点は検査が引き直した後のもの）
-        if limits.is_long(now.saturating_duration_since(meter.armed_at)) {
+        // 長く走るゲストがいる間は、譲る間隔で検査できるように専用スレッドを速く回す
+        if meter.runs_long(&limits, now) {
             ticker.hurry();
         }
         update
@@ -1310,6 +1317,24 @@ mod tests {
                     assert_eq!(m.run, stale.min(SLOW_TICK), "{what}");
                 }
             }
+        }
+    }
+
+    // 起点が古いだけの呼び出しは専用スレッドを急がせず、最初の検査から `slow_tick` の半分たっても走っていれば急がせる
+    #[test]
+    fn b1292_a_stale_start_does_not_hurry_the_epoch_thread() {
+        let l = limits(100, 1_000);
+        for stale in [Duration::ZERO, 8 * MS, Duration::from_secs(1)] {
+            let start = Instant::now();
+            let mut m = meter(start, &l);
+            let first = start + stale;
+            assert!(!m.runs_long(&l, first), "not checked yet: {stale:?}");
+            assert_eq!(decide(&mut m, &l, first, None, None), Decision::Continue);
+            assert!(!m.runs_long(&l, first), "{stale:?}");
+            assert!(!m.runs_long(&l, first + SLOW_TICK / 2 - MS), "{stale:?}");
+            assert!(m.runs_long(&l, first + SLOW_TICK / 2), "{stale:?}");
+            m.arm(first + 20 * MS, Window::Callback, &l);
+            assert!(!m.runs_long(&l, first + 40 * MS), "armed again");
         }
     }
 
