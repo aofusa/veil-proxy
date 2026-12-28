@@ -583,3 +583,63 @@ fn b1306_inner_connections_of_a_tunnel() {
     });
     publish_internal(None);
 }
+
+/// ストリーム `id` の応答（`want`）の終わりまで読む。ほかの、先に断ったストリームへの RST_STREAM は数えて飛ばす
+fn skip_resets(c: &mut H2Client, id: u32, want: u16) -> u32 {
+    let mut n = 0;
+    loop {
+        match c.raw.event() {
+            H2Event::Reset(..) => n += 1,
+            H2Event::Head(i, status, end) if i == id => {
+                assert_eq!(status, want, "stream {id}");
+                if end {
+                    return n;
+                }
+            }
+            H2Event::Data(i, _, end) if i == id => {
+                if end {
+                    return n;
+                }
+            }
+            other => panic!("stream {id}: unexpected {other:?} after {n} resets"),
+        }
+    }
+}
+
+/// 断ったストリームの本文が続けて届いても、接続とその受信ウィンドウは保つ
+#[test]
+fn b1306_refused_h2_bodies_return_the_window() {
+    if no_runtime() {
+        return;
+    }
+    crate::runtime::block_on(async {
+        let (up, seen) = recorder();
+        let o = Opts {
+            upstream: Some(up),
+            ..Opts::default()
+        };
+        let m = mesh(UnderscoreNames::Reject, o);
+        h2(&m.ctx, |mut c| {
+            let (mut sent, mut resets) = (0u64, 0u32);
+            for i in 0..300u32 {
+                let id = 1 + 2 * i;
+                c.open(id, "/bad", &[("x_user", "evil")], false);
+                c.raw.data(id, &[b'x'; 16000], false).flush();
+                sent += 16000;
+                resets += skip_resets(&mut c, id, 400);
+            }
+            c.open(1001, "/last", &[], false);
+            c.raw.data(1001, &[b'y'; 16000], true).flush();
+            resets += skip_resets(&mut c, 1001, 200);
+            eprintln!("b1306: resets {resets}");
+            eprintln!("b1306: sent {sent} credit {}", c.raw.conn_credit);
+            assert!(
+                c.raw.conn_credit + 65535 > sent,
+                "credit {}",
+                c.raw.conn_credit
+            );
+        })
+        .await;
+        assert!(next(&seen).starts_with("POST /last "));
+    });
+}

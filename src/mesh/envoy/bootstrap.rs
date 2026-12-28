@@ -248,6 +248,26 @@ fn static_listener(l: &Value) -> Result<Option<MeshListener>, String> {
         })
         .and_then(|f| f.get("typed_config"))
         .ok_or("no HCM")?;
+    // B-1306: 静的なリスナーの要求も同じ `filter_chain` を通る。読めない値を「通す」に丸めず、リスナーごと断る
+    let action = hcm
+        .get("common_http_protocol_options")
+        .or_else(|| hcm.get("commonHttpProtocolOptions"))
+        .and_then(|o| {
+            o.get("headers_with_underscores_action")
+                .or_else(|| o.get("headersWithUnderscoresAction"))
+        })
+        .filter(|a| !a.is_null());
+    let underscore_names = match action.map(|a| (a, a.as_str(), a.as_u64())) {
+        None => UnderscoreNames::Allow,
+        Some((_, Some("ALLOW"), _) | (_, _, Some(0))) => UnderscoreNames::Allow,
+        Some((_, Some("REJECT_REQUEST"), _) | (_, _, Some(1))) => UnderscoreNames::Reject,
+        Some((_, Some("DROP_HEADER"), _) | (_, _, Some(2))) => UnderscoreNames::Drop,
+        Some((a, ..)) => {
+            return Err(format!(
+                "unknown headers_with_underscores_action {a} in a static listener"
+            ))
+        }
+    };
     let rc = hcm.get("route_config").ok_or("no inline route_config")?;
     let mut table = RouteTable::empty(&name);
     let mut reg = crate::mesh::state::state()
@@ -348,7 +368,7 @@ fn static_listener(l: &Value) -> Result<Option<MeshListener>, String> {
         use_remote_address: false,
         xff_num_trusted_hops: 0,
         path_normalization: Default::default(),
-        underscore_names: Default::default(),
+        underscore_names,
         websocket: false,
         filters: Vec::new(),
         peer_metadata: false,
@@ -423,6 +443,67 @@ mod tests {
                 .replace("FIELD", field);
             let b = parse(&text).unwrap();
             assert_eq!(b.static_listeners.len(), listeners, "{field:?}");
+        }
+    }
+
+    /// B-1306: 静的なリスナーも HCM の `headers_with_underscores_action` を読む。読めない値は、黙って通さず、リスナーを
+    /// 作らない
+    #[test]
+    fn b1306_static_listener_reads_the_underscore_action() {
+        use UnderscoreNames as U;
+        let snake = |v: &str| {
+            format!(
+                r#""common_http_protocol_options": {{"headers_with_underscores_action": {v}}},"#
+            )
+        };
+        let camel = |v: &str| {
+            format!(r#""commonHttpProtocolOptions": {{"headersWithUnderscoresAction": {v}}},"#)
+        };
+        let mut cases = vec![
+            (String::new(), Some(U::Allow)),
+            (
+                r#""common_http_protocol_options": {},"#.to_string(),
+                Some(U::Allow),
+            ),
+            (snake("null"), Some(U::Allow)),
+        ];
+        for key in [&snake as &dyn Fn(&str) -> String, &camel] {
+            for (v, want) in [
+                (r#""ALLOW""#, Some(U::Allow)),
+                ("0", Some(U::Allow)),
+                (r#""REJECT_REQUEST""#, Some(U::Reject)),
+                ("1", Some(U::Reject)),
+                (r#""DROP_HEADER""#, Some(U::Drop)),
+                ("2", Some(U::Drop)),
+                (r#""REJECT""#, None),
+                (r#""1""#, None),
+                ("3", None),
+                ("-1", None),
+                ("1.5", None),
+                ("true", None),
+                ("{}", None),
+            ] {
+                cases.push((key(v), want));
+            }
+        }
+        for (options, want) in cases {
+            let text = r#"{"node": {"id": "sidecar~10.0.0.1~a.ns~ns.svc.cluster.local"},
+                "static_resources": {"listeners": [{"name": "l",
+                  "address": {"socket_address": {"address": "127.0.0.1", "port_value": 15090}},
+                  "filter_chains": [{"filters": [{
+                    "name": "envoy.filters.network.http_connection_manager",
+                    "typed_config": {OPTIONS
+                      "route_config": {"virtual_hosts": [{"name": "v", "routes": []}]}}}]}]}]}}"#
+                .replace("OPTIONS", &options);
+            let b = parse(&text).unwrap();
+            let got = b
+                .static_listeners
+                .first()
+                .map(|l| match &l.chains[0].action {
+                    ChainAction::Http(h) => h.underscore_names,
+                    _ => panic!("not http"),
+                });
+            assert_eq!(got, want, "{options}");
         }
     }
 

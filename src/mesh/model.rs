@@ -553,10 +553,10 @@ pub enum XfccMode {
 }
 
 /// クライアントの要求の、名前に `_` を含むヘッダとトレーラの扱い（HCM の `headers_with_underscores_action`）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// `Default` は持たない: `HttpCm` を作る所が増えた時に、黙って「通す」にならないように、値を書かせる
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnderscoreNames {
     /// そのまま通す（欄が無い時も。名前を見ない）
-    #[default]
     Allow,
     /// 要求を断る
     Reject,

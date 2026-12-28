@@ -823,7 +823,8 @@ pub async fn local_reply_filters(
 }
 
 /// 応答の出どころ（アクセスログの Envoy の `%RESPONSE_CODE_DETAILS%`）。フラグのあるローカル応答では、Wasm のフィルタが
-/// 応答の段で読む `response.code_details` も同じ値（`super::wasm` の `reply_details`。B-646）。`from_upstream` は上流の
+/// 応答の段で読む `response.code_details` も同じ値（`super::wasm` の `reply_details`。B-646。下流のプロトコルの誤りだけは、
+/// Wasm には `direct_response`）。`from_upstream` は上流の
 /// 応答を返したか
 pub(crate) fn code_details(flag: ResponseFlag, from_upstream: bool) -> &'static str {
     match flag {
@@ -837,6 +838,7 @@ pub(crate) fn code_details(flag: ResponseFlag, from_upstream: bool) -> &'static 
         ResponseFlag::UpstreamTimeout => "response_timeout",
         ResponseFlag::NoCluster => "cluster_not_found",
         ResponseFlag::UnevaluableValue => "unevaluable_header_value",
+        ResponseFlag::DownstreamProtocolError => "downstream_protocol_error",
         _ => "upstream_reset_before_response_started{connection_failure}",
     }
 }

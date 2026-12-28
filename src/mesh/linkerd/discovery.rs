@@ -1353,7 +1353,7 @@ pub fn http_cm(
         use_remote_address: false,
         xff_num_trusted_hops: 0,
         path_normalization: Default::default(),
-        underscore_names: Default::default(),
+        underscore_names: UnderscoreNames::Allow,
         websocket: true,
         filters,
         peer_metadata: false,
