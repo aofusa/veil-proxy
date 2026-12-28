@@ -2512,6 +2512,35 @@ mod failure_policy_tests {
         });
     }
 
+    /// B-1299: tick・キューのスレッド（ランタイムが無い）のコールバックは、枠が尽きていても戻る
+    #[test]
+    #[cfg(not(target_os = "openbsd"))]
+    fn b1299_callbacks_without_the_runtime_return_when_the_slots_are_full() {
+        let m = wat("(i32.const 1)", "(i32.const 0)", "");
+        let f = build(&m, None, false, |d| d.pooling.total_memories = 1).unwrap();
+        let f = Arc::new(f);
+        let module = f.engine.get_module("m").unwrap();
+        // 枠を 1 つ握ったままにする
+        let mut store = wasmtime::Store::new(
+            f.engine.registry_engine(),
+            crate::wasm::context::HostState::new(crate::wasm::context::HttpContext::for_module(
+                1, &module,
+            )),
+        );
+        let held = futures::executor::block_on(module.instance_pre.instantiate_async(&mut store));
+        assert!(held.is_ok());
+        let g = Arc::clone(&f);
+        let took = crate::wasm::resident_tests::off_the_runtime(move || {
+            let since = std::time::Instant::now();
+            futures::executor::block_on(g.engine.on_tick("m"));
+            futures::executor::block_on(g.engine.on_queue_ready("m", 1));
+            since.elapsed()
+        });
+        // どちらも約 127 ms 待ってから戻る
+        assert!(took >= std::time::Duration::from_millis(200), "{took:?}");
+        drop(store);
+    }
+
     /// `tasks` 個の要求を、このワーカーで同時に始め、(断られた（503 の）数, このワーカーが走れなかった時間の最長) を返す
     #[cfg(not(target_os = "openbsd"))]
     async fn rejected_of(f: &Arc<Fixture>, tasks: usize) -> (usize, std::time::Duration) {
