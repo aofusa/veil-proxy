@@ -577,7 +577,7 @@ fn record_lengths(mut raw: &[u8]) -> Vec<usize> {
 /// kTLS の送信（束を 1 回の SENDMSG で送る）でも、塊はその書きで閉じる。区切りごとには書かないので、塊の終わりの改行
 /// だけの TLS の記録は出ない
 fn ktls_a_chunk_is_closed_in_one_write(env: &Env) {
-    let mut sock = connect_local(env.ports.tls, Duration::from_secs(5)).unwrap();
+    let sock = connect_local(env.ports.tls, Duration::from_secs(5)).unwrap();
     sock.set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
