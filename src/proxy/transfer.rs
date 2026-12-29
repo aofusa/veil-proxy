@@ -511,7 +511,6 @@ pub(super) async fn transfer_dechunked_body<R: AsyncReader, W: AsyncWriter>(
             unwritten += 1;
             if unwritten == super::h1::DRAIN_YIELD_READS {
                 unwritten = 0;
-                crate::runtime::yield_now().await;
             }
         } else {
             let len = data.len() as u64;
