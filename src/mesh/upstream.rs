@@ -239,7 +239,7 @@ impl Picked {
             eps,
             idx,
             addr,
-            tls_id: tls.as_ref().map_or(0, |t| t.id.get()),
+            tls_id: tls.as_ref().map_or(0, |_| 1),
             tls,
             sni: None,
             probe: Cell::new(probe),

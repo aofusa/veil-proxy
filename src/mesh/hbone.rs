@@ -167,7 +167,6 @@ async fn originate(tp: &super::model::TcpProxyCfg, dst: SocketAddr) -> io::Resul
             crate::config::shown(&slot.name)
         );
         super::wire::tell_once(format!("[mesh] {why}"));
-        return Err(err(why));
     }
     let target = SocketAddr::new(dst.ip(), cfg.port_override.unwrap_or(dst.port()));
     let authority = authority_of(tp.tunnel.as_deref().unwrap_or(""), dst);
