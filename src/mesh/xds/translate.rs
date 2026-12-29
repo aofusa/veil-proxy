@@ -786,9 +786,11 @@ fn dropped_names(field: &str, names: &[&str]) {
 
 /// `tls_params` から rustls の構成の絞り（B-1027）。`None` = 絞りなし（指定の無い時と同じ構成）。守れない指定は誤り
 /// （NACK）。一覧は許す物の並びなので、使えない名前は捨ててよい（名指しの無い物は増えない）。除く指定（`!`・`-`）は、
-/// 捨てると許す範囲が広がるので断る。制御のスレッドで、訳す時にだけ呼ぶ。
+/// 捨てると許す範囲が広がるので断る。`prefer_client_ciphers` は受け側の欄（真なら、一覧の順でなくクライアントの順）。
+/// 制御のスレッドで、訳す時にだけ呼ぶ。
 fn tls_restriction(
     params: Option<&p::TlsParameters>,
+    prefer_client_ciphers: bool,
 ) -> R<Option<crate::mesh::identity::TlsRestriction>> {
     use crate::mesh::identity::{TlsRestriction, PROVIDER};
     static TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
@@ -885,7 +887,7 @@ fn tls_restriction(
     // rustls の `ignore_client_order` は版ごとに分けられず、立てると TLS 1.3 の選び方まで veil の順に変わる（指定に無い変化で、
     // 暗号の費用が増え得る）。TLS 1.2 のスイートは全部 ECDHE + AEAD で、クライアントの順でも許す集合の中からしか選ばれないので、
     // TLS 1.3 を許す時は、一覧を許す集合としてだけ効かせる
-    let server_order = listed_only && !max13;
+    let server_order = listed_only && !max13 && !prefer_client_ciphers;
     let versions = match (tls12, max13) {
         (true, true) if !listed_only && t.ecdh_curves.is_empty() => return Ok(None),
         (true, true) => rustls::DEFAULT_VERSIONS,
@@ -902,7 +904,7 @@ fn tls_restriction(
 fn downstream_tls(ctx: &p::DownstreamTlsContext) -> R<Arc<DownstreamTls>> {
     let common = ctx.common_tls_context.clone().unwrap_or_default();
     let (cert, roots, sans, _lease) = common_tls(&common)?;
-    let restriction = tls_restriction(common.tls_params.as_ref())?;
+    let restriction = tls_restriction(common.tls_params.as_ref(), ctx.prefer_client_ciphers)?;
     let cert_name = cert.unwrap_or_else(|| "default".to_string());
     let require = ctx
         .require_client_certificate
@@ -956,7 +958,7 @@ fn downstream_tls(ctx: &p::DownstreamTlsContext) -> R<Arc<DownstreamTls>> {
 pub fn upstream_tls(ctx: &p::UpstreamTlsContext, auto_sni: bool) -> R<Arc<UpstreamTls>> {
     let common = ctx.common_tls_context.clone().unwrap_or_default();
     let (cert, roots, sans, _lease) = common_tls(&common)?;
-    let restriction = tls_restriction(common.tls_params.as_ref())?;
+    let restriction = tls_restriction(common.tls_params.as_ref(), false)?;
     // B-1025: SNI の名前での SAN の検査。SAN の条件の無い検証は SNI の名前を検査するので、信頼アンカーと SNI が在れば
     // そのまま効く（IP の名前も検査する）。効かない形は拒否する（以前は読まなかった）
     let by_sni = ctx.auto_sni_san_validation;
@@ -3246,6 +3248,7 @@ mod tests {
         let downstream = |require: bool| p::DownstreamTlsContext {
             common_tls_context: Some(ctx(Default::default())),
             require_client_certificate: Some(p::BoolValue { value: require }),
+            ..Default::default()
         };
         assert!(downstream_tls(&downstream(true)).is_err());
     }

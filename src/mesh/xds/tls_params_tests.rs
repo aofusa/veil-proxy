@@ -59,11 +59,21 @@ fn listener(
     tls: Option<&[u8]>,
     cert: &str,
 ) -> Result<Arc<crate::mesh::model::DownstreamTls>, String> {
+    listener_with_context(tls, cert, &[])
+}
+
+/// [`listener`] の、`DownstreamTlsContext` の欄 `extra` を足す形
+fn listener_with_context(
+    tls: Option<&[u8]>,
+    cert: &str,
+    extra: &[u8],
+) -> Result<Arc<crate::mesh::model::DownstreamTls>, String> {
     let mut common = tls.map(|t| f(1, t)).unwrap_or_default();
     common.extend(f(6, f(1, cert)));
+    let context = [f(1, common), extra.to_vec()].concat();
     let socket = [
         f(1, "envoy.transport_sockets.tls"),
-        f(3, [f(1, p::T_DOWNSTREAM_TLS), f(2, f(1, common))].concat()),
+        f(3, [f(1, p::T_DOWNSTREAM_TLS), f(2, context)].concat()),
     ]
     .concat();
     let l = p::Listener {
@@ -274,6 +284,44 @@ fn b1027_inbound_prefers_the_order_of_the_list() {
             shake(ONLY12.client(&ca), cfg),
             Some((V::TLSv1_2, want)),
             "{first}"
+        );
+    }
+}
+
+/// `prefer_client_ciphers` が真なら、最大が TLS 1.2 の一覧でもクライアントの順（偽と指定なしは一覧の順）
+#[test]
+fn b1027_prefer_client_ciphers_keeps_the_client_order() {
+    let ca = inbound_pki("b1027-in-prefer", 0x1027_000a);
+    let t = params(
+        0,
+        3,
+        &[
+            "ECDHE-ECDSA-AES128-GCM-SHA256",
+            "ECDHE-ECDSA-CHACHA20-POLY1305",
+        ],
+        &[],
+    );
+    let prefers_chacha = Peer {
+        versions: &[&TLS12],
+        suites: &[
+            C::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+            C::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        ],
+        ..ANY
+    };
+    for (extra, want) in [
+        (n(11, 1), C::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256),
+        (n(11, 0), C::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256),
+        (Vec::new(), C::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256),
+    ] {
+        let cfg = listener_with_context(Some(&t), "b1027-in-prefer", &extra)
+            .unwrap()
+            .server_config
+            .clone();
+        assert_eq!(
+            shake(prefers_chacha.client(&ca), cfg),
+            Some((V::TLSv1_2, want)),
+            "{extra:?}"
         );
     }
 }

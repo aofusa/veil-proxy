@@ -1142,7 +1142,6 @@ fn f431_u3b_declared_numbers_have_the_decided_severity() {
             (8, "ocsp_staple_policy"),
             (9, "full_scan_certs_on_sni_mismatch"),
             (10, "disable_stateful_session_resumption"),
-            (11, "prefer_client_ciphers"),
         ],
         &[],
     );

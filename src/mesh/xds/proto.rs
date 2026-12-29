@@ -2073,12 +2073,14 @@ pub struct FaultAbort {
 #[wire(warn(8, "ocsp_staple_policy"))]
 #[wire(warn(9, "full_scan_certs_on_sni_mismatch"))]
 #[wire(warn(10, "disable_stateful_session_resumption"))]
-#[wire(warn(11, "prefer_client_ciphers"))]
 pub struct DownstreamTlsContext {
     #[prost(message, optional, tag = "1")]
     pub common_tls_context: Option<CommonTlsContext>,
     #[prost(message, optional, tag = "2")]
     pub require_client_certificate: Option<BoolValue>,
+    /// 真なら、`tls_params` のスイートの一覧が在っても、受け側はクライアントの順で選ぶ
+    #[prost(bool, tag = "11")]
+    pub prefer_client_ciphers: bool,
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
