@@ -1513,11 +1513,28 @@ pub const REWRITTEN_REQUEST_HEADERS: &[&[u8]] = &[
     b"x-b3-sampled",
 ];
 
+/// 本物の名前の扱いは方式で変わるが、区切りの字だけが違う別名は、受け口の種類・`numTrustedProxies`・Linkerd に依らず消す
+/// ヘッダ（小文字）。正しい前段のプロキシは別名を付けないが、別名を本物と同じ変数に読むアプリでは、前段が付け直した本物の
+/// 横にクライアントの値が並ぶ。JWT の出力ヘッダにこの別名を書くと検証した値がここで消えるので、`super::jwt` の変換が断る
+pub const ALIASES_REMOVED_HEADERS: &[&[u8]] = &[
+    XFF,
+    XFP,
+    b"x-real-ip",
+    b"x-envoy-external-address",
+    b"x-envoy-internal",
+];
+
+/// `name` が `real` の、区切りの字だけが違う別名か（大小文字だけが違う物は本物）
+#[inline]
+pub(super) fn is_alias_of(name: &[u8], real: &[u8]) -> bool {
+    same_variable(name, real) && !name.eq_ignore_ascii_case(real)
+}
+
 /// 上流へ送る要求ヘッダを作る（ホップバイホップを除いた下流のヘッダに Envoy の書き換えを足す）。
 /// `attempt` は 1 から。戻り値は `(ヘッダ, 要求の相手のワークロード（inbound の peer metadata）)`。
 ///
 /// ここで消す・付け直す・値を足す名前は、区切りの字だけが違う別名（`x_forwarded_client_cert` など。`same_variable`）も消し、
-/// 別名の値は本物として読まない。
+/// 別名の値は本物として読まない。転送のヘッダ（[`ALIASES_REMOVED_HEADERS`]）の別名は、本物を残す構成でも消す。
 pub fn upstream_request_headers(
     ctx: &ConnCtx,
     f: &Forward,
@@ -1553,13 +1570,10 @@ pub fn upstream_request_headers(
         // 物）からだけ
         if kb.eq_ignore_ascii_case(b"x-request-id") {
             has_req_id = true;
-        } else if same_variable(kb, XFP) {
-            if kb.eq_ignore_ascii_case(XFP) {
-                has_xfp = true;
-            } else if !ctx.hcm.linkerd {
-                // Linkerd はこのヘッダを扱わない
-                continue;
-            }
+        } else if ALIASES_REMOVED_HEADERS.iter().any(|n| is_alias_of(kb, n)) {
+            continue;
+        } else if kb.eq_ignore_ascii_case(XFP) {
+            has_xfp = true;
         } else if same_variable(kb, b"x-forwarded-client-cert") {
             if kb.eq_ignore_ascii_case(b"x-forwarded-client-cert") {
                 xfcc = Some(v.clone());
@@ -1579,8 +1593,6 @@ pub fn upstream_request_headers(
             || kb.eq_ignore_ascii_case(b"expect")
             || (ctx.hcm.linkerd
                 && (same_variable(kb, b"l5d-client-id") || same_variable(kb, b"l5d-orig-proto")))
-            // XFF の本物の行は残し、下で接続の相手を足す。別名は `use_remote_address` でなくても捨てる
-            || (same_variable(kb, XFF) && !kb.eq_ignore_ascii_case(XFF))
         {
             continue;
         }
@@ -2563,5 +2575,53 @@ mod tests {
         let mut want = kept;
         want.push(header("x-forwarded-proto", "https"));
         assert_eq!(h, want);
+    }
+
+    /// B-1056: 直に受けない受け口（サイドカー・`numTrustedProxies` が 1 以上）でも、Linkerd でも、転送のヘッダの別名は
+    /// 上流へ送らない。本物の名前の扱いは変わらず、似た名前は残る
+    #[test]
+    fn b1056_aliases_of_forwarding_headers_are_dropped_on_every_listener() {
+        const NAMES: &[&str] = &[
+            "x-real-ip",
+            "x-envoy-external-address",
+            "x-envoy-internal",
+            "x-forwarded-proto",
+        ];
+        for (linkerd, use_remote_address, trusted) in [
+            (false, false, 0),
+            (false, true, 1),
+            (true, false, 0),
+            (true, true, 1),
+        ] {
+            let m = mesh_with(|c| {
+                let h = hcm_mut(c);
+                h.linkerd = linkerd;
+                h.use_remote_address = use_remote_address;
+                h.xff_num_trusted_hops = trusted;
+            });
+            assert!(!m.ctx.hcm.is_edge());
+            let real: Vec<_> = NAMES.iter().map(|n| header(n, "real")).collect();
+            let kept: Vec<_> = NAMES
+                .iter()
+                .flat_map(|n| similar(n))
+                .map(|n| header(&n, "kept"))
+                .collect();
+            let mut sent: Vec<_> = NAMES
+                .iter()
+                .flat_map(|n| aliases(n))
+                .map(|a| header(&a, "forged"))
+                .collect();
+            sent.extend(real.clone());
+            sent.extend(kept.clone());
+            let (out, _) = sent_upstream(&m, &sent);
+            let at = format!("linkerd={linkerd} trusted={trusted}");
+            assert_eq!(forged(&out), Vec::<String>::new(), "{at}");
+            let missing: Vec<_> = real
+                .iter()
+                .chain(&kept)
+                .filter(|h| !out.contains(h))
+                .collect();
+            assert!(missing.is_empty(), "{at} {missing:?}");
+        }
     }
 }
