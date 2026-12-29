@@ -800,7 +800,7 @@ fn tls_restriction(
     // veil が話すのは TLS 1.2 と 1.3。最小が 1.2 より古い指定は、1.2 から（指定より厳しい側）
     let min13 = match t.tls_minimum_protocol_version {
         0..=3 => false,
-        4 => true,
+        4 => false,
         v => {
             return Err(format!(
                 "unknown tls_params.tls_minimum_protocol_version {v}"
