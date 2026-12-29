@@ -789,6 +789,7 @@ impl SpillPieces {
         crate::runtime::offload::offload(move || {
             use std::io::Read as _;
             self.data.clear();
+            self.decoder = ChunkedDecoder::new_unlimited();
             let limit = SPILL_PIECE as u64;
             if (&self.file).take(limit).read_to_end(&mut self.data)? == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
