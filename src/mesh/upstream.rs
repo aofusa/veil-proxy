@@ -1052,6 +1052,13 @@ pub(crate) async fn h2_mux(p: &Picked) -> io::Result<Rc<crate::http2::upstream_m
     Ok(mux)
 }
 
+/// このスレッドのプールの鍵の数（HTTP/1.1・HTTP/2）
+#[cfg(test)]
+pub(super) fn pool_keys() -> (usize, usize) {
+    let h2 = H2_POOL.with(|p| p.borrow().len());
+    (H1_POOL.with(|p| p.borrow().len()), h2)
+}
+
 /// このスレッドの HTTP/2 のプールの接続が全部終わるのを待つ（上流を閉じた後に呼ぶ。試験の後始末）。
 #[cfg(test)]
 pub(super) async fn h2_pool_drained() {

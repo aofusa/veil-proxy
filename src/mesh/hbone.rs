@@ -130,6 +130,12 @@ thread_local! {
     static HBONE_POOL: RefCell<HashMap<SocketAddr, Rc<H2Mux>>> = RefCell::new(HashMap::new());
 }
 
+/// このスレッドのプールに在る接続の控えの数
+#[cfg(test)]
+pub(super) fn pooled() -> usize {
+    HBONE_POOL.with(|p| p.borrow().len())
+}
+
 /// HBONE の CONNECT を張り、中身を転送する端を返す。
 async fn originate(tp: &super::model::TcpProxyCfg, dst: SocketAddr) -> io::Result<TcpStream> {
     let err = |m: String| io::Error::new(io::ErrorKind::ConnectionRefused, m);

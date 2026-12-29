@@ -39,6 +39,12 @@ impl Mesh {
             .first()
             .is_some_and(|e| e.is_ejected(super::httpcore::now_ms()))
     }
+
+    /// クラスタの設定だけを取り出す（ミラーの無いメッシュだけ）
+    pub(crate) fn into_cluster(self) -> ClusterCfg {
+        let cfg = Arc::into_inner(self.slot.cfg.swap(Arc::new(None))).unwrap();
+        Arc::into_inner(cfg.unwrap()).unwrap()
+    }
 }
 
 /// [`mesh`] の設定
@@ -501,7 +507,7 @@ fn serve_h2_upstream(
 pub(crate) fn upstream_tls(cert: rustls::pki_types::CertificateDer<'static>) -> Arc<UpstreamTls> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(cert).unwrap();
-    let cfg = Arc::new(
+    upstream_tls_with(Arc::new(
         rustls::ClientConfig::builder_with_provider(Arc::new(
             crate::tls_provider::provider::default_provider(),
         ))
@@ -509,7 +515,11 @@ pub(crate) fn upstream_tls(cert: rustls::pki_types::CertificateDer<'static>) -> 
         .unwrap()
         .with_root_certificates(roots)
         .with_no_client_auth(),
-    );
+    ))
+}
+
+/// どの使い道にも `cfg` を使う上流の TLS の設定（呼ぶたびに新しい設定）
+pub(crate) fn upstream_tls_with(cfg: Arc<rustls::ClientConfig>) -> Arc<UpstreamTls> {
     Arc::new(UpstreamTls {
         sni: "localhost".into(),
         san_matchers: Vec::new(),
