@@ -418,6 +418,8 @@ fn b1363_h1_trailers_sent_with_the_data_are_kept() {
         let (_, decoded) = burst_exchange(&env, tls, "trailers");
         let decoded = decoded.unwrap_or_else(|e| panic!("tls={tls}: {e}\n{}", env.veil.log()));
         assert!(decoded.body == burst_body(3), "tls={tls}: the body differs");
+        // 「first」は合図の前に、残りは後に届くので、塊は 2 つ以上
+        assert!(decoded.chunks >= 2, "tls={tls}: {} chunks", decoded.chunks);
         assert_eq!(
             decoded.trailer_part, "x-checksum: abc123\r\n\r\n",
             "tls={tls}"
