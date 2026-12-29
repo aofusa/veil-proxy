@@ -2124,10 +2124,11 @@ pub struct CommonTlsContext {
     pub custom_handshaker: Option<Unparsed>,
 }
 
-/// TLS の版・暗号スイート・鍵交換の群の指定（B-1027）。`compliance_policies`（6）など、ほかの欄は守れないので
-/// 宣言せず、在れば拒否する
+/// TLS の版・暗号スイート・鍵交換の群の指定（B-1027）。ほかの欄は守れないので、在れば拒否する。`compliance_policies`
+/// は絞りを強める指定なので `deny` で宣言し、当てた版を残さずに閉じる（宣言の無い番号は、当てた版が在れば残る）
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(deny(6, "compliance_policies"))]
 pub struct TlsParameters {
     /// `TlsProtocol`（0 = `TLS_AUTO`・1 = 1.0・2 = 1.1・3 = 1.2・4 = 1.3）
     #[prost(int32, tag = "1")]

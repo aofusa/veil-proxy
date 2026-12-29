@@ -3756,4 +3756,94 @@ mod tests {
         let nack = out[0].error_detail.as_ref().expect("NACK").message.clone();
         assert!(nack.contains("neither tls_certificate"), "{nack}");
     }
+
+    /// B-1027: 当てた版の在る受け口へ、守れない `tls_params`（`compliance_policies`）の更新が届いたら、前の版を残さず、
+    /// その鎖を閉じた版を当てる
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1027_ads_listener_update_with_unenforceable_params_closes_the_chain() {
+        use crate::mesh::route_condition_tests::{f, n};
+        // 下流の TLS の鎖 1 本の受け口。`common_tls_context`（1）の `tls_params`（1）と SDS の証明書（6）
+        let listener = |name: &str, port: u16, params: &[u8]| {
+            let common = [f(1, params), f(6, f(1, "b1027-ads-cert"))].concat();
+            let mut l = b1111_outbound(name, &format!("192.0.2.31:{port}"), true);
+            let chain = &mut l.filter_chains[0];
+            chain.filters = vec![b1111_tcp_proxy("b1027-ads-up")];
+            chain.transport_socket = Some(p::TransportSocket {
+                name: "envoy.transport_sockets.tls".into(),
+                typed_config: Some(p::Any {
+                    type_url: p::T_DOWNSTREAM_TLS.into(),
+                    value: f(1, common),
+                }),
+            });
+            l
+        };
+        let cases = [(
+            "b1027-ads-lds-compliance",
+            41131,
+            f(6, [0u8]),
+            "compliance_policies",
+        )];
+        for (name, port, bad, why) in cases {
+            let mut subs = Subs::default();
+            // 当てる版（最小 TLS 1.3）
+            let out = handle(b1111_lds(&[listener(name, port, &n(1, 4))], &[]), &mut subs);
+            assert!(out[0].error_detail.is_none(), "{:?}", out[0].error_detail);
+            let chain = &subs.listeners[name].chains[0];
+            assert!(!matches!(chain.action, ChainAction::Close) && chain.tls.is_some());
+
+            let out = handle(b1111_lds(&[listener(name, port, &bad)], &[]), &mut subs);
+            let nack = out[0].error_detail.as_ref().expect("NACK").message.clone();
+            assert!(nack.contains(why) && !nack.contains(KEPT), "{nack}");
+            let chain = &subs.listeners[name].chains[0];
+            assert!(
+                matches!(chain.action, ChainAction::Close) && chain.tls.is_none(),
+                "the previous version was kept: {nack}"
+            );
+            handle(b1111_lds(&[], &[name]), &mut subs);
+        }
+    }
+
+    /// B-1027: 当てた版の在るクラスタへ、守れない `tls_params` の更新が届いたら、前の版を外す（503。弱い前の版で
+    /// 中継を続けない）
+    #[test]
+    #[serial_test::serial(trust_gen)]
+    fn b1027_ads_cluster_update_with_unenforceable_params_drops_the_previous_version() {
+        use crate::mesh::route_condition_tests::{f, n};
+        let ca = root("b1027-ads-cds-ca");
+        // 同じクラスタの CDS に、`common_tls_context`（1）の `tls_params`（1）を足した物（prost は前の物へ混ぜる）
+        let with_params = |cluster: &str, params: &[u8]| {
+            let mut resp = cds(cluster, &ca.pem, "");
+            let any = resp.resources[0].resource.as_mut().unwrap();
+            let mut c = p::Cluster::decode(&any.value[..]).unwrap();
+            let ts = c.transport_socket.as_mut().unwrap();
+            let tls = ts.typed_config.as_mut().unwrap();
+            tls.value.extend(f(1, f(1, params)));
+            any.value = c.encode_to_vec();
+            resp
+        };
+        let applied = |cluster: &str| {
+            let reg = state().registry.lock().unwrap_or_else(|e| e.into_inner());
+            reg.clusters
+                .get(cluster)
+                .is_some_and(|s| s.cfg.load().is_some())
+        };
+        let cases = [(
+            "b1027-ads-cds-compliance",
+            f(6, [0u8]),
+            "compliance_policies",
+        )];
+        for (name, bad, why) in cases {
+            let mut subs = Subs::default();
+            let out = handle(with_params(name, &n(1, 4)), &mut subs);
+            assert!(out[0].error_detail.is_none(), "{:?}", out[0].error_detail);
+            assert!(applied(name));
+
+            let out = handle(with_params(name, &bad), &mut subs);
+            let nack = out[0].error_detail.as_ref().expect("NACK").message.clone();
+            assert!(nack.contains(why) && !nack.contains(KEPT), "{nack}");
+            assert!(!applied(name), "the previous version was kept: {nack}");
+            handle(b1253_cds(&[], &[name]), &mut subs);
+        }
+    }
 }

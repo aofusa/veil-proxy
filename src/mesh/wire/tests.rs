@@ -1352,6 +1352,7 @@ fn f431_u3b_declared_numbers_have_the_decided_severity() {
         ],
         &[],
     );
+    declared::<p::TlsParameters>(&[(6, "compliance_policies")], &[], &[]);
     declared::<p::UpstreamFilter>(&[(3, "config_discovery")], &[], &[]);
     declared::<p::UpstreamHttpProtocolOptions>(&[(3, "override_auto_sni_header")], &[], &[]);
     declared::<p::UpstreamTlsContext>(
