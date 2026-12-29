@@ -123,6 +123,12 @@ impl KtlsServerStream {
         self.truncated.set(true);
     }
 
+    /// 試験用: [`Self::skip_close_notify`] の印
+    #[cfg(all(test, unix))]
+    pub(crate) fn skips_close_notify(&self) -> bool {
+        self.truncated.get()
+    }
+
     /// 今の要求の後ろに次の要求が届いているか（HTTP/1.1 のパイプライン。F-322）。届いていれば
     /// [`Self::write_or_hold`] は応答を送らずに溜める。要求の処理が要求ごとに設定する
     #[inline]

@@ -420,7 +420,11 @@ pub(super) async fn h1_relay_open_response(
                                     head.clear();
                                     batch.head = head;
                                 }
-                                _ => return Some((client_stream, status, 0, true)),
+                                _ => {
+                                    // B-598: 接続の終わりで区切る応答の切り詰めを、正常な終わりに見せない
+                                    client_stream.skip_close_notify();
+                                    return Some((client_stream, status, 0, true));
+                                }
                             }
                         }
                         timeout(READ_TIMEOUT, stream.resp_rx.recv()).await
@@ -482,8 +486,12 @@ pub(super) async fn h1_relay_open_response(
         let written = timeout(WRITE_TIMEOUT, client_stream.write_all_batch(batch)).await;
         batch = match written {
             Ok((Ok(()), batch)) => batch,
-            // B-699: 同上
-            _ => return Some((client_stream, status, head_len + sent, true)),
+            // B-699: 同上。B-598: HTTP/1.0 の本文は接続の終わりで区切るので、close_notify を送ると、書き込みの期限で切れた
+            // 本文が完結して見える（HTTP/1.1 は長さ・終わりの塊で分かるので、送らなくても変わらない）
+            _ => {
+                client_stream.skip_close_notify();
+                return Some((client_stream, status, head_len + sent, true));
+            }
         };
         // 書けた分だけを数える（アクセスログの送った量）
         sent += total as u64;

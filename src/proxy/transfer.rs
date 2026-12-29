@@ -935,6 +935,132 @@ mod b598_client_conn_tests {
     }
 }
 
+/// B-598: 接続の終わりで区切る応答の、見出しと最初の本文の書き込みが失敗したら、close_notify を送らずに閉じる印を立てる
+/// （平文の上流・TLS の上流・`mode = "adaptive"` の溜めない応答）
+#[cfg(all(test, unix))]
+mod b598_failed_first_write_tests {
+    use super::*;
+    use crate::pool::idle_tls_test_util as util;
+    use std::io::Write as _;
+
+    #[cfg(all(veil_rt_uring, target_os = "linux"))]
+    fn runtime_available() -> bool {
+        crate::runtime::ring::IoUring::new(8, 0).is_ok()
+    }
+
+    #[cfg(not(all(veil_rt_uring, target_os = "linux")))]
+    fn runtime_available() -> bool {
+        true
+    }
+
+    /// 長さの無い応答（接続の終わりまで）
+    const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nhello";
+
+    /// クライアントが去った接続（書き込みは誤りになる）
+    async fn gone_client() -> ServerTls {
+        let (ours, peer) = util::plain_pair();
+        drop(peer);
+        #[cfg(veil_ktls)]
+        let s = crate::ktls_rustls::accept_plain(ours, None).await;
+        #[cfg(not(veil_ktls))]
+        let s = crate::simple_tls::accept_plain(ours, None).await;
+        s.expect("plain stream")
+    }
+
+    fn assert_marked(relay: Relay, client: &ServerTls) {
+        assert!(
+            matches!(relay, Relay::Answered(200, _, false, true)),
+            "{relay:?}"
+        );
+        assert!(client.skips_close_notify());
+    }
+
+    #[test]
+    fn b598_a_failed_first_write_skips_close_notify() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
+            let compression = CompressionConfig::default();
+            let security = SecurityConfig::default();
+            let accept = crate::config::ClientAccept::default();
+
+            // 平文の上流
+            let mut client = gone_client().await;
+            assert!(!client.skips_close_notify());
+            let (mut backend, mut peer) = util::plain_pair();
+            peer.write_all(RESPONSE).unwrap();
+            let relay = transfer_response_with_compression(
+                &mut backend,
+                &mut client,
+                &compression,
+                accept,
+                None,
+                &security,
+                Default::default(),
+                false,
+                ClientConn::default(),
+            )
+            .await;
+            assert_marked(relay, &client);
+
+            // TLS の上流
+            let mut client = gone_client().await;
+            let (session, mut server, _) = util::handshake(0);
+            server.writer().write_all(RESPONSE).unwrap();
+            let (ours, mut peer) = util::plain_pair();
+            while server.wants_write() {
+                server.write_tls(&mut peer).unwrap();
+            }
+            let mut backend = ClientTls::for_test(ours, session);
+            let relay = super::super::https::transfer_https_response_with_compression(
+                &mut backend,
+                &mut client,
+                &compression,
+                accept,
+                &security,
+                Default::default(),
+                false,
+                ClientConn::default(),
+                None,
+            )
+            .await;
+            assert_marked(relay, &client);
+
+            // 溜めずに流す応答
+            let mut client = gone_client().await;
+            let (mut backend, mut peer) = util::plain_pair();
+            peer.write_all(RESPONSE).unwrap();
+            let buffering = buffering::BufferingConfig {
+                mode: buffering::BufferingMode::Adaptive,
+                ..Default::default()
+            };
+            let relay = proxy_request_buffered(
+                &mut client,
+                &mut backend,
+                b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+                0,
+                false,
+                b"",
+                0,
+                &buffering,
+                None,
+                &security,
+                #[cfg(feature = "wasm")]
+                &Default::default(),
+                #[cfg(feature = "wasm")]
+                None,
+                "",
+                ClientConn::default(),
+                &mut BytesMut::new(),
+            )
+            .await;
+            assert_marked(relay, &client);
+        });
+    }
+}
+
 #[cfg(test)]
 mod eof_tests {
     use super::*;
@@ -1044,6 +1170,41 @@ mod eof_tests {
                 assert!(out.client_must_close(ResponseBody::UntilClose));
                 // F-284: 切れた応答だけ close_notify を送らずに閉じる印を立てる
                 assert_eq!(sink.1, !complete, "clean EOF = {clean}");
+            }
+        });
+    }
+
+    /// B-598: 区切りを解いて流す本文は、終端まで届いたときだけ完了とする。途中で切れた本文は、close_notify を送らずに閉じる
+    /// 印を立てる（HTTP/1.0 の本文の終わりは接続の終わりなので、送ると完結して見える）
+    #[test]
+    fn b598_a_cut_dechunked_body_skips_close_notify() {
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            for (last, complete) in [(&b"\r\n0\r\n\r\n"[..], true), (b"\r\n6\r\n wo", false)] {
+                let mut up = Upstream {
+                    chunks: vec![b"5\r\nhello", last],
+                    clean: true,
+                };
+                let mut sink = Sink(Vec::new(), false);
+                let out = transfer_dechunked_body(
+                    &mut up,
+                    &mut sink,
+                    b"head:".to_vec(),
+                    b"",
+                    false,
+                    None,
+                )
+                .await;
+                assert_eq!(out.complete, complete);
+                assert_eq!(sink.1, !complete, "complete = {complete}");
+                let want: &[u8] = if complete {
+                    b"head:hello"
+                } else {
+                    b"head:hello wo"
+                };
+                assert_eq!(sink.0, want);
             }
         });
     }

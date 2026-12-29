@@ -67,6 +67,8 @@ struct Seen {
     sent: AtomicUsize,
     /// クライアントが応答の見出しを受けた回数（`x` の上流が切る合図）
     heads: AtomicUsize,
+    /// 送り終える前に veil が捨てた応答の数
+    dropped: AtomicUsize,
 }
 
 /// 上流の 1 接続。要求の `x-len` の長さの本文を返す。`x-flags` の字: `l` = `content-length` を付ける、`t` = gRPC の
@@ -130,7 +132,10 @@ where
                 if tx.capacity() == 0 {
                     match std::future::poll_fn(|cx| tx.poll_capacity(cx)).await {
                         Some(Ok(_)) => continue,
-                        _ => return,
+                        _ => {
+                            seen.dropped.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
                     }
                 }
                 let n = want.min(tx.capacity());
@@ -1125,4 +1130,75 @@ fn b1353_resetting_unread_responses_leaves_the_upstream_connection_usable() {
             mib(grown)
         );
     }
+}
+
+/// B-598: TLS の HTTP/1.0 のクライアントが、長さの無い大きい応答の見出しだけを読んで止まる。veil の書き込みの期限（30 秒）が
+/// 切れて捨てた応答は、close_notify の無い終わり（切り詰め）に見える事（本文の終わりを接続の終わりで示すので、
+/// close_notify が届くと、途中までの本文が完結して見える）
+fn a_write_timeout_is_not_a_clean_end(path: &str) {
+    const LEN: usize = 64 * MIB;
+    let env = env();
+    let mut sock = connect_local(env.ports.tls, Duration::from_secs(5)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut conn =
+        rustls::ClientConnection::new(Arc::new(tls_client_config(b"http/1.1")), name).unwrap();
+    while conn.is_handshaking() {
+        conn.complete_io(&mut sock).unwrap();
+    }
+    let mut tls = rustls::StreamOwned::new(conn, sock);
+    let request = format!(
+        "GET {path} HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\nx-len: {LEN}\r\n\r\n"
+    );
+    tls.write_all(request.as_bytes()).unwrap();
+    let mut chunk = vec![0u8; 64 * KIB];
+    let mut raw = Vec::new();
+    while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = tls.read(&mut chunk).unwrap();
+        assert!(n > 0, "closed before the head\n{}", env.veil.log());
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    let head = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+    assert!(
+        head.starts_with("http/1.1 200") && head.contains("\r\nconnection: close"),
+        "{path}: {head}"
+    );
+    // 期限が切れると、veil は上流のストリームを捨てる。閉じる前に close_notify を書ける空きができるよう、すぐに読む
+    let start = Instant::now();
+    while env.seen.dropped.load(Ordering::SeqCst) == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(90),
+            "{path}: veil still holds the response\n{}",
+            env.veil.log()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut got = raw.len();
+    let end = loop {
+        match tls.read(&mut chunk) {
+            Ok(0) => break Ok(()),
+            Ok(n) => got += n,
+            Err(e) => break Err(e.kind()),
+        }
+    };
+    assert!(got < LEN, "{path}: {got} bytes arrived");
+    assert_eq!(
+        end,
+        Err(std::io::ErrorKind::UnexpectedEof),
+        "{path}: a cut response ended with close_notify after {got} bytes\n{}",
+        env.veil.log()
+    );
+}
+
+/// h2c の上流
+#[test]
+fn b598_http10_tls_write_timeout_over_h2c_is_seen_as_a_cut() {
+    a_write_timeout_is_not_a_clean_end("/h2c");
+}
+
+/// TLS の HTTP/2 の上流（`http2 = "on"`）
+#[test]
+fn b598_http10_tls_write_timeout_over_a_tls_h2_upstream_is_seen_as_a_cut() {
+    a_write_timeout_is_not_a_clean_end("/strip-tls");
 }

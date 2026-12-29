@@ -336,7 +336,11 @@ where
                 .await
                 {
                     Ok((Ok(_), _)) => {}
-                    _ => return Relay::Answered(status_code, 0, false, true),
+                    // B-598: 接続の終わりで区切る応答の切り詰めを、正常な終わりに見せない（close_notify を送らない）
+                    _ => {
+                        client_stream.skip_close_notify();
+                        return Relay::Answered(status_code, 0, false, true);
+                    }
                 }
                 let sent_first = head_len + start.send as u64;
                 let out = super::transfer::transfer_response_body_rest(

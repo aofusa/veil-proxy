@@ -113,6 +113,13 @@ fn serve<S: Read + Write>(s: &mut S) -> std::io::Result<()> {
                 out.extend_from_slice(b"0\r\n\r\n");
                 s.write_all(&out)?;
             }
+            // 塊の途中で閉じる
+            "cut" => {
+                let out = format!("{ok}Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n wo");
+                s.write_all(out.as_bytes())?;
+                s.flush()?;
+                return Ok(());
+            }
             // 長さなし・接続の終わりまで
             "close" => {
                 let out = format!("{ok}\r\nhello world");
@@ -435,6 +442,49 @@ fn b598_http10_upstream_without_a_length_ends_with_close() {
     let env = env();
     for path in ["/plain", "/https"] {
         assert_close_delimited(&env, path, "close", b"hello world");
+    }
+}
+
+/// TLS のクライアントの 1 要求。戻り値は、届いたバイト列と終わり方（close_notify で終われば真、無しに切れたら偽）
+fn tls_get(env: &Env, path: &str, version: &str, mode: &str) -> (Vec<u8>, bool) {
+    let mut sock = connect_local(env.ports.tls, Duration::from_secs(5)).unwrap();
+    sock.set_read_timeout(Some(WAIT)).unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut conn =
+        rustls::ClientConnection::new(Arc::new(tls_client_config(b"http/1.1")), name).unwrap();
+    while conn.is_handshaking() {
+        conn.complete_io(&mut sock).unwrap();
+    }
+    let mut tls = rustls::StreamOwned::new(conn, sock);
+    let request = format!("GET {path} HTTP/{version}\r\nHost: localhost\r\nx-mode: {mode}\r\n\r\n");
+    tls.write_all(request.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    let clean = match tls.read_to_end(&mut raw) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+        Err(e) => panic!("{path} {mode}: {e}\n{}", env.veil.log()),
+    };
+    (raw, clean)
+}
+
+/// TLS のクライアント: 上流が塊の途中で切れた応答には close_notify を送らない（本文の終わりを接続の終わりで示すので、
+/// 送ると完結して見える）。終わりまで届いた応答には送る
+#[test]
+fn b598_http10_tls_cut_response_ends_without_close_notify() {
+    let env = env();
+    for path in ["/plain", "/https", "/adaptive"] {
+        for (mode, want, complete) in [
+            ("chunked", &b"\r\n\r\nhello world"[..], true),
+            ("cut", b"\r\n\r\nhello wo", false),
+        ] {
+            let (raw, clean) = tls_get(&env, path, "1.0", mode);
+            assert!(
+                raw.starts_with(b"HTTP/1.1 200") && raw.ends_with(want),
+                "{path} {mode}: {:?}",
+                String::from_utf8_lossy(&raw)
+            );
+            assert_eq!(clean, complete, "{path} {mode}\n{}", env.veil.log());
+        }
     }
 }
 
