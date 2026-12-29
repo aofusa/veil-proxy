@@ -248,7 +248,7 @@ struct StreamSlot {
     req_chunk: Option<(Bytes, usize)>,
     /// END_STREAM を送ったか。
     local_closed: bool,
-    /// [`ST_REMOTE_CLOSED`]・[`ST_RESET`]・[`ST_TRACKED`] の組。
+    /// [`ST_REMOTE_CLOSED`]・[`ST_RESET`]・[`ST_TRACKED`]・[`ST_AWAIT_HEAD`] の組。
     state: u8,
     /// ストリームの送信ウィンドウ。
     send_window: i64,
@@ -258,8 +258,6 @@ struct StreamSlot {
     recv_delivered: u32,
     /// 受けたが WINDOW_UPDATE していない受信バイト数（`recv_delivered` + 保留中の本文）。[`ST_TRACKED`] の間だけ正しい。
     recv_unacked: u32,
-    /// 最終応答の head を受けたか。
-    head_seen: bool,
 }
 
 /// END_STREAM（または RST_STREAM）を受けた。
@@ -274,6 +272,9 @@ const ST_RESET: u8 = 1 << 1;
 /// [`pump_streams`] がチャネルの満杯で保留を残したときに立て（[`note_backlog`]）、保留が無くなった後の WINDOW_UPDATE で
 /// 下ろす（[`credit_stream`]）。
 const ST_TRACKED: u8 = 1 << 2;
+/// 最終応答の head をまだ受けていない（ストリームを開いた時に立て、[`on_headers`] が下ろす）。立っている間の DATA は
+/// 不正な応答（RFC 9113 §8.1）。`state` に置くので、DATA の速い道（`state == 0`）に判定は増えない（B-1353）。
+const ST_AWAIT_HEAD: u8 = 1 << 3;
 
 const _: () = assert!(
     STREAM_RECV_WINDOW / 2
@@ -599,12 +600,11 @@ impl H2Mux {
                 req_rx,
                 req_chunk: None,
                 local_closed: end_stream,
-                state: 0,
+                state: ST_AWAIT_HEAD,
                 send_window,
                 resp_queue: VecDeque::new(),
                 recv_delivered: 0,
                 recv_unacked: 0,
-                head_seen: false,
             },
         );
         drop(g);
@@ -1728,7 +1728,22 @@ fn refuse_overrun(st: &mut StreamSlot, id: u32, out: &mut Vec<u8>, fenc: &FrameE
     out.extend_from_slice(&fenc.encode_rst_stream(id, ERR_FLOW_CONTROL));
 }
 
-/// [`stream_data`] の続き: 受信ウィンドウを数えているストリームと、終わった・断ったストリーム宛ての DATA。
+/// 上流が応答の HEADERS より前に DATA を送った（RFC 9113 §8.1 の不正な応答。B-1353）: そのストリームだけを
+/// RST_STREAM(PROTOCOL_ERROR) で断る。以前は本文として受け手へ渡していたので、溜める上限を超える分を送る上流の応答が、
+/// ステータス 0 の応答として流れた。
+#[cold]
+fn refuse_data_before_head(st: &mut StreamSlot, id: u32, out: &mut Vec<u8>, fenc: &FrameEncoder) {
+    debug!("[h2-upstream] stream {} sent DATA before HEADERS", id);
+    st.state |= ST_RESET | ST_REMOTE_CLOSED;
+    st.local_closed = true;
+    st.req_rx = None;
+    st.req_chunk = None;
+    st.resp_queue.push_back(UpResp::Reset { retryable: false });
+    out.extend_from_slice(&fenc.encode_rst_stream(id, ERR_PROTOCOL));
+}
+
+/// [`stream_data`] の続き: 受信ウィンドウを数えているストリーム・終わった・断ったストリーム・応答の HEADERS を
+/// まだ受けていないストリーム宛ての DATA。
 #[inline(never)]
 fn gated_data(
     st: &mut StreamSlot,
@@ -1744,6 +1759,11 @@ fn gated_data(
         if !st.is(ST_RESET) {
             refuse_after_end(st, id, out, fenc);
         }
+        return;
+    }
+    if st.is(ST_AWAIT_HEAD) {
+        // このフレームは捨てる。
+        refuse_data_before_head(st, id, out, fenc);
         return;
     }
     if st.recv_unacked + len > STREAM_RECV_WINDOW {
@@ -2001,13 +2021,13 @@ fn on_headers(
     // B-388: 疑似ヘッダは応答のヘッダの先頭の `:status` 1 つだけ（RFC 9113 §8.3.2）。トレーラには置けず、
     // トレーラは END_STREAM で終わる（§8.1）。以前は `:` で始まるフィールドを検査せず、トレーラではそのまま
     // HTTP/1.1 のクライアントへ書いていた（CR・LF を含む名前・値で応答を分割できた）
-    if malformed_response_fields(&fields, st.head_seen, end_stream) {
+    if malformed_response_fields(&fields, !st.is(ST_AWAIT_HEAD), end_stream) {
         st.state |= ST_RESET | ST_REMOTE_CLOSED;
         st.resp_queue.push_back(UpResp::Reset { retryable: false });
         rst(g, stream_id, ERR_PROTOCOL);
         return Ok(());
     }
-    if !st.head_seen {
+    if st.is(ST_AWAIT_HEAD) {
         let mut status: u16 = 0;
         let mut headers = Vec::with_capacity(fields.len());
         for f in fields {
@@ -2030,7 +2050,7 @@ fn on_headers(
             rst(g, stream_id, ERR_PROTOCOL);
             return Ok(());
         }
-        st.head_seen = true;
+        st.state &= !ST_AWAIT_HEAD;
         st.resp_queue.push_back(UpResp::Head { status, headers });
     } else {
         let trailers = fields.into_iter().map(|f| (f.name, f.value)).collect();
@@ -2317,6 +2337,10 @@ fn unfinished(stopped: Stopped, stream: UpStream) -> Unfinished {
         Stopped::Failed(CollectError::Timeout) => Unfinished::Failed(504),
         Stopped::Over(part) => {
             let (resp, next) = *part;
+            // B-1353: 見出しの無い応答は流さない（ステータス 0 の応答になる。上限の内で終わる応答は `collect_up_to` が失敗にする）
+            if resp.status == 0 {
+                return Unfinished::Failed(502);
+            }
             Unfinished::Over(Box::new(OpenResponse { resp, next, stream }))
         }
     }
@@ -3727,6 +3751,119 @@ mod tests {
         }
     }
 
+    /// B-1353: 応答の HEADERS より前の DATA（詰め物つき・長さ 0 の END_STREAM・1xx の後も）は、そのストリームだけを
+    /// RST_STREAM(PROTOCOL_ERROR) で断る。受け手には本文を渡さず、誤りの終わりを 1 回渡す。接続の分は数えて返し、ほかの
+    /// ストリームは続く
+    #[test]
+    fn b1353_data_before_the_response_head_resets_the_stream() {
+        let mut l = B1043Lap::new();
+        for kind in ["data", "empty-end", "padded", "after-1xx"] {
+            let id = l.mux.sh.inner.borrow().next_id;
+            let s = b790_open(&l.mux);
+            let mut out = Vec::new();
+            match kind {
+                "data" => {
+                    l.enc.encode_data_into(&mut out, id, b"early", false);
+                    l.sent += 5;
+                }
+                "empty-end" => l.enc.encode_data_into(&mut out, id, &[], true),
+                "padded" => {
+                    b790_padded(&mut out, id, b"z", 254);
+                    l.sent += 256;
+                }
+                _ => {
+                    let interim = HpackEncoder::new(4096)
+                        .encode(&[(b":status", b"103", false)])
+                        .unwrap();
+                    l.enc
+                        .encode_headers_into(&mut out, id, &interim, false, true, None);
+                    l.enc.encode_data_into(&mut out, id, b"early", false);
+                    l.sent += 5;
+                }
+            }
+            assert_eq!(
+                b790_resets(&l.lap(&out, true)),
+                [(id, ERR_PROTOCOL)],
+                "{kind}"
+            );
+            assert!(
+                matches!(
+                    s.resp_rx.0.try_recv(),
+                    TryRecv::Item(UpResp::Reset { retryable: false })
+                ),
+                "{kind}: the receiver did not get the reset first"
+            );
+            assert!(
+                !matches!(s.resp_rx.0.try_recv(), TryRecv::Item(_)),
+                "{kind}"
+            );
+            // 断るのは 1 回だけ。後から届く分は数えて捨てる
+            assert!(b790_resets(&l.data(id, 100, true)).is_empty(), "{kind}");
+            l.check();
+        }
+        let (id, s) = l.open(true);
+        assert!(b790_resets(&l.data(id, 100, true)).is_empty());
+        assert_eq!(b1043_take(&s), 100);
+        l.check();
+    }
+
+    /// B-1353: 見出しの無い応答は、本文が上限を超えても流さずに 502（ステータス 0 の応答にしない）
+    #[test]
+    fn b1353_an_over_limit_response_without_a_head_fails() {
+        for status in [0, 200] {
+            let l = B1043Lap::new();
+            let stream = b790_open(&l.mux);
+            let resp = H2cResponse {
+                status,
+                headers: Vec::new(),
+                body: Bytes::from_static(b"collected"),
+                trailers: Vec::new(),
+            };
+            let result = unfinished(over(resp, Bytes::from_static(b"next")), stream);
+            match status {
+                0 => assert!(matches!(result, Unfinished::Failed(502))),
+                _ => assert!(matches!(result, Unfinished::Over(_))),
+            }
+        }
+    }
+
+    /// B-1353: HEADERS を送らずに上限を超える DATA を送る上流の応答は、502
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b1353_over_limit_data_before_the_head_fails_with_502() {
+        const LIMIT: usize = 1500;
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        let (client, server) = pair();
+        let srv = std::thread::spawn(move || {
+            let mut p = Peer::new(server, &[]);
+            let (id, _, _) = p.read_headers();
+            let mut out = Vec::new();
+            for i in 0..3 {
+                p.enc.encode_data_into(&mut out, id, &[b'x'; 1000], i == 2);
+            }
+            b771_send(&mut p, out);
+        });
+        run(async move {
+            let mux = H2Mux::start(client, false, Duration::from_secs(60));
+            let stream = mux
+                .open(b"GET", b"/x", b"up", std::iter::empty(), true)
+                .unwrap();
+            let stopped = collect_up_to::<LIMIT>(&stream, true, Duration::from_secs(5))
+                .await
+                .err()
+                .expect("a response without a head completed");
+            assert!(matches!(
+                unfinished(stopped, stream),
+                Unfinished::Failed(502)
+            ));
+        });
+        srv.join().unwrap();
+    }
+
     /// B-771: 上流が本文の途中で接続を終えたら、チャネルが満杯でも、受け手は入っていた分を読んだ後に誤りの終わりを受け取る
     /// （以前は `Reset` がチャネルに入らずに捨てられ、正常な終わりに見えた）
     #[test]
@@ -3960,7 +4097,6 @@ mod tests {
                     .collect(),
                 recv_delivered: 0,
                 recv_unacked: 0,
-                head_seen: true,
             };
             deliver_complete(vec![slot], Duration::from_millis(20)).await;
             assert!(!rx.is_finished());

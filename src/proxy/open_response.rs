@@ -11,14 +11,19 @@
 use super::*;
 use crate::http2::upstream_mux::{H2cResponse, OpenResponse, Unfinished, UpResp};
 
-/// 本文の全体が揃うまで送れない応答か（溜める上限まで集める）: `buffering = "full"`、Wasm の応答本文の段、圧縮の対象
+/// 本文の全体が揃うまで送れない応答か（溜める上限まで集める）: `buffering = "full"`、Wasm の応答本文の段、圧縮の対象。
+/// HEAD の要求・204・304 はクライアントへ本文を送らないので、どれでもない（本文を付ける不正な上流の応答を溜めない）
 pub(super) fn needs_whole_body(
     resp: &H2cResponse,
+    is_head: bool,
     buffering_full: bool,
     compression: &CompressionConfig,
     client_encoding: crate::config::ClientAccept,
     #[cfg(feature = "wasm")] wasm_modules: &crate::wasm_plugin_config::WasmModules,
 ) -> bool {
+    if is_head || matches!(resp.status, 204 | 304) {
+        return false;
+    }
     if buffering_full {
         return true;
     }
@@ -82,6 +87,7 @@ pub(super) async fn h2_finish_unfinished(
     target: &ProxyTarget,
     started: Instant,
     unfinished: Unfinished,
+    is_head: bool,
     buffering_full: bool,
     compression: &CompressionConfig,
     client_encoding: crate::config::ClientAccept,
@@ -95,6 +101,7 @@ pub(super) async fn h2_finish_unfinished(
         Unfinished::Over(open)
             if !needs_whole_body(
                 &open.resp,
+                is_head,
                 buffering_full,
                 compression,
                 client_encoding,
@@ -244,7 +251,7 @@ pub(super) async fn h2_relay_open_response(
         if chunk.is_empty() {
             continue;
         }
-        sent += chunk.len() as u64;
+        let len = chunk.len() as u64;
         let chunk = cache_lookup::capture(cache.as_deref_mut(), chunk);
         if h2_send(resp_tx, notify, H2RespMsg::Body(chunk))
             .await
@@ -252,6 +259,8 @@ pub(super) async fn h2_relay_open_response(
         {
             return (status, sent);
         }
+        // 渡せた分だけを数える（アクセスログの送った量）
+        sent += len;
     }
     if let Some(ctx) = cache {
         ctx.save_to_cache().await;
@@ -376,7 +385,7 @@ pub(super) async fn h1_relay_open_response(
         if declared.is_some_and(|n| sent + chunk.len() as u64 > n) {
             break false;
         }
-        sent += chunk.len() as u64;
+        let len = chunk.len() as u64;
         let chunk = cache_lookup::capture(cache.as_deref_mut(), chunk);
         if chunked {
             push_chunk_size_line(&mut lead, chunk.len());
@@ -397,6 +406,8 @@ pub(super) async fn h1_relay_open_response(
             // B-699: 同上
             return Some((client_stream, status, head_len + sent, true));
         }
+        // 書けた分だけを数える（アクセスログの送った量）
+        sent += len;
         if chunked {
             // 塊の終わりの改行は、次の枠と一緒に書く
             lead.extend_from_slice(b"\r\n");
@@ -408,14 +419,16 @@ pub(super) async fn h1_relay_open_response(
         return Some((client_stream, status, head_len + sent, true));
     }
     if chunked {
-        lead.extend_from_slice(b"0\r\n");
-        for (n, v) in trailers.iter().flatten() {
-            lead.extend_from_slice(n);
-            lead.extend_from_slice(b": ");
-            lead.extend_from_slice(v);
-            lead.extend_from_slice(b"\r\n");
-        }
-        lead.extend_from_slice(b"\r\n");
+        let forwarded = trailers.as_deref().unwrap_or_default();
+        // HTTP/1.1 の下流には Wasm のトレーラーの段が無く、応答ヘッダの段はもう済んでいる。フィルタが見ていない欄を
+        // 外へ出さないように、モジュールのあるルートはトレーラーを送らない
+        #[cfg(feature = "wasm")]
+        let forwarded = if wasm_modules.is_empty() {
+            forwarded
+        } else {
+            &[][..]
+        };
+        push_h1_last_chunk(&mut lead, forwarded, security);
         if !matches!(
             timeout(WRITE_TIMEOUT, client_stream.write_all(lead)).await,
             Ok((Ok(_), _))

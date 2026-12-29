@@ -476,7 +476,7 @@ fn measure(case: &str, upstream: Upstream, compress: bool, body_follows: bool) -
 }
 
 /// 上限の断言。全部の違いを集めて 1 回で出す
-fn expect_bounded(case: &str, m: Measured, compress: bool) {
+fn expect_bounded(case: &str, m: Measured, compress: bool, bound: u64, sent_limit: u64) {
     expect_alive(&m.env);
     let mut failures = Vec::new();
     if m.heads != STREAMS {
@@ -488,19 +488,18 @@ fn expect_bounded(case: &str, m: Measured, compress: bool) {
     if !compress && m.encoded != 0 {
         failures.push(format!("{} responses were compressed", m.encoded));
     }
-    if m.rss_delta >= BOUND {
+    if m.rss_delta >= bound {
         failures.push(format!(
             "one connection grew VmRSS by {:.1} MiB (limit {:.0} MiB)",
             mib(m.rss_delta),
-            mib(BOUND)
+            mib(bound)
         ));
     }
-    let half = (STREAMS * BODY) as u64 / 2;
-    if m.sent >= half {
+    if m.sent >= sent_limit {
         failures.push(format!(
             "the upstream was not held back: {:.1} MiB sent (limit {:.0} MiB)",
             mib(m.sent),
-            mib(half)
+            mib(sent_limit)
         ));
     }
     if m.after_close_delta >= RETURN_LIMIT {
@@ -515,7 +514,15 @@ fn expect_bounded(case: &str, m: Measured, compress: bool) {
 fn bounded_case(case: &str, upstream: Upstream, compress: bool, body_follows: bool) {
     let _serial = serial();
     let m = measure(case, upstream, compress, body_follows);
-    expect_bounded(case, m, compress);
+    expect_bounded(case, m, compress, BOUND, (STREAMS * BODY) as u64 / 2);
+}
+
+/// 溜めずに流す普通の GET（圧縮しない）の上限。実測は VmRSS の増えが約 26 MiB・上流が送れた量が約 20 MiB で、
+/// [`BOUND`] のままだと、まとめて送る量の境が数 MiB に広がっても通る
+fn streamed_get_case(case: &str, upstream: Upstream) {
+    let _serial = serial();
+    let m = measure(case, upstream, false, false);
+    expect_bounded(case, m, false, 64 * MIB as u64, 128 * MIB as u64);
 }
 
 /// 圧縮のために溜める道を量だけ測る（全部の見出しが 200 で届き、veil が生きている事は確かめる）
@@ -564,12 +571,12 @@ fn b1234_h2_compressed_h2c_buffered_measure() {
 // B-1353: 本文の無い要求（HEADERS に END_STREAM）の応答も、丸ごと溜めずに背圧つきで流す
 #[test]
 fn b1353_h2_identity_h2c_get_is_bounded() {
-    bounded_case("identity/h2c-get", Upstream::H2c, false, false);
+    streamed_get_case("identity/h2c-get", Upstream::H2c);
 }
 
 #[test]
 fn b1353_h2_identity_tls_h2_get_is_bounded() {
-    bounded_case("identity/tls-h2-get", Upstream::H2Tls, false, false);
+    streamed_get_case("identity/tls-h2-get", Upstream::H2Tls);
 }
 
 /// B-1353: HTTP/1.1 の 8 接続（1 接続に 1 要求）が h2c の上流の大きい応答を読まずに持つ
