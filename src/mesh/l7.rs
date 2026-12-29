@@ -1554,26 +1554,19 @@ pub fn upstream_request_headers(
         if kb.eq_ignore_ascii_case(b"x-request-id") {
             has_req_id = true;
         } else if same_variable(kb, XFP) {
-            if kb.eq_ignore_ascii_case(XFP) {
-                has_xfp = true;
-            } else if !ctx.hcm.linkerd {
+            has_xfp = true;
+            if !kb.eq_ignore_ascii_case(XFP) && !ctx.hcm.linkerd {
                 // Linkerd はこのヘッダを扱わない
                 continue;
             }
         } else if same_variable(kb, b"x-forwarded-client-cert") {
-            if kb.eq_ignore_ascii_case(b"x-forwarded-client-cert") {
-                xfcc = Some(v.clone());
-            }
+            xfcc = Some(v.clone());
             continue;
         } else if same_variable(kb, super::peer::HDR_METADATA) {
-            if kb.eq_ignore_ascii_case(super::peer::HDR_METADATA) {
-                peer_md = Some(v.clone());
-            }
+            peer_md = Some(v.clone());
             continue;
         } else if same_variable(kb, super::peer::HDR_METADATA_ID) {
-            if kb.eq_ignore_ascii_case(super::peer::HDR_METADATA_ID) {
-                peer_md_id = Some(v.clone());
-            }
+            peer_md_id = Some(v.clone());
             continue;
         } else if same_variable(kb, b"x-envoy-attempt-count")
             || kb.eq_ignore_ascii_case(b"expect")
