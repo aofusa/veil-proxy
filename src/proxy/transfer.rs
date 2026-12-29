@@ -912,7 +912,8 @@ mod b598_client_conn_tests {
             assert_eq!(data, b"head:hello world", "{size}");
         }
         let mut data = Vec::new();
-        let step = push_chunk_data(&mut ChunkedDecoder::new_unlimited(), b"zz\r\n", &mut data);
+        // 上限を超えた塊は壊れた本文として返す（中継の上流の本文を読むデコーダは緩い解析で、区切りの崩れは不正にしない）
+        let step = push_chunk_data(&mut ChunkedDecoder::new(4), b"5\r\nhello\r\n", &mut data);
         assert!(step.invalid && !step.complete);
     }
 }
