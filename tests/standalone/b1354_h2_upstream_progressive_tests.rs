@@ -412,11 +412,15 @@ impl<'a> H1Resp<'a> {
     }
 
     fn request(env: &'a Env, method: &str, path: &str, mode: &str) -> Self {
+        Self::request_as(env, method, path, "1.1", mode)
+    }
+
+    fn request_as(env: &'a Env, method: &str, path: &str, version: &str, mode: &str) -> Self {
         let mut s = connect_local(env.ports.clear, Duration::from_secs(5)).unwrap();
         s.set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
         let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-mode: {mode}\r\n\
+            "{method} {path} HTTP/{version}\r\nHost: localhost\r\nConnection: close\r\nx-mode: {mode}\r\n\
              Accept-Encoding: zstd\r\n\r\n"
         );
         s.write_all(request.as_bytes()).unwrap();
@@ -865,5 +869,28 @@ mod wasm_routes {
             String::from_utf8_lossy(&r.raw),
             env.veil.log()
         );
+    }
+
+    /// B-598: 応答ヘッダの段で待つ間に、上流が本文を送らずに正常に終わる。HTTP/1.0 のクライアントも見出しを受け取る（空の
+    /// 応答で閉じない）。HTTP/1.1 は見出しと終わりの塊
+    #[test]
+    fn b598_http10_a_response_that_ends_empty_still_has_its_head() {
+        let env = wasm_env();
+        for (version, framing, body) in [
+            ("1.0", "\r\nconnection: close", ""),
+            ("1.1", "\r\ntransfer-encoding: chunked", "0\r\n\r\n"),
+        ] {
+            let mut r = H1Resp::request_as(&env, "GET", "/pause", version, "empty-end");
+            r.until_close();
+            assert!(
+                r.raw.starts_with(b"HTTP/1.1 200 "),
+                "HTTP/{version}: {:?}\n{}",
+                String::from_utf8_lossy(&r.raw),
+                env.veil.log()
+            );
+            let (head, got) = r.split();
+            assert!(head.contains(framing), "HTTP/{version}: {head}");
+            assert_eq!(String::from_utf8_lossy(got), body, "HTTP/{version}");
+        }
     }
 }

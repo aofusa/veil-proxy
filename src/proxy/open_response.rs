@@ -524,6 +524,16 @@ pub(super) async fn h1_relay_open_response(
             // B-699: 同上
             return Some((client_stream, status, head_len + sent, true));
         }
+    } else if !batch.head.is_empty() {
+        // B-598: 枠を付けない応答（HTTP/1.0）が、本文が空のまま正常に終わった。待つ前にも本文と一緒にも見出しを書いていないので、
+        // ここで書く（書かずに閉じると、クライアントは 1 バイトも受け取らない）
+        if !matches!(
+            timeout(WRITE_TIMEOUT, client_stream.write_all(batch.head)).await,
+            Ok((Ok(_), _))
+        ) {
+            client_stream.skip_close_notify();
+            return Some((client_stream, status, 0, true));
+        }
     }
     if trailers.is_none() {
         if let Some(ctx) = capture {
