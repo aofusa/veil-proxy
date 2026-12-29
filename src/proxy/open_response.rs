@@ -496,10 +496,6 @@ pub(super) async fn h1_relay_open_response(
     if !complete {
         // B-1354: 1 バイトも書いていない（見出しも手元に在る）なら、空の応答で閉じずに 502（保存した応答があればそれ）。
         // 応答ヘッダの段で待つ Wasm のルートは、待つ間に届いた上流のリセットをここで見る
-        if sent == 0 && !batch.head.is_empty() {
-            return write_gateway_error(client_stream, 502, cache.as_deref(), security, false)
-                .await;
-        }
         // 切り詰めた本文を正常な終わりに見せない（close_notify も送らない。F-284）
         client_stream.skip_close_notify();
         return Some((client_stream, status, head_len + sent, true));
