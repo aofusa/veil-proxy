@@ -152,13 +152,15 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   - A gateway with no trusted proxy in front (`use_remote_address` with `numTrustedProxies` 0, Istio's default) does
     not trust forwarding headers written by the client: before the filters run it replaces `x-forwarded-proto` with
     the scheme of the actual connection and drops `x-real-ip`, `Forwarded`, `x-envoy-external-address` and
-    `x-envoy-internal`. With `numTrustedProxies` 1 or more they are passed on as received.
+    `x-envoy-internal`. With `numTrustedProxies` 1 or more the headers under these names are passed on as received.
   - For the request headers that veil removes or sets on the way upstream, names that differ only in case or in the
     separator (`x_forwarded_client_cert` or `x.forwarded.client.cert` for `x-forwarded-client-cert`) are removed, and
     their values are never used, because many application servers read them as the same variable. This applies to
     `x-forwarded-client-cert`, `x-forwarded-for`, `x-envoy-peer-metadata`, `x-envoy-peer-metadata-id`,
-    `x-envoy-attempt-count`, `x-forwarded-proto` (not with Linkerd), `l5d-client-id` and `l5d-orig-proto` (with
-    Linkerd), and, on a gateway with no trusted proxy in front, the forwarding headers listed above.
+    `x-envoy-attempt-count`, and `l5d-client-id` and `l5d-orig-proto` (with Linkerd). Such names are also removed for the
+    forwarding headers `x-forwarded-proto`, `x-real-ip`, `x-envoy-external-address` and `x-envoy-internal`, on every
+    listener and with Linkerd too, even where the header under its own name is passed on. A JWT output header cannot be
+    one of these other spellings (`x_real_ip`, for example): veil rejects (NACK) it.
   - veil does not guess when it cannot evaluate a value (a regular expression on a header that is not valid UTF-8, or
     an unreadable `X-Forwarded-For` entry). For authorization, if the other conditions already decide the result, the
     request is handled accordingly; only a request whose result would depend on that value is refused with 403, and
@@ -488,9 +490,23 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
 - `watched_directory` on a certificate or a private key in a TLS secret is ignored with a warning (in a validation
   context it is rejected): veil does not watch the directory, and reads the files again when a new SDS response arrives
   or at a restart. Certificate revocation list files in a TLS secret are still checked for changes about every 5 seconds.
-- Some settings have no effect. veil only logs a warning for the minimum TLS version and the cipher suites
-  (`minProtocolVersion` and `cipherSuites` of a Gateway) and for additional listener addresses
-  (`additional_addresses`), and it skips the `connection_limit` network filter without a message.
+- Some settings have no effect. veil only logs a warning for additional listener addresses (`additional_addresses`),
+  and it skips the `connection_limit` network filter without a message.
+- TLS versions, cipher suites and ECDH curves from the control plane (such as a Gateway's `minProtocolVersion`,
+  `maxProtocolVersion` and `cipherSuites`) apply to inbound and upstream TLS. veil speaks TLS 1.2 and 1.3, so a minimum
+  older than TLS 1.2 means TLS 1.2. The cipher suite list limits TLS 1.2 only; names that veil does not support are
+  ignored with a warning, and if none is left, TLS 1.2 is turned off (with a warning). A listener picks suites in the
+  order of the list only when its maximum version is TLS 1.2 and `prefer_client_ciphers` is not set. When TLS 1.3 is
+  allowed, the client's order is used and the list only limits which suites are accepted. Curves: `X25519`, `P-256`,
+  `P-384` and `X25519MLKEM768`.
+- veil rejects (NACK) the following TLS settings. A listener's filter chain that has one is closed and a cluster answers
+  503; the previous version does not stay:
+  - exclusions in the cipher suite list (`!` or `-`)
+  - a signature algorithm list (`signature_algorithms`)
+  - `compliance_policies`
+  - a maximum version of TLS 1.1 or lower, a version value that veil does not know, or a minimum above the maximum
+  - a curve list with no curve that veil can use
+  - a cipher suite list with no supported name when TLS 1.3 is not allowed
 - With Linkerd, a value in a route filter that fails a check closes only that rule (500). A failure that makes the whole
   policy unreadable closes the port or the destination until a valid policy arrives, on an update as well as on the
   first policy.
