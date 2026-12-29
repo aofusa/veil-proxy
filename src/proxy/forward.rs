@@ -565,7 +565,8 @@ async fn answer_early_or_unrelayed(
 
 /// 中継がクライアントへ何も書かずに終わった要求に答える。`code` は [`Relay::unrelayed_code`]（[`Relay::Unanswered`] はその
 /// ステータス、[`Relay::Dead`] は 502〈再送しなかった〉、[`Relay::Client`] は [`CLIENT_ENDED`] を足したステータスで
-/// [`answer_client_body_end`] へ）。プールの関数（`proxy_http_pooled`・`proxy_https_pooled`）のまれな枝を 1 つの待ちにまとめる
+/// [`answer_client_body_end`] へ。ただし 502 は [`write_gateway_error`] で返して印を残す）。プールの関数
+/// （`proxy_http_pooled`・`proxy_https_pooled`）のまれな枝を 1 つの待ちにまとめる
 /// （以前の待ちは `Unanswered` の 1 つだけで、B-627・B-629 で増えた待ちが受け付けた要求の `poll` の命令数を増やした）。
 /// `Relay::Answered` では呼ばない。`Relay` でなく数を受け取る（W17a の 7 段目: `Relay` を渡すと、受け付けた要求の
 /// `Relay::Answered` までスタックに組み立てられた）
@@ -578,10 +579,14 @@ pub(super) async fn answer_unrelayed(
     security: &SecurityConfig,
     body_unread: bool,
 ) -> Option<(ServerTls, u16, u64, bool)> {
-    if code & CLIENT_ENDED != 0 {
-        return answer_client_body_end(client_stream, code & !CLIENT_ENDED).await;
+    let (mark, status) = (code & CLIENT_ENDED, code & !CLIENT_ENDED);
+    if mark != 0 && status != 502 {
+        return answer_client_body_end(client_stream, status).await;
     }
-    write_gateway_error(client_stream, code, cache_ctx, security, body_unread).await
+    // 印の付いた 502 は、HTTP/1.0 のクライアントへ伝えられない応答（B-598）。印は残す（上流の失敗に数えない）
+    write_gateway_error(client_stream, status, cache_ctx, security, body_unread)
+        .await
+        .map(|(client, status, total, close)| (client, status | mark, total, close))
 }
 
 /// 上流から応答を得られなかった要求（veil が 502・504 を返す。クライアントへはまだ何も書いていない）。stale-if-error の

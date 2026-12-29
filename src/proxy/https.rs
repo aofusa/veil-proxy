@@ -546,7 +546,7 @@ pub(super) async fn transfer_https_response_with_compression(
             // B-598: chunked のほかの転送符号は HTTP/1.0 のクライアントへ伝えられないので中継しない
             if conn.http10() && uncarriable_to_http10(body_kind, &accumulated[..parsed.header_len])
             {
-                return Relay::Unanswered(502);
+                return Relay::Client(502);
             }
             let backend_wants_keep_alive = !parsed.is_connection_close;
 

@@ -302,6 +302,14 @@ fn env() -> Env {
              url = \"{url}\"\n{extra}"
         ));
     }
+    // 2 回の失敗で開くサーキットブレーカーの付いた上流
+    config.push_str(&format!(
+        "[upstreams.\"b598\"]\nservers = [\"http://127.0.0.1:{clear}\"]\n\
+         circuit_breaker = {{ enabled = true, failure_threshold = 2, failure_window_secs = 60, \
+         open_duration_secs = 120 }}\n\
+         [[route]]\n[route.conditions]\npath = \"/guarded\"\n[route.action]\ntype = \"Proxy\"\n\
+         upstream = \"b598\"\n"
+    ));
     let veil = spawn_config(dir.path(), ports, &config);
     Env {
         _dir: dir,
@@ -854,6 +862,30 @@ fn b598_http10_other_transfer_coding_from_the_upstream_is_a_502() {
         let head = c.head();
         assert!(head.starts_with("http/1.1 502"), "{path}: {head}");
     }
+}
+
+/// その 502 は、上流が正しく返した応答を veil が伝えられないだけなので、上流の失敗に数えない（サーキットブレーカーが
+/// 開かず、ほかのクライアントの要求は通る）
+#[test]
+fn b598_http10_uncarriable_responses_do_not_open_the_circuit_breaker() {
+    let env = env();
+    for i in 0..3 {
+        let mut c = Client::connect(&env);
+        c.request("GET", "/guarded", "1.0", "coded", "");
+        let head = c.head();
+        assert!(head.starts_with("http/1.1 502"), "{i}: {head}");
+        c.assert_closed();
+    }
+    let mut c = Client::connect(&env);
+    c.request("GET", "/guarded", "1.1", "length", "");
+    let r = c.response(false);
+    assert!(
+        r.head.starts_with("http/1.1 200"),
+        "{}\n{}",
+        r.head,
+        env.veil.log()
+    );
+    assert_eq!(r.body, b"hello world");
 }
 
 /// HTTP/1.1 の要求への応答は変わらない

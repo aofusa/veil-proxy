@@ -214,7 +214,7 @@ where
                     ResponseBody::None
                 };
                 if uncarriable_to_http10(kind, &headers_data) {
-                    return Relay::Unanswered(502);
+                    return Relay::Client(502);
                 }
             }
             // F-285: Wasm の応答本文のフェーズ（メモリに溜まった本文だけ。ディスクへ溢れた本文はかけずに流す）。B-758: 本文の
