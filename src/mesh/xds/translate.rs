@@ -809,7 +809,7 @@ fn tls_restriction(
     };
     let max13 = match t.tls_maximum_protocol_version {
         0 | 4 => true,
-        3 => false,
+        3 => true,
         1 | 2 => {
             return Err(
                 "a tls_params maximum protocol version below TLS 1.2 is not supported".into(),
