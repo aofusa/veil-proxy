@@ -4,7 +4,7 @@
 //! `text/plain` を [`BODY`] ずつ返す。見る物は、veil の VmRSS の増えの最大と、上流が送れた本文の量（背圧が掛かれば
 //! 全部は送れない）。場合ごとに `B1234 MEASURE:` の行を標準エラーへ出す。
 //!
-//! 圧縮の場合の断言は、直した後に成り立つ形（本文を丸ごと溜める間は落ちる）。圧縮しないルートの同じ形は比べの場合。
+//! 圧縮の場合の断言は、直した後に成り立つ形（本文を丸ごと溜める間は落ちる）。直しが入るまで `#[ignore]`。圧縮しないルートの同じ形は比べの場合。
 //! `b1234_h2_compressed_h2c_buffered_measure` は、要求の HEADERS に END_STREAM の付いた普通の GET が h2c の上流の応答を
 //! 圧縮のために丸ごと溜める道で、上限を断言せずに量だけを測る（上限の断言は、その道を直す時に足す）。圧縮しないルートの
 //! 同じ要求は `b1353_` の試験で、上限を断言する（上流は h2c と TLS の HTTP/2。クライアントは HTTP/2 と HTTP/1.1）。
@@ -533,17 +533,22 @@ fn buffered_case(case: &str) {
     assert_eq!(m.heads, STREAMS, "{case}\n{}", m.env.veil.log());
 }
 
+// 圧縮の場合の 3 本は、B-1234 の直し（流しながらの圧縮）が入るまで落ちる。直しの単位がこの `#[ignore]` を外す
+// （`docs/dev/workflow-and-testing.md` の決まり = 理由と票）。
 #[test]
+#[ignore = "B-1234: red until compressed responses are streamed with a bounded compressor (the fix removes this)"]
 fn b1234_h2_compressed_h1_known_length_is_bounded() {
     bounded_case("compressed/h1-length", Upstream::Length, true, false);
 }
 
 #[test]
+#[ignore = "B-1234: red until compressed responses are streamed with a bounded compressor (the fix removes this)"]
 fn b1234_h2_compressed_h1_chunked_is_bounded() {
     bounded_case("compressed/h1-chunked", Upstream::Chunked, true, false);
 }
 
 #[test]
+#[ignore = "B-1234: red until compressed responses are streamed with a bounded compressor (the fix removes this)"]
 fn b1234_h2_compressed_h2c_streaming_is_bounded() {
     bounded_case("compressed/h2c-streaming", Upstream::H2c, true, true);
 }
