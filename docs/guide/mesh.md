@@ -501,7 +501,7 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
   `P-384` and `X25519MLKEM768`.
 - veil rejects (NACK) the following TLS settings. A listener's filter chain that has one is closed and a cluster answers
   503; the previous version does not stay:
-  - exclusions in the cipher suite list (`!` or `-`)
+  - exclusions in the cipher suite list (`!` or `-`; with a minimum version of TLS 1.3 veil does not read the list)
   - a signature algorithm list (`signature_algorithms`)
   - `compliance_policies`
   - a maximum version of TLS 1.1 or lower, a version value that veil does not know, or a minimum above the maximum
