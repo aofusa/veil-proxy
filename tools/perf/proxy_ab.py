@@ -53,11 +53,16 @@ File のルート（`/c/`。本体のキャッシュは有効）と `*_cfile_54k
 open_file_cache も本体のキャッシュも無い 2 つのルート（事前圧縮なし・あり）から 100 KiB のファイルを gzip を受け付ける要求で取る
 `*_static_nopc_100k`（事前圧縮なし。比べる相手）・`*_static_pcmiss_100k`（事前圧縮あり・兄弟なし）・`*_static_pchit_100k`
 （兄弟あり）の行を足す（B-948）。
+`--proxy-compressed` は、圧縮を有効にした中継のルート（`/zp/`。方式は zstd・br・gzip、水準は veil の既定、`min_size = 1024`）と
+`*_zproxy_{3b,54k,1m}`（gzip を受け付ける要求）、`h2c_zproxy_1m_{br,zstd}`、上流が長さを付けない応答（nginx の `ssi on`）の
+`{h1,h2c}_zproxy_1m_nolen` の行を足す（B-1234）。3b は `min_size` 未満で判定だけ、54k は丸ごと圧縮する道。
+1m を圧縮する行は 1 要求が重いので、h2load・h3load は 1 接続 1 本にする。圧縮の行は、平均の応答の本文の大きさを標準エラーへ出す。
 """
 
 import argparse
 import csv
 import gzip
+import hashlib
 import http.client
 import os
 import re
@@ -127,7 +132,8 @@ allowed_ips = ["10.0.0.0/8", "192.168.0.0/16", "172.16.0.0/12", "127.0.0.0/8", "
 denied_ips = ["10.1.0.0/16", "192.168.100.0/24", "127.0.0.2"]"""
 
 
-def cases(h2_upstream=False, l4=False, h3_tls_upstream=False, static=False, static_cache=False, static_pre=False):
+def cases(h2_upstream=False, l4=False, h3_tls_upstream=False, static=False, static_cache=False, static_pre=False,
+          proxy_compressed=False):
     """(名前, 負荷ツール, URL) の一覧。"""
     out = []
     for size, name in (("3b", "3b.html"), ("54k", "index.html")):
@@ -180,6 +186,8 @@ def cases(h2_upstream=False, l4=False, h3_tls_upstream=False, static=False, stat
             ("h1_h2cup4k_54k", "wrk", "u4k", "index.html"), ("h1_h2cup512_54k", "wrk", "u512", "index.html"),
             ("h2c_h2cup_3b", "h2load", "u", "3b.html"), ("h2c_h2cup_54k", "h2load", "u", "index.html"),
             ("h2c_h2cup512_54k", "h2load", "u512", "index.html"),
+            # 大きい応答（溜めて 1 回で送る形と流す形の比較。B-1353・B-1354）
+            ("h1_h2cup_1m", "wrk", "u", "1m.bin"), ("h2c_h2cup_1m", "h2load", "u", "1m.bin"),
         ):
             out.append((name, tool, f"http://127.0.0.1:{CLEAR}/{prefix}/{file}"))
     # `--l4` のときだけ: L4 の中継（平文・TLS 終端）。クライアントは wrk の HTTP/1.1 の接続の使い回し（F-397）
@@ -218,6 +226,24 @@ def cases(h2_upstream=False, l4=False, h3_tls_upstream=False, static=False, stat
         ):
             out += [(f"{kind}_static_{name}_100k", tool, f"{base}{path}")
                     for name, path in (("nopc", "/sn/100k.bin"), ("pcmiss", "/spc/100k.bin"), ("pchit", "/spc/sib.bin"))]
+    # `--proxy-compressed` のときだけ: 圧縮を有効にした中継のルート（`/zp/`。B-1234）。`h1tls_` は圧縮の道に入る大きさだけ
+    if proxy_compressed:
+        for size, name in (("3b", "3b.html"), ("54k", "index.html"), ("1m", "1m.html")):
+            clear = f"http://127.0.0.1:{CLEAR}/zp/{name}"
+            tls = f"https://127.0.0.1:{TLS}/zp/{name}"
+            out += [
+                (f"h1_zproxy_{size}", "wrk", clear),
+                (f"h2c_zproxy_{size}", "h2load", clear),
+                (f"h2_zproxy_{size}", "h2load", tls),
+                (f"h3_zproxy_{size}", "h3load", tls),
+            ]
+            if size != "3b":
+                out.append((f"h1tls_zproxy_{size}", "wrk", tls))
+        url = f"http://127.0.0.1:{CLEAR}/zp/1m.html"
+        out += [(f"h2c_zproxy_1m_{enc}", "h2load", url) for enc in ("br", "zstd")]
+        # 上流が `Content-Length` を付けない応答
+        url = f"http://127.0.0.1:{CLEAR}/zp/nolen/1m.html"
+        out += [("h1_zproxy_1m_nolen", "wrk", url), ("h2c_zproxy_1m_nolen", "h2load", url)]
     return out
 
 
@@ -233,7 +259,7 @@ def l4_addr(url):
 
 def is_proxied(name):
     """上流の nginx が働くケースか（負荷の CPU を減らす）。"""
-    return "_proxy_" in name or "_h2cup" in name or "_tlsup_" in name
+    return "_proxy_" in name or "_zproxy_" in name or "_h2cup" in name or "_tlsup_" in name
 
 
 def h2_upstream_port(url):
@@ -244,14 +270,25 @@ def h2_upstream_port(url):
     return None
 
 
+def accept_encoding(name):
+    """要求に付ける `Accept-Encoding` の値。付けないケースは None。"""
+    if "_zproxy_" in name:
+        # `--proxy-compressed` の方式の違いの行は、名前の末尾の方式だけを受け付ける
+        return next((enc for enc in ("br", "zstd") if name.endswith(f"_{enc}")), "gzip")
+    if any(kind in name for kind in ("_zfile_", "_pcfile_", "_nopc_", "_pcmiss_", "_pchit_")):
+        return "gzip"
+    return None
+
+
 def accepts_gzip(name):
-    """gzip を受け付ける要求で取るケースか（`--compressed`・`--precompressed`・`--static-precompressed` の行）。"""
-    return any(kind in name for kind in ("_zfile_", "_pcfile_", "_nopc_", "_pcmiss_", "_pchit_"))
+    """gzip を受け付ける要求で取るケースか（`--compressed`・`--precompressed`・`--static-precompressed`・
+    `--proxy-compressed` の行）。"""
+    return accept_encoding(name) == "gzip"
 
 
 def write_config(path, work, threads, ktls, file_caches, access_log, ip_restriction=False, h2_post=False, wasm=None,
                  wasm_reuse=True, compressed=False, precompressed=False, content_only=False, buffered=False, h2_upstream=False, l4=False,
-                 h3_tls_upstream=False, static=False, static_cache_rows=False, static_pre=False):
+                 h3_tls_upstream=False, static=False, static_cache_rows=False, static_pre=False, proxy_compressed=False):
     # キャッシュ無しの静的配信は、HTTP/2・HTTP/3 が要求ごとに offload する（B-354 の経路）
     static_cache = """
 [static_file_cache]
@@ -353,6 +390,21 @@ mode = "full"
 [route.security]
 allowed_methods = ["HEAD", "GET"]{ip_rules}
 """ if buffered else ""
+    # `--proxy-compressed`: 圧縮を有効にした中継のルート（B-1234。付けなければ構成は前と同じ）。水準の鍵は書かない
+    zproxy_route = f"""
+[[route]]
+[route.conditions]
+path = "/zp/*"
+[route.action]
+type = "Proxy"
+upstream = "backend"
+[route.security]
+allowed_methods = ["HEAD", "GET"]{ip_rules}
+[route.compression]
+enabled = true
+preferred_encodings = ["zstd", "br", "gzip"]
+min_size = 1024
+""" if proxy_compressed else ""
     # `--h2-upstream`: 上流が h2c の upstream と転送のルート（F-395。付けなければ構成は前と同じ）
     h2_upstreams = "".join(f"""
 [upstreams."{name}"]
@@ -473,7 +525,7 @@ type = "Proxy"
 upstream = "backend"
 [route.security]
 allowed_methods = {proxy_methods}{ip_rules}
-{buffered_route}{h2_routes}{tls_route}{respond_route}{compressed_route}{precompressed_route}{content_route}{static_route}
+{buffered_route}{h2_routes}{tls_route}{respond_route}{compressed_route}{precompressed_route}{content_route}{static_route}{zproxy_route}
 [[route]]
 [route.conditions]
 path = "/"
@@ -545,13 +597,61 @@ def tls_server(work, post):
 """
 
 
-def write_nginx(path, work, workers, h2_post=False, h2_version=None, h3_tls_upstream=False):
+def compressible_1m():
+    """`--proxy-compressed` の 1 MiB の文書。行ごとに連番とそのハッシュの先頭を混ぜる（ほどほどに縮み、何度作っても同じ）。"""
+    lines, size = [], 0
+    while size < STATIC_SIZES["1m"]:
+        token = hashlib.sha256(b"%d" % len(lines)).hexdigest()[:16].encode()
+        lines.append(b"<p>veil %07d %s lorem ipsum dolor sit amet</p>\n" % (len(lines), token))
+        size += len(lines[-1])
+    return b"".join(lines)[:STATIC_SIZES["1m"]]
+
+
+# 上流が長さを付けないようにする location。`ssi` は本文を書き換え得るので `Content-Length` を外す（`ssi_types` の既定は
+# text/html。文書に SSI の命令は無い）
+NGINX_NOLEN_LOCATION = """
+        location ~ /nolen/ {
+            ssi on;
+        }"""
+
+
+def check_upstream_headers(path, headers, length_expected):
+    """`--proxy-compressed` の上流の応答が、veil の圧縮の道を通る形か。よければ None、だめなら理由。"""
+    got = {k.lower(): v for k, v in headers}
+    for name in ("cache-control", "content-range", "content-encoding"):
+        if name in got:
+            return f"{path}: the upstream sends {name}: {got[name]}"
+    if not got.get("content-type", "").startswith("text/"):
+        return f"{path}: the upstream content type is not text: {got.get('content-type')}"
+    if ("content-length" in got) != length_expected:
+        return f"{path}: Content-Length is {'missing' if length_expected else 'present'}"
+    return None
+
+
+def check_compress_upstream():
+    """起動した nginx に直接聞いて、長さの有る・無い応答が意図どおりかを確かめる。違えば終わる。"""
+    for path, length_expected in (("/zp/1m.html", True), ("/zp/nolen/1m.html", False)):
+        conn = http.client.HTTPConnection("127.0.0.1", BACKEND, timeout=10)
+        try:
+            conn.request("GET", path, headers={"accept-encoding": "gzip"})
+            response = conn.getresponse()
+            response.read()
+            reason = f"{path}: status {response.status}" if response.status != 200 else \
+                check_upstream_headers(path, response.getheaders(), length_expected)
+        finally:
+            conn.close()
+        if reason:
+            raise SystemExit(f"--proxy-compressed upstream check failed: {reason}")
+
+
+def write_nginx(path, work, workers, h2_post=False, h2_version=None, h3_tls_upstream=False, proxy_compressed=False):
     """`h2_version`（nginx の版）を渡すと `--h2-upstream` のサーバを足す。"""
     # `--h2-post`: 静的なファイルへの POST は 405 になるので、本文を読み捨てて同じファイルを返す
     post = "\n        error_page 405 =200 $uri;" if h2_post else ""
     h2 = h2_servers(work, h2_version, post) if h2_version else ""
     plain_post = nginx_post_location() if h3_tls_upstream else ""
     tls = tls_server(work, post) if h3_tls_upstream else ""
+    nolen = NGINX_NOLEN_LOCATION if proxy_compressed else ""
     path.write_text(f"""worker_processes {workers};
 daemon off;
 pid {work}/nginx.pid;
@@ -570,14 +670,14 @@ http {{
     scgi_temp_path {work}/nginx-tmp;
     server {{
         listen 127.0.0.1:{BACKEND} reuseport;
-        root {work}/up;{post}{plain_post}
+        root {work}/up;{post}{plain_post}{nolen}
     }}
 {h2}{tls}}}
 """)
 
 
 def prepare(work, h2_post=False, compressed=False, precompressed=False, h2_upstream=False, h3_tls_upstream=False,
-            static=False, static_pre=False):
+            static=False, static_pre=False, proxy_compressed=False):
     if static:
         # 圧縮の効かない乱数（F-412）
         (work / "sw").mkdir()
@@ -609,9 +709,18 @@ def prepare(work, h2_post=False, compressed=False, precompressed=False, h2_upstr
     for d in [www, up, up / "p", up / "b"] + h2_dirs:
         (d / "3b.html").write_bytes(b"abc")
         (d / "index.html").write_bytes(b"x" * BODY_54K)
+    # `--proxy-compressed` の上流の文書。veil が接頭辞を残しても外しても返せる場所に置く
+    if proxy_compressed:
+        doc = compressible_1m()
+        for d in (up, up / "zp"):
+            (d / "nolen").mkdir(parents=True)
+            (d / "3b.html").write_bytes(b"abc")
+            (d / "index.html").write_bytes(b"x" * BODY_54K)
+            (d / "1m.html").write_bytes(doc)
+            (d / "nolen" / "1m.html").write_bytes(doc)
     # `h3_proxy_1m`・`h3_tlsup_proxy_1m` の上流のファイル（圧縮の効かない乱数。F-429）
     big = os.urandom(STATIC_SIZES["1m"])
-    for d in [up, up / "p"] + ([up / "ts"] if h3_tls_upstream else []):
+    for d in [up, up / "p"] + ([up / "ts"] if h3_tls_upstream else []) + ([up / "u"] if h2_upstream else []):
         (d / "1m.bin").write_bytes(big)
     subprocess.run(
         ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", work / "key.pem",
@@ -680,7 +789,26 @@ def littles_cell(rps, mean_us):
     return "-" if not rps or mean_us is None else f"{rps * mean_us / 1e6:.1f}"
 
 
+def heavy_per_request(name):
+    """1 要求が重い行（1 MiB を圧縮する中継）か。圧縮 1 回が CPU 数十 ms なので、同時の数を `--conns` 本に抑える
+    （`--streams` 倍にすると 1 要求の待ちが測る窓より長くなり、完了が数えられない）。"""
+    return "_zproxy_1m" in name
+
+
+def avg_body_bytes(tool, out, reqs):
+    """負荷の道具の出力から、成功した要求あたりの応答の本文のバイト数（整数）。取れなければ None。
+    wrk は本文だけの量を出さないので、読んだ量（ヘッダ込み）で割る。"""
+    if not reqs:
+        return None
+    if tool == "wrk":
+        m = re.search(r"requests in [^,]+, ([0-9.]+)([KMGT]?)B read", out)
+        return round(float(m.group(1)) * 1024 ** ("", "K", "M", "G", "T").index(m.group(2)) / reqs) if m else None
+    m = re.search(r"^traffic: .*\((\d+)\) data\s*$", out, re.M)
+    return round(int(m.group(1)) / reqs) if m else None
+
+
 def load_cmd(args, name, tool, url, secs):
+    streams = str(1 if heavy_per_request(name) else args.streams)
     # 転送の行は上流に CPU を渡すぶん負荷の CPU を減らす（静的配信の行は上流が眠っているので 12・13 も使える）
     proxied = is_proxied(name)
     pin = ["taskset", "-c", args.proxy_load_cpus if proxied else args.load_cpus]
@@ -689,22 +817,23 @@ def load_cmd(args, name, tool, url, secs):
         gz = ["-H", "Accept-Encoding: gzip"] if accepts_gzip(name) else []
         return pin + ["wrk", "-t", t, "-c", str(args.conns), "-d", f"{secs}s", "--latency"] + gz + [url], \
             lambda out: parse_wrk(out, secs)
-    gz = ["-H", "accept-encoding: gzip"] if accepts_gzip(name) else []
+    encoding = accept_encoding(name)
+    gz = ["-H", f"accept-encoding: {encoding}"] if encoding else []
     if tool == "h2load":
-        return pin + ["h2load", "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-D", str(secs)] + gz + [url], \
+        return pin + ["h2load", "-t", t, "-c", str(args.conns), "-m", streams, "-D", str(secs)] + gz + [url], \
             parse_h2load
     if tool == "h2load-post":
-        return pin + ["h2load", "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-D", str(secs), "-d",
+        return pin + ["h2load", "-t", t, "-c", str(args.conns), "-m", streams, "-D", str(secs), "-d",
                       str(args.post_body), url], parse_h2load
     if tool == "h3load-post":
         # `--h3-tls-upstream` の POST（F-409）。本文を送れるのは h2load だけ（`tools/perf/h3load` の `-d` は秒数）
         body = args.post_body.with_name("post1m.bin") if name.endswith("_post1m") else args.post_body
-        return pin + [args.h3load, "--alpn-list=h3", "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-D", str(secs),
+        return pin + [args.h3load, "--alpn-list=h3", "-t", t, "-c", str(args.conns), "-m", streams, "-D", str(secs),
                       "-d", str(body), url], parse_h2load
     if Path(args.h3load).name.startswith("h2load"):
-        return pin + [args.h3load, "--alpn-list=h3", "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-D", str(secs)] \
+        return pin + [args.h3load, "--alpn-list=h3", "-t", t, "-c", str(args.conns), "-m", streams, "-D", str(secs)] \
             + gz + [url], parse_h2load
-    return pin + [args.h3load, "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-d", str(secs)] + gz + [url], \
+    return pin + [args.h3load, "-t", t, "-c", str(args.conns), "-m", streams, "-d", str(secs)] + gz + [url], \
         parse_h2load
 
 
@@ -714,7 +843,8 @@ def active_ports(name, tool, url):
     if "_tlsup_" in name:
         upstream = TLS_UPSTREAM
     else:
-        upstream = h2_upstream_port(url) or (BACKEND if is_l4(name) or "_proxy_" in name or "_buffered_" in name else None)
+        upstream = h2_upstream_port(url) or (BACKEND if is_l4(name) or any(
+            kind in name for kind in ("_proxy_", "_zproxy_", "_buffered_")) else None)
     return listen, upstream
 
 
@@ -803,8 +933,12 @@ def warmup_cmd(args, name, tool, url):
     cmd, parse = load_cmd(args, name, tool, url, 1)
     if "-D" in cmd:
         i = cmd.index("-D")
-        per_stream = 2 if tool.endswith("-post") else 20  # POST は本文が大きい
-        cmd[i:i + 2] = ["-n", str(args.conns * args.streams * per_stream)]
+        if heavy_per_request(name):
+            count = args.conns * 2  # 1 接続 1 本で 2 要求ずつ
+        else:
+            per_stream = 2 if tool.endswith("-post") else 20  # POST は本文が大きい
+            count = args.conns * args.streams * per_stream
+        cmd[i:i + 2] = ["-n", str(count)]
     return cmd, parse
 
 
@@ -933,6 +1067,23 @@ def stop(proc):
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
+
+
+# 止めた veil の待ち受けが閉じるのを待つ上限の秒数と、確かめる間隔
+CLOSE_LIMIT_S, CLOSE_POLL_S = 15.0, 0.1
+
+
+def wait_closed(addr):
+    """`addr` へつながらなくなるまで待つ。上限まで開いたままなら False（次の「already in use」の検査で止まる）。"""
+    # io_uring の後片付けはプロセスの終了より後になり得て、SIGKILL と wait() の後も待ち受けがしばらく開いたままになる
+    end = time.monotonic() + CLOSE_LIMIT_S
+    while port_open(addr):
+        if time.monotonic() >= end:
+            print(f"warning: {addr} is still open {CLOSE_LIMIT_S:.0f} s after the server was stopped", file=sys.stderr,
+                  flush=True)
+            return False
+        time.sleep(CLOSE_POLL_S)
+    return True
 
 
 _noted = False
@@ -1074,6 +1225,7 @@ def measure(args, binary, config, target, rnd, case, writer):
                 c.close()
     finally:
         stop(srv)
+        wait_closed(addr)
         if args.access_log:
             Path(args.access_log).unlink(missing_ok=True)  # ケースごとに消す（tmpfs に置くと積もった分がメモリを食う）
     # 要求数は負荷ツールが数えた終わった要求の数。取れないときだけ rps × 指定の秒数の見積りへ戻す（B-608）
@@ -1101,6 +1253,11 @@ def measure(args, binary, config, target, rnd, case, writer):
         (raw_dir / f"{rnd}-{target}-{name}.txt").write_text(raw)
     writer.writerow(row)
     print("\t".join(str(x) for x in row), flush=True)
+    if "_zproxy_" in name:
+        # 応答が圧縮されたかの割合を、行の結果から読めるようにする（TSV の列は変えない）
+        size = avg_body_bytes(tool, raw, reqs)
+        if size is not None:
+            print(f"note: {target} {name} avg_body_bytes={size}", file=sys.stderr, flush=True)
 
 
 def build_syscount(out):
@@ -1186,6 +1343,7 @@ def measure_count(args, binary, library, config, target, rnd, case, writer):
         after = read_syscount(counter_file)
     finally:
         stop(srv)
+        wait_closed(addr)
         if args.access_log:
             Path(args.access_log).unlink(missing_ok=True)
     cells = count_cells(before, after, reqs)
@@ -1376,7 +1534,7 @@ def dry_run(args, selected):
         write_config(config, work, args.threads, args.ktls, not args.no_file_caches, args.access_log, args.ip_restriction,
                      args.h2_post, os.path.abspath(args.wasm) if args.wasm else None, not args.wasm_no_reuse,
                      args.compressed, args.precompressed, args.content_only, args.buffered, args.h2_upstream, args.l4,
-                     args.h3_tls_upstream, args.static, args.static_cache, args.static_precompressed)
+                     args.h3_tls_upstream, args.static, args.static_cache, args.static_precompressed, args.proxy_compressed)
         print(config.read_text().replace(tmp, "{work}"))
         for case in selected:
             cmd, _ = load_cmd(args, *case, args.duration)
@@ -1399,7 +1557,8 @@ def main():
     ap.add_argument("--rounds", type=int, help="default 3; 1 with --count")
     ap.add_argument("--duration", type=int, default=5)
     ap.add_argument("--conns", type=int, default=128)
-    ap.add_argument("--streams", type=int, default=10)
+    ap.add_argument("--streams", type=int, default=10,
+                    help="concurrent streams per connection (the *_zproxy_1m* rows always use 1)")
     ap.add_argument("--threads", type=int, default=8, help="veil worker threads")
     ap.add_argument("--server-cpus", default="0-7")
     ap.add_argument("--load-cpus", default="8-13")
@@ -1451,6 +1610,9 @@ def main():
     ap.add_argument("--static-precompressed", action="store_true",
                     help="with --static: add File routes without any file cache (/sn/, and /spc/ with precompressed = gzip) and the "
                          "*_static_nopc_100k, *_static_pcmiss_100k (no sibling) and *_static_pchit_100k cases (requests accept gzip)")
+    ap.add_argument("--proxy-compressed", action="store_true",
+                    help="add a proxy route that compresses (/zp/, zstd/br/gzip at the default levels) and the *_zproxy_* cases "
+                         "(3b, 54k, 1m; br and zstd variants; 1m without Content-Length from the upstream, needs nginx ssi)")
     ap.add_argument("--count", action="store_true",
                     help="instead of the A/B, run each case once per side with a preload library (built from syscount.c with cc) "
                          "and report io_uring_enter, SQEs and socket system calls per request; do not compare throughput")
@@ -1483,7 +1645,7 @@ def main():
         raise SystemExit("--new-env/--base-env take KEY=VALUE")
 
     every = cases(args.h2_upstream, args.l4, args.h3_tls_upstream, args.static, args.static_cache,
-                  args.static_precompressed)
+                  args.static_precompressed, args.proxy_compressed)
     if args.static and not args.h3load:
         skipped = [c[0] for c in every if c[0].startswith("h3_static_") and re.search(args.cases, c[0])]
         if skipped:
@@ -1529,16 +1691,18 @@ def main():
     with tempfile.TemporaryDirectory(prefix="veil-proxy-ab-") as tmp:
         work = Path(tmp)
         prepare(work, args.h2_post, args.compressed, args.precompressed, args.h2_upstream, args.h3_tls_upstream,
-                args.static, args.static_precompressed)
+                args.static, args.static_precompressed, args.proxy_compressed)
         args.post_body = work / "post.bin"
         config = work / "config.toml"
         write_config(config, work, args.threads, args.ktls, not args.no_file_caches, args.access_log, args.ip_restriction,
                      args.h2_post, os.path.abspath(args.wasm) if args.wasm else None, not args.wasm_no_reuse,
                      args.compressed, args.precompressed, args.content_only, args.buffered, args.h2_upstream,
-                     args.l4, args.h3_tls_upstream, args.static, args.static_cache, args.static_precompressed)
+                     args.l4, args.h3_tls_upstream, args.static, args.static_cache, args.static_precompressed,
+                     args.proxy_compressed)
         nginx_conf = work / "nginx.conf"
-        write_nginx(nginx_conf, work, args.backend_workers, args.h2_post, h2_version, args.h3_tls_upstream)
-        if args.h2_upstream or args.h3_tls_upstream:
+        write_nginx(nginx_conf, work, args.backend_workers, args.h2_post, h2_version, args.h3_tls_upstream,
+                    args.proxy_compressed)
+        if args.h2_upstream or args.h3_tls_upstream or args.proxy_compressed:
             # 下の起動は出力を捨てるので、設定の誤りは先に読める形で出す
             r = subprocess.run([args.nginx, "-t", "-p", str(work), "-c", str(nginx_conf)],
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
@@ -1555,6 +1719,8 @@ def main():
                     wait_port(f"127.0.0.1:{port}", backend)
             if args.h3_tls_upstream:
                 wait_port(f"127.0.0.1:{TLS_UPSTREAM}", backend)
+            if args.proxy_compressed:
+                check_compress_upstream()
             with open(args.out, "w", newline="") as f:
                 writer = csv.writer(f, delimiter="\t", lineterminator="\n")
                 writer.writerow(COUNT_COLUMNS if args.count else COLUMNS)

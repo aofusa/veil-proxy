@@ -455,6 +455,8 @@ python3 tools/perf/proxy_ab.py --base A --new B --wasm tests/fixtures/wasm/basel
 python3 tools/perf/proxy_ab.py --base A --new B --compressed --precompressed --cases '_zfile_|_pcfile_'
 # open_file_cache の無い File のルート（/c/。本体のキャッシュは有効）の行を足す（要求ごとに同じ版を入れ直す経路。F-361）
 python3 tools/perf/proxy_ab.py --base A --new B --content-only --cases '_cfile_'
+# 圧縮を有効にした中継のルート（/zp/）の行を足す（B-1234）
+python3 tools/perf/proxy_ab.py --base A --new B --proxy-compressed --cases '_zproxy_'
 
 # サーバが律速になる条件（下の注意を参照）
 python3 tools/perf/proxy_ab.py --base A --new B --server-cpus 0-3 --threads 4 --load-cpus 4-13 --load-threads 10 \
@@ -470,9 +472,11 @@ LD_LIBRARY_PATH=~/h2load-h3/lib python3 tools/perf/proxy_ab.py --base A --new B 
 - 既定の CPU はサーバ 0-7、負荷 8-13（転送の行は 8-11）、上流の nginx 12-15 の 4 ワーカー（`--server-cpus` など）。8 コア 16 スレッドの機械の
   割り当てなので、ほかの機械では `lscpu -e` を見て兄弟のスレッドが両側にまたがらないように変える。
 - kTLS は既定で切る。`--ktls` で両方を有効にする（`tls` モジュールが要る）。
-- 暖機は結果を捨てる。h2load の行は要求の数（`-n` = 接続 × ストリーム × 20。POST は × 2）で終え、30 秒を超えたら打ち切って警告を出し、
+- 暖機は結果を捨てる。h2load の行は要求の数（`-n` = 接続 × ストリーム × 20。POST は × 2。`_zproxy_1m` の行は接続 × 2）で終え、30 秒を超えたら打ち切って警告を出し、
   測る窓へ進む。時間で止めると h2load は途中の要求を捨てて切るので、去ったクライアントの扱い（上流の接続を返すか閉じるか）が違う版では
   測る窓の頭のプールの状態が変わり、見かけの差が出る（B-925）。wrk と `tools/perf/h3load` は時間でしか止まらないので、その差が入り得る。
+- veil を止めた後は、待ち受け（`127.0.0.1:18080`）へつながらなくなるまで待つ（最長 15 秒。`--count` も同じ）。io_uring の後片付けは
+  プロセスの終了より後になり得るため。15 秒で閉じなければ警告を出し、次の場合の「already in use」の検査（残ったサーバを測らない）で止まる。
 - 表の `wins` は同じラウンドで new が勝った回数。`errs` が 0 でない行はスループットより先に見る。
 - 延びた回は集計から外す（B-677）。TSV の `elapsed_s` は負荷ツールの実行の秒数（`time.monotonic()`。壁時計は WSL2 で戻る。B-357）、
   `stretched` は外す回の印（1）で、指定の秒数（`--duration`）の 1.5 倍を越えて走った回、または `errors`・`wrk_timeouts` が 0 でない回に付く。
@@ -519,6 +523,21 @@ LD_LIBRARY_PATH=~/h2load-h3/lib python3 tools/perf/proxy_ab.py --base A --new B 
 - `--buffered` は `[route.buffering] mode = "full"` の転送のルート（`/b/`。上流の応答を溜めてから返す `proxy_request_buffered` の
   経路）と、`h1_buffered_3b`・`h1tls_buffered_54k`・`h2c_buffered_3b` などの行（静的配信・転送と同じ 5 プロトコル × 3B・54KB。
   HTTP/3 は `--h3load` のときだけ）を足す（F-374）。付けなければ構成は前と同じ。
+- `--proxy-compressed` は `/zp/` の転送のルート（`[route.compression]`。zstd・br・gzip、水準は既定、`min_size = 1024`）と次の行を
+  足す（B-1234）。付けなければ構成と行は前と同じ。
+  - `{h1,h2c,h2,h3}_zproxy_{3b,54k,1m}` と `h1tls_zproxy_{54k,1m}`: gzip を受け付ける要求。3b は `min_size` 未満（判定だけ）、54k は
+    丸ごと圧縮する道。54k は `x` の繰り返しでほとんどが縮み、1m は行ごとに連番とハッシュを混ぜた HTML。
+  - `h2c_zproxy_1m_br`・`h2c_zproxy_1m_zstd`: `Accept-Encoding` を br・zstd だけにする。
+  - `{h1,h2c}_zproxy_1m_nolen`: 上流が `Content-Length` を付けない（nginx の `ssi on`）。始めに nginx へ直接聞いて、長さの有無と
+    `Cache-Control`・`Content-Range` が無いことを確かめ、違えば止まる。
+  - 1m は、中継の圧縮を逐次にする前の版では本文を丸ごと集めて圧縮し、後の版では流しながら圧縮する（境は 256 KiB）。後の版は
+    `Content-Length` を付けず、塊ごとに送るので、命令数と一緒に処理量・待ち時間も見る。
+  - 名前に `_zproxy_1m` を含む h2load・h3load の行は、1 要求が重い（圧縮 1 回が CPU 数十 ms）ので、`--streams` に依らず 1 接続 1 本
+    （`-m 1`。同時は `--conns` = wrk の行と同じ）で流し、暖機は `--conns` × 2 要求。wrk の行は変わらない。
+  - `_zproxy_` の行は、測った後に `note: <base|new> <場合> avg_body_bytes=<整数>` を標準エラーへ出す（TSV の列は変えない）。応答の本文の
+    平均の大きさで、圧縮されなかった応答が混じると大きくなる。h2load は `traffic:` の行の `data` ÷ 成功した要求の数、wrk は読んだ量
+    （ヘッダ込み）÷ 要求の数。量には終了の時点で途中の応答の分も入るので、目安として読む。量の行を出さない道具
+    （`tools/perf/h3load`）では出ない。
 - 転送の行の上流は veil より速くないといけない。nginx が同じ物理コアの 2 スレッドだけだと、nginx 直でも 8 万 rps で飽和して、大きさにもプロトコルにも
   関係なく 6〜7 万に揃う（veil は 6 割しか動かず、比べられない）。物理コア 2 つの 4 ワーカーなら nginx 直で 28 万、転送で 20 万を超える。
   `listen` の `reuseport` を外すとワーカーの負荷が偏る。行が頭打ちに見えたら、上流へ直接 wrk を当てて確かめる。
@@ -549,6 +568,9 @@ nginx に平文の HTTP/2 を受けるサーバを 3 つ足し、veil のそれ�
 場合は、クライアントが HTTP/1.1（wrk）の `h1_h2cup_3b`・`h1_h2cup_54k`・`h1_h2cup4k_54k`・`h1_h2cup512_54k` と、h2c（h2load）の
 `h2c_h2cup_3b`・`h2c_h2cup_54k`・`h2c_h2cup512_54k`。負荷の CPU は転送の場合（`--proxy-load-*`）を使う。`--wasm`・`--h2-post`・
 `--buffered` は、この 3 つのルートには効かない。
+
+大きい応答の行は `h1_h2cup_1m`（wrk）と `h2c_h2cup_1m`（h2load）で、`/u/1m.bin`（1 MiB の乱数）を取る。負荷の形は既定のまま。上流の
+大きい応答を、溜めて 1 回で送る版と流して送る版で比べるときに使う（B-1353・B-1354）。
 
 - **上流が HTTP/2 で話したことの確かめ**: 場合ごと・起動ごとに、暖機の前に 1 要求を送り（クライアントと同じプロトコル。ヘッダ
   `x-veil-ab-probe`）、nginx がその要求を `HTTP/2.0`・そのルートのポート・200 で記録したことを見る。nginx はこのヘッダのある要求だけを
