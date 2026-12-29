@@ -1053,11 +1053,11 @@ const H1_DROPPED_TRAILERS: [&[u8]; 26] = [
 /// 見出しで落とすのと同じ物（`remove_response_headers`・自分の `Server` を付けるときの `server`）は送らない。
 #[cfg(feature = "http2")]
 pub(super) fn h1_forwards_trailer(name: &[u8], security: &SecurityConfig) -> bool {
-    !H1_DROPPED_TRAILERS
+    !(H1_DROPPED_TRAILERS
         .iter()
         .any(|d| name.eq_ignore_ascii_case(d))
-        && !security.removes_response_header(name)
-        && !(name.eq_ignore_ascii_case(b"server") && get_server_header_guard().is_some())
+        || security.removes_response_header(name)
+        || (name.eq_ignore_ascii_case(b"server") && get_server_header_guard().is_some()))
 }
 
 /// chunked の本文の終わり（大きさ 0 の塊・送ってよいトレーラー・空行）を `buf` に足す。トレーラーを HTTP/1.1 へ書く所は
