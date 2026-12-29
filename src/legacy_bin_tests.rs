@@ -446,6 +446,8 @@ mod compression_config_tests {
             Some(b"text/html"),
             Some(2048),
             None,
+            200,
+            [],
         );
         assert!(result.is_none());
     }
@@ -462,6 +464,8 @@ mod compression_config_tests {
             Some(b"text/html"),
             Some(2048),
             None,
+            200,
+            [],
         );
         assert!(result.is_none());
     }
@@ -478,6 +482,8 @@ mod compression_config_tests {
             Some(b"text/html"),
             Some(2048),
             Some(b"gzip"),
+            200,
+            [],
         );
         assert!(result.is_none());
     }
@@ -494,6 +500,8 @@ mod compression_config_tests {
             Some(b"image/png"),
             Some(100000),
             None,
+            200,
+            [],
         );
         assert!(result.is_none());
     }
@@ -511,6 +519,8 @@ mod compression_config_tests {
             Some(b"text/html"),
             Some(500), // 1024未満
             None,
+            200,
+            [],
         );
         assert!(result.is_none());
     }
@@ -527,6 +537,8 @@ mod compression_config_tests {
             None,
             Some(2048),
             None,
+            200,
+            [],
         );
         assert!(result.is_none());
     }
@@ -550,6 +562,8 @@ mod compression_enabled_tests {
             Some(b"text/html; charset=utf-8"),
             Some(2048),
             None,
+            200,
+            [],
         );
         assert!(result.is_some());
     }
@@ -566,6 +580,8 @@ mod compression_enabled_tests {
             Some(b"application/json"),
             Some(2048),
             None,
+            200,
+            [],
         );
         assert!(result.is_some());
     }
@@ -586,7 +602,9 @@ mod compression_enabled_tests {
                     crate::config::ClientAccept::parse(b"gzip"),
                     Some(ct),
                     None,
-                    None
+                    None,
+                    200,
+                    []
                 )
                 .is_none());
         }
@@ -596,7 +614,9 @@ mod compression_enabled_tests {
                 crate::config::ClientAccept::parse(b"gzip"),
                 Some(b"text/plain"),
                 Some(cap),
-                None
+                None,
+                200,
+                []
             )
             .is_some());
         assert!(config
@@ -604,7 +624,9 @@ mod compression_enabled_tests {
                 crate::config::ClientAccept::parse(b"gzip"),
                 Some(b"text/plain"),
                 Some(cap + 1),
-                None
+                None,
+                200,
+                []
             )
             .is_none());
     }
@@ -633,7 +655,9 @@ mod compression_unbuilt_tests {
                     crate::config::ClientAccept::parse(accept),
                     Some(content_type),
                     Some(2048),
-                    None
+                    None,
+                    200,
+                    []
                 )
                 .is_none());
         }

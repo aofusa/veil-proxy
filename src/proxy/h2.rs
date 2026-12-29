@@ -2185,6 +2185,8 @@ async fn h2_wasm_filter_response(
         find(b"content-type"),
         Some(body.len()),
         encoding,
+        status,
+        headers.iter().map(|(n, v)| (n.as_ref(), v.as_ref())),
     );
     headers.retain(|(n, _)| {
         !(n.eq_ignore_ascii_case(b"content-length")
@@ -2194,6 +2196,7 @@ async fn h2_wasm_filter_response(
         // 圧縮器が失敗したら、圧縮せずに送る（`Vary` は付ける。B-1235）
         if let Some(out) = compress_body_h2(&body, enc, compression) {
             body = Bytes::from(out);
+            weaken_etags(&mut headers);
             headers.push((
                 Bytes::from_static(b"content-encoding"),
                 Bytes::from_static(enc.as_header_value()),
@@ -4226,6 +4229,8 @@ pub(super) async fn h2_emit_upstream_response(
                     content_type.as_deref(),
                     Some(h2c_resp.body.len()),
                     header(b"content-encoding").as_deref(),
+                    h2c_resp.status,
+                    header_store.iter().map(|(n, v)| (n.as_ref(), v.as_ref())),
                 )
             };
             if let Some(enc) = should {
@@ -4238,6 +4243,7 @@ pub(super) async fn h2_emit_upstream_response(
                         !n.eq_ignore_ascii_case(b"content-length")
                             && !n.eq_ignore_ascii_case(b"content-encoding")
                     });
+                    weaken_etags(&mut header_store);
                     header_store.push((
                         Bytes::from_static(b"content-encoding"),
                         Bytes::from_static(enc.as_header_value()),
@@ -4665,6 +4671,8 @@ where
                 content_type,
                 parsed.content_length,
                 existing_encoding,
+                status,
+                resp.headers.iter().map(|h| (h.name.as_bytes(), h.value)),
             )
         };
 
@@ -4873,6 +4881,8 @@ where
             content_type,
             Some(final_body.len()),
             existing_encoding,
+            status,
+            resp.headers.iter().map(|h| (h.name.as_bytes(), h.value)),
         );
         // 圧縮して返す応答は保存しない（HTTP/1.1 と同じ。F-257）
         if should_compress.is_some() {
@@ -4929,6 +4939,9 @@ where
                 Bytes::copy_from_slice(header.name.as_bytes()),
                 Bytes::copy_from_slice(header.value),
             ));
+        }
+        if compressed.is_some() {
+            weaken_etags(&mut headers);
         }
 
         let response_body = compressed.unwrap_or(final_body);
@@ -6000,6 +6013,7 @@ pub(super) async fn h2_relay_h2_streaming(
                         // 圧縮器が失敗したら、`Content-Encoding` を付けずに送る（`Vary` は付いている。B-1235）
                         let body = match compress_body_h2(&body, enc, compression) {
                             Some(out) => {
+                                weaken_etags(&mut headers);
                                 headers.push((
                                     Bytes::from_static(b"content-encoding"),
                                     Bytes::from_static(enc.as_header_value()),
@@ -6042,6 +6056,8 @@ pub(super) async fn h2_relay_h2_streaming(
                             content_type.as_deref(),
                             content_length,
                             header(b"content-encoding").as_deref(),
+                            s,
+                            headers.iter().map(|(n, v)| (n.as_ref(), v.as_ref())),
                         )
                     };
                     h2_append_base_headers(&mut headers, true);

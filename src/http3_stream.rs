@@ -1504,6 +1504,8 @@ async fn relay_h2_stream(
                             content_type.as_deref(),
                             content_length,
                             content_encoding,
+                            status,
+                            headers.iter().map(|(n, v)| (n.as_ref(), v.as_ref())),
                         )
                     };
                     if let Some(enc) = should_compress {
@@ -1613,6 +1615,7 @@ fn set_compressed_headers(headers: &mut RespHeaders, enc: Option<AcceptedEncodin
         !n.eq_ignore_ascii_case(b"content-length") && !n.eq_ignore_ascii_case(b"content-encoding")
     });
     if let Some(enc) = enc {
+        crate::config::weaken_etags(headers);
         headers.push((
             Bytes::from_static(b"content-encoding"),
             Bytes::from_static(enc.as_header_value()),
@@ -2083,6 +2086,8 @@ async fn stream_response(
             parsed.content_type.as_deref(),
             parsed.content_length,
             parsed.content_encoding.as_deref(),
+            status,
+            parsed.headers.iter().map(|(n, v)| (n.as_ref(), v.as_ref())),
         )
     };
 

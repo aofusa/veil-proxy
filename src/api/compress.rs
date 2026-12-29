@@ -7,7 +7,10 @@
 //! is not compressed costs one header lookup.
 
 use super::response::Response;
-use crate::config::{AcceptedEncoding, CompressionConfig};
+use crate::config::{
+    header_forbids_compression, status_forbids_compression, weaken_etags, AcceptedEncoding,
+    CompressionConfig,
+};
 use bytes::Bytes;
 
 /// The compression `[api] compression = true` gives handler routes without their own `[route.compression]`.
@@ -82,8 +85,8 @@ pub(crate) fn accept_encoding(headers: &[(Bytes, Bytes)]) -> Option<Bytes> {
 /// Whether the response may be compressed at all (status, opt-out, `Content-Encoding`, `Cache-Control:
 /// no-transform`, content type and, for buffered bodies, `min_size`).
 fn eligible(resp: &Response, cfg: &CompressionConfig) -> bool {
-    let s = resp.status;
-    if resp.no_compress || s < 200 || s == 204 || s == 206 || s == 304 || resp.upgrade.is_some() {
+    // B-1266・B-1267: ステータスとヘッダの決まりは中継・静的配信（`should_compress`）と同じ
+    if resp.no_compress || status_forbids_compression(resp.status) || resp.upgrade.is_some() {
         return false;
     }
     if resp.stream.is_none() && resp.body.len() < cfg.min_size.max(1) {
@@ -91,16 +94,7 @@ fn eligible(resp: &Response, cfg: &CompressionConfig) -> bool {
     }
     let mut ct: Option<&[u8]> = None;
     for (n, v) in &resp.headers {
-        if n.eq_ignore_ascii_case(b"content-encoding") {
-            return false;
-        }
-        if n.eq_ignore_ascii_case(b"cache-control")
-            && v.windows(12)
-                .any(|w| w.eq_ignore_ascii_case(b"no-transform"))
-        {
-            return false;
-        }
-        if n.eq_ignore_ascii_case(b"content-range") {
+        if n.eq_ignore_ascii_case(b"content-encoding") || header_forbids_compression(n, v) {
             return false;
         }
         if n.eq_ignore_ascii_case(b"content-type") {
@@ -180,15 +174,7 @@ fn encoded_headers(resp: &mut Response, enc: crate::config::AcceptedEncoding) {
         Bytes::from_static(enc.as_header_value()),
     ));
     add_vary(resp);
-    // 強い ETag は表現（バイト列）ごとなので、圧縮した表現には弱い ETag を付ける（RFC 9110 8.8.3）
-    for (n, v) in resp.headers.iter_mut() {
-        if n.eq_ignore_ascii_case(b"etag") && !v.starts_with(b"W/") {
-            let mut w = Vec::with_capacity(v.len() + 2);
-            w.extend_from_slice(b"W/");
-            w.extend_from_slice(v);
-            *v = Bytes::from(w);
-        }
-    }
+    weaken_etags(&mut resp.headers);
 }
 
 fn add_vary(resp: &mut Response) {

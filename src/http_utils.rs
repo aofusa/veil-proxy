@@ -2231,6 +2231,15 @@ pub(crate) fn status_reason_phrase(status: u16) -> &'static str {
     }
 }
 
+/// HTTP/1.1 の応答の先頭（空行まで）のヘッダの行を（名前, 値）で返す。ステータスの行は飛ばす。確保しない。
+/// 構文の検査はしないので、`httparse` を通った先頭にだけ使う
+pub(crate) fn h1_head_fields(head: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
+    head.split(|&b| b == b'\n').skip(1).filter_map(|line| {
+        let colon = line.iter().position(|&b| b == b':')?;
+        Some((&line[..colon], line[colon + 1..].trim_ascii()))
+    })
+}
+
 /// ヘッダーから特定のヘッダー値を抽出
 pub(crate) fn extract_header_value<'a>(
     header_data: &'a [u8],

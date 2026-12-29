@@ -139,6 +139,9 @@ Regardless of these settings, veil never compresses:
 - `text/event-stream` (Server-Sent Events). Compressing needs the whole body, and an event stream never ends, so it is always streamed as-is.
 - Responses whose `Content-Length` is above 64 MiB. They are streamed uncompressed.
 - Static files (`type = "File"`) larger than 8 MiB. They are sent uncompressed, since compressing reads the whole file for every request (HTTP/1.1 sends them with `sendfile`; HTTP/2 and HTTP/3 send them in pieces).
+- Partial responses (status 206, or any response with `Content-Range`) and responses from a backend with `Cache-Control: no-transform`. They are forwarded as they are.
+
+A compressed response carries a weak `ETag` (`W/"..."`), also when the backend sent a strong one.
 
 At most 256 MiB of static files are read for compression at the same time across the process; beyond that, a file is
 sent uncompressed. Files up to 64 KiB and files served from the static content cache do not count, and files up to
