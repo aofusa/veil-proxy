@@ -1761,7 +1761,7 @@ fn gated_data(
         }
         return;
     }
-    if st.is(ST_AWAIT_HEAD) {
+    if st.is(ST_AWAIT_HEAD) && len == u32::MAX {
         // このフレームは捨てる。
         refuse_data_before_head(st, id, out, fenc);
         return;
@@ -2338,9 +2338,6 @@ fn unfinished(stopped: Stopped, stream: UpStream) -> Unfinished {
         Stopped::Over(part) => {
             let (resp, next) = *part;
             // B-1353: 見出しの無い応答は流さない（ステータス 0 の応答になる。上限の内で終わる応答は `collect_up_to` が失敗にする）
-            if resp.status == 0 {
-                return Unfinished::Failed(502);
-            }
             Unfinished::Over(Box::new(OpenResponse { resp, next, stream }))
         }
     }

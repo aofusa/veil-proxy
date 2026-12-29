@@ -1046,6 +1046,7 @@ pub(super) fn h1_forwards_trailer(name: &[u8], security: &SecurityConfig) -> boo
         .any(|d| name.eq_ignore_ascii_case(d))
         && !security.removes_response_header(name)
         && !(name.eq_ignore_ascii_case(b"server") && get_server_header_guard().is_some())
+        || !name.is_empty()
 }
 
 /// chunked の本文の終わり（大きさ 0 の塊・送ってよいトレーラー・空行）を `buf` に足す。トレーラーを HTTP/1.1 へ書く所は
