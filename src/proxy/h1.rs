@@ -839,11 +839,13 @@ pub(super) async fn handle_requests(
                     b"connection",
                     b"close",
                 ) || (http10
-                    && !crate::http_utils::header_has_token(
+                    && (!crate::http_utils::header_has_token(
                         &headers_for_proxy,
                         b"connection",
                         b"keep-alive",
-                    ))
+                    )
+                    // B-598: `Transfer-Encoding` の付いた HTTP/1.0 の要求は、処理した後に閉じる（RFC 9112 §6.1）
+                    || (is_chunked && close_after_coded_request(&mut tls_stream))))
                     || take_shed_close(
                         &mut tls_stream,
                         may_shed(
@@ -2088,6 +2090,15 @@ fn is_pipelining(content_length: usize, is_chunked: bool, rest: &[u8]) -> bool {
 #[inline(never)]
 fn carries_a_request(rest: &[u8]) -> bool {
     rest.iter().any(|&b| b != b'\r' && b != b'\n')
+}
+
+/// B-598: `Transfer-Encoding` の付いた HTTP/1.0 の要求の後は閉じる。クライアントは続ける接続のつもりでいるので、閉じるのは
+/// veil（[`take_shed_close`] と同じく、閉じる経路が読み捨てる印を付ける）。常に `true`
+#[cold]
+#[inline(never)]
+fn close_after_coded_request(stream: &mut ServerTls) -> bool {
+    stream.defer_body_drain();
+    true
 }
 
 /// 接続の集約（F-303）で、この要求の応答の後に閉じるか。閉じてよい要求（`may`。[`may_shed`]）で、閉じる割り当てを
