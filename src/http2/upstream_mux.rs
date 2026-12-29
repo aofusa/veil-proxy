@@ -2264,6 +2264,7 @@ pub(crate) struct OpenResponse {
 
 impl Unfinished {
     /// 上限までに終わらなかった応答も失敗とみなす呼び出し側（`LIMIT` が溜める量の上限そのもの）が返すステータス。
+    #[cfg(any(feature = "http3", feature = "handler"))]
     pub(crate) fn status(&self) -> u16 {
         match self {
             Unfinished::Failed(status) => *status,
