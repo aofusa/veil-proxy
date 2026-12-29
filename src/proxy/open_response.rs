@@ -288,7 +288,8 @@ const _: () = assert!(RELAY_BATCH_CHUNKS + 2 <= BATCH_IOV);
 ///
 /// 長さは上流の `content-length`、無ければ chunked（トレーラーは chunked のトレーラー部へ）。見出しは最初の本文と 1 回で
 /// 書く。もう届いている上流の断片は、[`RELAY_BATCH_CHUNKS`] 個・[`RELAY_BATCH_BYTES`] までまとめて 1 回で書く（chunked なら
-/// まとめた分が 1 つの塊）。見出しを書いた後の失敗は、接続を閉じて切り詰めを示す。
+/// まとめた分が 1 つの塊）。何も書く前の上流の失敗は 502（保存した応答があればそれ）、見出しを書いた後の失敗は、接続を
+/// 閉じて切り詰めを示す。
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn h1_relay_open_response(
     mut client_stream: ServerTls,
@@ -297,7 +298,7 @@ pub(super) async fn h1_relay_open_response(
     security: &SecurityConfig,
     #[cfg(feature = "wasm")] wasm_modules: &crate::wasm_plugin_config::WasmModules,
     client_conn: ClientConn,
-    cache: Option<&mut CacheSaveContext>,
+    mut cache: Option<&mut CacheSaveContext>,
 ) -> Option<(ServerTls, u16, u64, bool)> {
     let mut client_wants_close = client_conn.close();
     let OpenResponse { resp, next, stream } = *open;
@@ -376,8 +377,8 @@ pub(super) async fn h1_relay_open_response(
             _ => Some((client_stream, status, 0, true)),
         };
     }
-    let mut cache = capture_head(
-        cache,
+    let mut capture = capture_head(
+        cache.as_deref_mut(),
         &resp,
         #[cfg(feature = "wasm")]
         wasm_modules,
@@ -438,7 +439,7 @@ pub(super) async fn h1_relay_open_response(
         let mut total = chunk.len();
         batch
             .body
-            .push(cache_lookup::capture(cache.as_deref_mut(), chunk));
+            .push(cache_lookup::capture(capture.as_deref_mut(), chunk));
         // B-1363: もう届いている断片を、上限までまとめる（待たない）
         let mut overrun = false;
         while batch.body.len() < RELAY_BATCH_CHUNKS && total < RELAY_BATCH_BYTES {
@@ -464,7 +465,7 @@ pub(super) async fn h1_relay_open_response(
             total += more.len();
             batch
                 .body
-                .push(cache_lookup::capture(cache.as_deref_mut(), more));
+                .push(cache_lookup::capture(capture.as_deref_mut(), more));
         }
         if chunked {
             push_chunk_size_line(&mut batch.head, total);
@@ -484,6 +485,12 @@ pub(super) async fn h1_relay_open_response(
         }
     };
     if !complete {
+        // B-1354: 1 バイトも書いていない（見出しも手元に在る）なら、空の応答で閉じずに 502（保存した応答があればそれ）。
+        // 応答ヘッダの段で待つ Wasm のルートは、待つ間に届いた上流のリセットをここで見る
+        if sent == 0 && !batch.head.is_empty() {
+            return write_gateway_error(client_stream, 502, cache.as_deref(), security, false)
+                .await;
+        }
         // 切り詰めた本文を正常な終わりに見せない（close_notify も送らない。F-284）
         client_stream.skip_close_notify();
         return Some((client_stream, status, head_len + sent, true));
@@ -510,7 +517,7 @@ pub(super) async fn h1_relay_open_response(
         }
     }
     if trailers.is_none() {
-        if let Some(ctx) = cache {
+        if let Some(ctx) = capture {
             ctx.save_to_cache().await;
         }
     }

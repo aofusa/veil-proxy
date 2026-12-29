@@ -109,6 +109,14 @@ fn respond<I: Write>(io: &mut I, stream: u32, mode: &str, gate: &Gate) -> std::i
             out.clear();
             data_frame(&mut out, stream, true, b"late");
         }
+        // 見出しだけを送り、合図の後にストリームをリセットする
+        "head-reset" => {
+            headers_frame(&mut out, stream, false, true, &[bytes]);
+            send(io, &out)?;
+            gate.wait();
+            out.clear();
+            frame(&mut out, 3, 0, stream, &2u32.to_be_bytes());
+        }
         // `length`: 長さを約束して 2 つに分ける。`plain`: 長さを付けない圧縮の対象の型を 2 つに分ける
         "length" | "plain" => {
             if mode == "length" {
@@ -616,5 +624,91 @@ fn b1354_routes_that_need_the_whole_body_still_collect_it() {
         assert!(head.contains("\r\ncontent-length: "), "{path}: {head}");
         let encoded = head.contains("\r\ncontent-encoding: zstd");
         assert_eq!(decode(path, encoded, body), whole, "{path}");
+    }
+}
+
+/// Wasm のルートの台: `/pause`（応答ヘッダの段で上流 `hold` へ `http_call` を出して待つ）
+#[cfg(feature = "wasm")]
+mod wasm_routes {
+    use super::super::b950_http_call_tests::{get_headers, spawn_upstream as spawn_h1_upstream};
+    use super::*;
+
+    /// 応答ヘッダの段で `hold` へ `http_call` を出して Pause し、応答が来たら再開するモジュール
+    fn pause_module() -> String {
+        let (hex, len) = get_headers("/");
+        format!(
+            r#"(module
+  (import "env" "proxy_http_call"
+    (func $call (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_continue_stream" (func $continue (param i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 32) "hold")
+  (data (i32.const 256) "{hex}")
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_response_headers") (param i32 i32 i32) (result i32)
+    (if (call $call (i32.const 32) (i32.const 4) (i32.const 256) (i32.const {len})
+        (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 20000) (i32.const 128))
+      (then unreachable))
+    (i32.const 1))
+  (func (export "proxy_on_http_call_response") (param i32 i32 i32 i32 i32)
+    (drop (call $continue (i32.const 1))))
+)"#
+        )
+    }
+
+    fn wasm_env() -> Env {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = write_self_signed(dir.path());
+        let gate = Arc::new(Gate::default());
+        let clear = spawn_upstream(None, gate.clone());
+        // veil は応答ヘッダの段でここを呼んで待つ（流す道に入った後）。上流にリセットさせ、届く間を置いて答える
+        let signal = gate.clone();
+        let hold = spawn_h1_upstream(move |mut s, _| {
+            signal.open();
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        });
+        let ports = Ports::alloc();
+        let mut config = listeners_toml(ports, &cert, &key);
+        config.push_str("\n[wasm]\nenabled = true\n");
+        for (name, wat) in [("pause", pause_module())] {
+            let file = dir.path().join(format!("{name}.wat"));
+            std::fs::write(&file, wat).unwrap();
+            config.push_str(&format!(
+                "\n[[wasm.modules]]\nname = \"{name}\"\npath = \"{}\"\n[wasm.modules.capabilities]\n\
+                 allow_http_calls = true\n",
+                tp(&file)
+            ));
+        }
+        config.push_str(&format!(
+            "\n[upstreams.\"hold\"]\nservers = [\"http://127.0.0.1:{hold}\"]\n\
+             \n[[route]]\nmodules = [\"pause\"]\n[route.conditions]\npath = \"/pause\"\n\
+             [route.action]\ntype = \"Proxy\"\nurl = \"http://127.0.0.1:{clear}/\"\nuse_h2c = true\n"
+        ));
+        let veil = spawn_config(dir.path(), ports, &config);
+        Env {
+            _dir: dir,
+            veil,
+            ports,
+            gate,
+        }
+    }
+
+    /// 応答ヘッダの段で外部の呼び出しを待つ間に上流がストリームをリセットしても、何も書いていないので 502 を返す
+    /// （空の応答で閉じない）
+    #[test]
+    fn b1354_h1_a_reset_before_anything_is_written_is_a_502() {
+        let env = wasm_env();
+        let mut r = H1Resp::get(&env, "/pause", "head-reset");
+        r.until_close();
+        assert!(
+            r.raw.starts_with(b"HTTP/1.1 502 "),
+            "{:?}\n{}",
+            String::from_utf8_lossy(&r.raw),
+            env.veil.log()
+        );
     }
 }
