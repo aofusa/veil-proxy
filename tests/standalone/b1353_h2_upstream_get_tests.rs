@@ -73,7 +73,7 @@ struct Seen {
 /// トレーラーを付ける、`T` = 枠・認証などの欄を混ぜたトレーラーを付ける、`p` = `text/plain`（無ければ圧縮の対象で
 /// ない型）、`m` = `cache-control: max-age=1`、`x` = 半分を送り、クライアントが見出しを受けたらリセットする、`X` = 半分を
 /// 送ってすぐリセットする。`x-status` はステータス、`x-decl` は本文の長さと無関係に宣言する `content-length`（`,` で
-/// 区切った数だけ行にする）
+/// 区切った数だけ行にする）。`s` = 半分を送り、ストリームを開いたまま送るのをやめる
 async fn serve<I>(io: I, block: Arc<Vec<u8>>, seen: Arc<Seen>)
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -120,7 +120,8 @@ where
                 return;
             };
             let cut_off = flags.contains('x') || flags.contains('X');
-            let stop = if cut_off { len / 2 } else { len };
+            let stall = flags.contains('s');
+            let stop = if cut_off || stall { len / 2 } else { len };
             let mut at = 0;
             while at < stop {
                 let off = at % PERIOD;
@@ -140,7 +141,10 @@ where
                 }
                 seen.sent.fetch_add(n, Ordering::Relaxed);
             }
-            if cut_off {
+            if stall {
+                // 試験のクライアントが止まりを見分けるより長く持つ（`tx` を捨てるとリセットになる）
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            } else if cut_off {
                 // `x`: クライアントが見出しを受ける（veil が本文を受けて流し始めた）まで待つ。h2 はリセットで送る前の
                 // データを捨てるので、時間でなく合図で切る。`X` は待たない（半分はストリームの受信ウィンドウより大きいので、
                 // 送り終えた時点で veil は見出しと本文の先を受けている）
@@ -439,6 +443,107 @@ pub(super) fn get(env: &Env, proto: Proto, path: &str, len: usize, flags: &str) 
     fetch(proto, env.ports, "GET", path, &headers, b"")
 }
 
+/// 大きい本文の取得で、次の進み（接続・見出し・本文の断片）を待つ上限
+const STALL: Duration = Duration::from_secs(15);
+/// 大きい本文の取得の全体の上限（終わらない試験にしないための緩い値）
+const LARGE_LIMIT: Duration = Duration::from_secs(600);
+
+/// `f` の完了を `stall` の間だけ待つ。`received` / `len` は、止まった場所を失敗の文に書くため
+async fn progress<T, E: std::fmt::Display>(
+    f: impl std::future::Future<Output = Result<T, E>>,
+    stall: Duration,
+    received: usize,
+    len: usize,
+) -> Result<T, String> {
+    match tokio::time::timeout(stall, f).await {
+        Ok(r) => r.map_err(|e| format!("{e} after {received} of {len} bytes")),
+        Err(_) => Err(format!(
+            "stalled: no data for {} s after {received} of {len} bytes",
+            stall.as_secs()
+        )),
+    }
+}
+
+/// HTTP/2 の GET。期限は全体の秒数でなく、進みが無い時間（`stall`）で見る。全体は [`LARGE_LIMIT`] まで
+fn h2_get_by_progress(
+    env: &Env,
+    tls: bool,
+    path: &str,
+    len: usize,
+    flags: &str,
+    stall: Duration,
+) -> Result<HttpResponse, String> {
+    let port = if tls { env.ports.tls } else { env.ports.clear };
+    let request = h2_request(
+        tls,
+        port,
+        "GET",
+        path,
+        &[
+            ("x-len".to_string(), len.to_string()),
+            ("x-flags".to_string(), flags.to_string()),
+            ("accept-encoding".to_string(), "zstd".to_string()),
+        ],
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut received = Vec::new();
+    let run = async {
+        let mut client = progress(h2_connect(tls, port), stall, 0, len).await?;
+        let (response, _) = client
+            .send_request(request, true)
+            .map_err(|e| e.to_string())?;
+        let response = progress(response, stall, 0, len).await?;
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(n, v)| {
+                (
+                    n.as_str().to_string(),
+                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        let mut body = response.into_body();
+        loop {
+            let next = async { body.data().await.transpose() };
+            let Some(chunk) = progress(next, stall, received.len(), len).await? else {
+                break;
+            };
+            let _ = body.flow_control().release_capacity(chunk.len());
+            received.extend_from_slice(&chunk);
+        }
+        Ok::<_, String>((status, headers))
+    };
+    let done = rt.block_on(async { tokio::time::timeout(LARGE_LIMIT, run).await });
+    match done {
+        Ok(r) => r.map(|(status, headers)| HttpResponse {
+            status,
+            headers,
+            body: received,
+        }),
+        Err(_) => Err(format!(
+            "too slow: {} of {len} bytes in {} s",
+            received.len(),
+            LARGE_LIMIT.as_secs()
+        )),
+    }
+}
+
+/// [`get`] の大きい本文の版。HTTP/2 は進みが無い時間で期限を見る（HTTP/1.1 の [`get`] は、もともと読み 1 回ごとの期限）
+fn get_large(env: &Env, proto: Proto, path: &str, len: usize, flags: &str) -> HttpResponse {
+    match proto {
+        Proto::H2c | Proto::H2Tls => {
+            h2_get_by_progress(env, proto == Proto::H2Tls, path, len, flags, STALL)
+                .unwrap_or_else(|e| panic!("{proto:?} GET {path}: {e}\n{}", env.veil.log()))
+        }
+        Proto::H1 | Proto::H3 => get(env, proto, path, len, flags),
+    }
+}
+
 /// HTTP/2 の応答の見出しの後の、届いた本文の長さ・トレーラー・終わり方（`Err` はリセットなどの誤り）
 pub(super) struct H2Tail {
     pub(super) status: u16,
@@ -601,10 +706,33 @@ fn b1353_responses_over_64_mib_arrive_whole() {
         (Proto::H1, "/h2c", ""),
     ] {
         let case = format!("{proto:?} {path} flags={flags:?}");
-        let r = get(&env, proto, path, LEN, flags);
+        let r = get_large(&env, proto, path, LEN, flags);
         assert_eq!(r.status, 200, "{case}\n{}", env.veil.log());
         check_body(&r.body, LEN).unwrap_or_else(|e| panic!("{case}: {e}"));
     }
+}
+
+/// 大きい本文の取得の期限（[`get_large`]）は、本文の途中で止まった応答を失敗にする
+#[test]
+fn b1353_the_large_body_fetch_reports_a_stalled_response() {
+    const LEN: usize = 4 * T;
+    let env = env();
+    let stall = Duration::from_secs(5);
+    let error = match h2_get_by_progress(&env, true, "/h2c", LEN, "s", stall) {
+        Ok(r) => panic!("the response completed with {} bytes", r.body.len()),
+        Err(e) => e,
+    };
+    assert!(
+        error.starts_with("stalled: no data for 5 s after ")
+            && error.ends_with(&format!(" of {LEN} bytes")),
+        "{error}\n{}",
+        env.veil.log()
+    );
+    assert!(
+        !error.contains("after 0 of"),
+        "no body arrived before the stall: {error}\n{}",
+        env.veil.log()
+    );
 }
 
 /// トレーラーは、まとめて送る応答でも、流す応答でも届く
