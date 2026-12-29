@@ -986,18 +986,14 @@ mod b598_failed_first_write_tests {
         assert!(client.skips_close_notify());
     }
 
+    /// 平文の上流
     #[test]
-    fn b598_a_failed_first_write_skips_close_notify() {
+    fn b598_failed_first_write_from_a_plain_upstream_skips_close_notify() {
         if !runtime_available() {
             eprintln!("io_uring unavailable; skipping");
             return;
         }
         crate::runtime::block_on(async {
-            let compression = CompressionConfig::default();
-            let security = SecurityConfig::default();
-            let accept = crate::config::ClientAccept::default();
-
-            // 平文の上流
             let mut client = gone_client().await;
             assert!(!client.skips_close_notify());
             let (mut backend, mut peer) = util::plain_pair();
@@ -1005,18 +1001,27 @@ mod b598_failed_first_write_tests {
             let relay = transfer_response_with_compression(
                 &mut backend,
                 &mut client,
-                &compression,
-                accept,
+                &CompressionConfig::default(),
+                crate::config::ClientAccept::default(),
                 None,
-                &security,
+                &SecurityConfig::default(),
                 Default::default(),
                 false,
                 ClientConn::default(),
             )
             .await;
             assert_marked(relay, &client);
+        });
+    }
 
-            // TLS の上流
+    /// TLS の上流
+    #[test]
+    fn b598_failed_first_write_from_a_tls_upstream_skips_close_notify() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
             let mut client = gone_client().await;
             let (session, mut server, _) = util::handshake(0);
             server.writer().write_all(RESPONSE).unwrap();
@@ -1028,9 +1033,9 @@ mod b598_failed_first_write_tests {
             let relay = super::super::https::transfer_https_response_with_compression(
                 &mut backend,
                 &mut client,
-                &compression,
-                accept,
-                &security,
+                &CompressionConfig::default(),
+                crate::config::ClientAccept::default(),
+                &SecurityConfig::default(),
                 Default::default(),
                 false,
                 ClientConn::default(),
@@ -1038,8 +1043,17 @@ mod b598_failed_first_write_tests {
             )
             .await;
             assert_marked(relay, &client);
+        });
+    }
 
-            // 溜めずに流す応答
+    /// `mode = "adaptive"` の、溜めずに流す応答
+    #[test]
+    fn b598_failed_first_write_of_an_adaptive_route_skips_close_notify() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
             let mut client = gone_client().await;
             let (mut backend, mut peer) = util::plain_pair();
             peer.write_all(RESPONSE).unwrap();
@@ -1057,7 +1071,7 @@ mod b598_failed_first_write_tests {
                 0,
                 &buffering,
                 None,
-                &security,
+                &SecurityConfig::default(),
                 #[cfg(feature = "wasm")]
                 &Default::default(),
                 #[cfg(feature = "wasm")]
