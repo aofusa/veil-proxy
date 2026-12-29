@@ -1390,9 +1390,31 @@ pub enum Readmit {
     },
 }
 
+/// 上流への TLS の設定の通し番号（プロセス全体で 1 から。使い回さない。0 は平文）。上流の接続のプールの鍵に使う。
+///
+/// 番地で見分けると、解放された設定の番地に置かれた別の設定が、古い条件（CA・SAN・版・自分の証明書）で張った接続を
+/// 引く。複製できない型にして、2 つの設定が同じ番号を持たないようにする。
+// B-1380
+#[derive(Debug)]
+pub struct TlsId(u64);
+
+impl TlsId {
+    /// 次の番号を採る（設定を作る時だけ。ワーカー間で共有する書き込み）
+    pub fn issue() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        TlsId(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub fn get(&self) -> u64 {
+        self.0
+    }
+}
+
 /// 上流への TLS（mTLS のクライアント側）。ALPN ごとに rustls の設定を持つ。
 #[derive(Debug)]
 pub struct UpstreamTls {
+    pub id: TlsId,
     pub sni: String,
     pub san_matchers: Vec<SanMatcher>,
     /// xDS の ALPN（TCP の転送で使う）

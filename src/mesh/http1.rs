@@ -2756,6 +2756,7 @@ mod tests {
         // 上流のクラスタ（TLS・HTTP/1.1）へ全部の要求を送るルート
         let cluster = Arc::new(ClusterSlot::new("b661"));
         let tls = Arc::new(UpstreamTls {
+            id: TlsId::issue(),
             sni: "localhost".into(),
             san_matchers: Vec::new(),
             tcp: client_cfg.clone(),

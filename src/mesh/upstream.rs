@@ -15,12 +15,12 @@ use crate::runtime::tcp::TcpStream;
 use crate::runtime::{IoBuf, IoBufMut};
 use bytes::Bytes;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::hash_map::{Entry, HashMap};
 use std::io;
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 pub type ClientTls = crate::pool::ClientTls;
@@ -922,8 +922,8 @@ pub fn negotiated_h2(io: &UpIo) -> bool {
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct PoolKey {
     addr: SocketAddr,
-    /// TLS の設定（`Arc` のポインタ。平文は 0）
-    tls: usize,
+    /// TLS の設定（[`TlsId`]。平文は 0）
+    tls: u64,
     bind: Option<SocketAddr>,
     /// 内部リスナー経由（HBONE のトンネル）か
     internal: bool,
@@ -934,7 +934,7 @@ struct PoolKey {
 fn pool_key(p: &Picked) -> PoolKey {
     PoolKey {
         addr: p.addr,
-        tls: p.tls.as_ref().map_or(0, |t| Arc::as_ptr(t) as usize),
+        tls: p.tls.as_ref().map_or(0, |t| t.id.get()),
         bind: p.cfg.bind,
         internal: p.endpoint().is_some_and(|e| e.internal.is_some()),
         sni: p.sni.clone(),
@@ -944,16 +944,98 @@ fn pool_key(p: &Picked) -> PoolKey {
 struct Idle {
     io: UpIo,
     since: Instant,
+    /// 返したクラスタのアイドルの期限
+    timeout: Duration,
     uses: u32,
 }
 
+/// 1 つの鍵の下のアイドルの接続
+struct H1Slot {
+    idle: Vec<Idle>,
+    /// 鍵の TLS の設定（平文は `None`）。解放されたら、この鍵はもう引かれない
+    tls: Option<Weak<UpstreamTls>>,
+}
+
 thread_local! {
-    static H1_POOL: RefCell<HashMap<PoolKey, Vec<Idle>>> = RefCell::new(HashMap::new());
+    static H1_POOL: RefCell<HashMap<PoolKey, H1Slot>> = RefCell::new(HashMap::new());
     static H2_POOL: RefCell<HashMap<PoolKey, Vec<Rc<crate::http2::upstream_mux::H2Mux>>>> =
         RefCell::new(HashMap::new());
+    /// このワーカーの見回り（[`watch_pools`]）が居るか
+    static WATCHING: Cell<bool> = const { Cell::new(false) };
 }
 
 const H1_POOL_MAX: usize = 128;
+
+/// プールの見回りの間隔。もう引かれない接続を閉じるのは、HTTP/1.1 の、TLS の設定が解放された接続ならその後のこの時間まで、
+/// ほかはアイドルの期限の後のこの時間まで。
+pub(super) const SWEEP_EVERY: Duration = Duration::from_secs(10);
+
+/// 見回りが居る間の印（タスクがどう終わっても下ろす）
+struct Watching;
+
+impl Drop for Watching {
+    fn drop(&mut self) {
+        let _ = WATCHING.try_with(|w| w.set(false));
+    }
+}
+
+/// このワーカーのプールの見回りが居なければ始める。取り出しと返却は同じ鍵の下しか見ないので、消えたエンドポイント・
+/// 置き換わった TLS の設定の接続は、見回りだけが片付ける。プールに鍵を足した時（要求ごとではない）に呼ぶ。プールが全部空に
+/// なれば終わる。
+// B-1384
+#[cold]
+#[inline(never)]
+pub(super) fn watch_pools() {
+    if WATCHING.replace(true) {
+        return;
+    }
+    let watching = Watching;
+    crate::runtime::spawn(async move {
+        let _watching = watching;
+        // 試験は 10 秒を待たない
+        let every = if cfg!(test) {
+            Duration::from_millis(50)
+        } else {
+            SWEEP_EVERY
+        };
+        loop {
+            crate::runtime::time::sleep(every).await;
+            if !sweep_pools(Instant::now()) {
+                return;
+            }
+        }
+    });
+}
+
+/// 期限を過ぎた HTTP/1.1 の接続・解放された TLS の設定の HTTP/1.1 の接続・終わった HTTP/2 の接続の控えを捨て、空になった鍵を
+/// 消す。まだ何か残っていれば真。
+///
+/// 終わっていない HTTP/2 の接続には触らない: 解放された設定の鍵は引かれないので新しいストリームは載らず、処理中のストリームが
+/// 終われば、接続が自分のアイドルの期限（`H2Mux::start` に渡した物）で閉じる。
+pub(super) fn sweep_pools(now: Instant) -> bool {
+    let h1 = H1_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        pool.retain(|_, s| {
+            if s.tls.as_ref().is_some_and(|t| t.strong_count() == 0) {
+                return false;
+            }
+            s.idle
+                .retain(|i| now.saturating_duration_since(i.since) < i.timeout);
+            !s.idle.is_empty()
+        });
+        !pool.is_empty()
+    });
+    let h2 = H2_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        pool.retain(|_, v| {
+            v.retain(|m| !m.is_dead());
+            !v.is_empty()
+        });
+        !pool.is_empty()
+    });
+    let hbone = super::hbone::sweep();
+    h1 || h2 || hbone
+}
 
 /// 平文の接続が相手に閉じられていないか（未読のデータがあれば使わない。B-93 と同じ考え方）。
 fn still_open(io: &UpIo) -> bool {
@@ -974,7 +1056,7 @@ pub fn h1_take(p: &Picked) -> Option<(UpIo, u32)> {
     let idle_timeout = p.cfg.idle_timeout;
     H1_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
-        let v = pool.get_mut(&key)?;
+        let v = &mut pool.get_mut(&key)?.idle;
         while let Some(i) = v.pop() {
             if i.since.elapsed() >= idle_timeout {
                 continue;
@@ -1004,11 +1086,22 @@ pub fn h1_put(p: &Picked, io: UpIo, uses: u32) {
     let key = pool_key(p);
     H1_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
-        let v = pool.entry(key).or_default();
+        let v = match pool.entry(key) {
+            Entry::Occupied(e) => &mut e.into_mut().idle,
+            Entry::Vacant(e) => {
+                watch_pools();
+                let slot = H1Slot {
+                    idle: Vec::new(),
+                    tls: p.tls.as_ref().map(Arc::downgrade),
+                };
+                &mut e.insert(slot).idle
+            }
+        };
         if v.len() < H1_POOL_MAX {
             v.push(Idle {
                 io,
                 since: Instant::now(),
+                timeout: p.cfg.idle_timeout,
                 uses,
             });
         }
@@ -1018,15 +1111,16 @@ pub fn h1_put(p: &Picked, io: UpIo, uses: u32) {
 /// このスレッドのプールに在る HTTP/1.1 の接続を数えて捨てる（残すとスレッドの終わりに捨てられる）
 #[cfg(test)]
 pub(super) fn h1_pooled() -> usize {
-    H1_POOL.with(|pool| pool.borrow_mut().drain().map(|(_, v)| v.len()).sum())
+    H1_POOL.with(|pool| pool.borrow_mut().drain().map(|(_, s)| s.idle.len()).sum())
 }
 
 /// HTTP/2 の多重化接続を得る（空きのある既存の接続か、新しく張る）。
 pub(crate) async fn h2_mux(p: &Picked) -> io::Result<Rc<crate::http2::upstream_mux::H2Mux>> {
     let key = pool_key(p);
     let existing = H2_POOL.with(|pool| {
+        // 鍵は接続を張れてから足す（繋がらない宛先の鍵を残さない）
         let mut pool = pool.borrow_mut();
-        let v = pool.entry(key.clone()).or_default();
+        let v = pool.get_mut(&key)?;
         v.retain(|m| !m.is_dead());
         v.iter().find(|m| m.has_capacity()).cloned()
     });
@@ -1049,6 +1143,7 @@ pub(crate) async fn h2_mux(p: &Picked) -> io::Result<Rc<crate::http2::upstream_m
         mux.set_keep_host();
     }
     H2_POOL.with(|pool| pool.borrow_mut().entry(key).or_default().push(mux.clone()));
+    watch_pools();
     Ok(mux)
 }
 

@@ -6,7 +6,7 @@ use super::model::*;
 use super::refresh_tests::publish_internal;
 use super::route_condition_tests::no_runtime;
 use super::testing::{self, Opts};
-use super::upstream::{h1_put, h1_take, h2_mux, pool_keys, Picked, UpIo};
+use super::upstream::{h1_put, h1_take, h2_mux, pool_keys, sweep_pools, Picked, UpIo, SWEEP_EVERY};
 use crate::http2::frame::{Frame, FrameDecoder, FrameEncoder};
 use crate::http2::settings::defaults;
 use crate::http2::upstream_mux::{UpResp, UpStream};
@@ -19,7 +19,7 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// すぐ過ぎるアイドルの期限
 const SHORT: Duration = Duration::from_millis(100);
@@ -68,7 +68,7 @@ async fn closes(peer: &TcpStream, wait: Duration) -> bool {
 }
 
 async fn eventually(what: &str, done: impl Fn() -> bool) {
-    let start = std::time::Instant::now();
+    let start = Instant::now();
     while !done() {
         assert!(start.elapsed() < WAIT, "{what}");
         sleep(Duration::from_millis(5)).await;
@@ -355,6 +355,25 @@ fn b1384_expired_h1_connection_is_closed_without_a_lookup() {
             assert!(h1_take(&p).is_some(), "round {round}");
         });
     }
+}
+
+/// もう引かれない HTTP/1.1 の接続が閉じるまでの上限: アイドルの期限 + 見回りの間隔（10 秒）。期限の前には閉じない
+#[test]
+fn b1384_idle_connections_close_within_the_timeout_and_one_sweep() {
+    if no_runtime() {
+        return;
+    }
+    assert_eq!(SWEEP_EVERY, Duration::from_secs(10));
+    crate::runtime::block_on(async {
+        let (io, peer) = conn();
+        let before = Instant::now();
+        h1_put(&picked(unused_addr(), None, LONG), io, 1);
+        let after = Instant::now();
+        assert!(sweep_pools(before + LONG - Duration::from_millis(1)));
+        assert!(!closes(&peer, SHORT).await, "closed before the timeout");
+        sweep_pools(after + LONG);
+        assert!(closes(&peer, WAIT).await, "left open after the timeout");
+    });
 }
 
 /// HTTP/1.1: TLS の設定が解放されたら、アイドルの期限を待たずに閉じる。設定が在る間は閉じない

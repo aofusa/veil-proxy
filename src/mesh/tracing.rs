@@ -581,6 +581,7 @@ mod tests {
                 .with_no_client_auth(),
         );
         let tls = Arc::new(super::super::model::UpstreamTls {
+            id: super::super::model::TlsId::issue(),
             sni: "zipkin.test".into(),
             san_matchers: Vec::new(),
             tcp: client.clone(),

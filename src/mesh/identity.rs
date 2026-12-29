@@ -3215,6 +3215,7 @@ mod tests {
         let gen = trust_generation();
         let c = veil_client(roots_name, vec![SanMatcher::exact(URI_S)]);
         crate::mesh::model::UpstreamTls {
+            id: crate::mesh::model::TlsId::issue(),
             sni: ISTIO_SNI.into(),
             san_matchers: vec![SanMatcher::exact(URI_S)],
             tcp: c.clone(),

@@ -1007,6 +1007,7 @@ pub fn upstream_tls(ctx: &p::UpstreamTlsContext, auto_sni: bool) -> R<Arc<Upstre
         )
     };
     Ok(Arc::new(UpstreamTls {
+        id: TlsId::issue(),
         sni: ctx.sni.clone(),
         san_matchers: sans.clone(),
         tcp: mk(&tcp_alpn, by_sni)?,

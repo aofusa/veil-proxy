@@ -521,6 +521,7 @@ pub(crate) fn upstream_tls(cert: rustls::pki_types::CertificateDer<'static>) -> 
 /// どの使い道にも `cfg` を使う上流の TLS の設定（呼ぶたびに新しい設定）
 pub(crate) fn upstream_tls_with(cfg: Arc<rustls::ClientConfig>) -> Arc<UpstreamTls> {
     Arc::new(UpstreamTls {
+        id: TlsId::issue(),
         sni: "localhost".into(),
         san_matchers: Vec::new(),
         tcp: cfg.clone(),

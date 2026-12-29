@@ -1084,6 +1084,7 @@ fn tls_for(identity: &str, sni: &str) -> Option<Arc<UpstreamTls>> {
     };
     let plain = mk(&[])?;
     let t = Arc::new(UpstreamTls {
+        id: TlsId::issue(),
         sni: sni.to_string(),
         san_matchers: san.clone(),
         tcp: plain.clone(),

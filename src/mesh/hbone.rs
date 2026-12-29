@@ -126,8 +126,18 @@ pub async fn connect_internal(name: &str, dst: SocketAddr) -> io::Result<TcpStre
 }
 
 thread_local! {
-    /// 宛先の ztunnel（IP:15008）ごとの HTTP/2 接続
-    static HBONE_POOL: RefCell<HashMap<SocketAddr, Rc<H2Mux>>> = RefCell::new(HashMap::new());
+    /// 宛先の ztunnel（IP:15008）と TLS の設定（[`super::model::TlsId`]。平文は 0）ごとの HTTP/2 接続
+    static HBONE_POOL: RefCell<HashMap<(SocketAddr, u64), Rc<H2Mux>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// 終わった接続の控えを消す。まだ何か残っていれば真（ワーカーの見回り〈[`super::upstream::watch_pools`]〉が呼ぶ）。
+pub(super) fn sweep() -> bool {
+    HBONE_POOL.with(|p| {
+        let mut p = p.borrow_mut();
+        p.retain(|_, m| !m.is_dead());
+        !p.is_empty()
+    })
 }
 
 /// このスレッドのプールに在る接続の控えの数
@@ -151,9 +161,11 @@ async fn originate(tp: &super::model::TcpProxyCfg, dst: SocketAddr) -> io::Resul
         .ok_or_else(|| err(format!("cluster {} not ready", slot.name)))?;
     let target = SocketAddr::new(dst.ip(), cfg.port_override.unwrap_or(dst.port()));
     let authority = authority_of(tp.tunnel.as_deref().unwrap_or(""), dst);
+    // B-1381: 宛先だけで引くと、使われ続ける接続に、替わった TLS の設定（CA・SAN・版）がいつまでも効かない
+    let key = (target, cfg.tls_default.as_ref().map_or(0, |t| t.id.get()));
     let mux = match HBONE_POOL.with(|p| {
         p.borrow()
-            .get(&target)
+            .get(&key)
             .filter(|m| !m.is_dead() && m.has_capacity())
             .cloned()
     }) {
@@ -170,11 +182,8 @@ async fn originate(tp: &super::model::TcpProxyCfg, dst: SocketAddr) -> io::Resul
             };
             let io = super::upstream::connect(&picked, super::upstream::Alpn::H2).await?;
             let m = Rc::new(H2Mux::start(io, true, cfg.idle_timeout));
-            HBONE_POOL.with(|p| {
-                let mut p = p.borrow_mut();
-                p.retain(|_, m| !m.is_dead());
-                p.insert(target, m.clone());
-            });
+            HBONE_POOL.with(|p| p.borrow_mut().insert(key, m.clone()));
+            super::upstream::watch_pools();
             m
         }
     };
