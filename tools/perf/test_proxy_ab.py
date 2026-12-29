@@ -363,7 +363,7 @@ class H2UpstreamTest(unittest.TestCase):
     """F-395: `--h2-upstream` のルート・upstream・ケース。付けなければ構成は前と同じ"""
 
     NAMES = ["h1_h2cup_3b", "h1_h2cup_54k", "h1_h2cup4k_54k", "h1_h2cup512_54k",
-             "h2c_h2cup_3b", "h2c_h2cup_54k", "h2c_h2cup512_54k"]
+             "h2c_h2cup_3b", "h2c_h2cup_54k", "h2c_h2cup512_54k", "h1_h2cup_1m", "h2c_h2cup_1m"]
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -395,6 +395,24 @@ class H2UpstreamTest(unittest.TestCase):
         self.assertEqual(ports["h1_h2cup4k_54k"], 18083)
         self.assertEqual(ports["h2c_h2cup512_54k"], 18084)
         self.assertTrue(all(proxy_ab.h2_upstream_port(c[2]) is None for c in plain))
+        for name, tool, url in added:
+            if name.endswith("_1m"):
+                self.assertTrue(url.endswith("/u/1m.bin"), url)
+                self.assertEqual(proxy_ab.active_ports(name, tool, url), (proxy_ab.CLEAR, 18082))
+                self.assertFalse(proxy_ab.heavy_per_request(name))
+
+    def test_large_upstream_file_only_with_the_flag(self):
+        real = proxy_ab.subprocess.run
+        proxy_ab.subprocess.run = lambda *a, **kw: None  # 証明書は要らない
+        try:
+            for flag in (False, True):
+                work = self.work / str(flag)
+                work.mkdir()
+                proxy_ab.prepare(work, h2_upstream=flag)
+                self.assertEqual((work / "up" / "u" / "1m.bin").exists(), flag)
+            self.assertEqual((work / "up" / "u" / "1m.bin").stat().st_size, 1 << 20)
+        finally:
+            proxy_ab.subprocess.run = real
 
     def test_config_only_adds_the_upstreams_and_routes(self):
         plain, with_flag = self.config(), self.config(h2_upstream=True)
@@ -773,6 +791,150 @@ class WarmupTest(unittest.TestCase):
         finally:
             proxy_ab.warmup_cmd, proxy_ab.WARMUP_LIMIT_S = real_cmd, real_limit
         self.assertIn("warmup for c1 did not finish", err.getvalue())
+
+
+class HeavyRowTest(unittest.TestCase):
+    """B-1234: 1 要求が重い行（`_zproxy_1m`）は 1 接続 1 本。ほかの行は `--streams` のまま。"""
+
+    HEAVY = [("h2c_zproxy_1m", "h2load"), ("h2_zproxy_1m", "h2load"), ("h3_zproxy_1m", "h3load"),
+             ("h2c_zproxy_1m_br", "h2load"), ("h2c_zproxy_1m_zstd", "h2load"), ("h2c_zproxy_1m_nolen", "h2load")]
+    OTHER = [("h2c_zproxy_54k", "h2load"), ("h3_zproxy_3b", "h3load"), ("h2c_h2cup_1m", "h2load"),
+             ("h3_proxy_1m", "h3load")]
+
+    def args(self, h3load):
+        return types.SimpleNamespace(load_cpus="8-13", proxy_load_cpus="12-13", load_threads=6, proxy_load_threads=2,
+                                     conns=128, streams=10, h3load=h3load, post_body=Path("/tmp/post.bin"))
+
+    def test_streams_and_warmup_count(self):
+        url = "https://127.0.0.1:18443/zp/1m.html"
+        for h3load in ("/opt/h2load", "tools/perf/h3load"):
+            args = self.args(h3load)
+            for rows, streams, count in ((self.HEAVY, "1", "256"), (self.OTHER, "10", "25600")):
+                for name, tool in rows:
+                    cmd = proxy_ab.load_cmd(args, name, tool, url, 5)[0]
+                    self.assertEqual(cmd[cmd.index("-m") + 1], streams, name)
+                    # 先頭の `-c` は taskset のもの
+                    self.assertEqual(cmd[cmd.index("-c", cmd.index("-t")) + 1], "128", name)
+                    warm = proxy_ab.warmup_cmd(args, name, tool, url)[0]
+                    self.assertEqual(warm[warm.index("-m") + 1], streams, name)
+                    if "-D" in cmd:
+                        self.assertEqual(warm[warm.index("-n") + 1], count, name)
+                    else:
+                        self.assertNotIn("-n", warm, name)  # `tools/perf/h3load` は時間で止まる
+
+    def test_wrk_rows_are_unchanged(self):
+        args, url = self.args(None), "http://127.0.0.1:18080/zp/1m.html"
+        for name in ("h1_zproxy_1m", "h1tls_zproxy_1m", "h1_zproxy_1m_nolen"):
+            warm = proxy_ab.warmup_cmd(args, name, "wrk", url)[0]
+            self.assertEqual(warm, proxy_ab.load_cmd(args, name, "wrk", url, 1)[0], name)
+            self.assertEqual(warm[warm.index("-c", warm.index("-t")) + 1], "128", name)
+            self.assertNotIn("-m", warm, name)
+
+
+class WaitClosedTest(unittest.TestCase):
+    """止めた後の待ち（時計と `port_open` を差し替えて、実際には待たない）。"""
+
+    def wait(self, open_probes):
+        """始めの `open_probes` 回だけ開いている待ち受けで呼び、(戻り値, 眠った秒数の列, 標準エラー) を返す。"""
+        now, sleeps, probes = [100.0], [], [0]
+
+        def port_open(addr):
+            probes[0] += 1
+            return probes[0] <= open_probes
+
+        def sleep(secs):
+            sleeps.append(secs)
+            now[0] += secs
+
+        real = proxy_ab.port_open, proxy_ab.time
+        proxy_ab.port_open = port_open
+        proxy_ab.time = types.SimpleNamespace(monotonic=lambda: now[0], sleep=sleep)
+        try:
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                closed = proxy_ab.wait_closed("127.0.0.1:18080")
+        finally:
+            proxy_ab.port_open, proxy_ab.time = real
+        return closed, sleeps, err.getvalue()
+
+    def test_returns_at_once_when_closed(self):
+        self.assertEqual(self.wait(0), (True, [], ""))
+
+    def test_returns_as_soon_as_it_closes(self):
+        closed, sleeps, err = self.wait(3)
+        self.assertTrue(closed)
+        self.assertEqual(sleeps, [proxy_ab.CLOSE_POLL_S] * 3)
+        self.assertEqual(err, "")
+
+    def test_gives_up_at_the_limit(self):
+        closed, sleeps, err = self.wait(10 ** 9)
+        self.assertFalse(closed)
+        self.assertAlmostEqual(sum(sleeps), proxy_ab.CLOSE_LIMIT_S, delta=2 * proxy_ab.CLOSE_POLL_S)
+        self.assertIn("127.0.0.1:18080 is still open", err)
+
+
+class AvgBodyBytesTest(unittest.TestCase):
+    H2LOAD = ("requests: 600 total, 600 started, 500 done, 500 succeeded, 0 failed, 0 errored, 0 timeout\n"
+              "traffic: 105.20MB (110312000) total, 10.00KB (10240) headers (space savings 90.00%), "
+              "104.90MB (110000000) data\n")
+    WRK = "  1000 requests in 5.01s, 215.00MB read\nRequests/sec:    199.60\nTransfer/sec:     42.91MB\n"
+
+    def test_h2load(self):
+        for tool in ("h2load", "h3load"):
+            self.assertEqual(proxy_ab.avg_body_bytes(tool, self.H2LOAD, 500), 220000, tool)
+
+    def test_wrk(self):
+        self.assertEqual(proxy_ab.avg_body_bytes("wrk", self.WRK, 1000), round(215 * 1024 * 1024 / 1000))
+        self.assertEqual(proxy_ab.avg_body_bytes("wrk", "  2 requests in 1.00s, 300.00B read\n", 2), 150)
+
+    def test_nothing_to_report(self):
+        for tool, out, reqs in (("h2load", self.H2LOAD, 0), ("h2load", self.H2LOAD, None), ("wrk", self.WRK, 0),
+                                ("h2load", "finished in 5.00s, 1.00 req/s, 2B/s\n", 5), ("wrk", "", 5)):
+            self.assertIsNone(proxy_ab.avg_body_bytes(tool, out, reqs), (tool, reqs))
+
+
+class MeasureTest(unittest.TestCase):
+    """`measure` の 1 回（サーバ・負荷の道具は差し替える）: 止めた後に待ち、圧縮の行だけ本文の大きさを出す。"""
+
+    def measure(self, name):
+        calls = []
+        fakes = {
+            "port_open": lambda addr: False,
+            "wait_port": lambda *a: None,
+            "run_warmup": lambda *a: None,
+            "run_load": lambda *a: ((100.0, 0.0, 0, 0, 500), AvgBodyBytesTest.H2LOAD, 5.0),
+            "cpu_ticks": lambda pid: (0.0, 0.0),
+            "read_syscalls": lambda pid: None,
+            "read_switches": lambda pid: None,
+            "stop": lambda proc: calls.append("stop"),
+            "wait_closed": lambda addr: calls.append(f"wait_closed {addr}"),
+            "subprocess": types.SimpleNamespace(Popen=lambda *a, **kw: types.SimpleNamespace(pid=0), DEVNULL=-3),
+            "time": types.SimpleNamespace(sleep=lambda secs: None),
+            "istat": types.SimpleNamespace(open_counters=lambda pid: None, last_reason="test", CACHE_EVENTS=()),
+            "_noted": True,
+        }
+        real = {k: getattr(proxy_ab, k) for k in fakes}
+        args = types.SimpleNamespace(load_cpus="8-13", proxy_load_cpus="12-13", load_threads=6, proxy_load_threads=2,
+                                     conns=128, streams=10, h3load=None, post_body=None, server_cpus="0-7",
+                                     side_env={}, active=False, duration=5, access_log=None)
+        for k, v in fakes.items():
+            setattr(proxy_ab, k, v)
+        try:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                proxy_ab.measure(args, "veil", Path("/nonexistent/config.toml"), "new", 1,
+                                 (name, "h2load", "http://127.0.0.1:18080/zp/1m.html"),
+                                 types.SimpleNamespace(writerow=lambda row: None))
+        finally:
+            for k, v in real.items():
+                setattr(proxy_ab, k, v)
+        return calls, err.getvalue()
+
+    def test_waits_after_stop_and_reports_the_size_of_compressed_rows(self):
+        calls, err = self.measure("h2c_zproxy_1m")
+        self.assertEqual(calls, ["stop", "wait_closed 127.0.0.1:18080"])
+        self.assertEqual(err, "note: new h2c_zproxy_1m avg_body_bytes=220000\n")
+        self.assertEqual(self.measure("h2c_proxy_54k")[1], "")
 
 
 if __name__ == "__main__":

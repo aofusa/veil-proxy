@@ -56,6 +56,7 @@ open_file_cache も本体のキャッシュも無い 2 つのルート（事前�
 `--proxy-compressed` は、圧縮を有効にした中継のルート（`/zp/`。方式は zstd・br・gzip、水準は veil の既定、`min_size = 1024`）と
 `*_zproxy_{3b,54k,1m}`（gzip を受け付ける要求）、`h2c_zproxy_1m_{br,zstd}`、上流が長さを付けない応答（nginx の `ssi on`）の
 `{h1,h2c}_zproxy_1m_nolen` の行を足す（B-1234）。3b は `min_size` 未満で判定だけ、54k は丸ごと圧縮する道。
+1m を圧縮する行は 1 要求が重いので、h2load・h3load は 1 接続 1 本にする。圧縮の行は、平均の応答の本文の大きさを標準エラーへ出す。
 """
 
 import argparse
@@ -185,6 +186,8 @@ def cases(h2_upstream=False, l4=False, h3_tls_upstream=False, static=False, stat
             ("h1_h2cup4k_54k", "wrk", "u4k", "index.html"), ("h1_h2cup512_54k", "wrk", "u512", "index.html"),
             ("h2c_h2cup_3b", "h2load", "u", "3b.html"), ("h2c_h2cup_54k", "h2load", "u", "index.html"),
             ("h2c_h2cup512_54k", "h2load", "u512", "index.html"),
+            # 大きい応答（溜めて 1 回で送る形と流す形の比較。B-1353・B-1354）
+            ("h1_h2cup_1m", "wrk", "u", "1m.bin"), ("h2c_h2cup_1m", "h2load", "u", "1m.bin"),
         ):
             out.append((name, tool, f"http://127.0.0.1:{CLEAR}/{prefix}/{file}"))
     # `--l4` のときだけ: L4 の中継（平文・TLS 終端）。クライアントは wrk の HTTP/1.1 の接続の使い回し（F-397）
@@ -717,7 +720,7 @@ def prepare(work, h2_post=False, compressed=False, precompressed=False, h2_upstr
             (d / "nolen" / "1m.html").write_bytes(doc)
     # `h3_proxy_1m`・`h3_tlsup_proxy_1m` の上流のファイル（圧縮の効かない乱数。F-429）
     big = os.urandom(STATIC_SIZES["1m"])
-    for d in [up, up / "p"] + ([up / "ts"] if h3_tls_upstream else []):
+    for d in [up, up / "p"] + ([up / "ts"] if h3_tls_upstream else []) + ([up / "u"] if h2_upstream else []):
         (d / "1m.bin").write_bytes(big)
     subprocess.run(
         ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", work / "key.pem",
@@ -786,7 +789,26 @@ def littles_cell(rps, mean_us):
     return "-" if not rps or mean_us is None else f"{rps * mean_us / 1e6:.1f}"
 
 
+def heavy_per_request(name):
+    """1 要求が重い行（1 MiB を圧縮する中継）か。圧縮 1 回が CPU 数十 ms なので、同時の数を `--conns` 本に抑える
+    （`--streams` 倍にすると 1 要求の待ちが測る窓より長くなり、完了が数えられない）。"""
+    return "_zproxy_1m" in name
+
+
+def avg_body_bytes(tool, out, reqs):
+    """負荷の道具の出力から、成功した要求あたりの応答の本文のバイト数（整数）。取れなければ None。
+    wrk は本文だけの量を出さないので、読んだ量（ヘッダ込み）で割る。"""
+    if not reqs:
+        return None
+    if tool == "wrk":
+        m = re.search(r"requests in [^,]+, ([0-9.]+)([KMGT]?)B read", out)
+        return round(float(m.group(1)) * 1024 ** ("", "K", "M", "G", "T").index(m.group(2)) / reqs) if m else None
+    m = re.search(r"^traffic: .*\((\d+)\) data\s*$", out, re.M)
+    return round(int(m.group(1)) / reqs) if m else None
+
+
 def load_cmd(args, name, tool, url, secs):
+    streams = str(1 if heavy_per_request(name) else args.streams)
     # 転送の行は上流に CPU を渡すぶん負荷の CPU を減らす（静的配信の行は上流が眠っているので 12・13 も使える）
     proxied = is_proxied(name)
     pin = ["taskset", "-c", args.proxy_load_cpus if proxied else args.load_cpus]
@@ -798,20 +820,20 @@ def load_cmd(args, name, tool, url, secs):
     encoding = accept_encoding(name)
     gz = ["-H", f"accept-encoding: {encoding}"] if encoding else []
     if tool == "h2load":
-        return pin + ["h2load", "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-D", str(secs)] + gz + [url], \
+        return pin + ["h2load", "-t", t, "-c", str(args.conns), "-m", streams, "-D", str(secs)] + gz + [url], \
             parse_h2load
     if tool == "h2load-post":
-        return pin + ["h2load", "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-D", str(secs), "-d",
+        return pin + ["h2load", "-t", t, "-c", str(args.conns), "-m", streams, "-D", str(secs), "-d",
                       str(args.post_body), url], parse_h2load
     if tool == "h3load-post":
         # `--h3-tls-upstream` の POST（F-409）。本文を送れるのは h2load だけ（`tools/perf/h3load` の `-d` は秒数）
         body = args.post_body.with_name("post1m.bin") if name.endswith("_post1m") else args.post_body
-        return pin + [args.h3load, "--alpn-list=h3", "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-D", str(secs),
+        return pin + [args.h3load, "--alpn-list=h3", "-t", t, "-c", str(args.conns), "-m", streams, "-D", str(secs),
                       "-d", str(body), url], parse_h2load
     if Path(args.h3load).name.startswith("h2load"):
-        return pin + [args.h3load, "--alpn-list=h3", "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-D", str(secs)] \
+        return pin + [args.h3load, "--alpn-list=h3", "-t", t, "-c", str(args.conns), "-m", streams, "-D", str(secs)] \
             + gz + [url], parse_h2load
-    return pin + [args.h3load, "-t", t, "-c", str(args.conns), "-m", str(args.streams), "-d", str(secs)] + gz + [url], \
+    return pin + [args.h3load, "-t", t, "-c", str(args.conns), "-m", streams, "-d", str(secs)] + gz + [url], \
         parse_h2load
 
 
@@ -911,8 +933,12 @@ def warmup_cmd(args, name, tool, url):
     cmd, parse = load_cmd(args, name, tool, url, 1)
     if "-D" in cmd:
         i = cmd.index("-D")
-        per_stream = 2 if tool.endswith("-post") else 20  # POST は本文が大きい
-        cmd[i:i + 2] = ["-n", str(args.conns * args.streams * per_stream)]
+        if heavy_per_request(name):
+            count = args.conns * 2  # 1 接続 1 本で 2 要求ずつ
+        else:
+            per_stream = 2 if tool.endswith("-post") else 20  # POST は本文が大きい
+            count = args.conns * args.streams * per_stream
+        cmd[i:i + 2] = ["-n", str(count)]
     return cmd, parse
 
 
@@ -1041,6 +1067,23 @@ def stop(proc):
     except subprocess.TimeoutExpired:
         proc.kill()
         proc.wait()
+
+
+# 止めた veil の待ち受けが閉じるのを待つ上限の秒数と、確かめる間隔
+CLOSE_LIMIT_S, CLOSE_POLL_S = 15.0, 0.1
+
+
+def wait_closed(addr):
+    """`addr` へつながらなくなるまで待つ。上限まで開いたままなら False（次の「already in use」の検査で止まる）。"""
+    # io_uring の後片付けはプロセスの終了より後になり得て、SIGKILL と wait() の後も待ち受けがしばらく開いたままになる
+    end = time.monotonic() + CLOSE_LIMIT_S
+    while port_open(addr):
+        if time.monotonic() >= end:
+            print(f"warning: {addr} is still open {CLOSE_LIMIT_S:.0f} s after the server was stopped", file=sys.stderr,
+                  flush=True)
+            return False
+        time.sleep(CLOSE_POLL_S)
+    return True
 
 
 _noted = False
@@ -1182,6 +1225,7 @@ def measure(args, binary, config, target, rnd, case, writer):
                 c.close()
     finally:
         stop(srv)
+        wait_closed(addr)
         if args.access_log:
             Path(args.access_log).unlink(missing_ok=True)  # ケースごとに消す（tmpfs に置くと積もった分がメモリを食う）
     # 要求数は負荷ツールが数えた終わった要求の数。取れないときだけ rps × 指定の秒数の見積りへ戻す（B-608）
@@ -1209,6 +1253,11 @@ def measure(args, binary, config, target, rnd, case, writer):
         (raw_dir / f"{rnd}-{target}-{name}.txt").write_text(raw)
     writer.writerow(row)
     print("\t".join(str(x) for x in row), flush=True)
+    if "_zproxy_" in name:
+        # 応答が圧縮されたかの割合を、行の結果から読めるようにする（TSV の列は変えない）
+        size = avg_body_bytes(tool, raw, reqs)
+        if size is not None:
+            print(f"note: {target} {name} avg_body_bytes={size}", file=sys.stderr, flush=True)
 
 
 def build_syscount(out):
@@ -1294,6 +1343,7 @@ def measure_count(args, binary, library, config, target, rnd, case, writer):
         after = read_syscount(counter_file)
     finally:
         stop(srv)
+        wait_closed(addr)
         if args.access_log:
             Path(args.access_log).unlink(missing_ok=True)
     cells = count_cells(before, after, reqs)
@@ -1507,7 +1557,8 @@ def main():
     ap.add_argument("--rounds", type=int, help="default 3; 1 with --count")
     ap.add_argument("--duration", type=int, default=5)
     ap.add_argument("--conns", type=int, default=128)
-    ap.add_argument("--streams", type=int, default=10)
+    ap.add_argument("--streams", type=int, default=10,
+                    help="concurrent streams per connection (the *_zproxy_1m* rows always use 1)")
     ap.add_argument("--threads", type=int, default=8, help="veil worker threads")
     ap.add_argument("--server-cpus", default="0-7")
     ap.add_argument("--load-cpus", default="8-13")
