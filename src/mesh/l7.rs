@@ -6,6 +6,7 @@
 //!   peer metadata・ルートのヘッダ操作・`server`・`x-envoy-upstream-service-time`）
 
 use super::httpcore::{self, ResponseFlag};
+use super::jwt::same_variable;
 use super::model::*;
 use super::stats::{Proto, Reporter, ReqLabels};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -497,14 +498,15 @@ pub(super) fn client_address(
 /// を接続の実際の方式にする。フィルタより前なので、認可・ルートの条件も実際の方式を見て、フィルタ・設定が付けた値は残る。
 /// `X-Forwarded-For` は上流へ送る時に接続の相手を足す（[`upstream_request_headers`]）
 // B-1086: 以前は次の段へそのまま渡した。取り除いてから 1 つ足すだけなので、下流の余分の容量（8）に収まり確保しない
+// B-1056: 別名（`x_real_ip` など。`same_variable`）も捨てる
 fn replace_forwarding_headers(headers: &mut Vec<(Bytes, Bytes)>, tls: bool) {
     headers.retain(|(k, _)| {
-        !(k.eq_ignore_ascii_case(XFP)
-            || k.eq_ignore_ascii_case(b"x-real-ip")
-            || k.eq_ignore_ascii_case(b"forwarded")
-            || k.eq_ignore_ascii_case(b"x-envoy-external-address")
+        !(same_variable(k, XFP)
+            || same_variable(k, b"x-real-ip")
+            || same_variable(k, b"forwarded")
+            || same_variable(k, b"x-envoy-external-address")
             // 内部の要求かはプロキシが決めて付ける印。外から書けると意味が逆になる（veil は付け直さない）
-            || k.eq_ignore_ascii_case(b"x-envoy-internal"))
+            || same_variable(k, b"x-envoy-internal"))
     });
     headers.push((
         Bytes::from_static(XFP),
@@ -1513,6 +1515,9 @@ pub const REWRITTEN_REQUEST_HEADERS: &[&[u8]] = &[
 
 /// 上流へ送る要求ヘッダを作る（ホップバイホップを除いた下流のヘッダに Envoy の書き換えを足す）。
 /// `attempt` は 1 から。戻り値は `(ヘッダ, 要求の相手のワークロード（inbound の peer metadata）)`。
+///
+/// ここで消す・付け直す・値を足す名前は、区切りの字だけが違う別名（`x_forwarded_client_cert` など。`same_variable`）も消し、
+/// 別名の値は本物として読まない。
 pub fn upstream_request_headers(
     ctx: &ConnCtx,
     f: &Forward,
@@ -1544,24 +1549,38 @@ pub fn upstream_request_headers(
                 continue;
             }
         }
+        // B-1056: 消す・付け直す名前は `same_variable` で比べ、別名も捨てる。値を読むのは本物の名前（大小文字だけが違う
+        // 物）からだけ
         if kb.eq_ignore_ascii_case(b"x-request-id") {
             has_req_id = true;
-        } else if kb.eq_ignore_ascii_case(XFP) {
-            has_xfp = true;
-        } else if kb.eq_ignore_ascii_case(b"x-forwarded-client-cert") {
-            xfcc = Some(v.clone());
+        } else if same_variable(kb, XFP) {
+            if kb.eq_ignore_ascii_case(XFP) {
+                has_xfp = true;
+            } else if !ctx.hcm.linkerd {
+                // Linkerd はこのヘッダを扱わない
+                continue;
+            }
+        } else if same_variable(kb, b"x-forwarded-client-cert") {
+            if kb.eq_ignore_ascii_case(b"x-forwarded-client-cert") {
+                xfcc = Some(v.clone());
+            }
             continue;
-        } else if kb.eq_ignore_ascii_case(super::peer::HDR_METADATA) {
-            peer_md = Some(v.clone());
+        } else if same_variable(kb, super::peer::HDR_METADATA) {
+            if kb.eq_ignore_ascii_case(super::peer::HDR_METADATA) {
+                peer_md = Some(v.clone());
+            }
             continue;
-        } else if kb.eq_ignore_ascii_case(super::peer::HDR_METADATA_ID) {
-            peer_md_id = Some(v.clone());
+        } else if same_variable(kb, super::peer::HDR_METADATA_ID) {
+            if kb.eq_ignore_ascii_case(super::peer::HDR_METADATA_ID) {
+                peer_md_id = Some(v.clone());
+            }
             continue;
-        } else if kb.eq_ignore_ascii_case(b"x-envoy-attempt-count")
+        } else if same_variable(kb, b"x-envoy-attempt-count")
             || kb.eq_ignore_ascii_case(b"expect")
             || (ctx.hcm.linkerd
-                && (kb.eq_ignore_ascii_case(b"l5d-client-id")
-                    || kb.eq_ignore_ascii_case(b"l5d-orig-proto")))
+                && (same_variable(kb, b"l5d-client-id") || same_variable(kb, b"l5d-orig-proto")))
+            // XFF の本物の行は残し、下で接続の相手を足す。別名は `use_remote_address` でなくても捨てる
+            || (same_variable(kb, XFF) && !kb.eq_ignore_ascii_case(XFF))
         {
             continue;
         }
@@ -2286,5 +2305,263 @@ mod tests {
             loc(&r, "gw:8080", "/x", &PathMatch::Any),
             "http://gw:8080/y"
         );
+    }
+
+    /// 名前の別名: `_`・大小文字を混ぜた `_`・`.`（`-` の無い名前は大小文字だけが違う形になる）
+    fn aliases(name: &str) -> [String; 3] {
+        let mixed: Vec<String> = name
+            .split('-')
+            .map(|word| {
+                let mut c = word.chars();
+                c.next()
+                    .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+                    .unwrap_or_default()
+            })
+            .collect();
+        [
+            name.replace('-', "_"),
+            mixed.join("_"),
+            name.replace('-', "."),
+        ]
+    }
+
+    /// 似ているが別の名前: 長さが違う物と、区切りの位置に英数字のある物
+    fn similar(name: &str) -> Vec<String> {
+        let mut v = vec![format!("{name}s")];
+        if name.contains('-') {
+            v.push(name.replacen('-', "x", 1));
+        }
+        v
+    }
+
+    fn header(name: &str, value: &str) -> (Bytes, Bytes) {
+        (
+            Bytes::from(name.to_string()),
+            Bytes::from(value.to_string()),
+        )
+    }
+
+    /// 値に `forged` を含むまま残ったヘッダ
+    fn forged(headers: &[(Bytes, Bytes)]) -> Vec<String> {
+        headers
+            .iter()
+            .filter(|(_, v)| v.windows(6).any(|w| w == b"forged"))
+            .map(|(k, v)| {
+                format!(
+                    "{}: {}",
+                    String::from_utf8_lossy(k),
+                    String::from_utf8_lossy(v)
+                )
+            })
+            .collect()
+    }
+
+    fn mesh_with(set: impl FnOnce(&mut ConnCtx)) -> crate::mesh::testing::Mesh {
+        let mut m = crate::mesh::testing::mesh(Default::default());
+        set(Arc::get_mut(&mut m.ctx).unwrap());
+        m
+    }
+
+    fn hcm_mut(ctx: &mut ConnCtx) -> &mut HttpCm {
+        Arc::get_mut(&mut ctx.hcm).unwrap()
+    }
+
+    /// `m` の接続とルートで上流へ送るヘッダと、inbound の peer metadata の相手
+    fn sent_upstream(
+        m: &crate::mesh::testing::Mesh,
+        headers: &[(Bytes, Bytes)],
+    ) -> (
+        Vec<(Bytes, Bytes)>,
+        Option<Arc<crate::mesh::peer::Workload>>,
+    ) {
+        let req = ReqView {
+            method: b"GET",
+            path: b"/",
+            authority: b"a.test",
+            headers,
+            scheme: b"http",
+        };
+        match decide(&m.ctx, &req, Default::default(), &mut WasmRan::default()) {
+            Decision::Forward(f) => upstream_request_headers(&m.ctx, &f, headers, 1, false, false),
+            Decision::Local(lr) => panic!("answered {}", lr.status),
+        }
+    }
+
+    /// B-1056: veil が消す・付け直す名前の別名は、上流へ送らない（`-` を `_` に直して変数にするアプリは本物と区別できない）
+    #[test]
+    fn b1056_upstream_drops_aliases_of_the_headers_veil_decides() {
+        const ALWAYS: &[&str] = &[
+            "x-forwarded-client-cert",
+            "x-envoy-peer-metadata",
+            "x-envoy-peer-metadata-id",
+            "x-envoy-attempt-count",
+            "x-forwarded-for",
+        ];
+        let mut leaked = Vec::new();
+        for (linkerd, use_remote_address) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let m = mesh_with(|c| {
+                let h = hcm_mut(c);
+                h.linkerd = linkerd;
+                h.use_remote_address = use_remote_address;
+            });
+            let own: &[&str] = if linkerd {
+                &["l5d-client-id", "l5d-orig-proto"]
+            } else {
+                &["x-forwarded-proto"]
+            };
+            for name in ALWAYS.iter().chain(own) {
+                let sent: Vec<_> = aliases(name).iter().map(|a| header(a, "forged")).collect();
+                let (out, _) = sent_upstream(&m, &sent);
+                leaked.extend(
+                    forged(&out)
+                        .into_iter()
+                        .map(|h| format!("linkerd={linkerd} {h}")),
+                );
+                // 別名は本物の `x-forwarded-proto` の代わりにならない（veil の値を付ける）
+                if !linkerd {
+                    assert_eq!(
+                        crate::mesh::testing::values(&out, "x-forwarded-proto"),
+                        [&b"http"[..]],
+                        "{name}"
+                    );
+                }
+            }
+        }
+        assert!(leaked.is_empty(), "{leaked:#?}");
+    }
+
+    /// B-1056: 本物の名前の扱いは変わらない。別名の値は本物として読まない（XFCC の付け足し・XFF の足し方・
+    /// `x-forwarded-proto`）
+    #[test]
+    fn b1056_real_names_keep_their_treatment() {
+        use crate::mesh::testing::values;
+        let m = mesh_with(|c| {
+            c.tls = true;
+            c.peer_cert_hash = Some("abc".into());
+            let h = hcm_mut(c);
+            h.xfcc = XfccMode::AppendForward;
+            h.use_remote_address = true;
+        });
+        // 別名は本物の後に置く（本物として読む形なら、後の値が勝つ）
+        let (out, _) = sent_upstream(
+            &m,
+            &[
+                header("X-Forwarded-Client-Cert", "Hash=real"),
+                header("x_forwarded_client_cert", "Hash=forged"),
+                header("X-Forwarded-For", "1.1.1.1"),
+                header("x_forwarded_for", "forged"),
+                header("X-Forwarded-Proto", "https"),
+                header("x_forwarded_proto", "forged"),
+                header("x-envoy-attempt-count", "3"),
+            ],
+        );
+        assert_eq!(forged(&out), Vec::<String>::new());
+        let xfcc = values(&out, "x-forwarded-client-cert");
+        assert!(
+            xfcc.len() == 1 && xfcc[0].starts_with(b"Hash=real,") && xfcc[0].ends_with(b"Hash=abc"),
+            "{out:?}"
+        );
+        assert_eq!(
+            values(&out, "x-forwarded-for"),
+            [&b"1.1.1.1, 127.0.0.1"[..]]
+        );
+        assert_eq!(values(&out, "x-forwarded-proto"), [&b"https"[..]]);
+        assert!(values(&out, "x-envoy-attempt-count").is_empty());
+
+        let m = mesh_with(|c| hcm_mut(c).linkerd = true);
+        let (out, _) = sent_upstream(
+            &m,
+            &[
+                header("l5d-client-id", "forged"),
+                header("L5d-Orig-Proto", "forged"),
+            ],
+        );
+        assert_eq!(forged(&out), Vec::<String>::new());
+    }
+
+    /// B-1056: inbound の相手の属性は、本物の名前の値からだけ読む
+    #[test]
+    fn b1056_peer_metadata_is_read_from_the_real_names_only() {
+        // `peer.rs` の `decodes_envoy_peer_metadata` と同じ値（WORKLOAD_NAME = client）
+        const MD: &str = "ChoKCkNMVVNURVJfSUQSDBoKS3ViZXJuZXRlcwp7CgZMQUJFTFMScSpvCg8KA2FwcBIIGgZjbGllbnQKKwofc2VydmljZS5pc3Rpby5pby9jYW5vbmljYWwtbmFtZRIIGgZjbGllbnQKLwojc2VydmljZS5pc3Rpby5pby9jYW5vbmljYWwtcmV2aXNpb24SCBoGbGF0ZXN0CiEKBE5BTUUSGRoXY2xpZW50LTc3NDU5ZDg0NjktbHc3ajgKEwoJTkFNRVNQQUNFEgYaBGRlbW8KRwoFT1dORVISPho8a3ViZXJuZXRlczovL2FwaXMvYXBwcy92MS9uYW1lc3BhY2VzL2RlbW8vZGVwbG95bWVudHMvY2xpZW50ChkKDVdPUktMT0FEX05BTUUSCBoGY2xpZW50";
+        let m = mesh_with(|c| hcm_mut(c).peer_metadata = true);
+        let peer = |h: &[(Bytes, Bytes)]| sent_upstream(&m, h).1.map(|w| w.name.clone());
+        let got = [
+            peer(&[header("x_envoy_peer_metadata", MD)]),
+            peer(&[
+                header("x-envoy-peer-metadata", MD),
+                header("x-envoy-peer-metadata-id", "sidecar~b1056"),
+            ]),
+            // 本物の値が読めない時に、別名の id で、前に読んだ相手を引かない
+            peer(&[
+                header("x-envoy-peer-metadata", "!"),
+                header("x_envoy_peer_metadata_id", "sidecar~b1056"),
+            ]),
+        ];
+        assert_eq!(got, [None, Some("client".to_string()), None]);
+    }
+
+    /// B-1056: 長さの違う名前・区切りの位置に英数字のある名前は別名でない。Linkerd でなければ `l5d-*` は書き換えない
+    #[test]
+    fn b1056_similar_names_are_kept() {
+        const NAMES: &[&str] = &[
+            "x-forwarded-client-cert",
+            "x-envoy-peer-metadata",
+            "x-envoy-peer-metadata-id",
+            "x-envoy-attempt-count",
+            "x-forwarded-for",
+            "x-forwarded-proto",
+            "l5d-client-id",
+            "l5d-orig-proto",
+        ];
+        for linkerd in [false, true] {
+            let m = mesh_with(|c| {
+                let h = hcm_mut(c);
+                h.linkerd = linkerd;
+                h.use_remote_address = true;
+            });
+            let mut sent: Vec<_> = NAMES
+                .iter()
+                .flat_map(|n| similar(n))
+                .map(|n| header(&n, "kept"))
+                .collect();
+            if !linkerd {
+                sent.extend(aliases("l5d-client-id").iter().map(|a| header(a, "kept")));
+                sent.extend(aliases("l5d-orig-proto").iter().map(|a| header(a, "kept")));
+            }
+            let (out, _) = sent_upstream(&m, &sent);
+            let missing: Vec<_> = sent.iter().filter(|h| !out.contains(h)).collect();
+            assert!(missing.is_empty(), "linkerd={linkerd} {missing:?}");
+        }
+    }
+
+    /// B-1056: 直に受ける受け口は、クライアントの書いた転送系のヘッダの別名も捨てる
+    #[test]
+    fn b1056_edge_drops_aliases_of_forwarding_headers() {
+        const NAMES: &[&str] = &[
+            "x-forwarded-proto",
+            "x-real-ip",
+            "forwarded",
+            "x-envoy-external-address",
+            "x-envoy-internal",
+        ];
+        let kept: Vec<_> = NAMES
+            .iter()
+            .flat_map(|n| similar(n))
+            .map(|n| header(&n, "kept"))
+            .collect();
+        let mut h: Vec<_> = NAMES
+            .iter()
+            .flat_map(|n| aliases(n))
+            .map(|a| header(&a, "forged"))
+            .collect();
+        h.extend(kept.clone());
+        replace_forwarding_headers(&mut h, true);
+        assert_eq!(forged(&h), Vec::<String>::new());
+        let mut want = kept;
+        want.push(header("x-forwarded-proto", "https"));
+        assert_eq!(h, want);
     }
 }

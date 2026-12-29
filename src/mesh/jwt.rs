@@ -197,8 +197,10 @@ impl Provider {
 
 /// 上流のアプリが同じヘッダとして読み得る名前か: 長さが同じで、英数字は大小文字を無視して同じ、ほかの字（`-`・`_`・`.` など）
 /// どうしは同じとみなす。ヘッダを変数にするアプリ（RFC 3875 §4.1.18 の `HTTP_X_USER`）には `x-user` と `x_user` の区別が
-/// 無いので、`==` だけで比べると別名の偽の値が検証した値として読まれる（B-1051）
-fn same_variable(a: &[u8], b: &[u8]) -> bool {
+/// 無いので、`==` だけで比べると別名の偽の値が検証した値として読まれる（B-1051）。クライアントの値を信じずに消す・付け直す
+/// ほかの要求ヘッダ（身元・転送のヘッダ。`super::l7`）も、この比較で消す（B-1056）
+#[inline]
+pub(super) fn same_variable(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(x, y)| {
             x.eq_ignore_ascii_case(y) || !(x.is_ascii_alphanumeric() || y.is_ascii_alphanumeric())
