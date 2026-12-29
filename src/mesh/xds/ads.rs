@@ -3778,12 +3778,27 @@ mod tests {
             });
             l
         };
-        let cases = [(
-            "b1027-ads-lds-compliance",
-            41131,
-            f(6, [0u8]),
-            "compliance_policies",
-        )];
+        let cases = [
+            (
+                "b1027-ads-lds-compliance",
+                41131,
+                f(6, [0u8]),
+                "compliance_policies",
+            ),
+            // 範囲の外の版の値（`TlsProtocol` は 0〜4）
+            (
+                "b1027-ads-lds-minimum",
+                41132,
+                n(1, 5),
+                "tls_minimum_protocol_version 5",
+            ),
+            (
+                "b1027-ads-lds-maximum",
+                41133,
+                n(2, 5),
+                "tls_maximum_protocol_version 5",
+            ),
+        ];
         for (name, port, bad, why) in cases {
             let mut subs = Subs::default();
             // 当てる版（最小 TLS 1.3）
@@ -3828,11 +3843,24 @@ mod tests {
                 .get(cluster)
                 .is_some_and(|s| s.cfg.load().is_some())
         };
-        let cases = [(
-            "b1027-ads-cds-compliance",
-            f(6, [0u8]),
-            "compliance_policies",
-        )];
+        let cases = [
+            (
+                "b1027-ads-cds-compliance",
+                f(6, [0u8]),
+                "compliance_policies",
+            ),
+            // 範囲の外の版の値（`TlsProtocol` は 0〜4）
+            (
+                "b1027-ads-cds-minimum",
+                n(1, 5),
+                "tls_minimum_protocol_version 5",
+            ),
+            (
+                "b1027-ads-cds-maximum",
+                n(2, 5),
+                "tls_maximum_protocol_version 5",
+            ),
+        ];
         for (name, bad, why) in cases {
             let mut subs = Subs::default();
             let out = handle(with_params(name, &n(1, 4)), &mut subs);

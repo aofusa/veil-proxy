@@ -497,12 +497,12 @@ fn b1027_unenforceable_params_are_refused() {
         (
             "unknown minimum",
             params(7, 0, &[], &[]),
-            "tls_minimum_protocol_version = 7",
+            "tls_minimum_protocol_version 7",
         ),
         (
             "unknown maximum",
             params(0, 9, &[], &[]),
-            "tls_maximum_protocol_version = 9",
+            "tls_maximum_protocol_version 9",
         ),
         (
             "signature algorithms",
