@@ -14,6 +14,13 @@ use super::*;
 use crate::http2::upstream_mux::{H2cResponse, OpenResponse, Unfinished, UpResp};
 use crate::runtime::buf::{WriteBatch, BATCH_IOV};
 
+/// 本文の無い応答（HEAD の要求・204・304）。終わりを待たずに返さない（B-1354）: 返すと、見出しを書いて上流のストリームを
+/// 落とすので、END_STREAM が遅れるだけの上流へ要求ごとに RST_STREAM を送る
+#[inline]
+pub(super) fn has_no_body(status: u16, is_head: bool) -> bool {
+    is_head || matches!(status, 204 | 304)
+}
+
 /// 本文の全体が揃うまで送れない応答か（溜める上限まで集める）: `buffering = "full"`、Wasm の応答本文の段、圧縮の対象。
 /// HEAD の要求・204・304 はクライアントへ本文を送らないので、どれでもない（本文を付ける不正な上流の応答を溜めない）
 pub(super) fn needs_whole_body(
