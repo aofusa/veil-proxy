@@ -10,7 +10,7 @@
 |---|---|
 | [runtime-and-platforms.md](runtime-and-platforms.md) | ランタイム・プラットフォーム / reactor 固有 / リスナー・ワーカー / アロケータ・メモリ |
 | [protocols-and-proxy.md](protocols-and-proxy.md) | TLS・暗号 / HTTP/1.1・HTTP/2・HTTP/3・静的配信・プロキシ / プロトコル準拠・vendoring の差分 |
-| [security-and-ops.md](security-and-ops.md) | サンドボックス・脆弱性検査 / API ライブラリ・制御プレーン / 配布 |
+| [security-and-ops.md](security-and-ops.md) | サンドボックス・脆弱性検査 / メッシュの安全上の設定 / API ライブラリ・制御プレーン / 配布 |
 | [workflow-and-testing.md](workflow-and-testing.md) | 行動指針 / 判断の基準 / コーディング規約 / 作業フロー / 禁止事項 / ビルド・テスト / 計測の原則（交互 A/B） |
 
 作業の前に、触る領域の文書を読む。[workflow-and-testing.md](workflow-and-testing.md) は、領域にかかわらずどの作業でも読む。

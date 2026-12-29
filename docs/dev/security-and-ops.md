@@ -1,6 +1,6 @@
 # セキュリティ・API ライブラリ・配布
 
-[AGENTS.md](../../AGENTS.md) の憲章（設計哲学・ホットパス絶対規則・基本境界ガードレール）の下で守る、サンドボックスと脆弱性の検査・API ライブラリと制御プレーン・配布の現役の不変条件。
+[AGENTS.md](../../AGENTS.md) の憲章（設計哲学・ホットパス絶対規則・基本境界ガードレール）の下で守る、サンドボックスと脆弱性の検査・メッシュの安全上の設定・API ライブラリと制御プレーン・配布の現役の不変条件。
 括弧内はチケット番号で、経緯は `docs/backlog/` の各チケットと [docs/history/](../history/README.md) にある。
 新しい規則や教訓は、この文書の合う節へ追記する（書き方は [README.md](README.md) の「追記の運用」）。
 
@@ -128,6 +128,18 @@
 - OS ごとのセキュリティ機構の分岐（Linux = seccomp / Landlock / CBPF、FreeBSD = capsicum、OpenBSD = pledge / unveil、
   NetBSD = chroot と特権の降格、macOS = Seatbelt）と、capability mode の下の `openat`・`server::cap_safe_sleep` の規則は
   [runtime-and-platforms.md](runtime-and-platforms.md) の「ランタイム・プラットフォーム」にある。
+
+## メッシュの安全上の設定
+
+- 制御プレーンの TLS の一覧（`tls_params`）の扱い: 許す一覧は、対応づけられない要素を捨てても許す範囲が広がらない。除く指定（`!`・`-`）は
+  捨てると広がるので拒否する。結果が空になる形も拒否する（B-1027）。
+- 型で読まない欄のうち、安全の指定を強める物（例: `compliance_policies`）は `#[wire(deny(番号, …))]` で宣言する。宣言の無い番号と範囲の外の
+  列挙値は、当てた版が在れば残る側になり、同じ更新で強めた指定が 1 つも効かない。範囲の外の値も閉じる側にする列挙は `values(any, …)` にして
+  変換で断る（B-1027）。
+- rustls の `ignore_client_order` は版ごとに分けられない。TLS 1.3 を許す構成では立てず、スイートの一覧は許す集合としてだけ効かせる。
+  「一覧で絞った」の判定に、この印を使い回さない（B-1027）。
+- ほかの xDS の値の読み方と、閉じる単位の規則は、[protocols-and-proxy.md](protocols-and-proxy.md) の「HTTP/1.1・HTTP/2・HTTP/3・静的配信・
+  プロキシ」にある。
 
 ## API ライブラリ・制御プレーン（F-188〜F-196・F-04・F-05）
 
