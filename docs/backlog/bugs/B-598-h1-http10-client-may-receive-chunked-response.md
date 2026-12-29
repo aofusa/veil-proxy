@@ -1,6 +1,8 @@
 # B-598: HTTP/1.0 のクライアントへ `Transfer-Encoding: chunked` の応答を返し得る
 
-**状態: 未着手（2026-12-09。[B-590](B-590-h1-http10-without-host-rejected.md) の作業で報告された。コードの読みで、動かして確かめていない）**
+**状態: 済（2026-12-29。`fix/v0120-b598-http10-no-chunked`）**
+
+2026-12-09 に [B-590](B-590-h1-http10-without-host-rejected.md) の作業で報告された（下の事象はその時点のコードの読み）。
 
 ## 事象
 
@@ -35,6 +37,33 @@
    付けて、接続の終わりで本文の終わりを示す（`Connection: keep-alive` 付きの HTTP/1.0 でも、この応答の後は閉じる）。
    HTTP/1.1 の要求の経路には何も足さない（版の分岐は応答の見出しを作る箇所の 1 つ）。
 3. 上流への要求（HTTP/1.1 で送る）は変えない。
+
+## 原因（2026-12-29 に自己完結型 E2E で確かめた）
+
+要求の版は「応答の後に閉じるか」の判断にだけ使い、応答を書く側へ渡していなかった。上流の chunked の応答（溜める経路・
+HTTP/2 の上流の長さの無い応答を含む）がそのまま chunked で届き、続ける接続の `Connection: keep-alive` は上流の行の
+まま、`Expect: 100-continue` へは 100 を返し、`Transfer-Encoding` の付いた要求の後も接続を続けていた。
+
+## 直し方
+
+- 中継の経路へ、閉じるかの `bool` の代わりに 1 バイトの `ClientConn`（閉じるか・HTTP/1.0 か）を渡す。
+- HTTP/1.0 の要求への応答には `Transfer-Encoding` を付けない。長さの分かる応答は `Content-Length`（溜めた chunked の
+  本文は区切りを解いて長さを付ける）。分からない応答は区切りを解いて流し、`Connection: close` を付けて接続の終わりで
+  示す。`chunked` のほかの転送符号の応答は 502。splice は使わない。
+- 続ける接続の応答に `Connection: keep-alive`。`100 Continue` を返さない。`Transfer-Encoding` の付いた要求は処理した後に
+  読み捨てて閉じる。
+- HTTP/1.1 の要求への応答は変えない。上流への要求も変えない。
+
+## 試験
+
+- `tests/standalone/b598_http10_framing_tests.rs`（上流の chunked・長さ無し・`Content-Length`・h2c・TLS の h2・圧縮・
+  溜める形・`Connection: keep-alive` の有無・100 Continue・TE の付いた要求・HTTP/1.1 は変わらない）。
+- 単体: `proxy::transfer::b598_client_conn_tests`、`compress.rs`・`h1.rs` の `b598_`。
+
+## 残り
+
+API のライブラリのサーバのストリーミング応答と、メッシュの HTTP/1 は、HTTP/1.0 の要求へも chunked を返し得る（コードの
+読み。この票の外）。
 
 ## 関連
 
