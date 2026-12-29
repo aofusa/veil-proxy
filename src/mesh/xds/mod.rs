@@ -4,6 +4,8 @@ pub mod ads;
 pub mod dump;
 pub mod proto;
 pub mod rbac;
+#[cfg(test)]
+mod tls_params_tests;
 pub mod translate;
 #[cfg(test)]
 mod validation_tests;

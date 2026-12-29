@@ -924,6 +924,30 @@ impl ServerCertVerifier for MeshServerVerifier {
     }
 }
 
+/// 制御プレーンの TLS の指定（版・暗号スイート・鍵交換の群）で絞る rustls の構成の材料（B-1027）。xDS を訳す時にだけ
+/// 作る。絞りが無ければ作らず、[`PROVIDER`] と rustls の既定の版で構成を作る。
+#[derive(Debug)]
+pub struct TlsRestriction {
+    /// [`PROVIDER`] の写しの、スイートと群を絞った物
+    pub provider: Arc<CryptoProvider>,
+    pub versions: &'static [&'static rustls::SupportedProtocolVersion],
+    /// 受け側がスイートを一覧の順で選ぶ（`ignore_client_order`）
+    pub server_order: bool,
+}
+
+/// 構成を作る暗号プロバイダと版
+fn provider_and_versions(
+    restriction: Option<&TlsRestriction>,
+) -> (
+    Arc<CryptoProvider>,
+    &'static [&'static rustls::SupportedProtocolVersion],
+) {
+    match restriction {
+        Some(r) => (r.provider.clone(), r.versions),
+        None => (PROVIDER.clone(), rustls::DEFAULT_VERSIONS),
+    }
+}
+
 /// メッシュの受け側（mTLS のサーバ）の rustls 設定。
 pub fn server_config(
     cert_name: &str,
@@ -932,8 +956,21 @@ pub fn server_config(
     require_client_cert: bool,
     alpn: &[Vec<u8>],
 ) -> Result<Arc<rustls::ServerConfig>, String> {
-    let builder = rustls::ServerConfig::builder_with_provider(PROVIDER.clone())
-        .with_safe_default_protocol_versions()
+    server_config_with(cert_name, roots_name, san, require_client_cert, alpn, None)
+}
+
+/// [`server_config`] の、版・スイート・群を絞る形（B-1027）。
+pub fn server_config_with(
+    cert_name: &str,
+    roots_name: Option<&str>,
+    san: Vec<SanMatcher>,
+    require_client_cert: bool,
+    alpn: &[Vec<u8>],
+    restriction: Option<&TlsRestriction>,
+) -> Result<Arc<rustls::ServerConfig>, String> {
+    let (provider, versions) = provider_and_versions(restriction);
+    let builder = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
         .map_err(|e| e.to_string())?;
     let builder = match roots_name {
         Some(r) => builder.with_client_cert_verifier(Arc::new(MeshClientVerifier {
@@ -952,6 +989,7 @@ pub fn server_config(
     // B-705: 信頼の世代が変わったら前のセッションを再開させない（大きさ・方式は rustls の既定と同じ）
     cfg.session_storage = Arc::new(TrustBoundServerSessions::new());
     cfg.alpn_protocols = alpn.to_vec();
+    cfg.ignore_client_order = restriction.is_some_and(|r| r.server_order);
     #[cfg(veil_ktls)]
     {
         cfg.enable_secret_extraction = true;
@@ -967,8 +1005,21 @@ pub fn client_config(
     alpn: &[&[u8]],
     verify_ip_name: bool,
 ) -> Result<Arc<rustls::ClientConfig>, String> {
-    let builder = rustls::ClientConfig::builder_with_provider(PROVIDER.clone())
-        .with_safe_default_protocol_versions()
+    client_config_with(cert_name, roots_name, san, alpn, verify_ip_name, None)
+}
+
+/// [`client_config`] の、版・スイート・群を絞る形（B-1027）。
+pub fn client_config_with(
+    cert_name: Option<&str>,
+    roots_name: Option<&str>,
+    san: Vec<SanMatcher>,
+    alpn: &[&[u8]],
+    verify_ip_name: bool,
+    restriction: Option<&TlsRestriction>,
+) -> Result<Arc<rustls::ClientConfig>, String> {
+    let (provider, versions) = provider_and_versions(restriction);
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
         .map_err(|e| e.to_string())?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(MeshServerVerifier {

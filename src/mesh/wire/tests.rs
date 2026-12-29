@@ -885,6 +885,7 @@ fn wire_control_plane_tables_match_prost() {
     assert_matches_prost::<p::DownstreamTlsContext>(100);
     assert_matches_prost::<p::UpstreamTlsContext>(100);
     assert_matches_prost::<p::CommonTlsContext>(100);
+    assert_matches_prost::<p::TlsParameters>(100);
     assert_matches_prost::<p::CombinedCertificateValidationContext>(100);
     assert_matches_prost::<p::SdsSecretConfig>(100);
     assert_matches_prost::<p::ConfigSource>(100);

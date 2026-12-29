@@ -718,9 +718,187 @@ fn common_tls(c: &p::CommonTlsContext) -> R<CommonTls> {
     Ok((cert, roots, sans, lease))
 }
 
+/// TLS 1.2 のスイートの OpenSSL の形の名前（大小文字は問わない）。rustls に無い名前は `None`
+fn tls12_suite(name: &str) -> Option<rustls::CipherSuite> {
+    use rustls::CipherSuite as C;
+    [
+        (
+            "ECDHE-ECDSA-AES128-GCM-SHA256",
+            C::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        ),
+        (
+            "ECDHE-ECDSA-AES256-GCM-SHA384",
+            C::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+        ),
+        (
+            "ECDHE-ECDSA-CHACHA20-POLY1305",
+            C::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        ),
+        (
+            "ECDHE-RSA-AES128-GCM-SHA256",
+            C::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+        ),
+        (
+            "ECDHE-RSA-AES256-GCM-SHA384",
+            C::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+        ),
+        (
+            "ECDHE-RSA-CHACHA20-POLY1305",
+            C::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+        ),
+    ]
+    .into_iter()
+    .find(|(n, _)| n.eq_ignore_ascii_case(name))
+    .map(|(_, s)| s)
+}
+
+fn curve(name: &str) -> Option<rustls::NamedGroup> {
+    use rustls::NamedGroup as G;
+    match name {
+        "X25519" => Some(G::X25519),
+        "P-256" => Some(G::secp256r1),
+        "P-384" => Some(G::secp384r1),
+        "P-521" => Some(G::secp521r1),
+        "X25519MLKEM768" => Some(G::X25519MLKEM768),
+        _ => None,
+    }
+}
+
+/// 一覧の要素を名前に分ける。要素は `[A|B]`（同じ優先の組）の形と、区切り（`:`・`,`・`;`・空白）でつないだ形を取る
+fn list_names(list: &[String]) -> impl Iterator<Item = &str> {
+    list.iter()
+        .flat_map(|s| s.split([':', ',', ';', ' ', '|', '[', ']']))
+        .filter(|s| !s.is_empty())
+}
+
+/// 使わない名前の警告の行（同じ行は 1 度だけ出る）
+fn dropped_names(field: &str, names: &[&str]) {
+    if !names.is_empty() {
+        wire::tell_once(crate::config::bounded_line(
+            &format!(
+                "[mesh] tls_params.{field}: ignoring names veil does not support: {}",
+                names.join(", ")
+            ),
+            crate::config::MAX_LOAD_ERROR_BYTES,
+        ));
+    }
+}
+
+/// `tls_params` から rustls の構成の絞り（B-1027）。`None` = 絞りなし（指定の無い時と同じ構成）。守れない指定は誤り
+/// （NACK）。一覧は許す物の並びなので、使えない名前は捨ててよい（名指しの無い物は増えない）。除く指定（`!`・`-`）は、
+/// 捨てると許す範囲が広がるので断る。制御のスレッドで、訳す時にだけ呼ぶ。
+fn tls_restriction(
+    params: Option<&p::TlsParameters>,
+) -> R<Option<crate::mesh::identity::TlsRestriction>> {
+    use crate::mesh::identity::{TlsRestriction, PROVIDER};
+    static TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+    static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+    let Some(t) = params else { return Ok(None) };
+    if !t.signature_algorithms.is_empty() {
+        return Err("tls_params.signature_algorithms is not supported".into());
+    }
+    // veil が話すのは TLS 1.2 と 1.3。最小が 1.2 より古い指定は、1.2 から（指定より厳しい側）
+    let min13 = match t.tls_minimum_protocol_version {
+        0..=3 => false,
+        4 => true,
+        v => {
+            return Err(format!(
+                "unknown tls_params.tls_minimum_protocol_version {v}"
+            ))
+        }
+    };
+    let max13 = match t.tls_maximum_protocol_version {
+        0 | 4 => true,
+        3 => false,
+        1 | 2 => {
+            return Err(
+                "a tls_params maximum protocol version below TLS 1.2 is not supported".into(),
+            )
+        }
+        v => {
+            return Err(format!(
+                "unknown tls_params.tls_maximum_protocol_version {v}"
+            ))
+        }
+    };
+    if min13 && !max13 {
+        return Err("the tls_params minimum protocol version is above the maximum".into());
+    }
+    let mut tls12 = !min13;
+    let mut provider = (**PROVIDER).clone();
+
+    // `cipher_suites` は TLS 1.2 だけに効く（TLS 1.3 のスイートは変えない）
+    let mut server_order = false;
+    let mut dropped = Vec::new();
+    if tls12 && !t.cipher_suites.is_empty() {
+        let mut listed: Vec<rustls::SupportedCipherSuite> = Vec::new();
+        for name in list_names(&t.cipher_suites) {
+            if name.starts_with(['!', '-']) {
+                return Err(format!(
+                    "tls_params.cipher_suites: the exclusion \"{}\" is not supported",
+                    crate::config::shown(name)
+                ));
+            }
+            let found = tls12_suite(name)
+                .and_then(|id| PROVIDER.cipher_suites.iter().find(|s| s.suite() == id));
+            match found {
+                Some(s) if listed.iter().any(|l| l.suite() == s.suite()) => {}
+                Some(s) => listed.push(*s),
+                None => dropped.push(name),
+            }
+        }
+        provider.cipher_suites.retain(|s| s.tls13().is_some());
+        if listed.is_empty() {
+            if !max13 {
+                return Err("tls_params.cipher_suites: none of the listed suites is supported, and TLS 1.3 is not allowed".into());
+            }
+            tls12 = false;
+        } else {
+            server_order = true;
+            provider.cipher_suites.extend(listed);
+        }
+    }
+
+    let mut unknown_curves = Vec::new();
+    if !t.ecdh_curves.is_empty() {
+        let mut groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = Vec::new();
+        for name in list_names(&t.ecdh_curves) {
+            let found = curve(name).and_then(|g| PROVIDER.kx_groups.iter().find(|k| k.name() == g));
+            match found {
+                Some(k) if groups.iter().any(|l| l.name() == k.name()) => {}
+                Some(k) => groups.push(*k),
+                None => unknown_curves.push(name),
+            }
+        }
+        // TLS 1.3 を許さない時は、TLS 1.2 で使える群が要る（無ければどの握手もできない）
+        if !groups
+            .iter()
+            .any(|g| max13 || g.usable_for_version(rustls::ProtocolVersion::TLSv1_2))
+        {
+            return Err("tls_params.ecdh_curves: none of the listed curves is supported".into());
+        }
+        provider.kx_groups = groups;
+    }
+
+    dropped_names("cipher_suites", &dropped);
+    dropped_names("ecdh_curves", &unknown_curves);
+    let versions = match (tls12, max13) {
+        (true, true) if !server_order && t.ecdh_curves.is_empty() => return Ok(None),
+        (true, true) => rustls::DEFAULT_VERSIONS,
+        (true, false) => TLS12_ONLY,
+        (false, _) => TLS13_ONLY,
+    };
+    Ok(Some(TlsRestriction {
+        provider: Arc::new(provider),
+        versions,
+        server_order,
+    }))
+}
+
 fn downstream_tls(ctx: &p::DownstreamTlsContext) -> R<Arc<DownstreamTls>> {
     let common = ctx.common_tls_context.clone().unwrap_or_default();
     let (cert, roots, sans, _lease) = common_tls(&common)?;
+    let restriction = tls_restriction(common.tls_params.as_ref())?;
     let cert_name = cert.unwrap_or_else(|| "default".to_string());
     let require = ctx
         .require_client_certificate
@@ -742,19 +920,21 @@ fn downstream_tls(ctx: &p::DownstreamTlsContext) -> R<Arc<DownstreamTls>> {
         .filter(|a| a.as_str() != "istio-peer-exchange")
         .map(|a| a.as_bytes().to_vec())
         .collect();
-    let server_config = crate::mesh::identity::server_config(
+    let server_config = crate::mesh::identity::server_config_with(
         &cert_name,
         roots.as_deref(),
         sans.clone(),
         require,
         &alpn,
+        restriction.as_ref(),
     )?;
-    let server_config_no_alpn = crate::mesh::identity::server_config(
+    let server_config_no_alpn = crate::mesh::identity::server_config_with(
         &cert_name,
         roots.as_deref(),
         sans.clone(),
         require,
         &[],
+        restriction.as_ref(),
     )?;
     Ok(Arc::new(DownstreamTls {
         require_client_cert: require,
@@ -772,6 +952,7 @@ fn downstream_tls(ctx: &p::DownstreamTlsContext) -> R<Arc<DownstreamTls>> {
 pub fn upstream_tls(ctx: &p::UpstreamTlsContext, auto_sni: bool) -> R<Arc<UpstreamTls>> {
     let common = ctx.common_tls_context.clone().unwrap_or_default();
     let (cert, roots, sans, _lease) = common_tls(&common)?;
+    let restriction = tls_restriction(common.tls_params.as_ref())?;
     // B-1025: SNI の名前での SAN の検査。SAN の条件の無い検証は SNI の名前を検査するので、信頼アンカーと SNI が在れば
     // そのまま効く（IP の名前も検査する）。効かない形は拒否する（以前は読まなかった）
     let by_sni = ctx.auto_sni_san_validation;
@@ -801,12 +982,13 @@ pub fn upstream_tls(ctx: &p::UpstreamTlsContext, auto_sni: bool) -> R<Arc<Upstre
         (xds_alpn.clone(), xds_alpn.clone())
     };
     let mk = |alpn: &[&[u8]], verify_ip_name: bool| {
-        crate::mesh::identity::client_config(
+        crate::mesh::identity::client_config_with(
             cert.as_deref(),
             roots.as_deref(),
             sans.clone(),
             alpn,
             verify_ip_name,
+            restriction.as_ref(),
         )
     };
     Ok(Arc::new(UpstreamTls {

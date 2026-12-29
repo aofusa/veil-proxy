@@ -2100,7 +2100,7 @@ pub struct UpstreamTlsContext {
 /// 検証の指定（`validation_context_type`）の種類を足した Envoy の版に上げるときは、`tls.proto` の oneof の番号と
 /// 下の `tags` を比べる。無い番号は prost が捨てるので、「指定が無い」= 検証なしに見える（B-1025）。
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
-#[wire(refuse, warn(1, "tls_params"))]
+#[wire(refuse)]
 #[wire(deny(2, "tls_certificates"))]
 #[wire(deny(9, "tls_certificate_certificate_provider"))]
 #[wire(deny(11, "tls_certificate_certificate_provider_instance"))]
@@ -2108,6 +2108,8 @@ pub struct UpstreamTlsContext {
 #[wire(warn(15, "key_log"))]
 #[wire(deny(16, "custom_tls_certificate_selector"))]
 pub struct CommonTlsContext {
+    #[prost(message, optional, tag = "1")]
+    pub tls_params: Option<TlsParameters>,
     #[prost(message, repeated, tag = "6")]
     pub tls_certificate_sds_secret_configs: Vec<SdsSecretConfig>,
     #[prost(string, repeated, tag = "4")]
@@ -2120,6 +2122,26 @@ pub struct CommonTlsContext {
     /// ハンドシェイクの処理を差し替える拡張。扱わないので、あれば拒否する（B-1025）
     #[prost(message, optional, tag = "13")]
     pub custom_handshaker: Option<Unparsed>,
+}
+
+/// TLS の版・暗号スイート・鍵交換の群の指定（B-1027）。`compliance_policies`（6）など、ほかの欄は守れないので
+/// 宣言せず、在れば拒否する
+#[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
+#[wire(refuse)]
+pub struct TlsParameters {
+    /// `TlsProtocol`（0 = `TLS_AUTO`・1 = 1.0・2 = 1.1・3 = 1.2・4 = 1.3）
+    #[prost(int32, tag = "1")]
+    #[wire(values(0..=4))]
+    pub tls_minimum_protocol_version: i32,
+    #[prost(int32, tag = "2")]
+    #[wire(values(0..=4))]
+    pub tls_maximum_protocol_version: i32,
+    #[prost(string, repeated, tag = "3")]
+    pub cipher_suites: Vec<String>,
+    #[prost(string, repeated, tag = "4")]
+    pub ecdh_curves: Vec<String>,
+    #[prost(string, repeated, tag = "5")]
+    pub signature_algorithms: Vec<String>,
 }
 
 pub mod common_tls_context {
