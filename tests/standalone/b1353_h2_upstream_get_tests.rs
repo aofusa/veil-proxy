@@ -303,6 +303,10 @@ fn b1353_responses_around_the_threshold_arrive_unchanged() {
         for len in [0, KIB, T - 1, T, T + 1, 3 * T] {
             for flags in ["l", ""] {
                 for proto in [Proto::H2Tls, Proto::H2c, Proto::H1] {
+                    // `http2 = "auto"` のルートは、HTTP/1.1 の要求には h2 を申し出ない（この上流は h2 だけを話す）
+                    if (proto, path) == (Proto::H1, "/tls") {
+                        continue;
+                    }
                     let case = format!("{proto:?} {path} len={len} flags={flags:?}");
                     let r = get(&env, proto, path, len, flags);
                     assert_eq!(r.status, 200, "{case}\n{}", env.veil.log());
