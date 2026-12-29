@@ -501,8 +501,16 @@ pub(super) async fn transfer_dechunked_body<R: AsyncReader, W: AsyncWriter>(
     let mut decoder = ChunkedDecoder::new_unlimited();
     let mut data = head;
     let mut step = push_chunk_data(&mut decoder, initial, &mut data);
+    let mut unwritten = 0u32;
     loop {
-        if !data.is_empty() {
+        if data.is_empty() {
+            // 区切りだけの断片（長い拡張・トレーラー）は書かないので、読み取りが待たずに返る間、譲る所が無い
+            unwritten += 1;
+            if unwritten == super::h1::DRAIN_YIELD_READS {
+                unwritten = 0;
+                crate::runtime::yield_now().await;
+            }
+        } else {
             let len = data.len() as u64;
             data = match timeout(WRITE_TIMEOUT, client.write_buf(data)).await {
                 Ok((Ok(_), returned)) => returned,
@@ -1206,6 +1214,44 @@ mod eof_tests {
                 };
                 assert_eq!(sink.0, want);
             }
+        });
+    }
+
+    /// B-598: データの無い断片（長い拡張）が待たずに続いても、決まった回数ごとに譲る
+    #[test]
+    fn b598_dechunked_body_yields_while_nothing_is_written() {
+        if !runtime_available() {
+            return;
+        }
+        const ROUNDS: usize = 4;
+        crate::runtime::block_on(async {
+            let mut chunks: Vec<&'static [u8]> = vec![b"5;ext="];
+            chunks.resize(ROUNDS * crate::proxy::h1::DRAIN_YIELD_READS as usize, b"a");
+            chunks.push(b"\r\nhello\r\n0\r\n\r\n");
+            let mut up = Upstream {
+                chunks,
+                clean: true,
+            };
+            let mut sink = Sink(Vec::new(), false);
+            let mut polls = 0;
+            let out = {
+                let mut body = std::pin::pin!(transfer_dechunked_body(
+                    &mut up,
+                    &mut sink,
+                    b"head:".to_vec(),
+                    b"",
+                    false,
+                    None,
+                ));
+                std::future::poll_fn(|cx| {
+                    polls += 1;
+                    std::future::Future::poll(body.as_mut(), cx)
+                })
+                .await
+            };
+            assert!(out.complete);
+            assert_eq!(sink.0, b"head:hello");
+            assert!(polls > ROUNDS, "{polls} polls");
         });
     }
 
