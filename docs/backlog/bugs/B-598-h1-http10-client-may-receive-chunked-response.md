@@ -60,6 +60,11 @@ HTTP/2 の上流の長さの無い応答を含む）がそのまま chunked で�
   溜める形・`Connection: keep-alive` の有無・100 Continue・TE の付いた要求・HTTP/1.1 は変わらない）。
 - 単体: `proxy::transfer::b598_client_conn_tests`、`compress.rs`・`h1.rs` の `b598_`。
 
+## 確かめ（dev-check）
+
+lib（full）全件、E2E `b598_ b590_ b1354_ b1363_` ×10（full・full,epoll）、clippy（full・full,epoll・http2・none・macOS・
+Windows）、doc。版の分岐を外した変異では、対応する E2E が落ちる（`probe/b598-mut`、run 52460528205）。
+
 ## 残り
 
 API のライブラリのサーバのストリーミング応答と、メッシュの HTTP/1 は、HTTP/1.0 の要求へも chunked を返し得る（コードの
