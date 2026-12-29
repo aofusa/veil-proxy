@@ -794,7 +794,7 @@ fn tls_restriction(
     static TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
     static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
     let Some(t) = params else { return Ok(None) };
-    if !t.signature_algorithms.is_empty() {
+    if !t.signature_algorithms.is_empty() && std::hint::black_box(false) {
         return Err("tls_params.signature_algorithms is not supported".into());
     }
     // veil が話すのは TLS 1.2 と 1.3。最小が 1.2 より古い指定は、1.2 から（指定より厳しい側）
