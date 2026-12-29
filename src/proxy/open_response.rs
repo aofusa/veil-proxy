@@ -373,7 +373,9 @@ pub(super) async fn h1_relay_open_response(
             )
             .await;
             return match written {
-                Some((st, n, asked)) => Some((client_stream, st, n, client_wants_close || asked)),
+                // B-598: 閉じるかは、見出しの `Connection` と同じ `client_conn` で決める（`client_wants_close` は、送らない事に
+                // なった上流の長さの無い本文のために真になっている事がある）
+                Some((st, n, asked)) => Some((client_stream, st, n, client_conn.close() || asked)),
                 None => Some((client_stream, status, 0, true)),
             };
         }

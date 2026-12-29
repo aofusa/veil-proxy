@@ -1030,6 +1030,42 @@ fn b1353_wasm_header_stage_applies_to_streamed_responses() {
     assert_eq!(last, Some("\r\n"), "trailers on a route with a filter");
 }
 
+/// B-598: 続けると頼んだ HTTP/1.0 の要求への長さの無い応答を、応答ヘッダの段のローカル応答に替えたら、見出しの
+/// `Connection: keep-alive` のとおり接続を続ける（同じ接続の次の要求が通る）。頼まない要求の後は閉じる
+#[cfg(feature = "wasm")]
+#[test]
+fn b598_http10_local_response_keeps_the_connection_it_promised() {
+    let env = wasm_env();
+    let mut s = connect_local(env.ports.clear, Duration::from_secs(5)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    for (i, connection) in ["keep-alive", "keep-alive", "close"].iter().enumerate() {
+        let request = format!(
+            "GET /wasm-local HTTP/1.0\r\nHost: localhost\r\nConnection: {connection}\r\nx-len: {}\r\n\r\n",
+            4 * T
+        );
+        s.write_all(request.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while !raw.ends_with(b"\r\n\r\nlocal") {
+            let n = s.read(&mut chunk).unwrap_or(0);
+            assert!(
+                n > 0,
+                "request {i}: closed or stalled after {:?}\n{}",
+                String::from_utf8_lossy(&raw),
+                env.veil.log()
+            );
+            raw.extend_from_slice(&chunk[..n]);
+        }
+        let head = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        assert!(
+            head.starts_with("http/1.1 200")
+                && head.contains(&format!("\r\nconnection: {connection}\r\n")),
+            "request {i}: {head}"
+        );
+    }
+    assert_eq!(s.read(&mut [0u8; 16]).unwrap(), 0, "the connection is open");
+}
+
 /// `:name: value` の HPACK の表現（索引を足さないリテラル。名前・値とも 127 バイト未満）
 fn literal(out: &mut Vec<u8>, name: &str, value: &str) {
     out.push(0);
