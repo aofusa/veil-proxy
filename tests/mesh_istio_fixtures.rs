@@ -167,6 +167,47 @@ fn istio_sidecar_secret_references_wait_without_a_bound() {
     }
 }
 
+/// B-1027: istiod がサイドカーの受け口へ出す `tls_params` の TLS 1.2 のスイートの一覧が、受け口の rustls の構成に
+/// 効く。rustls に無い 2 つ（静的 RSA）は捨てる
+#[test]
+fn istio_inbound_tls_params_limit_the_tls12_suites() {
+    use rustls::CipherSuite as C;
+    for v in VERSIONS {
+        let a = apply(v, "sidecar-server");
+        assert!(a.errors.is_empty(), "{v}: NACK: {:#?}", a.errors);
+        let l = &a.listeners["virtualInbound"];
+        let tls: Vec<_> = l
+            .chains
+            .iter()
+            .chain(&l.default_chain)
+            .filter_map(|c| c.tls.clone())
+            .collect();
+        assert!(!tls.is_empty(), "{v}: no TLS chain");
+        for t in tls {
+            for cfg in [&t.server_config, &t.server_config_no_alpn] {
+                let tls12: Vec<C> = cfg
+                    .crypto_provider()
+                    .cipher_suites
+                    .iter()
+                    .filter(|s| s.tls13().is_none())
+                    .map(|s| s.suite())
+                    .collect();
+                assert_eq!(
+                    tls12,
+                    [
+                        C::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+                        C::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+                        C::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+                        C::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+                    ],
+                    "{v}"
+                );
+                assert!(cfg.ignore_client_order, "{v}");
+            }
+        }
+    }
+}
+
 fn route_tables(a: &Applied) -> Vec<Arc<RouteTable>> {
     a.reg.routes.values().map(|s| s.table.load_full()).collect()
 }
