@@ -440,21 +440,15 @@ pub(super) async fn h1_relay_open_response(
                 Some(b) => b,
                 None => match stream.resp_rx.try_recv() {
                     Some(Some(UpResp::Data(b))) => b,
-                    Some(other) => {
-                        held = Some(other);
-                        break;
-                    }
+                    // 変異 2: 持ち越しの項目を捨てる
+                    Some(_) => break,
                     None => break,
                 },
             };
             if more.is_empty() {
                 continue;
             }
-            // B-414: まとめた合計でも、宣言した長さを超えて書かない（超える断片の手前までを書いて、切り詰めの終わりにする）
-            if declared.is_some_and(|n| sent + (total + more.len()) as u64 > n) {
-                overrun = true;
-                break;
-            }
+            // 変異 1: まとめた合計での B-414 の検査を外す
             total += more.len();
             batch
                 .body
