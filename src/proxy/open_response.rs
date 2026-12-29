@@ -33,7 +33,7 @@ pub(super) fn needs_whole_body(
     client_encoding: crate::config::ClientAccept,
     #[cfg(feature = "wasm")] wasm_modules: &crate::wasm_plugin_config::WasmModules,
 ) -> bool {
-    if is_head || matches!(resp.status, 204 | 304) {
+    if has_no_body(resp.status, is_head) {
         return false;
     }
     if buffering_full {
@@ -326,7 +326,7 @@ pub(super) async fn h1_relay_open_response(
             return Some((client_stream, st, len, client_wants_close || must_close));
         }
     }
-    let no_body = is_head || matches!(status, 204 | 304);
+    let no_body = has_no_body(status, is_head);
     // B-414: 長さは、すべての行が同じ 10 進の数のときだけ使う。もう届いた本文より短い長さも不正な応答
     let declared = match h2_upstream_content_length(&resp.headers) {
         Ok(None) => None,
