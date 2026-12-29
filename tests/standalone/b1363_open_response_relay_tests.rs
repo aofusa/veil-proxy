@@ -410,6 +410,24 @@ fn b1363_h1_a_chunk_is_closed_before_the_upstream_sends_more() {
     }
 }
 
+/// 上流が 1 回の書き込みで送った 8 個の DATA は、上流のフレームより少ない塊にまとめて書く
+#[test]
+fn b1363_h1_frames_sent_at_once_are_written_as_fewer_chunks() {
+    let env = env();
+    for tls in [false, true] {
+        let (_, decoded) = burst_exchange(&env, tls, "burst");
+        let decoded = decoded.unwrap_or_else(|e| panic!("tls={tls}: {e}\n{}", env.veil.log()));
+        assert!(decoded.body == burst_body(8), "tls={tls}: the body differs");
+        // 上流の DATA は「first」と 8 個の 9 個
+        assert!(
+            decoded.chunks < 9,
+            "tls={tls}: {} chunks for 9 upstream DATA frames",
+            decoded.chunks
+        );
+        assert_eq!(decoded.trailer_part, "\r\n", "tls={tls}");
+    }
+}
+
 /// データと同じ書き込みで届いたトレーラーは、本文の後ろに残る
 #[test]
 fn b1363_h1_trailers_sent_with_the_data_are_kept() {
