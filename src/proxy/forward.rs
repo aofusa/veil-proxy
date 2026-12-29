@@ -586,7 +586,7 @@ pub(super) async fn answer_unrelayed(
     // 印の付いた 502 は、HTTP/1.0 のクライアントへ伝えられない応答（B-598）。印は残す（上流の失敗に数えない）
     write_gateway_error(client_stream, status, cache_ctx, security, body_unread)
         .await
-        .map(|(client, status, total, close)| (client, status | mark, total, close))
+        .map(|(client, status, total, close)| (client, status, total, close))
 }
 
 /// 上流から応答を得られなかった要求（veil が 502・504 を返す。クライアントへはまだ何も書いていない）。stale-if-error の
