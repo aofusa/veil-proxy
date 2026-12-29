@@ -1496,7 +1496,8 @@ fn xfcc_element(ctx: &ConnCtx) -> Option<String> {
 
 /// 要求のフィルタの段より後（[`upstream_request_headers`]）で、要求に在る値を消す・付け直す・値を足すヘッダ（小文字。設定で
 /// 変わる物も全部）。フィルタの段で付けた値がアプリへそのまま届かないので、JWT の出力ヘッダには使えない
-/// （`super::jwt` の変換が断る）。その関数にこの種類の名前を足したら、ここにも足す
+/// （`super::jwt` の変換が断る）。その関数にこの種類の名前を足したら、ここにも足す（別名だけを消す名前は
+/// [`ALIASES_REMOVED_HEADERS`]）
 pub const REWRITTEN_REQUEST_HEADERS: &[&[u8]] = &[
     b"expect",
     b"x-envoy-attempt-count",
