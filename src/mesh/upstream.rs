@@ -179,7 +179,10 @@ pub struct Picked {
     /// `eps.endpoints` の添字（元の宛先へ送るクラスタは `usize::MAX`）
     pub idx: usize,
     pub addr: SocketAddr,
-    pub tls: Option<Arc<UpstreamTls>>,
+    /// [`Picked::new`] だけが入れる（`tls_id` と食い違わせない）
+    tls: Option<Arc<UpstreamTls>>,
+    /// `tls` の番号（[`TlsId`]。平文は 0）。プールの鍵を作るたびに `tls` の中（参照の数をほかのワーカーが書く確保）を読まない
+    tls_id: u64,
     /// TLS の名前にする要求の Host（ポートを除く）。`ClusterCfg::auto_sni` の HTTP の要求だけ（B-375）
     pub sni: Option<Bytes>,
     /// Linkerd の形の外れ値検出の探り（B-728）: 0 は探りでない。探りなら、取ったときにエンドポイントの
@@ -221,6 +224,33 @@ fn clock_ms() -> u64 {
 }
 
 impl Picked {
+    /// `sni` は無し、`probe` は [`Picked::probe`] の値（探りでなければ 0）
+    #[inline(always)]
+    pub(super) fn new(
+        cfg: Arc<ClusterCfg>,
+        eps: Arc<EndpointSet>,
+        idx: usize,
+        addr: SocketAddr,
+        tls: Option<Arc<UpstreamTls>>,
+        probe: u64,
+    ) -> Self {
+        Picked {
+            cfg,
+            eps,
+            idx,
+            addr,
+            tls_id: tls.as_ref().map_or(0, |t| t.id.get()),
+            tls,
+            sni: None,
+            probe: Cell::new(probe),
+        }
+    }
+
+    /// 上流へ TLS で繋ぐか
+    pub fn is_tls(&self) -> bool {
+        self.tls.is_some()
+    }
+
     pub fn endpoint(&self) -> Option<&MeshEndpoint> {
         self.eps.endpoints.get(self.idx)
     }
@@ -467,15 +497,7 @@ pub fn pick(
     if cfg.kind == ClusterKind::OriginalDst {
         let addr = orig_dst.ok_or(ResponseFlag::NoHealthyUpstream)?;
         let tls = cfg.tls_default.clone();
-        return Ok(Picked {
-            cfg,
-            eps,
-            idx: usize::MAX,
-            addr,
-            tls,
-            sni: None,
-            probe: Cell::new(0),
-        });
+        return Ok(Picked::new(cfg, eps, usize::MAX, addr, tls, 0));
     }
     if eps.healthy.is_empty() {
         return Err(ResponseFlag::NoHealthyUpstream);
@@ -502,15 +524,7 @@ pub fn pick(
         (Some(_), Some(d)) if ep.addr.port() == 0 => d,
         _ => ep.addr,
     };
-    Ok(Picked {
-        cfg,
-        eps,
-        idx,
-        addr,
-        tls,
-        sni: None,
-        probe: Cell::new(probe),
-    })
+    Ok(Picked::new(cfg, eps, idx, addr, tls, probe))
 }
 
 /// 釣り合わせの方式で 1 つ選ぶ。どの方式も、使える（外れていない・外す時間が過ぎた・`exclude` に無い）エンドポイントがある
@@ -934,7 +948,7 @@ struct PoolKey {
 fn pool_key(p: &Picked) -> PoolKey {
     PoolKey {
         addr: p.addr,
-        tls: p.tls.as_ref().map_or(0, |t| t.id.get()),
+        tls: p.tls_id,
         bind: p.cfg.bind,
         internal: p.endpoint().is_some_and(|e| e.internal.is_some()),
         sni: p.sni.clone(),

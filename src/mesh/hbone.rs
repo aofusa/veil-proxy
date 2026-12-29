@@ -181,15 +181,14 @@ async fn originate(tp: &super::model::TcpProxyCfg, dst: SocketAddr) -> io::Resul
     }) {
         Some(m) => m,
         None => {
-            let picked = super::upstream::Picked {
-                tls: cfg.tls_default.clone(),
-                eps: slot.endpoints.load_full(),
-                idx: usize::MAX,
-                addr: target,
-                cfg: cfg.clone(),
-                sni: None,
-                probe: Default::default(),
-            };
+            let picked = super::upstream::Picked::new(
+                cfg.clone(),
+                slot.endpoints.load_full(),
+                usize::MAX,
+                target,
+                cfg.tls_default.clone(),
+                0,
+            );
             let io = super::upstream::connect(&picked, super::upstream::Alpn::H2).await?;
             let m = Rc::new(H2Mux::start(io, true, cfg.idle_timeout));
             HBONE_POOL.with(|p| p.borrow_mut().insert(key, m.clone()));

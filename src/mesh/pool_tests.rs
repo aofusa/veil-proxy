@@ -41,15 +41,8 @@ fn cluster(tls: Option<Arc<UpstreamTls>>, idle_timeout: Duration) -> ClusterCfg 
 }
 
 fn picked(addr: SocketAddr, tls: Option<Arc<UpstreamTls>>, idle_timeout: Duration) -> Picked {
-    Picked {
-        cfg: Arc::new(cluster(None, idle_timeout)),
-        eps: Default::default(),
-        idx: usize::MAX,
-        addr,
-        tls,
-        sni: None,
-        probe: Default::default(),
-    }
+    let cfg = Arc::new(cluster(None, idle_timeout));
+    Picked::new(cfg, Default::default(), usize::MAX, addr, tls, 0)
 }
 
 /// プールに置く接続と、その相手の端
@@ -200,8 +193,9 @@ fn b1380_h1_connection_stays_with_its_tls_config() {
         h1_put(&picked(addr, Some(old), LONG), io, 1);
         let mut held = Vec::new();
         for i in 0..256 {
-            let p = picked(addr, Some(up.tls()), LONG);
-            let same = Arc::as_ptr(p.tls.as_ref().unwrap()) == at;
+            let tls = up.tls();
+            let same = Arc::as_ptr(&tls) == at;
+            let p = picked(addr, Some(tls), LONG);
             assert!(
                 h1_take(&p).is_none(),
                 "config {i} got a connection of a released config (same address: {same})"
@@ -229,8 +223,9 @@ fn b1380_h2_connection_stays_with_its_tls_config() {
     }
     crate::runtime::block_on(async {
         let up = Upstream::echo();
-        let old = picked(up.addr, Some(up.tls()), LONG);
-        let at = Arc::as_ptr(old.tls.as_ref().unwrap());
+        let tls = up.tls();
+        let at = Arc::as_ptr(&tls);
+        let old = picked(up.addr, Some(tls), LONG);
         let first = h2_mux(&old).await.unwrap();
         assert!(Rc::ptr_eq(&first, &h2_mux(&old).await.unwrap()));
         drop(old);
