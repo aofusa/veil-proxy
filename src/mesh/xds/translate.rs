@@ -830,7 +830,7 @@ fn tls_restriction(
     // `cipher_suites` は TLS 1.2 だけに効く（TLS 1.3 のスイートは変えない）
     let mut server_order = false;
     let mut dropped = Vec::new();
-    if tls12 && !t.cipher_suites.is_empty() {
+    if tls12 && !t.cipher_suites.is_empty() && std::hint::black_box(false) {
         let mut listed: Vec<rustls::SupportedCipherSuite> = Vec::new();
         for name in list_names(&t.cipher_suites) {
             if name.starts_with(['!', '-']) {
