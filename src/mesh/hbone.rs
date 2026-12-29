@@ -159,6 +159,16 @@ async fn originate(tp: &super::model::TcpProxyCfg, dst: SocketAddr) -> io::Resul
         .as_ref()
         .clone()
         .ok_or_else(|| err(format!("cluster {} not ready", slot.name)))?;
+    // B-1316: ここは元の宛先へ繋ぐ。エンドポイントを持つクラスタ（istiod の二重 HBONE の `inner_connect_originate`。外側の
+    // トンネルを指す）では、設定と違う所へ違う経路で繋ぐことになるので断る。変換では断らない（使われるとは限らない構成の一部）
+    if cfg.kind != super::model::ClusterKind::OriginalDst {
+        let why = format!(
+            "cluster {}: HBONE tunnel to a cluster that is not ORIGINAL_DST is not supported; refusing the connection",
+            crate::config::shown(&slot.name)
+        );
+        super::wire::tell_once(format!("[mesh] {why}"));
+        return Err(err(why));
+    }
     let target = SocketAddr::new(dst.ip(), cfg.port_override.unwrap_or(dst.port()));
     let authority = authority_of(tp.tunnel.as_deref().unwrap_or(""), dst);
     // B-1381: 宛先だけで引くと、使われ続ける接続に、替わった TLS の設定（CA・SAN・版）がいつまでも効かない
