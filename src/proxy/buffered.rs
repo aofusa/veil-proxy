@@ -243,8 +243,7 @@ where
                         client_encoding,
                         security,
                         wasm_modules,
-                        // B-598: 上流が接続を閉じて終えた本文は veil も閉じるので、HTTP/1.0 には `close` を書く
-                        conn.or_close(conn.http10() && until_close),
+                        conn,
                         backend_wants_keep_alive,
                         until_close,
                     ))
@@ -559,7 +558,8 @@ async fn send_wasm_filtered(
     let filtered = match super::compress::finish_h1_upstream_head::<true>(
         head,
         status_code,
-        conn,
+        // B-598: 上流が接続を閉じて終えた本文は veil も閉じるので、HTTP/1.0 には `close` を書く
+        conn.or_close(conn.http10() && until_close),
         security,
         wasm_modules,
     )
