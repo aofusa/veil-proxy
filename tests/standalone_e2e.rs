@@ -235,6 +235,11 @@ mod b1234_compress_memory_bound_tests;
 #[path = "standalone/b1353_h2_upstream_get_tests.rs"]
 mod b1353_h2_upstream_get_tests;
 
+// B-1354: HTTP/2 の上流の少しずつ届く応答（SSE・gRPC の server streaming）は、集め終わる前に届ける
+#[cfg(all(unix, feature = "compression", feature = "grpc", feature = "http2"))]
+#[path = "standalone/b1354_h2_upstream_progressive_tests.rs"]
+mod b1354_h2_upstream_progressive_tests;
+
 use standalone::*;
 use std::time::Duration;
 
