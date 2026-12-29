@@ -631,8 +631,9 @@ impl Client {
                     .send_h1(origin, target, method, &all, body, idempotent, Some(conn))
                     .await;
             }
+            const LIMIT: usize = crate::pool::MAX_COLLECTED_RESPONSE_BODY;
             let r = if t.use_tls {
-                upstream_mux::request_https_buffered(
+                upstream_mux::request_https_buffered::<LIMIT, _>(
                     t,
                     &origin.pool_key,
                     self.inner.tls,
@@ -647,9 +648,9 @@ impl Client {
                     idempotent,
                 )
                 .await
-                .map_err(status_error)?
+                .map_err(|unfinished| status_error(unfinished.status()))?
             } else {
-                let r = upstream_mux::request_h2c_buffered(
+                let r = upstream_mux::request_h2c_buffered::<LIMIT, _>(
                     t,
                     &origin.pool_key,
                     self.inner.cfg.connect_timeout,
@@ -663,7 +664,7 @@ impl Client {
                     idempotent,
                 )
                 .await
-                .map_err(status_error)?;
+                .map_err(|unfinished| status_error(unfinished.status()))?;
                 upstream_mux::HttpsBuffered::H2(r)
             };
             match r {

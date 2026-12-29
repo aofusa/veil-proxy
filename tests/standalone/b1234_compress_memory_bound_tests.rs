@@ -5,8 +5,9 @@
 //! 全部は送れない）。場合ごとに `B1234 MEASURE:` の行を標準エラーへ出す。
 //!
 //! 圧縮の場合の断言は、直した後に成り立つ形（本文を丸ごと溜める間は落ちる）。圧縮しないルートの同じ形は比べの場合。
-//! `h2c_buffered` の 2 つは、要求の HEADERS に END_STREAM の付いた普通の GET が h2c の上流の応答を丸ごと溜める道で、
-//! 上限を断言せずに量だけを測る（圧縮と関係なく溜める道。上限の断言は、その道を直す時に足す）。
+//! `b1234_h2_compressed_h2c_buffered_measure` は、要求の HEADERS に END_STREAM の付いた普通の GET が h2c の上流の応答を
+//! 圧縮のために丸ごと溜める道で、上限を断言せずに量だけを測る（上限の断言は、その道を直す時に足す）。圧縮しないルートの
+//! 同じ要求は `b1353_` の試験で、上限を断言する（上流は h2c と TLS の HTTP/2。クライアントは HTTP/2 と HTTP/1.1）。
 //!
 //! 要求の形: HTTP/1.1 の上流の場合は普通の GET（中継は `h2_relay_backend_response`）。h2c の流しながらの中継
 //! （`h2_relay_h2_streaming`）は、要求の本文が続く形（HEADERS に END_STREAM を付けず、後で空の DATA で終える）だけが通る。
@@ -61,6 +62,8 @@ enum Upstream {
     Chunked,
     /// h2c・`content-length`
     H2c,
+    /// TLS の上の HTTP/2（ALPN で選ぶ。設定の `http2` は既定の `auto`）・`content-length`
+    H2Tls,
 }
 
 /// 決まった種から作る印字できる擬似乱数の文字（[`PERIOD`] ごとに繰り返す）
@@ -169,12 +172,68 @@ fn spawn_h1_upstream(chunked: bool, big: usize, sent: Arc<AtomicU64>) -> u16 {
     port
 }
 
-/// h2c の上流。フロー制御の空きが出た分だけ `send_data` へ渡し、渡した量を `sent` に足す
-fn spawn_h2c_upstream(big: usize, sent: Arc<AtomicU64>) -> u16 {
+/// HTTP/2 の上流の 1 接続。フロー制御の空きが出た分だけ `send_data` へ渡し、渡した量を `sent` に足す
+async fn serve_h2<T>(io: T, block: Arc<Vec<u8>>, big: usize, sent: Arc<AtomicU64>)
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let Ok(mut conn) = h2::server::handshake(io).await else {
+        return;
+    };
+    while let Some(Ok((req, mut respond))) = conn.accept().await {
+        let small = req.headers().contains_key("x-small");
+        let mut body = req.into_body();
+        tokio::spawn(async move {
+            while let Some(Ok(c)) = body.data().await {
+                let _ = body.flow_control().release_capacity(c.len());
+            }
+        });
+        let len = if small { SMALL } else { big };
+        let head = http::Response::builder()
+            .status(200)
+            .header("content-type", "text/plain")
+            .header("content-length", len)
+            .body(())
+            .unwrap();
+        let Ok(mut tx) = respond.send_response(head, false) else {
+            continue;
+        };
+        let (block, sent) = (block.clone(), sent.clone());
+        tokio::spawn(async move {
+            let mut at = 0;
+            while at < len {
+                let want = (len - at).min(65536);
+                tx.reserve_capacity(want);
+                if tx.capacity() == 0 {
+                    match std::future::poll_fn(|cx| tx.poll_capacity(cx)).await {
+                        Some(Ok(_)) => continue,
+                        _ => return,
+                    }
+                }
+                let data = body_slice(&block, at, tx.capacity().min(want));
+                let n = data.len();
+                if tx
+                    .send_data(Bytes::copy_from_slice(data), at + n == len)
+                    .is_err()
+                {
+                    return;
+                }
+                at += n;
+                if !small {
+                    sent.fetch_add(n as u64, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+}
+
+/// HTTP/2 の上流（`tls` が在れば TLS で、ALPN は `tls` のもの）
+fn spawn_h2_upstream(big: usize, sent: Arc<AtomicU64>, tls: Option<rustls::ServerConfig>) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let mut incoming = tokio_incoming_until_test_end(l);
     let block = printable_block();
+    let acceptor = tls.map(|c| tokio_rustls::TlsAcceptor::from(Arc::new(c)));
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -184,55 +243,15 @@ fn spawn_h2c_upstream(big: usize, sent: Arc<AtomicU64>) -> u16 {
             while let Some(tcp) = incoming.recv().await {
                 shrink_send_buffer(&tcp);
                 let tcp = tokio::net::TcpStream::from_std(tcp).unwrap();
-                let (block, sent) = (block.clone(), sent.clone());
+                let (block, sent, acceptor) = (block.clone(), sent.clone(), acceptor.clone());
                 tokio::spawn(async move {
-                    let Ok(mut conn) = h2::server::handshake(tcp).await else {
-                        return;
-                    };
-                    while let Some(Ok((req, mut respond))) = conn.accept().await {
-                        let small = req.headers().contains_key("x-small");
-                        let mut body = req.into_body();
-                        tokio::spawn(async move {
-                            while let Some(Ok(c)) = body.data().await {
-                                let _ = body.flow_control().release_capacity(c.len());
+                    match acceptor {
+                        None => serve_h2(tcp, block, big, sent).await,
+                        Some(a) => {
+                            if let Ok(tls) = a.accept(tcp).await {
+                                serve_h2(tls, block, big, sent).await;
                             }
-                        });
-                        let len = if small { SMALL } else { big };
-                        let head = http::Response::builder()
-                            .status(200)
-                            .header("content-type", "text/plain")
-                            .header("content-length", len)
-                            .body(())
-                            .unwrap();
-                        let Ok(mut tx) = respond.send_response(head, false) else {
-                            continue;
-                        };
-                        let (block, sent) = (block.clone(), sent.clone());
-                        tokio::spawn(async move {
-                            let mut at = 0;
-                            while at < len {
-                                let want = (len - at).min(65536);
-                                tx.reserve_capacity(want);
-                                if tx.capacity() == 0 {
-                                    match std::future::poll_fn(|cx| tx.poll_capacity(cx)).await {
-                                        Some(Ok(_)) => continue,
-                                        _ => return,
-                                    }
-                                }
-                                let data = body_slice(&block, at, tx.capacity().min(want));
-                                let n = data.len();
-                                if tx
-                                    .send_data(Bytes::copy_from_slice(data), at + n == len)
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                                at += n;
-                                if !small {
-                                    sent.fetch_add(n as u64, Ordering::Relaxed);
-                                }
-                            }
-                        });
+                        }
                     }
                 });
             }
@@ -254,10 +273,26 @@ fn env(upstream: Upstream, big: usize, compress: bool) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let sent = Arc::new(AtomicU64::new(0));
-    let (port, h2c) = match upstream {
-        Upstream::Length => (spawn_h1_upstream(false, big, sent.clone()), ""),
-        Upstream::Chunked => (spawn_h1_upstream(true, big, sent.clone()), ""),
-        Upstream::H2c => (spawn_h2c_upstream(big, sent.clone()), "use_h2c = true\n"),
+    let (scheme, port, protocol) = match upstream {
+        Upstream::Length => {
+            let port = spawn_h1_upstream(false, big, sent.clone());
+            ("http", port, String::new())
+        }
+        Upstream::Chunked => {
+            let port = spawn_h1_upstream(true, big, sent.clone());
+            ("http", port, String::new())
+        }
+        Upstream::H2c => {
+            let port = spawn_h2_upstream(big, sent.clone(), None);
+            ("http", port, "use_h2c = true\n".to_string())
+        }
+        Upstream::H2Tls => {
+            let (server, ca) = upstream_tls_server_config(dir.path());
+            let mut server = (*server).clone();
+            server.alpn_protocols = vec![b"h2".to_vec()];
+            let port = spawn_h2_upstream(big, sent.clone(), Some(server));
+            ("https", port, format!("tls_ca = \"{}\"\n", tp(&ca)))
+        }
     };
     let ports = Ports::alloc();
     let compression = if compress {
@@ -268,7 +303,7 @@ fn env(upstream: Upstream, big: usize, compress: bool) -> Env {
     let mut config = listeners_toml(ports, &cert, &key);
     config.push_str(&format!(
         "[[route]]\n[route.conditions]\npath = \"/big\"\n[route.action]\ntype = \"Proxy\"\n\
-         url = \"http://127.0.0.1:{port}/\"\n{h2c}{compression}"
+         url = \"{scheme}://127.0.0.1:{port}/\"\n{protocol}{compression}"
     ));
     let veil = spawn_config(dir.path(), ports, &config);
     Env {
@@ -441,7 +476,7 @@ fn measure(case: &str, upstream: Upstream, compress: bool, body_follows: bool) -
 }
 
 /// 上限の断言。全部の違いを集めて 1 回で出す
-fn expect_bounded(case: &str, m: Measured, compress: bool) {
+fn expect_bounded(case: &str, m: Measured, compress: bool, bound: u64, sent_limit: u64) {
     expect_alive(&m.env);
     let mut failures = Vec::new();
     if m.heads != STREAMS {
@@ -453,19 +488,18 @@ fn expect_bounded(case: &str, m: Measured, compress: bool) {
     if !compress && m.encoded != 0 {
         failures.push(format!("{} responses were compressed", m.encoded));
     }
-    if m.rss_delta >= BOUND {
+    if m.rss_delta >= bound {
         failures.push(format!(
             "one connection grew VmRSS by {:.1} MiB (limit {:.0} MiB)",
             mib(m.rss_delta),
-            mib(BOUND)
+            mib(bound)
         ));
     }
-    let half = (STREAMS * BODY) as u64 / 2;
-    if m.sent >= half {
+    if m.sent >= sent_limit {
         failures.push(format!(
             "the upstream was not held back: {:.1} MiB sent (limit {:.0} MiB)",
             mib(m.sent),
-            mib(half)
+            mib(sent_limit)
         ));
     }
     if m.after_close_delta >= RETURN_LIMIT {
@@ -480,13 +514,21 @@ fn expect_bounded(case: &str, m: Measured, compress: bool) {
 fn bounded_case(case: &str, upstream: Upstream, compress: bool, body_follows: bool) {
     let _serial = serial();
     let m = measure(case, upstream, compress, body_follows);
-    expect_bounded(case, m, compress);
+    expect_bounded(case, m, compress, BOUND, (STREAMS * BODY) as u64 / 2);
 }
 
-/// 溜める道を量だけ測る（全部の見出しが 200 で届き、veil が生きている事は確かめる）
-fn buffered_case(case: &str, compress: bool) {
+/// 溜めずに流す普通の GET（圧縮しない）の上限。実測は VmRSS の増えが約 26 MiB・上流が送れた量が約 20 MiB で、
+/// [`BOUND`] のままだと、まとめて送る量の境が数 MiB に広がっても通る
+fn streamed_get_case(case: &str, upstream: Upstream) {
     let _serial = serial();
-    let m = measure(case, Upstream::H2c, compress, false);
+    let m = measure(case, upstream, false, false);
+    expect_bounded(case, m, false, 64 * MIB as u64, 128 * MIB as u64);
+}
+
+/// 圧縮のために溜める道を量だけ測る（全部の見出しが 200 で届き、veil が生きている事は確かめる）
+fn buffered_case(case: &str) {
+    let _serial = serial();
+    let m = measure(case, Upstream::H2c, true, false);
     expect_alive(&m.env);
     assert_eq!(m.heads, STREAMS, "{case}\n{}", m.env.veil.log());
 }
@@ -522,13 +564,78 @@ fn b1234_h2_identity_h2c_streaming_is_bounded() {
 }
 
 #[test]
-fn b1234_h2_identity_h2c_buffered_measure() {
-    buffered_case("identity/h2c-buffered", false);
+fn b1234_h2_compressed_h2c_buffered_measure() {
+    buffered_case("compressed/h2c-buffered");
+}
+
+// B-1353: 本文の無い要求（HEADERS に END_STREAM）の応答も、丸ごと溜めずに背圧つきで流す
+#[test]
+fn b1353_h2_identity_h2c_get_is_bounded() {
+    streamed_get_case("identity/h2c-get", Upstream::H2c);
 }
 
 #[test]
-fn b1234_h2_compressed_h2c_buffered_measure() {
-    buffered_case("compressed/h2c-buffered", true);
+fn b1353_h2_identity_tls_h2_get_is_bounded() {
+    streamed_get_case("identity/tls-h2-get", Upstream::H2Tls);
+}
+
+/// B-1353: HTTP/1.1 の 8 接続（1 接続に 1 要求）が h2c の上流の大きい応答を読まずに持つ
+#[test]
+fn b1353_h1_identity_h2c_get_is_bounded() {
+    const CONNECTIONS: usize = 8;
+    const LIMIT: u64 = 64 * MIB as u64;
+    let _serial = serial();
+    let env = env(Upstream::H2c, BODY, false);
+    let pid = env.veil.pid();
+    expect_alive(&env);
+    let (before, _) = rss(pid);
+    let clients: Vec<TcpStream> = (0..CONNECTIONS)
+        .map(|_| {
+            let mut s = connect_local(env.ports.clear, Duration::from_secs(5)).unwrap();
+            s.write_all(b"GET /big HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+            s
+        })
+        .collect();
+    let mut peak = before;
+    let mut last = (0, 0);
+    let mut last_change = Instant::now();
+    let start = Instant::now();
+    while last_change.elapsed() < QUIET && start.elapsed() < MEASURE_LIMIT {
+        std::thread::sleep(Duration::from_millis(100));
+        peak = peak.max(rss(pid).0);
+        let now = (env.sent.load(Ordering::Relaxed), peak / (4 * MIB as u64));
+        if now != last {
+            last = now;
+            last_change = Instant::now();
+        }
+    }
+    let sent = env.sent.load(Ordering::Relaxed);
+    // 応答は始まっている（止まっているのは、読まないクライアントのため）
+    let mut first = [0u8; 12];
+    for mut s in &clients {
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.read_exact(&mut first).unwrap();
+        assert_eq!(&first, b"HTTP/1.1 200", "{}", env.veil.log());
+    }
+    let grown = peak - before;
+    report(format!(
+        "case=h1/h2c-get connections={CONNECTIONS} size={}MiB rss_delta_mib={:.1} \
+         upstream_sent_mib={:.1} backend={}",
+        BODY / MIB,
+        mib(grown),
+        mib(sent),
+        backend()
+    ));
+    assert!(
+        grown < LIMIT && sent < (CONNECTIONS * BODY) as u64 / 2,
+        "VmRSS grew by {:.1} MiB (limit {:.0} MiB); the upstream sent {:.1} MiB",
+        mib(grown),
+        mib(LIMIT),
+        mib(sent)
+    );
+    drop(clients);
+    expect_alive(&env);
 }
 
 /// 上流の本文が縮みにくい事（gzip・zstd とも 7 割以上残る。周期をまたぐ長さで見る）と、veil の 1 応答の圧縮の時間

@@ -54,6 +54,10 @@ pub(crate) use self::h2::*;
 mod h2_request_body;
 #[cfg(feature = "http2")]
 use self::h2_request_body::*;
+#[cfg(feature = "http2")]
+mod open_response;
+#[cfg(feature = "http2")]
+use self::open_response::*;
 mod detect;
 pub use self::detect::*;
 mod h1;

@@ -1775,7 +1775,8 @@ impl H3BufferedTask {
                     upstream_group.tls_profile(),
                 );
                 let body = (!request_body.is_empty()).then(|| request_body.clone());
-                let sent = crate::http2::upstream_mux::request_https_buffered(
+                const LIMIT: usize = crate::pool::MAX_COLLECTED_RESPONSE_BODY;
+                let sent = crate::http2::upstream_mux::request_https_buffered::<LIMIT, _>(
                     target,
                     key.as_str(),
                     upstream_group.tls_profile(),
@@ -1820,7 +1821,7 @@ impl H3BufferedTask {
                         }
                         None
                     }
-                    Ok(Err(status)) => Some(Err(if status == 504 {
+                    Ok(Err(unfinished)) => Some(Err(if unfinished.status() == 504 {
                         io::Error::new(io::ErrorKind::TimedOut, "upstream h2 timeout")
                     } else {
                         io::Error::other("upstream h2 request failed")

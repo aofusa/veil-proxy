@@ -342,6 +342,7 @@ pub(super) async fn handle_proxy(
                             client_stream,
                             target,
                             security,
+                            buffering_config,
                             compression,
                             client_encoding,
                             #[cfg(feature = "wasm")]
@@ -982,7 +983,7 @@ pub(super) enum H1ViaH2 {
 /// HTTP/2 の上流の応答の `content-length`。行が無ければ `Ok(None)`、すべての行が同じ 10 進の数なら
 /// `Ok(Some(n))`、読めない値・食い違う値があれば `Err(())`（RFC 9113 §8.1.1 の不正な応答）。
 #[cfg(feature = "http2")]
-fn h2_upstream_content_length(headers: &[(Bytes, Bytes)]) -> Result<Option<usize>, ()> {
+pub(super) fn h2_upstream_content_length(headers: &[(Bytes, Bytes)]) -> Result<Option<usize>, ()> {
     let mut found = None;
     for (n, v) in headers {
         if !n.eq_ignore_ascii_case(b"content-length") {
@@ -1002,6 +1003,69 @@ fn h2_upstream_content_length(headers: &[(Bytes, Bytes)]) -> Result<Option<usize
         }
     }
     Ok(found)
+}
+
+/// chunked のトレーラー部へ書かない欄: 接続ごとの欄と、RFC 9110 §6.5.1 がトレーラーに置けないとする欄（枠・経路・
+/// 要求の条件・認証・応答の扱い。受け手がトレーラーをヘッダへ合わせても、意味が変わらないようにする）
+#[cfg(feature = "http2")]
+const H1_DROPPED_TRAILERS: [&[u8]; 26] = [
+    b"connection",
+    b"keep-alive",
+    b"transfer-encoding",
+    b"upgrade",
+    b"proxy-connection",
+    b"content-length",
+    b"trailer",
+    b"te",
+    b"host",
+    b"content-encoding",
+    b"content-type",
+    b"content-range",
+    b"authorization",
+    b"proxy-authorization",
+    b"proxy-authenticate",
+    b"www-authenticate",
+    b"set-cookie",
+    b"cookie",
+    b"cache-control",
+    b"expires",
+    b"date",
+    b"location",
+    b"retry-after",
+    b"vary",
+    b"age",
+    b"warning",
+];
+
+/// HTTP/2 の上流の応答のトレーラーを、HTTP/1.1 のクライアントへ送ってよい名前か（B-1353）。[`H1_DROPPED_TRAILERS`] と、
+/// 見出しで落とすのと同じ物（`remove_response_headers`・自分の `Server` を付けるときの `server`）は送らない。
+#[cfg(feature = "http2")]
+pub(super) fn h1_forwards_trailer(name: &[u8], security: &SecurityConfig) -> bool {
+    !H1_DROPPED_TRAILERS
+        .iter()
+        .any(|d| name.eq_ignore_ascii_case(d))
+        && !security.removes_response_header(name)
+        && !(name.eq_ignore_ascii_case(b"server") && get_server_header_guard().is_some())
+}
+
+/// chunked の本文の終わり（大きさ 0 の塊・送ってよいトレーラー・空行）を `buf` に足す。トレーラーを HTTP/1.1 へ書く所は
+/// ここを通す（B-1353）。
+#[cfg(feature = "http2")]
+pub(super) fn push_h1_last_chunk(
+    buf: &mut Vec<u8>,
+    trailers: &[(Bytes, Bytes)],
+    security: &SecurityConfig,
+) {
+    buf.extend_from_slice(b"0\r\n");
+    for (n, v) in trailers {
+        if h1_forwards_trailer(n, security) {
+            buf.extend_from_slice(n);
+            buf.extend_from_slice(b": ");
+            buf.extend_from_slice(v);
+            buf.extend_from_slice(b"\r\n");
+        }
+    }
+    buf.extend_from_slice(b"\r\n");
 }
 
 /// HTTP/2 の上流（h2c・TLS の h2）の応答を HTTP/1.1 の head（空行まで）にする。
@@ -1395,14 +1459,7 @@ pub(super) async fn proxy_h1_via_https_h2(
     }
     if chunked {
         let mut tail = Vec::with_capacity(64);
-        tail.extend_from_slice(b"0\r\n");
-        for (n, v) in trailers.iter().flatten() {
-            tail.extend_from_slice(n);
-            tail.extend_from_slice(b": ");
-            tail.extend_from_slice(v);
-            tail.extend_from_slice(b"\r\n");
-        }
-        tail.extend_from_slice(b"\r\n");
+        push_h1_last_chunk(&mut tail, trailers.as_deref().unwrap_or_default(), security);
         if !matches!(
             timeout(WRITE_TIMEOUT, client_stream.write_all(tail)).await,
             Ok((Ok(_), _))
@@ -1549,6 +1606,7 @@ pub(super) async fn proxy_h2c(
     mut client_stream: ServerTls,
     target: &ProxyTarget,
     security: &SecurityConfig,
+    buffering_config: &buffering::BufferingConfig,
     compression: &CompressionConfig,
     client_encoding: crate::config::ClientAccept,
     #[cfg(feature = "wasm")] wasm_modules: &crate::wasm_plugin_config::WasmModules,
@@ -1566,7 +1624,8 @@ pub(super) async fn proxy_h2c(
     let addr = target.conn_addr(); // F-41/F-170: スタック上に構築（ヒープ確保なし、UDS 対応。TCP は従来と不変）
     let key = crate::http_utils::PoolKeyStr::plain_addr(addr.as_str());
     let body = (!request_body.is_empty()).then(|| Bytes::copy_from_slice(request_body));
-    let response = match http2::upstream_mux::request_h2c_buffered(
+    const LIMIT: usize = http2::upstream_mux::RELAY_THRESHOLD;
+    let response = match http2::upstream_mux::request_h2c_buffered::<LIMIT, _>(
         target,
         key.as_str(),
         Duration::from_secs(security.backend_connect_timeout_secs),
@@ -1586,23 +1645,52 @@ pub(super) async fn proxy_h2c(
     .await
     {
         Ok(resp) => resp,
-        Err(status) => {
-            crate::logging::log_throttled!(
-                error,
-                "H2C request error to {}: {}",
-                addr.as_str(),
-                status
-            );
-            // 本文は中継の前に読み切っている（B-420）
-            return write_gateway_error(
+        // B-1353: 大きい応答は溜めずに流す（以前は 64 MiB まで溜め、見出しと繋いだ写しも作ってから送っていた）
+        Err(http2::upstream_mux::Unfinished::Over(open))
+            if !needs_whole_body(
+                &open.resp,
+                method == b"HEAD",
+                // gRPC は `buffering = "full"` を使わない（F-97）
+                buffering_config.mode == crate::buffering::BufferingMode::Full
+                    && !headers.iter().any(|(n, v)| header_pair_is_grpc(n, v)),
+                compression,
+                client_encoding,
+                #[cfg(feature = "wasm")]
+                wasm_modules,
+            ) =>
+        {
+            return Box::pin(h1_relay_open_response(
                 client_stream,
-                status,
-                cache_ctx.as_deref(),
+                open,
+                method == b"HEAD",
                 security,
-                false,
-            )
+                #[cfg(feature = "wasm")]
+                wasm_modules,
+                client_wants_close,
+                cache_ctx,
+            ))
             .await;
         }
+        Err(unfinished) => match Box::pin(unfinished.collect_rest(READ_TIMEOUT)).await {
+            Ok(resp) => resp,
+            Err(status) => {
+                crate::logging::log_throttled!(
+                    error,
+                    "H2C request error to {}: {}",
+                    addr.as_str(),
+                    status
+                );
+                // 本文は中継の前に読み切っている（B-420）
+                return write_gateway_error(
+                    client_stream,
+                    status,
+                    cache_ctx.as_deref(),
+                    security,
+                    false,
+                )
+                .await;
+            }
+        },
     };
 
     // レスポンスをHTTP/1.1形式でクライアントに返す
@@ -1952,6 +2040,39 @@ pub(crate) fn build_revalidation_request(
 #[cfg(test)]
 mod revalidation_request_tests {
     use super::*;
+
+    /// B-1353: chunked のトレーラー部へは、枠・認証などの欄と `remove_response_headers` の名前を書かない（名前の大小は
+    /// 区別しない）
+    #[cfg(feature = "http2")]
+    #[test]
+    fn b1353_h1_last_chunk_drops_framing_credentials_and_configured_names() {
+        let h = |n: &'static [u8], v: &'static [u8]| (Bytes::from_static(n), Bytes::from_static(v));
+        let security = SecurityConfig {
+            remove_response_headers: vec!["X-Secret".to_string()],
+            ..SecurityConfig::default()
+        };
+        let mut buf = Vec::new();
+        push_h1_last_chunk(
+            &mut buf,
+            &[
+                h(b"grpc-status", b"0"),
+                h(b"x-secret", b"hidden"),
+                h(b"Content-Length", b"1"),
+                h(b"set-cookie", b"a=b"),
+                h(b"x-checksum", b"abc123"),
+            ],
+            &security,
+        );
+        assert_eq!(buf, b"0\r\ngrpc-status: 0\r\nx-checksum: abc123\r\n\r\n");
+        for name in H1_DROPPED_TRAILERS {
+            assert!(!h1_forwards_trailer(name, &security), "{name:?}");
+            let upper = name.to_ascii_uppercase();
+            assert!(!h1_forwards_trailer(&upper, &security), "{upper:?}");
+        }
+        buf.clear();
+        push_h1_last_chunk(&mut buf, &[], &security);
+        assert_eq!(buf, b"0\r\n\r\n");
+    }
 
     /// B-414: HTTP/2 の上流の content-length は全部の行が同じ数のときだけ使う
     #[cfg(feature = "http2")]
