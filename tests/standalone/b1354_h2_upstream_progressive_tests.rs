@@ -109,6 +109,24 @@ fn respond<I: Write>(io: &mut I, stream: u32, mode: &str, gate: &Gate) -> std::i
             out.clear();
             data_frame(&mut out, stream, true, b"late");
         }
+        // ネイティブの gRPC の失敗の終わり方（`grpc13`）と gRPC-Web の 2 つに分けた本文
+        "grpc13" | "grpcweb" => {
+            let kind = if mode == "grpc13" {
+                "application/grpc"
+            } else {
+                "application/grpc-web+proto"
+            };
+            headers_frame(&mut out, stream, false, true, &[("content-type", kind)]);
+            data_frame(&mut out, stream, false, MSG1);
+            send(io, &out)?;
+            gate.wait();
+            out.clear();
+            if mode == "grpc13" {
+                headers_frame(&mut out, stream, true, false, &[("grpc-status", "13")]);
+            } else {
+                data_frame(&mut out, stream, true, MSG2);
+            }
+        }
         // 見出しだけを送り、合図の後にストリームをリセットする
         "head-reset" => {
             headers_frame(&mut out, stream, false, true, &[bytes]);
@@ -627,7 +645,39 @@ fn b1354_routes_that_need_the_whole_body_still_collect_it() {
     }
 }
 
-/// Wasm のルートの台: `/pause`（応答ヘッダの段で上流 `hold` へ `http_call` を出して待つ）
+/// HTTP/1.1 の下流: ネイティブの gRPC は終わりまで集めて返し、`grpc-status` は応答ヘッダに在る。gRPC-Web（トレーラーを
+/// 本文の中に持つ）は、終わりを待たずに届ける
+fn h1_native_grpc_is_collected(env: &Env, path: &str) {
+    let mut r = H1Resp::get(env, path, "grpc13");
+    r.assert_silent();
+    env.gate.open();
+    r.until_close();
+    let (head, body) = r.split();
+    assert!(head.contains("\r\ngrpc-status: 13\r\n"), "{path}: {head}");
+    assert!(
+        head.contains("\r\ncontent-length: 10\r\n"),
+        "{path}: {head}"
+    );
+    assert!(!head.contains("transfer-encoding"), "{path}: {head}");
+    assert_eq!(body, MSG1, "{path}");
+
+    let mut r = H1Resp::get(env, path, "grpcweb");
+    r.until("the first message", MSG1);
+    env.gate.open();
+    r.until_close();
+    assert!(
+        r.split().0.contains("\r\ntransfer-encoding: chunked"),
+        "{path}: {}",
+        r.split().0
+    );
+}
+
+#[test]
+fn b1354_h1_native_grpc_keeps_grpc_status_in_the_head() {
+    h1_native_grpc_is_collected(&env(), "/h2c");
+}
+
+/// Wasm のルートの台: `/pause`（応答ヘッダの段で上流 `hold` へ `http_call` を出して待つ）・`/pass`（何もしない）
 #[cfg(feature = "wasm")]
 mod wasm_routes {
     use super::super::b950_http_call_tests::{get_headers, spawn_upstream as spawn_h1_upstream};
@@ -659,6 +709,22 @@ mod wasm_routes {
         )
     }
 
+    /// 応答ヘッダの段を受けて、何もせずに続けるモジュール
+    const PASS: &str = r#"(module
+  (memory (export "memory") 1)
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_response_headers") (param i32 i32 i32) (result i32) (i32.const 0))
+)"#;
+
+    /// モジュールの在るルートでも、HTTP/1.1 の下流のネイティブの gRPC は `grpc-status` が応答ヘッダに在る
+    #[test]
+    fn b1354_h1_native_grpc_keeps_grpc_status_in_the_head_on_a_wasm_route() {
+        h1_native_grpc_is_collected(&wasm_env(), "/pass");
+    }
+
     fn wasm_env() -> Env {
         let dir = tempfile::tempdir().unwrap();
         let (cert, key) = write_self_signed(dir.path());
@@ -674,7 +740,7 @@ mod wasm_routes {
         let ports = Ports::alloc();
         let mut config = listeners_toml(ports, &cert, &key);
         config.push_str("\n[wasm]\nenabled = true\n");
-        for (name, wat) in [("pause", pause_module())] {
+        for (name, wat) in [("pause", pause_module()), ("pass", PASS.to_string())] {
             let file = dir.path().join(format!("{name}.wat"));
             std::fs::write(&file, wat).unwrap();
             config.push_str(&format!(
@@ -686,6 +752,8 @@ mod wasm_routes {
         config.push_str(&format!(
             "\n[upstreams.\"hold\"]\nservers = [\"http://127.0.0.1:{hold}\"]\n\
              \n[[route]]\nmodules = [\"pause\"]\n[route.conditions]\npath = \"/pause\"\n\
+             [route.action]\ntype = \"Proxy\"\nurl = \"http://127.0.0.1:{clear}/\"\nuse_h2c = true\n\
+             \n[[route]]\nmodules = [\"pass\"]\n[route.conditions]\npath = \"/pass\"\n\
              [route.action]\ntype = \"Proxy\"\nurl = \"http://127.0.0.1:{clear}/\"\nuse_h2c = true\n"
         ));
         let veil = spawn_config(dir.path(), ports, &config);
