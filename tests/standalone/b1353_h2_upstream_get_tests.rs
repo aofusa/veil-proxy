@@ -937,8 +937,8 @@ fn open_unread_responses_and_reset(env: &Env) {
 fn b1353_resetting_unread_responses_leaves_the_upstream_connection_usable() {
     const ROUNDS: usize = 4;
     let env = env();
-    // 1 回目の後からの増えの上限（Linux だけ）。1 回で約 22 MiB が割り当て器に残るので、接続ごとに返らない分があれば
-    // 残りの 3 回で超える
+    // 1 回目の後からの増えの上限（Linux だけ）。実測は、切って 2 秒後の VmRSS がどの回も約 52 MiB（始めの約 49 MiB から
+    // +3 MiB、回によるゆれは約 4 MiB）。1 本あたり 256 KiB が返らなければ、残りの 3 回で 24 MiB 増えて超える
     #[cfg(target_os = "linux")]
     const GROWTH_LIMIT: u64 = 16 * MIB as u64;
     #[cfg(target_os = "linux")]
