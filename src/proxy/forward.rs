@@ -342,6 +342,7 @@ pub(super) async fn handle_proxy(
                             client_stream,
                             target,
                             security,
+                            buffering_config,
                             compression,
                             client_encoding,
                             #[cfg(feature = "wasm")]
@@ -982,7 +983,7 @@ pub(super) enum H1ViaH2 {
 /// HTTP/2 の上流の応答の `content-length`。行が無ければ `Ok(None)`、すべての行が同じ 10 進の数なら
 /// `Ok(Some(n))`、読めない値・食い違う値があれば `Err(())`（RFC 9113 §8.1.1 の不正な応答）。
 #[cfg(feature = "http2")]
-fn h2_upstream_content_length(headers: &[(Bytes, Bytes)]) -> Result<Option<usize>, ()> {
+pub(super) fn h2_upstream_content_length(headers: &[(Bytes, Bytes)]) -> Result<Option<usize>, ()> {
     let mut found = None;
     for (n, v) in headers {
         if !n.eq_ignore_ascii_case(b"content-length") {
@@ -1549,6 +1550,7 @@ pub(super) async fn proxy_h2c(
     mut client_stream: ServerTls,
     target: &ProxyTarget,
     security: &SecurityConfig,
+    buffering_config: &buffering::BufferingConfig,
     compression: &CompressionConfig,
     client_encoding: crate::config::ClientAccept,
     #[cfg(feature = "wasm")] wasm_modules: &crate::wasm_plugin_config::WasmModules,
@@ -1566,7 +1568,8 @@ pub(super) async fn proxy_h2c(
     let addr = target.conn_addr(); // F-41/F-170: スタック上に構築（ヒープ確保なし、UDS 対応。TCP は従来と不変）
     let key = crate::http_utils::PoolKeyStr::plain_addr(addr.as_str());
     let body = (!request_body.is_empty()).then(|| Bytes::copy_from_slice(request_body));
-    let response = match http2::upstream_mux::request_h2c_buffered(
+    const LIMIT: usize = http2::upstream_mux::RELAY_THRESHOLD;
+    let response = match http2::upstream_mux::request_h2c_buffered::<LIMIT, _>(
         target,
         key.as_str(),
         Duration::from_secs(security.backend_connect_timeout_secs),
@@ -1586,23 +1589,51 @@ pub(super) async fn proxy_h2c(
     .await
     {
         Ok(resp) => resp,
-        Err(status) => {
-            crate::logging::log_throttled!(
-                error,
-                "H2C request error to {}: {}",
-                addr.as_str(),
-                status
-            );
-            // 本文は中継の前に読み切っている（B-420）
-            return write_gateway_error(
+        // B-1353: 大きい応答は溜めずに流す（以前は 64 MiB まで溜め、見出しと繋いだ写しも作ってから送っていた）
+        Err(http2::upstream_mux::Unfinished::Over(open))
+            if !needs_whole_body(
+                &open.resp,
+                // gRPC は `buffering = "full"` を使わない（F-97）
+                buffering_config.mode == crate::buffering::BufferingMode::Full
+                    && !headers.iter().any(|(n, v)| header_pair_is_grpc(n, v)),
+                compression,
+                client_encoding,
+                #[cfg(feature = "wasm")]
+                wasm_modules,
+            ) =>
+        {
+            return Box::pin(h1_relay_open_response(
                 client_stream,
-                status,
-                cache_ctx.as_deref(),
+                open,
+                method == b"HEAD",
                 security,
-                false,
-            )
+                #[cfg(feature = "wasm")]
+                wasm_modules,
+                client_wants_close,
+                cache_ctx,
+            ))
             .await;
         }
+        Err(unfinished) => match Box::pin(unfinished.collect_rest(READ_TIMEOUT)).await {
+            Ok(resp) => resp,
+            Err(status) => {
+                crate::logging::log_throttled!(
+                    error,
+                    "H2C request error to {}: {}",
+                    addr.as_str(),
+                    status
+                );
+                // 本文は中継の前に読み切っている（B-420）
+                return write_gateway_error(
+                    client_stream,
+                    status,
+                    cache_ctx.as_deref(),
+                    security,
+                    false,
+                )
+                .await;
+            }
+        },
     };
 
     // レスポンスをHTTP/1.1形式でクライアントに返す

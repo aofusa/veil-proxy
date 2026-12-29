@@ -2347,7 +2347,7 @@ pub(super) async fn h2_emit_gateway_error(
 /// stale-if-error の保存した応答を返す（返したら `Some`。B-492）。返す処理は箱に入れる（エラーの経路から呼ぶので、
 /// 箱に入れないと普通の要求のフューチャの状態にもその大きさが載る）
 #[cfg(feature = "http2")]
-async fn h2_emit_stale(
+pub(super) async fn h2_emit_stale(
     resp_tx: &crate::stream_channel::Sender<H2RespMsg>,
     notify: &crate::stream_channel::Notify,
     cache: Option<&CacheSaveContext>,
@@ -3287,6 +3287,7 @@ pub(super) async fn h2_proxy(
             method,
             final_path.as_bytes(),
             security,
+            buffering_full,
             compression,
             client_encoding,
             #[cfg(feature = "wasm")]
@@ -3324,7 +3325,8 @@ pub(super) async fn h2_proxy(
             .map(|h| (h.name.as_ref(), h.value.as_ref()))
             .chain(added.iter());
         let body = (!ctx.body.is_empty()).then(|| ctx.body.clone());
-        match http2::upstream_mux::request_https_buffered(
+        const LIMIT: usize = http2::upstream_mux::RELAY_THRESHOLD;
+        match http2::upstream_mux::request_https_buffered::<LIMIT, _>(
             target,
             key.as_str(),
             tls_profile,
@@ -3369,11 +3371,24 @@ pub(super) async fn h2_proxy(
                     });
                 }
             }
-            Err(status) => {
-                return finish(
-                    h2_emit_gateway_error(resp_tx, notify, status, cache_ctx.as_deref(), security)
-                        .await,
-                );
+            Err(unfinished) => {
+                let result = Box::pin(h2_finish_unfinished(
+                    final_path.as_bytes(),
+                    target,
+                    ctx.start,
+                    unfinished,
+                    buffering_full,
+                    compression,
+                    client_encoding,
+                    security,
+                    #[cfg(feature = "wasm")]
+                    wasm_modules,
+                    resp_tx,
+                    notify,
+                    cache_ctx.as_deref_mut(),
+                ))
+                .await;
+                return finish(result);
             }
         }
     }
@@ -4052,6 +4067,7 @@ pub(super) async fn h2_proxy_h2c(
     method: &[u8],
     path: &[u8],
     security: &SecurityConfig,
+    buffering_full: bool,
     compression: &CompressionConfig,
     client_encoding: crate::config::ClientAccept,
     #[cfg(feature = "wasm")] wasm_modules: &crate::wasm_plugin_config::WasmModules,
@@ -4085,7 +4101,8 @@ pub(super) async fn h2_proxy_h2c(
     // F-174: 多重化した上流 HTTP/2 接続（ワーカーごとのプール）でストリームを開く。
     let key = crate::http_utils::PoolKeyStr::plain_addr(addr);
     let body = (!ctx.body.is_empty()).then(|| ctx.body.clone());
-    let h2c_resp = match http2::upstream_mux::request_h2c_buffered(
+    const LIMIT: usize = http2::upstream_mux::RELAY_THRESHOLD;
+    let h2c_resp = match http2::upstream_mux::request_h2c_buffered::<LIMIT, _>(
         target,
         key.as_str(),
         Duration::from_secs(security.backend_connect_timeout_secs),
@@ -4101,9 +4118,23 @@ pub(super) async fn h2_proxy_h2c(
     .await
     {
         Ok(resp) => resp,
-        Err(status) => {
-            return h2_emit_gateway_error(resp_tx, notify, status, cache.as_deref(), security)
-                .await;
+        Err(unfinished) => {
+            return Box::pin(h2_finish_unfinished(
+                path,
+                target,
+                ctx.start,
+                unfinished,
+                buffering_full,
+                compression,
+                client_encoding,
+                security,
+                #[cfg(feature = "wasm")]
+                wasm_modules,
+                resp_tx,
+                notify,
+                cache,
+            ))
+            .await;
         }
     };
     // B-270: h2c の上流の応答も HTTP/1.1・TLS の h2 の上流と同じく圧縮する

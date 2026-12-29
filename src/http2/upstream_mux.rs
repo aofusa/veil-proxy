@@ -143,7 +143,7 @@ pub(crate) enum UpResp {
     /// ストリームの異常終了（RST_STREAM・GOAWAY・接続断）。
     /// `retryable` は上流が要求を処理していないことが確実な場合（REFUSED_STREAM、GOAWAY の
     /// last_stream_id より後）だけ。接続断は応答 head より前でも `false` で、冪等な要求を
-    /// 再送するかは受け手が決める（[`collect_response`]）。
+    /// 再送するかは受け手が決める（[`collect_up_to`]）。
     Reset { retryable: bool },
 }
 
@@ -2219,7 +2219,13 @@ pub struct H2cResponse {
     pub trailers: Vec<(Bytes, Bytes)>,
 }
 
-/// [`collect_response`] の失敗。
+/// 下流へ流せる応答を 1 つにまとめる本文の上限（B-1353）。これを超えたら、集めた分を先に送り、残りを背圧つきで流す。
+///
+/// 上流が止まるまでに流す道が 1 ストリームで持つ量（この接続の側の 384 KiB〈[`CONN_RECV_WINDOW`] の説明〉と、下流の
+/// 応答のチャネルの 64 KiB）より小さくし、受信ウィンドウと同じにする（まとめる間に要る WINDOW_UPDATE は 1 回）。
+pub(crate) const RELAY_THRESHOLD: usize = 256 * 1024;
+
+/// [`collect_up_to`] の失敗。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CollectError {
     /// ストリームが異常終了した。`retryable` は上流が処理していないことが確実
@@ -2229,12 +2235,114 @@ pub(crate) enum CollectError {
     Timeout,
 }
 
-/// ストリームの応答を最後まで受けて 1 つにまとめる。`read_timeout` は断片ごとの待ち時間の上限。
+/// [`collect_up_to`] が応答の終わりまで行かずに止まった理由。
+enum Stopped {
+    Failed(CollectError),
+    /// 本文が上限を超えた: 見出しと集めた本文、上限を超えた断片。ストリームは開いたまま
+    Over(Box<(H2cResponse, Bytes)>),
+}
+
+/// バッファ型の要求が、まとめた応答を返せなかった理由。
+pub(crate) enum Unfinished {
+    /// 失敗した（下流へ返すステータス。502・504）。
+    Failed(u16),
+    /// 本文が上限（`LIMIT`）を超えた。
+    Over(Box<OpenResponse>),
+}
+
+/// 本文が上限を超えた応答: 見出しと集めた分と、まだ開いている上流のストリーム（B-1353）。
+///
+/// `stream` から読まなければ、チャネルが満杯になって上流のウィンドウも返らないので、上流は止まる。
+pub(crate) struct OpenResponse {
+    /// 見出しと、集めた本文（トレーラーは空）
+    pub resp: H2cResponse,
+    /// `resp.body` に続く断片
+    pub next: Bytes,
+    /// 残りを読むストリーム
+    pub stream: UpStream,
+}
+
+impl Unfinished {
+    /// 上限までに終わらなかった応答も失敗とみなす呼び出し側（`LIMIT` が溜める量の上限そのもの）が返すステータス。
+    pub(crate) fn status(&self) -> u16 {
+        match self {
+            Unfinished::Failed(status) => *status,
+            // B-281: 溜める上限を超えた
+            Unfinished::Over(_) => 502,
+        }
+    }
+
+    /// 本文の全体が要る呼び出し側が、残りを溜める上限（B-281）まで受けて 1 つにまとめる。`Err` は下流へ返すステータス。
+    pub(crate) async fn collect_rest(self, read_timeout: Duration) -> Result<H2cResponse, u16> {
+        let open = match self {
+            Unfinished::Failed(status) => return Err(status),
+            Unfinished::Over(open) => *open,
+        };
+        let mut resp = open.resp;
+        // 集めた分の持ち主は 1 つなので、写さずに続きを足せる
+        let mut body = BytesMut::from(resp.body);
+        body.extend_from_slice(&open.next);
+        loop {
+            match crate::runtime::time::timeout(read_timeout, open.stream.resp_rx.recv()).await {
+                Ok(Some(UpResp::Data(b))) => {
+                    if body.len() + b.len() > crate::pool::MAX_COLLECTED_RESPONSE_BODY {
+                        return Err(502);
+                    }
+                    body.extend_from_slice(&b);
+                }
+                Ok(Some(UpResp::Trailers(t))) => resp.trailers = t,
+                Ok(Some(UpResp::Head { .. })) => {}
+                // 見出しを受けた後なので再送しない
+                Ok(Some(UpResp::Reset { .. })) => return Err(502),
+                Ok(None) => break,
+                Err(_) => return Err(504),
+            }
+        }
+        resp.body = body.freeze();
+        Ok(resp)
+    }
+}
+
+#[cold]
+fn over(resp: H2cResponse, next: Bytes) -> Stopped {
+    Stopped::Over(Box::new((resp, next)))
+}
+
+/// 再送しない終わり方を呼び出し側へ返す形にする（失敗なら `stream` はここで落ちる）
+#[cold]
+fn unfinished(stopped: Stopped, stream: UpStream) -> Unfinished {
+    match stopped {
+        Stopped::Failed(CollectError::Reset { .. }) => Unfinished::Failed(502),
+        Stopped::Failed(CollectError::Timeout) => Unfinished::Failed(504),
+        Stopped::Over(part) => {
+            let (resp, next) = *part;
+            Unfinished::Over(Box::new(OpenResponse { resp, next, stream }))
+        }
+    }
+}
+
+/// [`collect_up_to`] を溜める上限まで（試験用。上限を超えたら `Reset`）
+#[cfg(all(test, unix))]
 pub(crate) async fn collect_response(
     stream: &UpStream,
     idempotent: bool,
     read_timeout: Duration,
 ) -> Result<H2cResponse, CollectError> {
+    const LIMIT: usize = crate::pool::MAX_COLLECTED_RESPONSE_BODY;
+    match collect_up_to::<LIMIT>(stream, idempotent, read_timeout).await {
+        Ok(resp) => Ok(resp),
+        Err(Stopped::Failed(e)) => Err(e),
+        Err(Stopped::Over(_)) => Err(CollectError::Reset { retryable: false }),
+    }
+}
+
+/// ストリームの応答を最後まで受けて 1 つにまとめる。`read_timeout` は断片ごとの待ち時間の上限。本文が `LIMIT` を
+/// 超えたら、そこまでを [`Stopped::Over`] で返す（`LIMIT` の内で終わる応答は、上限の値に依らず同じ道を通る）。
+async fn collect_up_to<const LIMIT: usize>(
+    stream: &UpStream,
+    idempotent: bool,
+    read_timeout: Duration,
+) -> Result<H2cResponse, Stopped> {
     let mut resp = H2cResponse {
         status: 0,
         headers: Vec::new(),
@@ -2246,19 +2354,21 @@ pub(crate) async fn collect_response(
     loop {
         let msg = match crate::runtime::time::timeout(read_timeout, stream.resp_rx.recv()).await {
             Ok(m) => m,
-            Err(_) => return Err(CollectError::Timeout),
+            Err(_) => return Err(Stopped::Failed(CollectError::Timeout)),
         };
         match msg {
             Some(UpResp::Head { status, headers }) => {
                 resp.status = status;
                 resp.headers = headers;
             }
-            // B-281: 溜める上限を超えたら打ち切る（再送しない）
+            // B-281・B-1353: 上限を超えたら、そこまでを返す（再送しない）
             Some(UpResp::Data(b))
-                if joined.as_ref().map_or(resp.body.len(), |j| j.len()) + b.len()
-                    > crate::pool::MAX_COLLECTED_RESPONSE_BODY =>
+                if joined.as_ref().map_or(resp.body.len(), |j| j.len()) + b.len() > LIMIT =>
             {
-                return Err(CollectError::Reset { retryable: false });
+                if let Some(j) = joined {
+                    resp.body = j.freeze();
+                }
+                return Err(over(resp, b));
             }
             Some(UpResp::Data(b)) => match joined.as_mut() {
                 Some(j) => j.extend_from_slice(&b),
@@ -2272,9 +2382,9 @@ pub(crate) async fn collect_response(
             },
             Some(UpResp::Trailers(t)) => resp.trailers = t,
             Some(UpResp::Reset { retryable }) => {
-                return Err(CollectError::Reset {
+                return Err(Stopped::Failed(CollectError::Reset {
                     retryable: retryable || (idempotent && resp.status == 0),
-                });
+                }));
             }
             None => break,
         }
@@ -2283,9 +2393,9 @@ pub(crate) async fn collect_response(
         resp.body = j.freeze();
     }
     if resp.status == 0 {
-        return Err(CollectError::Reset {
+        return Err(Stopped::Failed(CollectError::Reset {
             retryable: idempotent,
-        });
+        }));
     }
     Ok(resp)
 }
@@ -2359,12 +2469,14 @@ where
     Ok(stream)
 }
 
-/// h2c 上流へバッファ型で要求する（本文を全部送り、応答を全部受ける）。
+/// h2c 上流へバッファ型で要求する（本文を全部送り、応答を全部受ける）。応答の本文が `LIMIT` を超えたら、集めた分と
+/// 開いているストリームを [`Unfinished::Over`] で返す（B-1353。溜める上限の `MAX_COLLECTED_RESPONSE_BODY` を
+/// 渡す呼び出し側は、[`Unfinished::status`] で失敗にする）。
 ///
 /// 上流が処理していないことが確実な失敗（REFUSED_STREAM・GOAWAY）と、冪等な要求の応答前の失敗は、
 /// 新しいストリームで 1 回だけ再送する（F-177）。
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn request_h2c_buffered<'h, I>(
+pub(crate) async fn request_h2c_buffered<'h, const LIMIT: usize, I>(
     target: &crate::config::ProxyTarget,
     key: &str,
     connect_timeout: Duration,
@@ -2376,7 +2488,7 @@ pub(crate) async fn request_h2c_buffered<'h, I>(
     headers: I,
     body: Option<Bytes>,
     idempotent: bool,
-) -> Result<H2cResponse, u16>
+) -> Result<H2cResponse, Unfinished>
 where
     I: Iterator<Item = (&'h [u8], &'h [u8])> + Clone,
 {
@@ -2395,21 +2507,21 @@ where
             headers.clone(),
             body.is_none(),
         )
-        .await?;
+        .await
+        .map_err(Unfinished::Failed)?;
         if let (Some(b), Some(tx)) = (&body, &stream.req_tx) {
             // 送信失敗（ストリームが既に閉じた）は応答側で判定する。
             let _ = tx.send(b.clone()).await;
         }
         stream.finish_request();
-        match collect_response(&stream, idempotent, read_timeout).await {
+        match collect_up_to::<LIMIT>(&stream, idempotent, read_timeout).await {
             Ok(resp) => return Ok(resp),
-            Err(CollectError::Reset { retryable: true }) if attempt == 1 => {
+            Err(Stopped::Failed(CollectError::Reset { retryable: true })) if attempt == 1 => {
                 debug!("[h2-upstream] stream failed before processing; retrying once");
                 crate::metrics::record_retry(target.conn_addr().as_str(), "stale_connection");
                 continue;
             }
-            Err(CollectError::Reset { .. }) => return Err(502),
-            Err(CollectError::Timeout) => return Err(504),
+            Err(stopped) => return Err(unfinished(stopped, stream)),
         }
     }
 }
@@ -2564,9 +2676,9 @@ pub(crate) enum HttpsBuffered {
 }
 
 /// HTTPS 上流へバッファ型で要求する（F-175）。HTTP/2 なら応答を全部受けて返し、
-/// 上流が HTTP/1.1 なら呼び出し側の HTTP/1.1 経路へ戻す。再送の規則は [`request_h2c_buffered`] と同じ。
+/// 上流が HTTP/1.1 なら呼び出し側の HTTP/1.1 経路へ戻す。`LIMIT` と再送の規則は [`request_h2c_buffered`] と同じ。
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn request_https_buffered<'h, I>(
+pub(crate) async fn request_https_buffered<'h, const LIMIT: usize, I>(
     target: &crate::config::ProxyTarget,
     key: &str,
     insecure: crate::upstream_tls::TlsProfile,
@@ -2579,7 +2691,7 @@ pub(crate) async fn request_https_buffered<'h, I>(
     headers: I,
     body: Option<Bytes>,
     idempotent: bool,
-) -> Result<HttpsBuffered, u16>
+) -> Result<HttpsBuffered, Unfinished>
 where
     I: Iterator<Item = (&'h [u8], &'h [u8])> + Clone,
 {
@@ -2599,7 +2711,8 @@ where
             headers.clone(),
             body.is_none(),
         )
-        .await?
+        .await
+        .map_err(Unfinished::Failed)?
         {
             HttpsOpen::H2(s) => s,
             HttpsOpen::Http1(conn) => return Ok(HttpsBuffered::Http1(conn)),
@@ -2608,14 +2721,13 @@ where
             let _ = tx.send(b.clone()).await;
         }
         stream.finish_request();
-        match collect_response(&stream, idempotent, read_timeout).await {
+        match collect_up_to::<LIMIT>(&stream, idempotent, read_timeout).await {
             Ok(resp) => return Ok(HttpsBuffered::H2(resp)),
-            Err(CollectError::Reset { retryable: true }) if attempt == 1 => {
+            Err(Stopped::Failed(CollectError::Reset { retryable: true })) if attempt == 1 => {
                 crate::metrics::record_retry(target.conn_addr().as_str(), "stale_connection");
                 continue;
             }
-            Err(CollectError::Reset { .. }) => return Err(502),
-            Err(CollectError::Timeout) => return Err(504),
+            Err(stopped) => return Err(unfinished(stopped, stream)),
         }
     }
 }
@@ -3560,6 +3672,55 @@ mod tests {
                 assert_eq!(r.status, 200, "{end:?}");
                 assert_eq!(r.body.len(), b771_body().len(), "{end:?}: body length");
                 assert!(r.body == b771_body(), "{end:?}: body differs");
+            });
+            srv.join().unwrap();
+        }
+    }
+
+    /// B-1353: 上限ちょうどの本文は 1 つにまとまり、超える本文は、集めた分・次の断片・開いたストリームで返る。続きから
+    /// 全部を集められ、途中で切れた応答は集め終えた応答に見えない
+    #[test]
+    fn b1353_a_body_over_the_limit_is_returned_with_the_open_stream() {
+        const LEN: usize = B771_FRAMES * 1000;
+        const LAST: usize = LEN - 1;
+        const EARLY: usize = 1500;
+        const WAIT: Duration = Duration::from_secs(5);
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        for (limit, complete) in [(LEN, true), (LAST, true), (EARLY, true), (EARLY, false)] {
+            let (start, srv) = b771_upstream(End::Fin, complete);
+            run(async move {
+                let mux = start();
+                let stream = mux
+                    .open(b"GET", b"/x", b"up", std::iter::empty(), true)
+                    .unwrap();
+                let result = match limit {
+                    LEN => collect_up_to::<LEN>(&stream, true, WAIT).await,
+                    LAST => collect_up_to::<LAST>(&stream, true, WAIT).await,
+                    _ => collect_up_to::<EARLY>(&stream, true, WAIT).await,
+                };
+                let stopped = match result {
+                    Ok(resp) => {
+                        assert_eq!(limit, LEN);
+                        assert!(resp.body == b771_body());
+                        return;
+                    }
+                    Err(stopped) => stopped,
+                };
+                let Unfinished::Over(open) = unfinished(stopped, stream) else {
+                    panic!("limit {limit}: failed");
+                };
+                assert_eq!(open.resp.status, 200);
+                assert_eq!(open.resp.body.len(), limit / 1000 * 1000, "limit {limit}");
+                assert_eq!(open.next.len(), 1000, "limit {limit}");
+                let rest = Unfinished::Over(open).collect_rest(WAIT).await;
+                if complete {
+                    assert!(rest.is_ok_and(|r| r.body == b771_body()), "limit {limit}");
+                } else {
+                    assert_eq!(rest.err(), Some(502));
+                }
             });
             srv.join().unwrap();
         }

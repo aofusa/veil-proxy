@@ -230,6 +230,11 @@ mod b1266_compression_eligibility_tests;
 #[path = "standalone/b1234_compress_memory_bound_tests.rs"]
 mod b1234_compress_memory_bound_tests;
 
+// B-1353: 普通の GET への HTTP/2 の上流の応答は、決まった量を超えたら溜めずに流す
+#[cfg(all(unix, feature = "compression", feature = "http2"))]
+#[path = "standalone/b1353_h2_upstream_get_tests.rs"]
+mod b1353_h2_upstream_get_tests;
+
 use standalone::*;
 use std::time::Duration;
 

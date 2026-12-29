@@ -122,7 +122,8 @@ pub(super) async fn proxy_to_h2c_backend_async(
     let addr = target.conn_addr();
     let key = crate::http_utils::PoolKeyStr::plain_addr(addr.as_str());
     let body = (!request_body.is_empty()).then(|| request_body.clone());
-    let response = crate::http2::upstream_mux::request_h2c_buffered(
+    const LIMIT: usize = crate::pool::MAX_COLLECTED_RESPONSE_BODY;
+    let response = crate::http2::upstream_mux::request_h2c_buffered::<LIMIT, _>(
         target,
         key.as_str(),
         Duration::from_secs(security.backend_connect_timeout_secs),
@@ -136,7 +137,8 @@ pub(super) async fn proxy_to_h2c_backend_async(
         crate::http_utils::is_idempotent_method(method),
     )
     .await
-    .map_err(|status| {
+    .map_err(|unfinished| {
+        let status = unfinished.status();
         warn!(
             "[HTTP/3] H2C request to {} failed: {}",
             addr.as_str(),
