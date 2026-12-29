@@ -204,6 +204,11 @@ struct Env {
 
 /// 素の h2c の上流への `/h2c` だけのルート
 fn env() -> Env {
+    env_with(false)
+}
+
+/// [`env`] の、TLS の待ち受けで kTLS を使う版（`ktls`）。kTLS を使えなければ接続を断る
+fn env_with(ktls: bool) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let gate = Arc::new(Gate::default());
@@ -221,6 +226,12 @@ fn env() -> Env {
     });
     let ports = Ports::alloc();
     let mut config = listeners_toml(ports, &cert, &key);
+    if ktls {
+        config = config.replace(
+            "ktls_enabled = false",
+            "ktls_enabled = true\nktls_fallback_enabled = false",
+        );
+    }
     config.push_str(&format!(
         "[[route]]\n[route.conditions]\npath = \"/h2c\"\n[route.action]\ntype = \"Proxy\"\n\
          url = \"http://127.0.0.1:{port}/\"\nuse_h2c = true\n"
@@ -526,6 +537,136 @@ fn b1363_h1_large_responses_arrive_unchanged() {
             }
         }
     }
+}
+
+/// 読んだ暗号文を残すソケット（TLS の記録の長さを見る）
+struct Tap {
+    sock: TcpStream,
+    seen: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Read for Tap {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.sock.read(buf)?;
+        self.seen.lock().unwrap().extend_from_slice(&buf[..n]);
+        Ok(n)
+    }
+}
+
+impl Write for Tap {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.sock.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.sock.flush()
+    }
+}
+
+/// TLS の記録の中身の長さ（記録の頭の 5 バイトより後ろ）
+fn record_lengths(mut raw: &[u8]) -> Vec<usize> {
+    let mut out = Vec::new();
+    while raw.len() >= 5 {
+        let len = usize::from(u16::from_be_bytes([raw[3], raw[4]]));
+        out.push(len);
+        raw = raw.get(5 + len..).unwrap_or_default();
+    }
+    out
+}
+
+/// kTLS の送信（束を 1 回の SENDMSG で送る）でも、塊はその書きで閉じる。区切りごとには書かないので、塊の終わりの改行
+/// だけの TLS の記録は出ない
+fn ktls_a_chunk_is_closed_in_one_write(env: &Env) {
+    let mut sock = connect_local(env.ports.tls, Duration::from_secs(5)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut tap = Tap {
+        sock,
+        seen: seen.clone(),
+    };
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut conn =
+        rustls::ClientConnection::new(Arc::new(tls_client_config(b"http/1.1")), name).unwrap();
+    while conn.is_handshaking() {
+        conn.complete_io(&mut tap).unwrap();
+    }
+    assert_eq!(
+        conn.protocol_version(),
+        Some(rustls::ProtocolVersion::TLSv1_3)
+    );
+    tap.sock
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let mut io = rustls::StreamOwned::new(conn, tap);
+    io.write_all(
+        b"GET /h2c HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-mode: sse\r\n\r\n",
+    )
+    .unwrap();
+    io.flush().unwrap();
+    let mut r = H1 {
+        veil: &env.veil,
+        io: Box::new(io),
+        raw: Vec::new(),
+    };
+    r.until("the closed first event", |raw| {
+        raw.ends_with(b"data: 1\n\n\r\n")
+    });
+    env.gate.open();
+    r.until_close();
+    assert_eq!(
+        String::from_utf8_lossy(r.split().1),
+        "9\r\ndata: 1\n\n\r\n9\r\ndata: 2\n\n\r\n0\r\n\r\n"
+    );
+    // TLS 1.3 の 2 バイトの平文の記録は 19 バイト（型 1 + タグ 16）。close_notify の 1 つだけ
+    let lengths = record_lengths(&seen.lock().unwrap());
+    let short = lengths.iter().filter(|&&n| n == 19).count();
+    assert!(
+        short <= 1,
+        "{short} records of 2 bytes of plaintext: {lengths:?}"
+    );
+}
+
+/// kTLS の送信で、読み始めを遅らせて部分書きになる大きい応答も、1 バイトも欠けず、chunked の枠が正しい
+fn ktls_slow_reader_gets_everything() {
+    let env = b1353::env_with(true);
+    const LEN: usize = 16 * MIB;
+    for flags in ["", "l"] {
+        let extra = format!("x-len: {LEN}\r\nx-flags: {flags}\r\n");
+        let mut r = H1::get(env.ports, &env.veil, true, &extra);
+        std::thread::sleep(Duration::from_secs(1));
+        let deadline = Instant::now() + 6 * WAIT;
+        while r.read() {
+            assert!(
+                Instant::now() < deadline,
+                "flags={flags:?}: {} bytes",
+                r.raw.len()
+            );
+        }
+        let (head, body) = r.split();
+        assert!(head.starts_with("http/1.1 200"), "flags={flags:?}: {head}");
+        if flags == "l" {
+            b1353::check_body(body, LEN).unwrap_or_else(|e| panic!("flags={flags:?}: {e}"));
+        } else {
+            let decoded = dechunk(body).unwrap_or_else(|e| panic!("{e}\n{}", env.veil.log()));
+            b1353::check_body(&decoded.body, LEN).unwrap_or_else(|e| panic!("{e}"));
+        }
+    }
+}
+
+/// kTLS の待ち受けでも、塊はその書きで閉じ、届いている断片はまとめ、遅い読み手にも本文が欠けずに届く
+#[test]
+fn b1363_ktls_h1_batches_are_closed_coalesced_and_complete() {
+    if !ktls_case_runs() {
+        return;
+    }
+    let env = env_with(true);
+    ktls_a_chunk_is_closed_in_one_write(&env);
+    let (_, decoded) = burst_exchange(&env, true, "burst");
+    let decoded = decoded.unwrap_or_else(|e| panic!("{e}\n{}", env.veil.log()));
+    assert!(decoded.body == burst_body(8), "the body differs");
+    assert!(decoded.chunks < 9, "{} chunks", decoded.chunks);
+    ktls_slow_reader_gets_everything();
 }
 
 /// HTTP/2 の下流は、大きい応答も途中で切れた応答も今までどおり

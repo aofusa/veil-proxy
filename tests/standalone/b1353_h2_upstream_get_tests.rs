@@ -283,6 +283,11 @@ fn push_route(config: &mut String, head: &str, path: &str, url: &str, extra: &st
 /// `/sie-h2`・`/sie-h1`（stale-if-error）、`X-Secret` を消す `/strip`・`/strip-tls`（`http2 = "on"`）、見出しの無い上流の
 /// `/raw`
 pub(super) fn env() -> Env {
+    env_with(false)
+}
+
+/// [`env`] の、TLS の待ち受けで kTLS を使う版（`ktls`）。kTLS を使えなければ接続を断る
+pub(super) fn env_with(ktls: bool) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let seen = Arc::new(Seen::default());
@@ -294,6 +299,12 @@ pub(super) fn env() -> Env {
     let headless = spawn_headless_upstream();
     let ports = Ports::alloc();
     let mut config = listeners_toml(ports, &cert, &key);
+    if ktls {
+        config = config.replace(
+            "ktls_enabled = false",
+            "ktls_enabled = true\nktls_fallback_enabled = false",
+        );
+    }
     let h2c = |extra: &str| {
         (
             format!("http://127.0.0.1:{clear}/"),
