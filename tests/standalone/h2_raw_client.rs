@@ -165,6 +165,16 @@ impl<S: Read + Write> H2<S> {
         }
     }
 
+    /// HEADERS のブロックの (名前, 値)（動的テーブルを保つので、全部の HEADERS を順に通す）。使うのは b1354_ だけ
+    #[cfg(all(feature = "compression", feature = "grpc"))]
+    pub(super) fn fields(&mut self, block: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let headers = self.hpack.decode(block).unwrap();
+        headers
+            .iter()
+            .map(|h| (h.name.to_vec(), h.value.to_vec()))
+            .collect()
+    }
+
     /// HEADERS のブロックの `:status`（動的テーブルを保つので、全部の HEADERS を順に通す）
     pub(super) fn status(&mut self, block: &[u8]) -> u16 {
         self.head(block).0

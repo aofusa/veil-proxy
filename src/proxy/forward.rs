@@ -27,12 +27,13 @@ pub(super) async fn handle_proxy(
     is_chunked: bool,
     headers: &[(Bytes, Bytes)],
     initial_body: &[u8],
-    client_wants_close: bool,
+    client_conn: ClientConn,
     wasm_modules: crate::wasm_plugin_config::WasmModules,
     client_ip: &str,
     // 本文の終わりより後ろまで読んだ分（次の要求）を足す先（B-626。呼び出し側が蓄積へ戻す）
     pipelined: &mut BytesMut,
 ) -> Option<(ServerTls, u16, u64, bool)> {
+    let client_wants_close = client_conn.close();
     // クライアントの Accept-Encoding を解析
     let client_encoding = headers
         .iter()
@@ -242,7 +243,7 @@ pub(super) async fn handle_proxy(
             final_path.as_bytes(),
             headers,
             initial_body,
-            client_wants_close,
+            client_conn,
             tls_profile,
             &added,
             cache_save_ctx.as_deref_mut(),
@@ -277,7 +278,7 @@ pub(super) async fn handle_proxy(
             content_length,
             is_chunked,
             initial_body,
-            client_wants_close,
+            client_conn,
             tls_profile,
             wasm_modules,
             cache_save_ctx.as_deref_mut(),
@@ -314,6 +315,7 @@ pub(super) async fn handle_proxy(
                         is_grpc,
                         initial_body,
                         pipelined,
+                        client_conn,
                     )
                     .await
                     {
@@ -351,7 +353,7 @@ pub(super) async fn handle_proxy(
                             final_path.as_bytes(),
                             headers,
                             body,
-                            client_wants_close,
+                            client_conn,
                             &added,
                             cache_save_ctx.as_deref_mut(),
                         )
@@ -382,7 +384,7 @@ pub(super) async fn handle_proxy(
                 content_length,
                 is_chunked,
                 initial_body,
-                client_wants_close,
+                client_conn,
                 cache_save_ctx.as_deref_mut(),
                 wasm_modules.clone(),
                 pipelined,
@@ -403,7 +405,7 @@ pub(super) async fn handle_proxy(
             content_length,
             is_chunked,
             initial_body,
-            client_wants_close,
+            client_conn,
             cache_save_ctx.as_deref_mut(),
             wasm_modules,
             pipelined,
@@ -526,6 +528,7 @@ async fn answer_early_or_unrelayed(
     wasm_modules: &crate::wasm_plugin_config::WasmModules,
     cache_ctx: Option<&CacheSaveContext>,
     body_unread: bool,
+    client_conn: ClientConn,
 ) -> Option<(ServerTls, u16, u64, bool)> {
     #[cfg(feature = "wasm")]
     let try_early = try_early && !super::compress::wasm_wants_response_body(wasm_modules);
@@ -550,7 +553,7 @@ async fn answer_early_or_unrelayed(
             security,
             wasm_modules.clone(),
             false,
-            true,
+            client_conn.or_close(true),
         )
         .await
         {
@@ -562,7 +565,8 @@ async fn answer_early_or_unrelayed(
 
 /// 中継がクライアントへ何も書かずに終わった要求に答える。`code` は [`Relay::unrelayed_code`]（[`Relay::Unanswered`] はその
 /// ステータス、[`Relay::Dead`] は 502〈再送しなかった〉、[`Relay::Client`] は [`CLIENT_ENDED`] を足したステータスで
-/// [`answer_client_body_end`] へ）。プールの関数（`proxy_http_pooled`・`proxy_https_pooled`）のまれな枝を 1 つの待ちにまとめる
+/// [`answer_client_body_end`] へ。ただし 502 は [`write_gateway_error`] で返して印を残す）。プールの関数
+/// （`proxy_http_pooled`・`proxy_https_pooled`）のまれな枝を 1 つの待ちにまとめる
 /// （以前の待ちは `Unanswered` の 1 つだけで、B-627・B-629 で増えた待ちが受け付けた要求の `poll` の命令数を増やした）。
 /// `Relay::Answered` では呼ばない。`Relay` でなく数を受け取る（W17a の 7 段目: `Relay` を渡すと、受け付けた要求の
 /// `Relay::Answered` までスタックに組み立てられた）
@@ -575,10 +579,14 @@ pub(super) async fn answer_unrelayed(
     security: &SecurityConfig,
     body_unread: bool,
 ) -> Option<(ServerTls, u16, u64, bool)> {
-    if code & CLIENT_ENDED != 0 {
-        return answer_client_body_end(client_stream, code & !CLIENT_ENDED).await;
+    let (mark, status) = (code & CLIENT_ENDED, code & !CLIENT_ENDED);
+    if mark != 0 && status != 502 {
+        return answer_client_body_end(client_stream, status).await;
     }
-    write_gateway_error(client_stream, code, cache_ctx, security, body_unread).await
+    // 印の付いた 502 は、HTTP/1.0 のクライアントへ伝えられない応答（B-598）。印は残す（上流の失敗に数えない）
+    write_gateway_error(client_stream, status, cache_ctx, security, body_unread)
+        .await
+        .map(|(client, status, total, close)| (client, status | mark, total, close))
 }
 
 /// 上流から応答を得られなかった要求（veil が 502・504 を返す。クライアントへはまだ何も書いていない）。stale-if-error の
@@ -632,12 +640,13 @@ pub(super) async fn proxy_http_pooled(
     content_length: usize,
     is_chunked: bool,
     initial_body: &[u8],
-    client_wants_close: bool,
+    client_conn: ClientConn,
     cache_ctx: Option<&mut CacheSaveContext>,
     wasm_modules: crate::wasm_plugin_config::WasmModules,
     // 本文の終わりより後ろまで読んだ分（次の要求）を足す先（B-626）
     pipelined: &mut BytesMut,
 ) -> Option<(ServerTls, u16, u64, bool)> {
+    let client_wants_close = client_conn.close();
     // セキュリティ設定からタイムアウトを取得
     let connect_timeout = Duration::from_secs(security.backend_connect_timeout_secs);
 
@@ -770,6 +779,8 @@ pub(super) async fn proxy_http_pooled(
                 && !wasm_modules_active
                 // CORS のあるルートは応答のヘッダを足すのでユーザー空間の経路（F-273）
                 && security.cors_actual.is_none()
+                // B-598: splice は上流の chunked の枠をそのまま渡すので、HTTP/1.0 はユーザー空間の経路
+                && !client_conn.http10()
             {
                 let splice_result = try_splice_proxy(
                     &client_stream,
@@ -800,7 +811,7 @@ pub(super) async fn proxy_http_pooled(
                         cache_ctx.as_deref_mut(),
                         security,
                         wasm_modules.clone(),
-                        client_wants_close,
+                        client_conn,
                         pipelined,
                     )
                     .await
@@ -832,7 +843,7 @@ pub(super) async fn proxy_http_pooled(
                     #[cfg(feature = "wasm")]
                     wasm_body.then_some((compression, client_encoding)),
                     host_str_for_metrics,
-                    client_wants_close,
+                    client_conn,
                     pipelined,
                 )
                 .await
@@ -853,7 +864,7 @@ pub(super) async fn proxy_http_pooled(
                     cache_ctx.as_deref_mut(),
                     security,
                     wasm_modules.clone(),
-                    client_wants_close,
+                    client_conn,
                     pipelined,
                 )
                 .await
@@ -884,7 +895,7 @@ pub(super) async fn proxy_http_pooled(
                 #[cfg(feature = "wasm")]
                 wasm_body.then_some((compression, client_encoding)),
                 host_str_for_metrics,
-                client_wants_close,
+                client_conn,
                 pipelined,
             )
             .await
@@ -902,7 +913,7 @@ pub(super) async fn proxy_http_pooled(
                 cache_ctx.as_deref_mut(),
                 security,
                 wasm_modules.clone(),
-                client_wants_close,
+                client_conn,
                 pipelined,
             )
             .await
@@ -954,6 +965,7 @@ pub(super) async fn proxy_http_pooled(
                     &wasm_modules,
                     cache_ctx.as_deref(),
                     request_body_unread(content_length, is_chunked, initial_body),
+                    client_conn,
                 ))
                 .await
             }
@@ -1041,11 +1053,11 @@ const H1_DROPPED_TRAILERS: [&[u8]; 26] = [
 /// 見出しで落とすのと同じ物（`remove_response_headers`・自分の `Server` を付けるときの `server`）は送らない。
 #[cfg(feature = "http2")]
 pub(super) fn h1_forwards_trailer(name: &[u8], security: &SecurityConfig) -> bool {
-    !H1_DROPPED_TRAILERS
+    !(H1_DROPPED_TRAILERS
         .iter()
         .any(|d| name.eq_ignore_ascii_case(d))
-        && !security.removes_response_header(name)
-        && !(name.eq_ignore_ascii_case(b"server") && get_server_header_guard().is_some())
+        || security.removes_response_header(name)
+        || (name.eq_ignore_ascii_case(b"server") && get_server_header_guard().is_some()))
 }
 
 /// chunked の本文の終わり（大きさ 0 の塊・送ってよいトレーラー・空行）を `buf` に足す。トレーラーを HTTP/1.1 へ書く所は
@@ -1158,13 +1170,14 @@ pub(super) async fn proxy_h1_via_https_h2(
     path: &[u8],
     headers: &[(Bytes, Bytes)],
     request_body: &[u8],
-    client_wants_close: bool,
+    client_conn: ClientConn,
     tls_profile: crate::upstream_tls::TlsProfile,
     added: &AddedHeaders,
     // キャッシュの外れの要求の応答を取り込む（圧縮しない応答だけ。F-257）
     mut cache_ctx: Option<&mut CacheSaveContext>,
 ) -> H1ViaH2 {
     use crate::http2::upstream_mux::{HttpsOpen, UpResp};
+    let mut client_wants_close = client_conn.close();
     let addr = target.conn_addr();
     let key = crate::http_utils::PoolKeyStr::tls_addr(addr.as_str(), target.sni(), tls_profile);
     let opened = http2::upstream_mux::open_https(
@@ -1359,7 +1372,12 @@ pub(super) async fn proxy_h1_via_https_h2(
 
     // 長さ既知なら自分の Content-Length の行、本文なしなら上流のまま、不明なら chunked で書く。
     // B-414: 長さ既知でも上流の行は写さない（検証した 1 行だけにする）
-    let chunked = !no_body && content_length.is_none();
+    let mut chunked = !no_body && content_length.is_none();
+    // B-598: HTTP/1.0 へは chunked にせず、接続の終わりで本文の終わりを示す
+    if chunked && client_conn.http10() {
+        chunked = false;
+        client_wants_close = true;
+    }
     let mut cl_line = [0u8; 40];
     let framing: &[u8] = match content_length {
         _ if chunked => b"Transfer-Encoding: chunked\r\n",
@@ -1394,7 +1412,8 @@ pub(super) async fn proxy_h1_via_https_h2(
         Ok((Ok(_), _))
     ) {
         // B-699: クライアントへ書けなかった（上流の失敗ではない。HTTP/1.1 の上流の中継と同じく上流のステータスで記録して
-        // 閉じる。以前は `None` で上流の失敗に数えた）
+        // 閉じる。以前は `None` で上流の失敗に数えた）。B-598: 見出しだけが届いた応答を、空の本文の完結した応答に見せない
+        client_stream.skip_close_notify();
         return H1ViaH2::Done(Some((client_stream, status, 0, true)));
     }
     if no_body {
@@ -1440,7 +1459,9 @@ pub(super) async fn proxy_h1_via_https_h2(
                     )
                 };
                 if !ok {
-                    // B-699: クライアントへ書けなかった（上流のステータスで記録して閉じる）
+                    // B-699: クライアントへ書けなかった（上流のステータスで記録して閉じる）。B-598: HTTP/1.0 の本文は接続の
+                    // 終わりで区切るので、close_notify を送ると、書き込みの期限で切れた本文が完結して見える
+                    client_stream.skip_close_notify();
                     return H1ViaH2::Done(Some((client_stream, status, sent, true)));
                 }
             }
@@ -1492,9 +1513,11 @@ async fn read_h2c_request_body(
     initial_body: &[u8],
     // 本文の終わりより後ろまで読んだ分（次の要求）を足す先（B-626）
     pipelined: &mut BytesMut,
+    client_conn: ClientConn,
 ) -> Result<Bytes, u16> {
-    // chunked はクライアントが 100 Continue を待つことがある（Content-Length の要求は h1 の経路が先に返している）
-    if is_chunked && crate::http_utils::check_expect_continue(headers) {
+    // chunked はクライアントが 100 Continue を待つことがある（Content-Length の要求は h1 の経路が先に返している）。
+    // HTTP/1.0 の要求の `Expect` は無視する（B-598）
+    if is_chunked && !client_conn.http10() && crate::http_utils::check_expect_continue(headers) {
         match timeout(
             WRITE_TIMEOUT,
             client_stream.write_all(HTTP_100_CONTINUE.to_vec()),
@@ -1538,8 +1561,9 @@ async fn send_h2c_wasm_filtered(
     client_encoding: crate::config::ClientAccept,
     security: &SecurityConfig,
     wasm_modules: &crate::wasm_plugin_config::WasmModules,
-    client_wants_close: bool,
+    client_conn: ClientConn,
 ) -> (u16, u64, bool) {
+    let client_wants_close = client_conn.close();
     let status = response.status;
     // `Content-Length` は上流のままフィルタに見せ、本文の段の後で付け直す（HTTP/1.1 の上流と同じ）
     let filtered = match render_h2_upstream_head::<true>(
@@ -1573,7 +1597,7 @@ async fn send_h2c_wasm_filtered(
                 client_stream,
                 &mut local,
                 false,
-                client_wants_close,
+                client_conn,
                 false,
                 WRITE_TIMEOUT,
             )
@@ -1614,18 +1638,44 @@ pub(super) async fn proxy_h2c(
     path: &[u8],
     headers: &[(Bytes, Bytes)],
     request_body: &[u8],
-    client_wants_close: bool,
+    client_conn: ClientConn,
     added: &AddedHeaders,
     // キャッシュの外れの要求の応答を取り込む（圧縮しない・トレーラの無い・Wasm で書き換えない応答だけ。F-257）
     mut cache_ctx: Option<&mut CacheSaveContext>,
 ) -> Option<(ServerTls, u16, u64, bool)> {
+    let client_wants_close = client_conn.close();
     // F-174: 多重化した上流 HTTP/2 接続（ワーカーごとのプール）を使う
     // （従来は要求ごとに TCP 接続 + HTTP/2 ハンドシェイクしていた）。
     let addr = target.conn_addr(); // F-41/F-170: スタック上に構築（ヒープ確保なし、UDS 対応。TCP は従来と不変）
     let key = crate::http_utils::PoolKeyStr::plain_addr(addr.as_str());
     let body = (!request_body.is_empty()).then(|| Bytes::copy_from_slice(request_body));
     const LIMIT: usize = http2::upstream_mux::RELAY_THRESHOLD;
-    let response = match http2::upstream_mux::request_h2c_buffered::<LIMIT, _>(
+    // 流してよい（本文の全体が要らない）応答。上限を超えた応答と、続きを待つ事になる長さの無い応答（B-1354）で聞く
+    let streamable = |resp: &http2::upstream_mux::H2cResponse| {
+        !needs_whole_body(
+            resp,
+            method == b"HEAD",
+            // gRPC は `buffering = "full"` を使わない（F-97）
+            buffering_config.mode == crate::buffering::BufferingMode::Full
+                && !headers.iter().any(|(n, v)| header_pair_is_grpc(n, v)),
+            compression,
+            client_encoding,
+            #[cfg(feature = "wasm")]
+            wasm_modules,
+        )
+    };
+    // B-1354: 本文の無い応答（`has_no_body`）とネイティブの gRPC の応答は、続きを待つ前には返さない（上限を超えた応答は
+    // 今までどおり流す）。gRPC は、集める道がトレーラー（`grpc-status`）を応答ヘッダへ並べて Wasm のフィルタにも見せるが、
+    // 流す道は chunked のトレーラー部へ送り、モジュールのあるルートでは送らないので、上流の書き方の時機で
+    // `grpc-status` の場所が変わる
+    let open_before_wait = |resp: &http2::upstream_mux::H2cResponse| {
+        !has_no_body(resp.status, method == b"HEAD")
+            && !resp.headers.iter().any(|(n, v)| {
+                n.eq_ignore_ascii_case(b"content-type") && is_native_grpc_content_type(v)
+            })
+            && streamable(resp)
+    };
+    let response = match http2::upstream_mux::request_h2c_buffered::<LIMIT, _, _>(
         target,
         key.as_str(),
         Duration::from_secs(security.backend_connect_timeout_secs),
@@ -1641,24 +1691,13 @@ pub(super) async fn proxy_h2c(
             .chain(added.iter()),
         body,
         crate::http_utils::is_idempotent_method(method),
+        open_before_wait,
     )
     .await
     {
         Ok(resp) => resp,
         // B-1353: 大きい応答は溜めずに流す（以前は 64 MiB まで溜め、見出しと繋いだ写しも作ってから送っていた）
-        Err(http2::upstream_mux::Unfinished::Over(open))
-            if !needs_whole_body(
-                &open.resp,
-                method == b"HEAD",
-                // gRPC は `buffering = "full"` を使わない（F-97）
-                buffering_config.mode == crate::buffering::BufferingMode::Full
-                    && !headers.iter().any(|(n, v)| header_pair_is_grpc(n, v)),
-                compression,
-                client_encoding,
-                #[cfg(feature = "wasm")]
-                wasm_modules,
-            ) =>
-        {
+        Err(http2::upstream_mux::Unfinished::Over(open)) if streamable(&open.resp) => {
             return Box::pin(h1_relay_open_response(
                 client_stream,
                 open,
@@ -1666,7 +1705,7 @@ pub(super) async fn proxy_h2c(
                 security,
                 #[cfg(feature = "wasm")]
                 wasm_modules,
-                client_wants_close,
+                client_conn,
                 cache_ctx,
             ))
             .await;
@@ -1748,7 +1787,7 @@ pub(super) async fn proxy_h2c(
             client_encoding,
             security,
             wasm_modules,
-            client_wants_close,
+            client_conn,
         ))
         .await;
         return Some((client_stream, status, sent, must_close));
@@ -1835,7 +1874,7 @@ pub(super) async fn proxy_h2c(
                     &mut client_stream,
                     &resp,
                     method == b"HEAD",
-                    client_wants_close,
+                    client_conn,
                 )
                 .await;
                 return match written {

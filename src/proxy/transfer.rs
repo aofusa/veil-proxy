@@ -356,7 +356,10 @@ pub(super) enum Relay {
     /// `forward::answer_client_body_end` でこのステータス（400: チャンクの形の誤り、408: 止まった本文、413: 上限を超えた chunked の
     /// 本文〈B-555〉、0: クライアントが閉じた＝何も書かない）を返す。上流の結果に数えず、stale-if-error も返さず、上流の接続は
     /// プールへ戻さず（本文の終わりを送っていない）、クライアントの接続は閉じる（B-627: 以前は 413・本文の期限切れの 408 のほかは
-    /// 502 で、上流の失敗に数え、健全なサーバをサーキットブレーカー・外れ値の排除で外させ得た）
+    /// 502 で、上流の失敗に数え、健全なサーバをサーキットブレーカー・外れ値の排除で外させ得た）。
+    ///
+    /// 502 だけは、上流の正しい応答を HTTP/1.0 のクライアントへ伝えられない時（[`uncarriable_to_http10`]。B-598）: 上流の
+    /// 失敗に数えない事は同じで、返し方は `Unanswered(502)` と同じ（stale-if-error も返す）
     Client(u16),
 }
 
@@ -376,6 +379,182 @@ impl Relay {
             Relay::Dead | Relay::Answered(..) => 502,
         }
     }
+}
+
+// ====================
+// 下流の接続（B-598）
+// ====================
+
+/// 応答の書き方に要る、下流の HTTP/1.x の接続の事（応答の後に閉じるか・要求が HTTP/1.0 か）。中継の経路は、閉じるかの
+/// `bool` の代わりにこれを渡す（引数の数と大きさは変わらない）。既定は、HTTP/1.1 で続ける接続
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct ClientConn(u8);
+
+impl ClientConn {
+    const CLOSE: u8 = 1;
+    const HTTP10: u8 = 2;
+
+    #[inline]
+    pub(super) const fn new(close: bool, http10: bool) -> Self {
+        Self(close as u8 | (http10 as u8) << 1)
+    }
+
+    /// 応答の後に閉じる
+    #[inline]
+    pub(super) const fn close(self) -> bool {
+        self.0 & Self::CLOSE != 0
+    }
+
+    /// 要求が HTTP/1.0
+    #[inline]
+    pub(super) const fn http10(self) -> bool {
+        self.0 & Self::HTTP10 != 0
+    }
+
+    /// `close` が真なら、応答の後に閉じる接続にする
+    #[inline]
+    pub(super) const fn or_close(self, close: bool) -> Self {
+        Self(self.0 | close as u8)
+    }
+
+    /// 応答の本文の区切りが `kind` のときの接続。HTTP/1.0 へは chunked を使えないので、長さの分からない本文
+    /// （chunked・接続の終わりまで）は接続を閉じて終わりを示す。HTTP/1.1 は変わらない
+    #[inline]
+    pub(super) fn for_body(self, kind: ResponseBody) -> Self {
+        self.or_close(
+            self.http10() && matches!(kind, ResponseBody::Chunked | ResponseBody::UntilClose),
+        )
+    }
+}
+
+/// HTTP/1.0 のクライアントへ中継できない応答か。本文があり、`Transfer-Encoding` が `chunked` 1 つのほか（`gzip` など）
+/// なら、区切りを解いても符号の掛かった本文が残り、`Transfer-Encoding` は付けられない（B-598）。`head` は応答の見出し。
+/// 読めない見出し（途中まで・64 本を超える）は、符号を確かめられないので中継できないとする
+pub(super) fn uncarriable_to_http10(kind: ResponseBody, head: &[u8]) -> bool {
+    if !matches!(kind, ResponseBody::Chunked | ResponseBody::UntilClose) {
+        return false;
+    }
+    let mut storage = [httparse::EMPTY_HEADER; 64];
+    let mut response = httparse::Response::new(&mut storage);
+    if !matches!(response.parse(head), Ok(httparse::Status::Complete(_))) {
+        return true;
+    }
+    let mut codings = response
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("transfer-encoding"))
+        .map(|h| h.value.trim_ascii());
+    match (codings.next(), codings.next()) {
+        (None, _) => false,
+        (Some(coding), None) => !coding.eq_ignore_ascii_case(b"chunked"),
+        _ => true,
+    }
+}
+
+/// [`push_chunk_data`] の進み具合
+#[derive(Clone, Copy)]
+pub(super) struct ChunkStep {
+    /// 読み進めた長さ（終端の後ろは含まない）
+    pub(super) consumed: usize,
+    /// 終端に達した
+    pub(super) complete: bool,
+    /// 区切りが壊れている
+    pub(super) invalid: bool,
+}
+
+/// chunked の区切りのままの `input` から、本文のデータだけを `out` へ足す（塊の行・トレーラーは足さない。B-598）
+pub(super) fn push_chunk_data(
+    decoder: &mut ChunkedDecoder,
+    input: &[u8],
+    out: &mut Vec<u8>,
+) -> ChunkStep {
+    let mut step = ChunkStep {
+        consumed: 0,
+        complete: false,
+        invalid: false,
+    };
+    while step.consumed < input.len() && !step.complete && !step.invalid {
+        let rest = &input[step.consumed..];
+        let span = decoder.next_data_span(rest);
+        out.extend_from_slice(&rest[span.data_start..span.data_start + span.data_len]);
+        step.consumed += span.consumed;
+        step.complete = span.complete;
+        step.invalid = span.limit_exceeded;
+    }
+    step
+}
+
+/// B-598: HTTP/1.0 のクライアントへ、chunked の本文の区切りを解きながら流す。本文の終わりは接続の終わりで示すので、
+/// 呼び出し側は必ず閉じる。`head` は応答の見出し、`initial` は見出しと一緒に読んだ本文（区切りのまま。終端より後ろは
+/// 含まず、キャッシュには呼び出し側が取り込み済み）、`extra` は終端の後ろにバイトがあったか。`cache` には区切りのままの
+/// 本文を足す（[`transfer_response_body_rest`] と同じ）。戻り値の `total` は見出しを含む、書いた長さ
+pub(super) async fn transfer_dechunked_body<R: AsyncReader, W: AsyncWriter>(
+    backend: &mut R,
+    client: &mut W,
+    head: Vec<u8>,
+    initial: &[u8],
+    extra: bool,
+    mut cache: Option<&mut CacheSaveContext>,
+) -> ResponseBodyOutcome {
+    let mut out = ResponseBodyOutcome {
+        total: 0,
+        complete: false,
+        extra,
+    };
+    let mut decoder = ChunkedDecoder::new_unlimited();
+    let mut data = head;
+    let mut step = push_chunk_data(&mut decoder, initial, &mut data);
+    let mut unwritten = 0u32;
+    loop {
+        if data.is_empty() {
+            // 区切りだけの断片（長い拡張・トレーラー）は書かないので、読み取りが待たずに返る間、譲る所が無い
+            unwritten += 1;
+            if unwritten == super::h1::DRAIN_YIELD_READS {
+                unwritten = 0;
+                crate::runtime::yield_now().await;
+            }
+        } else {
+            let len = data.len() as u64;
+            data = match timeout(WRITE_TIMEOUT, client.write_buf(data)).await {
+                Ok((Ok(_), returned)) => returned,
+                _ => break,
+            };
+            out.total += len;
+        }
+        if step.complete {
+            out.complete = true;
+            break;
+        }
+        if step.invalid {
+            break;
+        }
+        let Ok((res, mut buf)) = timeout(READ_TIMEOUT, backend.read_buf(buf_get())).await else {
+            break;
+        };
+        let n = match res {
+            Ok(n) if n > 0 => n,
+            _ => {
+                buf_put(buf);
+                break;
+            }
+        };
+        buf.set_valid_len(n);
+        data.clear();
+        step = push_chunk_data(&mut decoder, buf.as_valid_slice(), &mut data);
+        if let Some(ctx) = cache.as_deref_mut() {
+            ctx.append_body(&buf.as_valid_slice()[..step.consumed]);
+        }
+        out.extra |= step.complete && step.consumed < n;
+        buf_put(buf);
+    }
+    if out.complete {
+        if let Some(ctx) = cache {
+            ctx.save_to_cache().await;
+        }
+    } else {
+        client.response_truncated();
+    }
+    out
 }
 
 // ====================
@@ -664,6 +843,250 @@ pub(super) async fn collect_response_body<R: AsyncReadRent + Unpin>(
 }
 
 #[cfg(test)]
+mod b598_client_conn_tests {
+    use super::*;
+
+    #[test]
+    fn b598_client_conn_keeps_the_version_and_the_close_flag_apart() {
+        assert_eq!(ClientConn::default(), ClientConn::new(false, false));
+        for close in [false, true] {
+            for http10 in [false, true] {
+                let conn = ClientConn::new(close, http10);
+                assert_eq!((conn.close(), conn.http10()), (close, http10));
+                assert_eq!(conn.or_close(false), conn);
+                assert!(conn.or_close(true).close());
+                assert_eq!(conn.or_close(true).http10(), http10);
+            }
+        }
+    }
+
+    /// 長さの分からない本文で閉じるのは HTTP/1.0 だけ。HTTP/1.1 はどの区切りでも変わらない
+    #[test]
+    fn b598_only_http10_closes_for_a_body_of_unknown_length() {
+        let kinds = [
+            (ResponseBody::None, false),
+            (ResponseBody::Length(3), false),
+            (ResponseBody::Chunked, true),
+            (ResponseBody::UntilClose, true),
+        ];
+        for (kind, unknown) in kinds {
+            for close in [false, true] {
+                let v11 = ClientConn::new(close, false);
+                assert_eq!(v11.for_body(kind), v11, "{kind:?}");
+                let v10 = ClientConn::new(close, true).for_body(kind);
+                assert_eq!(v10, ClientConn::new(close || unknown, true), "{kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn b598_only_plain_chunked_is_carriable_to_http10() {
+        let head = |lines: &str| format!("HTTP/1.1 200 OK\r\n{lines}\r\n").into_bytes();
+        for (lines, refused) in [
+            ("", false),
+            ("Transfer-Encoding: chunked\r\n", false),
+            ("Transfer-Encoding: Chunked \r\n", false),
+            ("Transfer-Encoding: gzip, chunked\r\n", true),
+            ("Transfer-Encoding: gzip\r\n", true),
+            (
+                "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n",
+                true,
+            ),
+        ] {
+            let head = head(lines);
+            for kind in [ResponseBody::Chunked, ResponseBody::UntilClose] {
+                assert_eq!(uncarriable_to_http10(kind, &head), refused, "{lines:?}");
+            }
+            // 本文の無い応答（HEAD・204・304）と長さの分かる応答は見ない
+            assert!(!uncarriable_to_http10(ResponseBody::None, &head));
+            assert!(!uncarriable_to_http10(ResponseBody::Length(1), &head));
+        }
+    }
+
+    /// 読めない見出し（64 本を超える・途中まで）は、符号を確かめられないので中継しない
+    #[test]
+    fn b598_an_unreadable_head_is_not_carriable_to_http10() {
+        let mut head = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for i in 0..64 {
+            head.extend_from_slice(format!("x-{i}: v\r\n").as_bytes());
+        }
+        head.extend_from_slice(b"Transfer-Encoding: gzip, chunked\r\n\r\n");
+        for head in [&head[..], b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n"] {
+            for kind in [ResponseBody::Chunked, ResponseBody::UntilClose] {
+                assert!(uncarriable_to_http10(kind, head));
+            }
+            assert!(!uncarriable_to_http10(ResponseBody::Length(1), head));
+        }
+    }
+
+    /// 1 バイトずつでも一度にでも、本文のデータだけが残り、終端の後ろは読み進めない
+    #[test]
+    fn b598_push_chunk_data_keeps_only_the_data() {
+        let input = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: v\r\n\r\nNEXT";
+        for size in [1, 2, 3, 7, input.len()] {
+            let mut decoder = ChunkedDecoder::new_unlimited();
+            let (mut data, mut consumed, mut complete) = (b"head:".to_vec(), 0, false);
+            for part in input.chunks(size) {
+                let step = push_chunk_data(&mut decoder, part, &mut data);
+                assert!(!step.invalid);
+                consumed += step.consumed;
+                if step.complete {
+                    complete = true;
+                    break;
+                }
+            }
+            assert!(complete, "{size}");
+            assert_eq!(consumed, input.len() - 4, "{size}");
+            assert_eq!(data, b"head:hello world", "{size}");
+        }
+        let mut data = Vec::new();
+        // 上限を超えた塊は壊れた本文として返す（中継の上流の本文を読むデコーダは緩い解析で、区切りの崩れは不正にしない）
+        let step = push_chunk_data(&mut ChunkedDecoder::new(4), b"5\r\nhello\r\n", &mut data);
+        assert!(step.invalid && !step.complete);
+    }
+}
+
+/// B-598: 接続の終わりで区切る応答の、見出しと最初の本文の書き込みが失敗したら、close_notify を送らずに閉じる印を立てる
+/// （平文の上流・TLS の上流・`mode = "adaptive"` の溜めない応答）
+#[cfg(all(test, unix))]
+mod b598_failed_first_write_tests {
+    use super::*;
+    use crate::pool::idle_tls_test_util as util;
+    use std::io::Write as _;
+
+    #[cfg(all(veil_rt_uring, target_os = "linux"))]
+    fn runtime_available() -> bool {
+        crate::runtime::ring::IoUring::new(8, 0).is_ok()
+    }
+
+    #[cfg(not(all(veil_rt_uring, target_os = "linux")))]
+    fn runtime_available() -> bool {
+        true
+    }
+
+    /// 長さの無い応答（接続の終わりまで）
+    const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nhello";
+
+    /// クライアントが去った接続（書き込みは誤りになる）
+    async fn gone_client() -> ServerTls {
+        let (ours, peer) = util::plain_pair();
+        drop(peer);
+        #[cfg(veil_ktls)]
+        let s = crate::ktls_rustls::accept_plain(ours, None).await;
+        #[cfg(not(veil_ktls))]
+        let s = crate::simple_tls::accept_plain(ours, None).await;
+        s.expect("plain stream")
+    }
+
+    fn assert_marked(relay: Relay, client: &ServerTls) {
+        assert!(
+            matches!(relay, Relay::Answered(200, _, false, true)),
+            "{relay:?}"
+        );
+        assert!(client.skips_close_notify());
+    }
+
+    /// 平文の上流
+    #[test]
+    fn b598_failed_first_write_from_a_plain_upstream_skips_close_notify() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
+            let mut client = gone_client().await;
+            assert!(!client.skips_close_notify());
+            let (mut backend, mut peer) = util::plain_pair();
+            peer.write_all(RESPONSE).unwrap();
+            let relay = transfer_response_with_compression(
+                &mut backend,
+                &mut client,
+                &CompressionConfig::default(),
+                crate::config::ClientAccept::default(),
+                None,
+                &SecurityConfig::default(),
+                Default::default(),
+                false,
+                ClientConn::default(),
+            )
+            .await;
+            assert_marked(relay, &client);
+        });
+    }
+
+    /// TLS の上流
+    #[test]
+    fn b598_failed_first_write_from_a_tls_upstream_skips_close_notify() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
+            let mut client = gone_client().await;
+            let (session, mut server, _) = util::handshake(0);
+            server.writer().write_all(RESPONSE).unwrap();
+            let (ours, mut peer) = util::plain_pair();
+            while server.wants_write() {
+                server.write_tls(&mut peer).unwrap();
+            }
+            let mut backend = ClientTls::for_test(ours, session);
+            let relay = super::super::https::transfer_https_response_with_compression(
+                &mut backend,
+                &mut client,
+                &CompressionConfig::default(),
+                crate::config::ClientAccept::default(),
+                &SecurityConfig::default(),
+                Default::default(),
+                false,
+                ClientConn::default(),
+                None,
+            )
+            .await;
+            assert_marked(relay, &client);
+        });
+    }
+
+    /// `mode = "adaptive"` の、溜めずに流す応答
+    #[test]
+    fn b598_failed_first_write_of_an_adaptive_route_skips_close_notify() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
+            let mut client = gone_client().await;
+            let (mut backend, mut peer) = util::plain_pair();
+            peer.write_all(RESPONSE).unwrap();
+            let buffering = buffering::BufferingConfig {
+                mode: buffering::BufferingMode::Adaptive,
+                ..Default::default()
+            };
+            let relay = proxy_request_buffered(
+                &mut client,
+                &mut backend,
+                b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+                0,
+                false,
+                b"",
+                0,
+                &buffering,
+                None,
+                &SecurityConfig::default(),
+                #[cfg(feature = "wasm")]
+                &Default::default(),
+                #[cfg(feature = "wasm")]
+                None,
+                "",
+                ClientConn::default(),
+                &mut BytesMut::new(),
+            )
+            .await;
+            assert_marked(relay, &client);
+        });
+    }
+}
+
+#[cfg(test)]
 mod eof_tests {
     use super::*;
     use crate::runtime::buf::IoBufMut;
@@ -773,6 +1196,79 @@ mod eof_tests {
                 // F-284: 切れた応答だけ close_notify を送らずに閉じる印を立てる
                 assert_eq!(sink.1, !complete, "clean EOF = {clean}");
             }
+        });
+    }
+
+    /// B-598: 区切りを解いて流す本文は、終端まで届いたときだけ完了とする。途中で切れた本文は、close_notify を送らずに閉じる
+    /// 印を立てる（HTTP/1.0 の本文の終わりは接続の終わりなので、送ると完結して見える）
+    #[test]
+    fn b598_a_cut_dechunked_body_skips_close_notify() {
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            for (last, complete) in [(&b"\r\n0\r\n\r\n"[..], true), (b"\r\n6\r\n wo", false)] {
+                let mut up = Upstream {
+                    chunks: vec![b"5\r\nhello", last],
+                    clean: true,
+                };
+                let mut sink = Sink(Vec::new(), false);
+                let out = transfer_dechunked_body(
+                    &mut up,
+                    &mut sink,
+                    b"head:".to_vec(),
+                    b"",
+                    false,
+                    None,
+                )
+                .await;
+                assert_eq!(out.complete, complete);
+                assert_eq!(sink.1, !complete, "complete = {complete}");
+                let want: &[u8] = if complete {
+                    b"head:hello"
+                } else {
+                    b"head:hello wo"
+                };
+                assert_eq!(sink.0, want);
+            }
+        });
+    }
+
+    /// B-598: データの無い断片（長い拡張）が待たずに続いても、決まった回数ごとに譲る
+    #[test]
+    fn b598_dechunked_body_yields_while_nothing_is_written() {
+        if !runtime_available() {
+            return;
+        }
+        const ROUNDS: usize = 4;
+        crate::runtime::block_on(async {
+            let mut chunks: Vec<&'static [u8]> = vec![b"5;ext="];
+            chunks.resize(ROUNDS * crate::proxy::h1::DRAIN_YIELD_READS as usize, b"a");
+            chunks.push(b"\r\nhello\r\n0\r\n\r\n");
+            let mut up = Upstream {
+                chunks,
+                clean: true,
+            };
+            let mut sink = Sink(Vec::new(), false);
+            let mut polls = 0;
+            let out = {
+                let mut body = std::pin::pin!(transfer_dechunked_body(
+                    &mut up,
+                    &mut sink,
+                    b"head:".to_vec(),
+                    b"",
+                    false,
+                    None,
+                ));
+                std::future::poll_fn(|cx| {
+                    polls += 1;
+                    std::future::Future::poll(body.as_mut(), cx)
+                })
+                .await
+            };
+            assert!(out.complete);
+            assert_eq!(sink.0, b"head:hello");
+            assert!(polls > ROUNDS, "{polls} polls");
         });
     }
 

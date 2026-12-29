@@ -65,7 +65,7 @@ pub(super) async fn proxy_request_buffered<R>(
     // `buffering` の適用を数えるホスト（`mode = "adaptive"` は溜めると決めたときだけ数える。B-296）
     metrics_host: &str,
     // 応答の後にクライアントの接続を閉じる（応答ヘッダに `Connection: close` を付ける。B-360）
-    close: bool,
+    conn: ClientConn,
     // 本文の終わりより後ろまで読んだ分（次の要求）を足す先（B-626）
     pipelined: &mut BytesMut,
 ) -> Relay
@@ -79,6 +79,7 @@ where
 {
     // B-245: HEAD への応答は本文を持たない（書く前に判定する）
     let is_head = request_is_head(&request);
+    let close = conn.close();
 
     // 1. リクエストヘッダー送信
     let write_result = timeout(WRITE_TIMEOUT, backend_stream.write_all(request)).await;
@@ -203,6 +204,19 @@ where
                     return Relay::Answered(st, len, false, must_close);
                 }
             }
+            // B-598: chunked のほかの転送符号は HTTP/1.0 のクライアントへ伝えられないので中継しない
+            if conn.http10() {
+                let kind = if _chunked {
+                    ResponseBody::Chunked
+                } else if until_close {
+                    ResponseBody::UntilClose
+                } else {
+                    ResponseBody::None
+                };
+                if uncarriable_to_http10(kind, &headers_data) {
+                    return Relay::Client(502);
+                }
+            }
             // F-285: Wasm の応答本文のフェーズ（メモリに溜まった本文だけ。ディスクへ溢れた本文はかけずに流す）。B-758: 本文の
             // 段を呼ぶ応答はここで分け、応答ヘッダの段から先を別の関数で送る（下の経路のヘッダの段の `end_of_stream` は真）
             #[cfg(feature = "wasm")]
@@ -229,19 +243,32 @@ where
                         client_encoding,
                         security,
                         wasm_modules,
-                        close,
+                        conn,
                         backend_wants_keep_alive,
                         until_close,
                     ))
                     .await;
                 }
             }
+            // B-598: HTTP/1.0 へは chunked で送れない。溜めた本文は区切りを解いて長さを付け、流す本文は接続の終わりで示す
+            let dechunk = conn.http10() && _chunked;
+            #[cfg(not(feature = "wasm"))]
+            let mut body_result = body_result;
+            if dechunk {
+                body_result = Box::pin(dechunk_buffered(body_result)).await;
+            }
+            // 上流が接続を閉じて終えた本文と流す chunked は veil も閉じるので、HTTP/1.0 には `close` を書く
+            let head_conn = conn.or_close(
+                conn.http10()
+                    && (until_close
+                        || (dechunk && matches!(body_result, BufferedBodyResult::Stream { .. }))),
+            );
             // ステータス行を HTTP/1.1 に直し、応答ヘッダの方針・Alt-Svc・Wasm・CORS をかける（他の HTTP/1.1 の
             // 経路と同じ。以前は上流の head をそのまま返していた。B-267・B-268・B-271）
             let head = super::compress::finish_h1_upstream_head::<false>(
                 &headers_data,
                 status_code,
-                close,
+                head_conn,
                 security,
                 #[cfg(feature = "wasm")]
                 wasm_modules,
@@ -265,7 +292,7 @@ where
                         client_stream,
                         &resp,
                         is_head,
-                        close,
+                        conn,
                     )
                     .await
                     {
@@ -282,6 +309,23 @@ where
                 if let Some(ctx) = cache_ctx.as_deref_mut() {
                     ctx.append_body(&initial[..start.send]);
                 }
+                if dechunk {
+                    let out = Box::pin(super::transfer::transfer_dechunked_body(
+                        backend_stream,
+                        client_stream,
+                        headers_data,
+                        &initial[..start.send],
+                        start.extra,
+                        cache_ctx,
+                    ))
+                    .await;
+                    return Relay::Answered(
+                        status_code,
+                        out.total,
+                        backend_wants_keep_alive && out.reusable(kind),
+                        true,
+                    );
+                }
                 let mut first = headers_data;
                 let head_len = first.len() as u64;
                 first.extend_from_slice(&initial[..start.send]);
@@ -292,7 +336,11 @@ where
                 .await
                 {
                     Ok((Ok(_), _)) => {}
-                    _ => return Relay::Answered(status_code, 0, false, true),
+                    // B-598: 接続の終わりで区切る応答の切り詰めを、正常な終わりに見せない（close_notify を送らない）
+                    _ => {
+                        client_stream.skip_close_notify();
+                        return Relay::Answered(status_code, 0, false, true);
+                    }
                 }
                 let sent_first = head_len + start.send as u64;
                 let out = super::transfer::transfer_response_body_rest(
@@ -312,14 +360,32 @@ where
             }
             // B-262: 接続の終わりで区切る本文は長さが分かったので Content-Length を付ける。veil はクライアントの
             // 接続を閉じるときに close_notify を送らないので、閉じるだけでは厳格な TLS クライアントは切り詰めと区別できない
-            if until_close {
+            // B-598: 区切りを解いた本文も長さを付ける
+            if until_close || conn.http10() {
                 let len = match &body_result {
-                    BufferedBodyResult::Memory(b) => Some(b.len() as u64),
-                    BufferedBodyResult::Disk { size, .. } => Some(*size),
+                    BufferedBodyResult::Memory(b) if until_close || dechunk => Some(b.len() as u64),
+                    BufferedBodyResult::Disk { size, .. } if until_close || dechunk => Some(*size),
+                    // B-598: 上限を超えた本文は送らない。`buffer_headers = false` でも、見出しを書く前に 507 を返す
+                    // （接続の終わりで区切る応答の見出しだけを書いて閉じると、空の本文の完結した応答に見える）
+                    BufferedBodyResult::LimitExceeded => {
+                        return Box::pin(refuse_over_limit(client_stream, buffering_config)).await;
+                    }
                     _ => None,
                 };
                 if let Some(len) = len {
                     add_content_length(&mut headers_data, len);
+                    if dechunk {
+                        // HTTP/1.1 の要求のフューチャに載せない（B-240 と同じ）
+                        return Box::pin(send_dechunked_buffered(
+                            client_stream,
+                            headers_data,
+                            body_result,
+                            Duration::from_secs(buffering_config.client_write_timeout_secs),
+                            status_code,
+                            backend_wants_keep_alive,
+                        ))
+                        .await;
+                    }
                 }
             }
             // 5. バッファからクライアントへ送信
@@ -504,7 +570,7 @@ async fn send_wasm_filtered(
     client_encoding: crate::config::ClientAccept,
     security: &SecurityConfig,
     wasm_modules: &crate::wasm_plugin_config::WasmModules,
-    close: bool,
+    conn: ClientConn,
     reusable: bool,
     // 上流が接続を閉じて本文を終えた（クライアントの接続も閉じる。B-262）
     until_close: bool,
@@ -513,7 +579,8 @@ async fn send_wasm_filtered(
     let filtered = match super::compress::finish_h1_upstream_head::<true>(
         head,
         status_code,
-        close,
+        // B-598: 上流が接続を閉じて終えた本文は veil も閉じるので、HTTP/1.0 には `close` を書く
+        conn.or_close(conn.http10() && until_close),
         security,
         wasm_modules,
     )
@@ -539,7 +606,7 @@ async fn send_wasm_filtered(
                 client_stream,
                 &mut local,
                 false,
-                close,
+                conn,
                 false,
                 write_timeout,
             )
@@ -600,6 +667,234 @@ pub(super) fn h1_head_content_type_encoding(head: &[u8]) -> (Option<Vec<u8>>, Op
             .map(|h| h.value),
     );
     (find("content-type"), encoding.map(<[u8]>::to_vec))
+}
+
+/// 溜める上限を超えた応答の代わりに 507 を返して閉じる（B-598。HTTP/1.0 の要求・上流が接続を閉じて終える応答）。まだ何も
+/// 書いていない。`buffer_headers = false` の応答は、以前は上流のステータスで見出しを書いて閉じ、上流の失敗に数えなかったので、
+/// ここでも数えない（要求の版はクライアントが選ぶので、上限を超える応答を HTTP/1.0 で求め続けるだけで、ほかの要求には
+/// 応えている上流のサーキットブレーカーが開き得る）
+#[cold]
+async fn refuse_over_limit(
+    client_stream: &mut ServerTls,
+    buffering_config: &buffering::BufferingConfig,
+) -> Relay {
+    let _ = timeout(
+        Duration::from_secs(buffering_config.client_write_timeout_secs),
+        client_stream.write_all(ERR_MSG_INSUFFICIENT_STORAGE.to_vec()),
+    )
+    .await;
+    // 書いた印を返す（呼び出し側は 502 を続けて書かない。B-602）
+    let status = if buffering_config.buffer_headers {
+        507
+    } else {
+        507 | super::forward::CLIENT_ENDED
+    };
+    Relay::Answered(status, 0, false, true)
+}
+
+/// ディスクへ溢れた chunked の本文を HTTP/1.0 へ返すときに、1 回に読んで解く大きさ（B-598）。送る間に要求 1 本が持つ
+/// 本文は、この大きさの入れ物 1 つだけ
+const SPILL_PIECE: usize = 256 * 1024;
+/// メモリに溜めた chunked の本文をその場で解くとき、譲るまでに進む量（B-598。1 バイトの塊が続く本文は 1 バイトずつ解く）
+const DECHUNK_STEP: usize = 64 * 1024;
+
+/// B-598: 溜めた chunked の本文を、区切りを解いた本文として送れる形にする。メモリの本文はその場で解く。ディスクへ溢れた
+/// 本文は、断片ごとに読んで解いた後の長さ（`Content-Length`）だけを数える（送るときにもう 1 度読む。
+/// [`send_dechunked_buffered`]）。本文を持たない結果はそのまま返す
+async fn dechunk_buffered(body: BufferedBodyResult) -> BufferedBodyResult {
+    match body {
+        BufferedBodyResult::Memory(mut data) => {
+            dechunk_in_place(&mut data).await;
+            BufferedBodyResult::Memory(data)
+        }
+        BufferedBodyResult::Disk { file, .. } => match dechunked_spill_len(file.path()).await {
+            Ok(size) => BufferedBodyResult::Disk { file, size },
+            Err(e) => {
+                error!("Failed to read disk buffer: {}", e);
+                BufferedBodyResult::Failed
+            }
+        },
+        other => other,
+    }
+}
+
+/// chunked の区切りのままの `data` を、その場で本文のデータだけに詰める（[`push_chunk_data`] と同じ結果）。解いたデータは
+/// 元の位置より手前で短いので、本文と同じ大きさの 2 つ目の確保は要らない。終端の後ろは捨てる。[`DECHUNK_STEP`] ごとに譲る
+async fn dechunk_in_place(data: &mut Vec<u8>) {
+    let mut decoder = ChunkedDecoder::new_unlimited();
+    let (mut read, mut write) = (0, 0);
+    loop {
+        let end = data.len().min(read + DECHUNK_STEP);
+        let step = compact_chunks(&mut decoder, &mut data[..end], read, &mut write);
+        read += step.consumed;
+        if step.complete || step.invalid || read >= data.len() {
+            break;
+        }
+        crate::runtime::yield_now().await;
+    }
+    data.truncate(write);
+}
+
+/// `data[read..]`（chunked の区切りのまま）のデータだけを、`data[*write..]` へ詰める（`*write` は `read` 以下）
+fn compact_chunks(
+    decoder: &mut ChunkedDecoder,
+    data: &mut [u8],
+    read: usize,
+    write: &mut usize,
+) -> ChunkStep {
+    let mut step = ChunkStep {
+        consumed: 0,
+        complete: false,
+        invalid: false,
+    };
+    while read + step.consumed < data.len() && !step.complete && !step.invalid {
+        let at = read + step.consumed;
+        let span = decoder.next_data_span(&data[at..]);
+        let start = at + span.data_start;
+        data.copy_within(start..start + span.data_len, *write);
+        *write += span.data_len;
+        step.consumed += span.consumed;
+        step.complete = span.complete;
+        step.invalid = span.limit_exceeded;
+    }
+    step
+}
+
+/// ディスクへ溢れた chunked の本文を、[`SPILL_PIECE`] ずつ読んで解く（B-598）。読み取りも解くのも offload のスレッドで行い、
+/// イベントループを塞がない。塊の途中の状態は、断片の間で `decoder` が持ち越す
+struct SpillPieces {
+    file: std::fs::File,
+    decoder: ChunkedDecoder,
+    /// 今の断片のデータ（区切りだけの断片は空）
+    data: Vec<u8>,
+    /// 終端まで読んだ
+    done: bool,
+}
+
+impl SpillPieces {
+    async fn open(path: &std::path::Path) -> io::Result<Self> {
+        let path = path.to_path_buf();
+        // B-598: 同期の open は offload の閉包の中（専用のスレッド）で行う
+        let file = crate::runtime::offload::offload(move || std::fs::File::open(path)).await?;
+        Ok(Self {
+            file,
+            decoder: ChunkedDecoder::new_unlimited(),
+            data: Vec::with_capacity(SPILL_PIECE),
+            done: false,
+        })
+    }
+
+    /// 次の断片を読んで解く。終端の前にファイルが終わったら誤り
+    async fn next(mut self) -> io::Result<Self> {
+        crate::runtime::offload::offload(move || {
+            use std::io::Read as _;
+            self.data.clear();
+            let limit = SPILL_PIECE as u64;
+            if (&self.file).take(limit).read_to_end(&mut self.data)? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            let mut len = 0;
+            let step = compact_chunks(&mut self.decoder, &mut self.data, 0, &mut len);
+            self.data.truncate(len);
+            self.done = step.complete;
+            Ok(self)
+        })
+        .await
+    }
+}
+
+/// ディスクへ溢れた chunked の本文の、区切りを解いた長さ
+async fn dechunked_spill_len(path: &std::path::Path) -> io::Result<u64> {
+    let mut pieces = SpillPieces::open(path).await?;
+    let mut len = 0;
+    while !pieces.done {
+        pieces = pieces.next().await?;
+        len += pieces.data.len() as u64;
+    }
+    Ok(len)
+}
+
+/// [`dechunk_buffered`] の本文を HTTP/1.0 のクライアントへ送る。`head` の `Content-Length` は解いた後の長さ。見出しは本文と
+/// 繋がずに（写さずに）1 回のベクタの書きで送る。ディスクの本文は断片ごとに読む・解く・書くを繰り返し、溢れた本文の全部を
+/// メモリへ読まない。上流の本文は読み切ってあるので、どの終わり方でも上流の接続は `reusable` に従う
+async fn send_dechunked_buffered(
+    client_stream: &mut ServerTls,
+    head: Vec<u8>,
+    body: BufferedBodyResult,
+    write_timeout: Duration,
+    status_code: u16,
+    reusable: bool,
+) -> Relay {
+    let head_len = head.len() as u64;
+    let (file, size) = match body {
+        BufferedBodyResult::Disk { file, size } => (file, size),
+        BufferedBodyResult::Memory(data) => {
+            let total = head_len + data.len() as u64;
+            let written = timeout(write_timeout, client_stream.write_all_vectored(head, data));
+            if matches!(written.await, Ok((Ok(()), _, _))) {
+                return Relay::Answered(status_code, total, reusable, false);
+            }
+            client_stream.skip_close_notify();
+            return Relay::Answered(status_code, 0, reusable, true);
+        }
+        // 本文を持たない結果では呼ばない（1 バイトも書いていない）
+        _ => return Relay::Unanswered(502),
+    };
+    let mut pieces = match SpillPieces::open(file.path()).await {
+        Ok(p) => p,
+        Err(e) => {
+            error!("Failed to read disk buffer: {}", e);
+            return Relay::Unanswered(502);
+        }
+    };
+    let mut head = Some(head);
+    // 書いた本文の長さと、見出しを含む全部の長さ
+    let (mut sent, mut total) = (0u64, 0u64);
+    while !pieces.done {
+        pieces = match pieces.next().await {
+            // 数えた長さを超えて書かない（余りが次の応答として読まれ得る）
+            Ok(p) if sent + p.data.len() as u64 <= size => p,
+            Ok(_) => break,
+            Err(e) => {
+                error!("Failed to read disk buffer: {}", e);
+                break;
+            }
+        };
+        let len = pieces.data.len() as u64;
+        let data = std::mem::take(&mut pieces.data);
+        let written = match head.take() {
+            Some(head) => {
+                match timeout(write_timeout, client_stream.write_all_vectored(head, data)).await {
+                    Ok((Ok(()), _, data)) => Some(data),
+                    _ => None,
+                }
+            }
+            None if data.is_empty() => Some(data),
+            None => match timeout(write_timeout, client_stream.write_all(data)).await {
+                Ok((Ok(_), data)) => Some(data),
+                _ => None,
+            },
+        };
+        match written {
+            Some(data) => pieces.data = data,
+            None => {
+                client_stream.skip_close_notify();
+                return Relay::Answered(status_code, total, reusable, true);
+            }
+        }
+        sent += len;
+        total = head_len + sent;
+    }
+    if head.is_some() {
+        // 最初の断片を読めなかった（1 バイトも書いていない）
+        return Relay::Unanswered(502);
+    }
+    if sent == size {
+        return Relay::Answered(status_code, total, reusable, false);
+    }
+    // 途中で終わった本文を正常な終わりに見せない（close_notify も送らない）
+    client_stream.skip_close_notify();
+    Relay::Answered(status_code, total, reusable, true)
 }
 
 /// 応答ヘッダ（`\r\n\r\n` で終わる）の終わりに `Content-Length` を足す。`Transfer-Encoding` があるときは足さない
@@ -953,6 +1248,138 @@ where
 #[cfg(test)]
 mod tests {
     use super::add_content_length;
+    use super::{
+        compact_chunks, dechunk_in_place, dechunked_spill_len, push_chunk_data, ChunkedDecoder,
+        SpillPieces, DECHUNK_STEP, SPILL_PIECE,
+    };
+
+    /// 1 バイトの塊だけで `len` バイト（区切り込みでその 6 倍）の chunked の本文
+    fn one_byte_chunks(len: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(6 * len + 5);
+        for i in 0..len {
+            out.extend_from_slice(&[b'1', b'\r', b'\n', b'a' + (i % 23) as u8, b'\r', b'\n']);
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+        out
+    }
+
+    /// B-598: その場で解く処理は、[`DECHUNK_STEP`] ごとに 1 回譲る（1 回の poll で本文の全部を解かない）
+    #[test]
+    fn b598_dechunk_in_place_yields_by_size() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        let mut data = one_byte_chunks(DECHUNK_STEP);
+        let steps = data.len() / DECHUNK_STEP;
+        assert!(steps >= 6);
+        let mut want = Vec::new();
+        push_chunk_data(&mut ChunkedDecoder::new_unlimited(), &data, &mut want);
+        crate::runtime::block_on(async move {
+            let mut polls = 0;
+            {
+                let mut dechunk = std::pin::pin!(dechunk_in_place(&mut data));
+                std::future::poll_fn(|cx| {
+                    polls += 1;
+                    std::future::Future::poll(dechunk.as_mut(), cx)
+                })
+                .await;
+            }
+            assert!(data == want, "the body differs");
+            assert!(polls > steps, "{polls} polls for {steps} steps");
+        });
+    }
+
+    /// B-598: ディスクへ溢れた本文は、[`SPILL_PIECE`] までの断片ごとに解く。1 つの断片が持つのはその大きさまでで、入れ物は
+    /// 使い回し、塊・塊の大きさの行・トレーラーが断片の境をまたいでも、全部を一度に解いた結果と同じ。終端の無いファイルは誤り
+    // 理由付き allow: テストのフィクスチャ作成（ホットパス外）。
+    #[allow(clippy::disallowed_methods)]
+    #[test]
+    fn b598_spilled_body_is_dechunked_piece_by_piece() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        // データの終わり・改行・次の塊の大きさの行の全部の位置に最初の断片の境が来るよう、最初の塊の長さを 1 ずつずらす
+        let mut inputs = vec![one_byte_chunks(SPILL_PIECE / 4)];
+        for shift in 0..32 {
+            let mut input = Vec::new();
+            for len in [SPILL_PIECE - 32 + shift, SPILL_PIECE + 5, 1] {
+                input.extend_from_slice(format!("{len:x};ext=1\r\n").as_bytes());
+                input.extend((0..len).map(|i| b'a' + (i % 23) as u8));
+                input.extend_from_slice(b"\r\n");
+            }
+            input.extend_from_slice(b"0\r\nX-Trailer: v\r\n\r\n");
+            inputs.push(input);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        crate::runtime::block_on(async move {
+            for (i, input) in inputs.iter().enumerate() {
+                let mut want = Vec::new();
+                push_chunk_data(&mut ChunkedDecoder::new_unlimited(), input, &mut want);
+                let path = dir.path().join(format!("{i}.buf"));
+                std::fs::write(&path, input).unwrap();
+                let len = dechunked_spill_len(&path).await.unwrap();
+                assert_eq!(len, want.len() as u64, "{i}");
+                let mut pieces = SpillPieces::open(&path).await.unwrap();
+                let mut got = Vec::new();
+                while !pieces.done {
+                    pieces = pieces.next().await.unwrap();
+                    assert!(pieces.data.capacity() <= SPILL_PIECE + 64, "{i}");
+                    got.extend_from_slice(&pieces.data);
+                }
+                assert!(got == want, "{i}: the body differs");
+
+                std::fs::write(&path, &input[..input.len() - 3]).unwrap();
+                assert!(dechunked_spill_len(&path).await.is_err(), "{i}");
+            }
+        });
+    }
+
+    /// B-598: その場で区切りを解いた結果は、[`push_chunk_data`] で別の入れ物へ解いた結果と同じ（1 バイトずつの区切り・
+    /// 拡張・トレーラー・終端の後ろ・途中で切れた入力・大きい本文）
+    #[test]
+    fn b598_dechunk_in_place_matches_push_chunk_data() {
+        let small: &[u8] = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: v\r\n\r\nNEXT";
+        let one_byte: Vec<u8> = b"abc"
+            .iter()
+            .flat_map(|&b| [b'1', b'\r', b'\n', b, b'\r', b'\n'])
+            .chain(*b"0\r\n\r\n")
+            .collect();
+        let part: Vec<u8> = (0..7001u32).map(|i| b'a' + (i % 23) as u8).collect();
+        let mut big = Vec::new();
+        for _ in 0..40 {
+            big.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            big.extend_from_slice(&part);
+            big.extend_from_slice(b"\r\n");
+        }
+        big.extend_from_slice(b"0\r\n\r\n");
+        let cut = &small[..small.len() - 20];
+        for (input, len) in [
+            (small, Some(11)),
+            (&one_byte[..], Some(3)),
+            (&big[..], Some(40 * 7001)),
+            (cut, None),
+            (b"5\r\nhello\r\nzz\r\nx", None),
+            (b"", Some(0)),
+        ] {
+            let mut want = Vec::new();
+            push_chunk_data(&mut ChunkedDecoder::new_unlimited(), input, &mut want);
+            let mut got = input.to_vec();
+            let mut write = 0;
+            compact_chunks(
+                &mut ChunkedDecoder::new_unlimited(),
+                &mut got,
+                0,
+                &mut write,
+            );
+            got.truncate(write);
+            assert_eq!(got, want);
+            if let Some(len) = len {
+                assert_eq!(got.len(), len);
+            }
+        }
+    }
 
     /// B-262: 接続の終わりで区切る応答に長さを足す（Transfer-Encoding があるときは足さない）
     #[test]

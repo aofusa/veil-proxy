@@ -839,11 +839,13 @@ pub(super) async fn handle_requests(
                     b"connection",
                     b"close",
                 ) || (http10
-                    && !crate::http_utils::header_has_token(
+                    && (!crate::http_utils::header_has_token(
                         &headers_for_proxy,
                         b"connection",
                         b"keep-alive",
-                    ))
+                    )
+                    // B-598: `Transfer-Encoding` の付いた HTTP/1.0 の要求は、処理した後に閉じる（RFC 9112 §6.1）
+                    || (is_chunked && close_after_coded_request(&mut tls_stream))))
                     || take_shed_close(
                         &mut tls_stream,
                         may_shed(
@@ -928,8 +930,9 @@ pub(super) async fn handle_requests(
                 // Windows では未読の本文を残して閉じた RST で 413 が届かなかった）
                 // B-709: 10 MiB を超える本文の要求（ライブラリのビルドでは経路を見るまで断らない）も、ルートの検査を
                 // 通った後に返す（以前はストリーミング受信のハンドラへの要求だけ、ルートの検査の前に返していた）
+                // B-598: HTTP/1.0 の要求の `Expect: 100-continue` は無視する（RFC 9110 §10.1.1。下の 100 も同じ）
                 let early_continue =
-                    content_length > 0 && check_expect_continue(&headers_for_proxy);
+                    content_length > 0 && !http10 && check_expect_continue(&headers_for_proxy);
 
                 // 設定はここから経路の解決まで 1 回読んだものを使う（読み取りは 1 回 100 命令ほどかかる）。Guard は
                 // この区画の中だけで使い、`.await` へ持ち越さない（arc_swap のスレッドの速いスロットは 8 個で、埋まると
@@ -1400,7 +1403,10 @@ pub(super) async fn handle_requests(
                                         &mut tls_stream,
                                         &mut resp,
                                         method_bytes.as_ref() == b"HEAD",
-                                        wants_close || is_websocket || expect_waiting,
+                                        ClientConn::new(
+                                            wants_close || is_websocket || expect_waiting,
+                                            http10,
+                                        ),
                                         true,
                                         WRITE_TIMEOUT,
                                     )
@@ -1527,7 +1533,7 @@ pub(super) async fn handle_requests(
                             // B-189: 本文を読む前に 100 Continue を返す（Content-Length の要求は上で返して
                             // いる。chunked は上流の 100 Continue に任せているが、この段は上流へつなぐ前に
                             // 本文を読むので、送らないとクライアントは本文を送らずに待ち続ける）
-                            if is_chunked && check_expect_continue(&headers_for_proxy) {
+                            if is_chunked && !http10 && check_expect_continue(&headers_for_proxy) {
                                 let write_result = timeout(
                                     WRITE_TIMEOUT,
                                     tls_stream.write_all(HTTP_100_CONTINUE.to_vec()),
@@ -1627,7 +1633,7 @@ pub(super) async fn handle_requests(
                                         &mut tls_stream,
                                         &mut resp,
                                         method_bytes.as_ref() == b"HEAD",
-                                        wants_close,
+                                        ClientConn::new(wants_close, http10),
                                         true,
                                         WRITE_TIMEOUT,
                                     )
@@ -1835,7 +1841,7 @@ pub(super) async fn handle_requests(
                     is_chunked,
                     headers_for_proxy,
                     &initial_body,
-                    client_wants_close,
+                    ClientConn::new(client_wants_close, http10),
                     #[cfg(feature = "handler")]
                     &mut api_cache,
                     {
@@ -2084,6 +2090,15 @@ fn is_pipelining(content_length: usize, is_chunked: bool, rest: &[u8]) -> bool {
 #[inline(never)]
 fn carries_a_request(rest: &[u8]) -> bool {
     rest.iter().any(|&b| b != b'\r' && b != b'\n')
+}
+
+/// B-598: `Transfer-Encoding` の付いた HTTP/1.0 の要求の後は閉じる。クライアントは続ける接続のつもりでいるので、閉じるのは
+/// veil（[`take_shed_close`] と同じく、閉じる経路が読み捨てる印を付ける）。常に `true`
+#[cold]
+#[inline(never)]
+fn close_after_coded_request(stream: &mut ServerTls) -> bool {
+    stream.defer_body_drain();
+    true
 }
 
 /// 接続の集約（F-303）で、この要求の応答の後に閉じるか。閉じてよい要求（`may`。[`may_shed`]）で、閉じる割り当てを
@@ -2590,13 +2605,15 @@ pub(super) async fn handle_backend(
     // 所有で受け取る（ネイティブハンドラは複製せずに Request へ渡す。F-202）
     headers: Vec<(Bytes, Bytes)>,
     initial_body: &[u8],
-    client_wants_close: bool,
+    // 下流の接続（閉じるか・HTTP/1.0 か。B-598）
+    client_conn: ClientConn,
     #[cfg(feature = "handler")] api_cache: &mut crate::api::dispatch::CallCache,
     wasm_modules: crate::wasm_plugin_config::WasmModules,
     client_ip: &str,
     // 本文を読み過ぎた分（次の要求）を足す先（B-186。本文を読み終えたら呼び出し側が蓄積へ戻す）
     pipelined: &mut BytesMut,
 ) -> Option<(ServerTls, u16, u64, bool)> {
+    let client_wants_close = client_conn.close();
     // Proxy バックエンドはリクエストボディを上流へ転送して消費する。それ以外（File/Memory/
     // Redirect 等のローカル応答）はボディを読まないため、keep-alive 接続でボディが次の
     // リクエストに混入して 400 desync を起こす。ローカル応答の前に残りのボディを読み捨てる。
@@ -2657,7 +2674,7 @@ pub(super) async fn handle_backend(
                 is_chunked,
                 &headers,
                 initial_body,
-                client_wants_close,
+                client_conn,
                 wasm_modules,
                 client_ip,
                 pipelined,
@@ -2741,7 +2758,7 @@ pub(super) async fn handle_backend(
                             &mut tls_stream,
                             &resp,
                             sreq.head,
-                            client_wants_close,
+                            client_conn,
                         )
                         .await
                         // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
@@ -2794,7 +2811,7 @@ pub(super) async fn handle_backend(
                 index_file.as_deref(),
                 req_path,
                 prefix,
-                client_wants_close,
+                client_conn,
                 security,
                 &sreq,
                 route_compression,
@@ -2856,7 +2873,7 @@ pub(super) async fn handle_backend(
                 is_chunked,
                 headers,
                 initial_body,
-                client_wants_close,
+                client_conn,
                 client_ip,
                 api_cache,
                 pipelined,
@@ -2951,14 +2968,15 @@ pub(super) async fn handle_api_handler(
     is_chunked: bool,
     headers: Vec<(Bytes, Bytes)>,
     initial_body: &[u8],
-    client_wants_close: bool,
+    client_conn: ClientConn,
     client_ip: &str,
     api_cache: &mut crate::api::dispatch::CallCache,
     overflow: &mut BytesMut,
 ) -> Option<(ServerTls, u16, u64, bool)> {
+    let client_wants_close = client_conn.close();
     // F-315: chunked の本文は自分で読むので、読む前に 100 Continue を返す（`Content-Length` の要求は経路の検査の後に
     // 要求の処理のループが返している。chunked を上流へ流す経路は上流の 100 に任せる。B-189 の Wasm の段と同じ）
-    if is_chunked && check_expect_continue(&headers) {
+    if is_chunked && !client_conn.http10() && check_expect_continue(&headers) {
         match timeout(
             WRITE_TIMEOUT,
             tls_stream.write_all(HTTP_100_CONTINUE.to_vec()),
@@ -3365,7 +3383,7 @@ pub(super) async fn write_wasm_local_response_h1(
     stream: &mut ServerTls,
     resp: &mut crate::wasm::LocalResponse,
     head: bool,
-    close: bool,
+    conn: ClientConn,
     hold: bool,
     write_timeout: Duration,
 ) -> (u64, bool) {
@@ -3381,7 +3399,7 @@ pub(super) async fn write_wasm_local_response_h1(
     } else {
         Vec::with_capacity(head_len + body_len)
     };
-    write_wasm_local_head_h1(&mut out, resp, close);
+    write_wasm_local_head_h1(&mut out, resp, conn);
     let size = (out.len() + body_len) as u64;
     if one_buffer {
         out.extend_from_slice(&resp.body[..body_len]);
@@ -3414,7 +3432,7 @@ pub(super) async fn write_wasm_local_response_h1(
 pub(super) fn wasm_local_response_h1(
     resp: &crate::wasm::LocalResponse,
     head: bool,
-    close: bool,
+    conn: ClientConn,
 ) -> Vec<u8> {
     let body_len = if head || is_bodyless_status(resp.status_code) {
         0
@@ -3422,7 +3440,7 @@ pub(super) fn wasm_local_response_h1(
         resp.body.len()
     };
     let mut out = Vec::with_capacity(wasm_local_head_bound(resp) + body_len);
-    write_wasm_local_head_h1(&mut out, resp, close);
+    write_wasm_local_head_h1(&mut out, resp, conn);
     out.extend_from_slice(&resp.body[..body_len]);
     out
 }
@@ -3448,17 +3466,23 @@ fn is_bodyless_status(status: u16) -> bool {
 // B-736: 以前はモジュールの `content-length` があると書き手の値を書かず（送る本文と食い違ってもそのまま）、
 // `transfer-encoding: chunked` も書き手の Content-Length の隣に書いた。枠付けのヘッダはホストが捨て、ここでは送る本文から
 // 決める（`content-length` の名前は 1 回の比較で飛ばす。ホストを通らない値にも書き手の値を 2 つ目にしない）
-fn write_wasm_local_head_h1(out: &mut Vec<u8>, resp: &crate::wasm::LocalResponse, close: bool) {
-    let close = close || resp.close;
+fn write_wasm_local_head_h1(
+    out: &mut Vec<u8>,
+    resp: &crate::wasm::LocalResponse,
+    conn: ClientConn,
+) {
+    let close = conn.close() || resp.close;
     let mut num = itoa::Buffer::new();
     out.extend_from_slice(b"HTTP/1.1 ");
     out.extend_from_slice(num.format(resp.status_code).as_bytes());
     out.push(b' ');
     out.extend_from_slice(crate::http_utils::status_reason_phrase(resp.status_code).as_bytes());
     out.extend_from_slice(b"\r\n");
+    // B-598: HTTP/1.0 で続ける接続は、モジュールのヘッダに依らず `keep-alive` を書く
+    let keep_alive_10 = conn.http10() && !close;
     for (k, v) in &resp.headers {
         if k.eq_ignore_ascii_case(b"content-length")
-            || (close
+            || ((close || keep_alive_10)
                 && (k.eq_ignore_ascii_case(b"connection") || k.eq_ignore_ascii_case(b"keep-alive")))
         {
             continue;
@@ -3470,6 +3494,8 @@ fn write_wasm_local_head_h1(out: &mut Vec<u8>, resp: &crate::wasm::LocalResponse
     }
     if close {
         out.extend_from_slice(b"Connection: close\r\n");
+    } else if keep_alive_10 {
+        out.extend_from_slice(b"Connection: keep-alive\r\n");
     }
     // F-62: 欠落するとクライアントは接続クローズまでボディを待ち続け、TLS では close_notify 無しの EOF エラーになる
     if !is_bodyless_status(resp.status_code) {
@@ -4130,9 +4156,10 @@ mod b186_overflow_tests {
                 let (s, c) = pair();
                 let mut tls = server(s).await;
                 let mut r = with_headers(status, len, extra);
-                let want = expected(&r, head, close);
+                let conn = ClientConn::new(close, false);
+                let want = expected(&r, head, conn);
                 let (size, ok) =
-                    write_wasm_local_response_h1(&mut tls, &mut r, head, close, true, limit).await;
+                    write_wasm_local_response_h1(&mut tls, &mut r, head, conn, true, limit).await;
                 let case = format!("{status} {len} {extra} {head} {close}");
                 assert!(ok, "{case}");
                 assert_eq!(size as usize, want.len(), "{case}");
@@ -4145,11 +4172,18 @@ mod b186_overflow_tests {
             for (n, hold_next) in [(3, true), (4, true), (5, false)] {
                 tls.set_hold_next(hold_next);
                 let mut r = local(200, n);
-                want.extend_from_slice(&expected(&r, false, false));
+                want.extend_from_slice(&expected(&r, false, ClientConn::default()));
                 assert!(
-                    write_wasm_local_response_h1(&mut tls, &mut r, false, false, true, limit)
-                        .await
-                        .1
+                    write_wasm_local_response_h1(
+                        &mut tls,
+                        &mut r,
+                        false,
+                        ClientConn::default(),
+                        true,
+                        limit
+                    )
+                    .await
+                    .1
                 );
                 if hold_next {
                     assert!(received(&c).is_empty());
@@ -4163,15 +4197,22 @@ mod b186_overflow_tests {
             let mut small = local(200, 5);
             let mut large = local(200, 10 * 1024);
             let want = [
-                expected(&small, false, false),
-                expected(&large, false, false),
+                expected(&small, false, ClientConn::default()),
+                expected(&large, false, ClientConn::default()),
             ]
             .concat();
             for r in [&mut small, &mut large] {
                 assert!(
-                    write_wasm_local_response_h1(&mut tls, r, false, false, true, limit)
-                        .await
-                        .1
+                    write_wasm_local_response_h1(
+                        &mut tls,
+                        r,
+                        false,
+                        ClientConn::default(),
+                        true,
+                        limit
+                    )
+                    .await
+                    .1
                 );
             }
             assert_eq!(received(&c), want);
@@ -4180,20 +4221,34 @@ mod b186_overflow_tests {
             let mut tls = server(s).await;
             tls.set_hold_next(true);
             let mut first = local(200, 5);
-            let want_first = expected(&first, false, false);
+            let want_first = expected(&first, false, ClientConn::default());
             assert!(
-                write_wasm_local_response_h1(&mut tls, &mut first, false, false, true, limit)
-                    .await
-                    .1
+                write_wasm_local_response_h1(
+                    &mut tls,
+                    &mut first,
+                    false,
+                    ClientConn::default(),
+                    true,
+                    limit
+                )
+                .await
+                .1
             );
             assert!(received(&c).is_empty());
             tls.set_hold_next(false);
             let mut second = local(200, 10 * 1024);
-            let want_second = expected(&second, false, false);
+            let want_second = expected(&second, false, ClientConn::default());
             assert!(
-                write_wasm_local_response_h1(&mut tls, &mut second, false, false, true, limit)
-                    .await
-                    .1
+                write_wasm_local_response_h1(
+                    &mut tls,
+                    &mut second,
+                    false,
+                    ClientConn::default(),
+                    true,
+                    limit
+                )
+                .await
+                .1
             );
             assert_eq!(received(&c), [want_first, want_second].concat());
             // 溜めない書き方（`hold = false`）は次の要求が届いていても送る
@@ -4201,11 +4256,18 @@ mod b186_overflow_tests {
             let mut tls = server(s).await;
             tls.set_hold_next(true);
             let mut r = local(200, 5);
-            let want = expected(&r, false, false);
+            let want = expected(&r, false, ClientConn::default());
             assert!(
-                write_wasm_local_response_h1(&mut tls, &mut r, false, false, false, limit)
-                    .await
-                    .1
+                write_wasm_local_response_h1(
+                    &mut tls,
+                    &mut r,
+                    false,
+                    ClientConn::default(),
+                    false,
+                    limit
+                )
+                .await
+                .1
             );
             assert_eq!(received(&c), want);
         });
@@ -4963,6 +5025,11 @@ mod b186_overflow_tests {
 mod b188_wasm_local_response_tests {
     use super::*;
 
+    /// 閉じるかだけを指定した HTTP/1.1 の応答
+    fn wasm_local_response_h1(r: &crate::wasm::LocalResponse, head: bool, close: bool) -> Vec<u8> {
+        super::wasm_local_response_h1(r, head, ClientConn::new(close, false))
+    }
+
     fn resp(status: u16) -> crate::wasm::LocalResponse {
         crate::wasm::LocalResponse {
             status_code: status,
@@ -4988,6 +5055,25 @@ mod b188_wasm_local_response_tests {
             assert_eq!(
                 out, "HTTP/1.1 200 OK\r\nx-a: 1\r\nContent-Length: 5\r\n\r\nhello",
                 "{len}"
+            );
+        }
+    }
+
+    /// B-598: HTTP/1.0 で続ける接続の応答は、モジュールの `Connection` に依らず `keep-alive` を 1 つ書く
+    #[test]
+    fn b598_http10_local_response_says_keep_alive() {
+        let mut r = resp(200);
+        r.headers
+            .push((b"connection".to_vec(), b"keep-alive".to_vec()));
+        for (close, want) in [(false, "keep-alive"), (true, "close")] {
+            let out = super::wasm_local_response_h1(&r, false, ClientConn::new(close, true));
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!(
+                out,
+                format!(
+                    "HTTP/1.1 200 OK\r\nx-a: 1\r\nConnection: {want}\r\n\
+                     Content-Length: 5\r\n\r\nhello"
+                )
             );
         }
     }

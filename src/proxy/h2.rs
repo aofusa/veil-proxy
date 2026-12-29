@@ -3326,7 +3326,20 @@ pub(super) async fn h2_proxy(
             .chain(added.iter());
         let body = (!ctx.body.is_empty()).then(|| ctx.body.clone());
         const LIMIT: usize = http2::upstream_mux::RELAY_THRESHOLD;
-        match http2::upstream_mux::request_https_buffered::<LIMIT, _>(
+        // B-1354: 続きを待つ前に返してよいのは、本文が有り、その全体が要らない応答だけ
+        let streamable = |resp: &http2::upstream_mux::H2cResponse| {
+            !has_no_body(resp.status, method == b"HEAD")
+                && !needs_whole_body(
+                    resp,
+                    method == b"HEAD",
+                    buffering_full,
+                    compression,
+                    client_encoding,
+                    #[cfg(feature = "wasm")]
+                    wasm_modules,
+                )
+        };
+        match http2::upstream_mux::request_https_buffered::<LIMIT, _, _>(
             target,
             key.as_str(),
             tls_profile,
@@ -3339,6 +3352,7 @@ pub(super) async fn h2_proxy(
             headers_iter,
             body,
             crate::http_utils::is_idempotent_method(method),
+            streamable,
         )
         .await
         {
@@ -4103,7 +4117,20 @@ pub(super) async fn h2_proxy_h2c(
     let key = crate::http_utils::PoolKeyStr::plain_addr(addr);
     let body = (!ctx.body.is_empty()).then(|| ctx.body.clone());
     const LIMIT: usize = http2::upstream_mux::RELAY_THRESHOLD;
-    let h2c_resp = match http2::upstream_mux::request_h2c_buffered::<LIMIT, _>(
+    // B-1354: 続きを待つ前に返してよいのは、本文が有り、その全体が要らない応答だけ
+    let streamable = |resp: &http2::upstream_mux::H2cResponse| {
+        !has_no_body(resp.status, method == b"HEAD")
+            && !needs_whole_body(
+                resp,
+                method == b"HEAD",
+                buffering_full,
+                compression,
+                client_encoding,
+                #[cfg(feature = "wasm")]
+                wasm_modules,
+            )
+    };
+    let h2c_resp = match http2::upstream_mux::request_h2c_buffered::<LIMIT, _, _>(
         target,
         key.as_str(),
         Duration::from_secs(security.backend_connect_timeout_secs),
@@ -4115,6 +4142,7 @@ pub(super) async fn h2_proxy_h2c(
         headers_iter,
         body,
         crate::http_utils::is_idempotent_method(method),
+        streamable,
     )
     .await
     {

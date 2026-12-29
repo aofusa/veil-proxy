@@ -22,10 +22,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const KIB: usize = 1024;
-const MIB: usize = 1024 * KIB;
+pub(super) const KIB: usize = 1024;
+pub(super) const MIB: usize = 1024 * KIB;
 /// 流し始める境（`upstream_mux::RELAY_THRESHOLD`）
-const T: usize = 256 * KIB;
+pub(super) const T: usize = 256 * KIB;
 /// 本文の繰り返しの周期（フレーム・チャネル・境の大きさの倍数にしない）
 const PERIOD: usize = MIB + 7;
 
@@ -43,7 +43,7 @@ fn block() -> Vec<u8> {
 }
 
 /// `body` が、上流の送る `len` バイトの本文と同じか（違えば、違いの場所）
-fn check_body(body: &[u8], len: usize) -> Result<(), String> {
+pub(super) fn check_body(body: &[u8], len: usize) -> Result<(), String> {
     if body.len() != len {
         return Err(format!("{} of {len} body bytes arrived", body.len()));
     }
@@ -67,13 +67,15 @@ struct Seen {
     sent: AtomicUsize,
     /// クライアントが応答の見出しを受けた回数（`x` の上流が切る合図）
     heads: AtomicUsize,
+    /// 送り終える前に veil が捨てた応答の数
+    dropped: AtomicUsize,
 }
 
 /// 上流の 1 接続。要求の `x-len` の長さの本文を返す。`x-flags` の字: `l` = `content-length` を付ける、`t` = gRPC の
 /// トレーラーを付ける、`T` = 枠・認証などの欄を混ぜたトレーラーを付ける、`p` = `text/plain`（無ければ圧縮の対象で
 /// ない型）、`m` = `cache-control: max-age=1`、`x` = 半分を送り、クライアントが見出しを受けたらリセットする、`X` = 半分を
 /// 送ってすぐリセットする。`x-status` はステータス、`x-decl` は本文の長さと無関係に宣言する `content-length`（`,` で
-/// 区切った数だけ行にする）
+/// 区切った数だけ行にする）。`s` = 半分を送り、ストリームを開いたまま送るのをやめる
 async fn serve<I>(io: I, block: Arc<Vec<u8>>, seen: Arc<Seen>)
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -120,7 +122,8 @@ where
                 return;
             };
             let cut_off = flags.contains('x') || flags.contains('X');
-            let stop = if cut_off { len / 2 } else { len };
+            let stall = flags.contains('s');
+            let stop = if cut_off || stall { len / 2 } else { len };
             let mut at = 0;
             while at < stop {
                 let off = at % PERIOD;
@@ -129,7 +132,10 @@ where
                 if tx.capacity() == 0 {
                     match std::future::poll_fn(|cx| tx.poll_capacity(cx)).await {
                         Some(Ok(_)) => continue,
-                        _ => return,
+                        _ => {
+                            seen.dropped.fetch_add(1, Ordering::SeqCst);
+                            return;
+                        }
                     }
                 }
                 let n = want.min(tx.capacity());
@@ -140,7 +146,10 @@ where
                 }
                 seen.sent.fetch_add(n, Ordering::Relaxed);
             }
-            if cut_off {
+            if stall {
+                // 試験のクライアントが止まりを見分けるより長く持つ（`tx` を捨てるとリセットになる）
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            } else if cut_off {
                 // `x`: クライアントが見出しを受ける（veil が本文を受けて流し始めた）まで待つ。h2 はリセットで送る前の
                 // データを捨てるので、時間でなく合図で切る。`X` は待たない（半分はストリームの受信ウィンドウより大きいので、
                 // 送り終えた時点で veil は見出しと本文の先を受けている）
@@ -260,10 +269,10 @@ fn spawn_headless_upstream() -> u16 {
     port
 }
 
-struct Env {
+pub(super) struct Env {
     _dir: tempfile::TempDir,
-    veil: VeilProcess,
-    ports: Ports,
+    pub(super) veil: VeilProcess,
+    pub(super) ports: Ports,
     seen: Arc<Seen>,
 }
 
@@ -278,7 +287,12 @@ fn push_route(config: &mut String, head: &str, path: &str, url: &str, extra: &st
 /// `/h2c`・`/tls`（上流の形）と、h2c の上流への `/zip`（圧縮）・`/full`（`buffering = "full"`）・`/cache-1`〜`/cache-3`・
 /// `/sie-h2`・`/sie-h1`（stale-if-error）、`X-Secret` を消す `/strip`・`/strip-tls`（`http2 = "on"`）、見出しの無い上流の
 /// `/raw`
-fn env() -> Env {
+pub(super) fn env() -> Env {
+    env_with(false)
+}
+
+/// [`env`] の、TLS の待ち受けで kTLS を使う版（`ktls`）。kTLS を使えなければ接続を断る
+pub(super) fn env_with(ktls: bool) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let seen = Arc::new(Seen::default());
@@ -290,6 +304,12 @@ fn env() -> Env {
     let headless = spawn_headless_upstream();
     let ports = Ports::alloc();
     let mut config = listeners_toml(ports, &cert, &key);
+    if ktls {
+        config = config.replace(
+            "ktls_enabled = false",
+            "ktls_enabled = true\nktls_fallback_enabled = false",
+        );
+    }
     let h2c = |extra: &str| {
         (
             format!("http://127.0.0.1:{clear}/"),
@@ -429,7 +449,7 @@ allow_send_local_response = true
     }
 }
 
-fn get(env: &Env, proto: Proto, path: &str, len: usize, flags: &str) -> HttpResponse {
+pub(super) fn get(env: &Env, proto: Proto, path: &str, len: usize, flags: &str) -> HttpResponse {
     let len = len.to_string();
     let headers = [
         ("x-len", len.as_str()),
@@ -439,15 +459,116 @@ fn get(env: &Env, proto: Proto, path: &str, len: usize, flags: &str) -> HttpResp
     fetch(proto, env.ports, "GET", path, &headers, b"")
 }
 
-/// HTTP/2 の応答の見出しの後の、届いた本文の長さ・トレーラー・終わり方（`Err` はリセットなどの誤り）
-struct H2Tail {
-    status: u16,
+/// 大きい本文の取得で、次の進み（接続・見出し・本文の断片）を待つ上限
+const STALL: Duration = Duration::from_secs(15);
+/// 大きい本文の取得の全体の上限（終わらない試験にしないための緩い値）
+const LARGE_LIMIT: Duration = Duration::from_secs(600);
+
+/// `f` の完了を `stall` の間だけ待つ。`received` / `len` は、止まった場所を失敗の文に書くため
+async fn progress<T, E: std::fmt::Display>(
+    f: impl std::future::Future<Output = Result<T, E>>,
+    stall: Duration,
     received: usize,
-    trailers: Option<http::HeaderMap>,
-    end: Result<(), String>,
+    len: usize,
+) -> Result<T, String> {
+    match tokio::time::timeout(stall, f).await {
+        Ok(r) => r.map_err(|e| format!("{e} after {received} of {len} bytes")),
+        Err(_) => Err(format!(
+            "stalled: no data for {} s after {received} of {len} bytes",
+            stall.as_secs()
+        )),
+    }
 }
 
-fn h2_get(env: &Env, path: &str, len: usize, flags: &str) -> H2Tail {
+/// HTTP/2 の GET。期限は全体の秒数でなく、進みが無い時間（`stall`）で見る。全体は [`LARGE_LIMIT`] まで
+fn h2_get_by_progress(
+    env: &Env,
+    tls: bool,
+    path: &str,
+    len: usize,
+    flags: &str,
+    stall: Duration,
+) -> Result<HttpResponse, String> {
+    let port = if tls { env.ports.tls } else { env.ports.clear };
+    let request = h2_request(
+        tls,
+        port,
+        "GET",
+        path,
+        &[
+            ("x-len".to_string(), len.to_string()),
+            ("x-flags".to_string(), flags.to_string()),
+            ("accept-encoding".to_string(), "zstd".to_string()),
+        ],
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut received = Vec::new();
+    let run = async {
+        let mut client = progress(h2_connect(tls, port), stall, 0, len).await?;
+        let (response, _) = client
+            .send_request(request, true)
+            .map_err(|e| e.to_string())?;
+        let response = progress(response, stall, 0, len).await?;
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(n, v)| {
+                (
+                    n.as_str().to_string(),
+                    String::from_utf8_lossy(v.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        let mut body = response.into_body();
+        loop {
+            let next = async { body.data().await.transpose() };
+            let Some(chunk) = progress(next, stall, received.len(), len).await? else {
+                break;
+            };
+            let _ = body.flow_control().release_capacity(chunk.len());
+            received.extend_from_slice(&chunk);
+        }
+        Ok::<_, String>((status, headers))
+    };
+    let done = rt.block_on(async { tokio::time::timeout(LARGE_LIMIT, run).await });
+    match done {
+        Ok(r) => r.map(|(status, headers)| HttpResponse {
+            status,
+            headers,
+            body: received,
+        }),
+        Err(_) => Err(format!(
+            "too slow: {} of {len} bytes in {} s",
+            received.len(),
+            LARGE_LIMIT.as_secs()
+        )),
+    }
+}
+
+/// [`get`] の大きい本文の版。HTTP/2 は進みが無い時間で期限を見る（HTTP/1.1 の [`get`] は、もともと読み 1 回ごとの期限）
+fn get_large(env: &Env, proto: Proto, path: &str, len: usize, flags: &str) -> HttpResponse {
+    match proto {
+        Proto::H2c | Proto::H2Tls => {
+            h2_get_by_progress(env, proto == Proto::H2Tls, path, len, flags, STALL)
+                .unwrap_or_else(|e| panic!("{proto:?} GET {path}: {e}\n{}", env.veil.log()))
+        }
+        Proto::H1 | Proto::H3 => get(env, proto, path, len, flags),
+    }
+}
+
+/// HTTP/2 の応答の見出しの後の、届いた本文の長さ・トレーラー・終わり方（`Err` はリセットなどの誤り）
+pub(super) struct H2Tail {
+    pub(super) status: u16,
+    pub(super) received: usize,
+    trailers: Option<http::HeaderMap>,
+    pub(super) end: Result<(), String>,
+}
+
+pub(super) fn h2_get(env: &Env, path: &str, len: usize, flags: &str) -> H2Tail {
     let ports = env.ports;
     let request = h2_request(
         true,
@@ -601,10 +722,33 @@ fn b1353_responses_over_64_mib_arrive_whole() {
         (Proto::H1, "/h2c", ""),
     ] {
         let case = format!("{proto:?} {path} flags={flags:?}");
-        let r = get(&env, proto, path, LEN, flags);
+        let r = get_large(&env, proto, path, LEN, flags);
         assert_eq!(r.status, 200, "{case}\n{}", env.veil.log());
         check_body(&r.body, LEN).unwrap_or_else(|e| panic!("{case}: {e}"));
     }
+}
+
+/// 大きい本文の取得の期限（[`get_large`]）は、本文の途中で止まった応答を失敗にする
+#[test]
+fn b1353_the_large_body_fetch_reports_a_stalled_response() {
+    const LEN: usize = 4 * T;
+    let env = env();
+    let stall = Duration::from_secs(5);
+    let error = match h2_get_by_progress(&env, true, "/h2c", LEN, "s", stall) {
+        Ok(r) => panic!("the response completed with {} bytes", r.body.len()),
+        Err(e) => e,
+    };
+    assert!(
+        error.starts_with("stalled: no data for 5 s after ")
+            && error.ends_with(&format!(" of {LEN} bytes")),
+        "{error}\n{}",
+        env.veil.log()
+    );
+    assert!(
+        !error.contains("after 0 of"),
+        "no body arrived before the stall: {error}\n{}",
+        env.veil.log()
+    );
 }
 
 /// トレーラーは、まとめて送る応答でも、流す応答でも届く
@@ -886,6 +1030,42 @@ fn b1353_wasm_header_stage_applies_to_streamed_responses() {
     assert_eq!(last, Some("\r\n"), "trailers on a route with a filter");
 }
 
+/// B-598: 続けると頼んだ HTTP/1.0 の要求への長さの無い応答を、応答ヘッダの段のローカル応答に替えたら、見出しの
+/// `Connection: keep-alive` のとおり接続を続ける（同じ接続の次の要求が通る）。頼まない要求の後は閉じる
+#[cfg(feature = "wasm")]
+#[test]
+fn b598_http10_local_response_keeps_the_connection_it_promised() {
+    let env = wasm_env();
+    let mut s = connect_local(env.ports.clear, Duration::from_secs(5)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    for (i, connection) in ["keep-alive", "keep-alive", "close"].iter().enumerate() {
+        let request = format!(
+            "GET /wasm-local HTTP/1.0\r\nHost: localhost\r\nConnection: {connection}\r\nx-len: {}\r\n\r\n",
+            4 * T
+        );
+        s.write_all(request.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while !raw.ends_with(b"\r\n\r\nlocal") {
+            let n = s.read(&mut chunk).unwrap_or(0);
+            assert!(
+                n > 0,
+                "request {i}: closed or stalled after {:?}\n{}",
+                String::from_utf8_lossy(&raw),
+                env.veil.log()
+            );
+            raw.extend_from_slice(&chunk[..n]);
+        }
+        let head = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+        assert!(
+            head.starts_with("http/1.1 200")
+                && head.contains(&format!("\r\nconnection: {connection}\r\n")),
+            "request {i}: {head}"
+        );
+    }
+    assert_eq!(s.read(&mut [0u8; 16]).unwrap(), 0, "the connection is open");
+}
+
 /// `:name: value` の HPACK の表現（索引を足さないリテラル。名前・値とも 127 バイト未満）
 fn literal(out: &mut Vec<u8>, name: &str, value: &str) {
     out.push(0);
@@ -986,4 +1166,75 @@ fn b1353_resetting_unread_responses_leaves_the_upstream_connection_usable() {
             mib(grown)
         );
     }
+}
+
+/// B-598: TLS の HTTP/1.0 のクライアントが、長さの無い大きい応答の見出しだけを読んで止まる。veil の書き込みの期限（30 秒）が
+/// 切れて捨てた応答は、close_notify の無い終わり（切り詰め）に見える事（本文の終わりを接続の終わりで示すので、
+/// close_notify が届くと、途中までの本文が完結して見える）
+fn a_write_timeout_is_not_a_clean_end(path: &str) {
+    const LEN: usize = 64 * MIB;
+    let env = env();
+    let mut sock = connect_local(env.ports.tls, Duration::from_secs(5)).unwrap();
+    sock.set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut conn =
+        rustls::ClientConnection::new(Arc::new(tls_client_config(b"http/1.1")), name).unwrap();
+    while conn.is_handshaking() {
+        conn.complete_io(&mut sock).unwrap();
+    }
+    let mut tls = rustls::StreamOwned::new(conn, sock);
+    let request = format!(
+        "GET {path} HTTP/1.0\r\nHost: localhost\r\nConnection: keep-alive\r\nx-len: {LEN}\r\n\r\n"
+    );
+    tls.write_all(request.as_bytes()).unwrap();
+    let mut chunk = vec![0u8; 64 * KIB];
+    let mut raw = Vec::new();
+    while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = tls.read(&mut chunk).unwrap();
+        assert!(n > 0, "closed before the head\n{}", env.veil.log());
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    let head = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+    assert!(
+        head.starts_with("http/1.1 200") && head.contains("\r\nconnection: close"),
+        "{path}: {head}"
+    );
+    // 期限が切れると、veil は上流のストリームを捨てる。閉じる前に close_notify を書ける空きができるよう、すぐに読む
+    let start = Instant::now();
+    while env.seen.dropped.load(Ordering::SeqCst) == 0 {
+        assert!(
+            start.elapsed() < Duration::from_secs(90),
+            "{path}: veil still holds the response\n{}",
+            env.veil.log()
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut got = raw.len();
+    let end = loop {
+        match tls.read(&mut chunk) {
+            Ok(0) => break Ok(()),
+            Ok(n) => got += n,
+            Err(e) => break Err(e.kind()),
+        }
+    };
+    assert!(got < LEN, "{path}: {got} bytes arrived");
+    assert_eq!(
+        end,
+        Err(std::io::ErrorKind::UnexpectedEof),
+        "{path}: a cut response ended with close_notify after {got} bytes\n{}",
+        env.veil.log()
+    );
+}
+
+/// h2c の上流
+#[test]
+fn b598_http10_tls_write_timeout_over_h2c_is_seen_as_a_cut() {
+    a_write_timeout_is_not_a_clean_end("/h2c");
+}
+
+/// TLS の HTTP/2 の上流（`http2 = "on"`）
+#[test]
+fn b598_http10_tls_write_timeout_over_a_tls_h2_upstream_is_seen_as_a_cut() {
+    a_write_timeout_is_not_a_clean_end("/strip-tls");
 }

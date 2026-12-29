@@ -21,6 +21,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use crate::runtime::buf::{IoBuf, IoBufMut};
+#[cfg(feature = "http2")]
+use crate::runtime::buf::{WriteBatch, BATCH_IOV};
 use crate::runtime::executor::{
     coop_proceed, register_read, register_read_hinted, register_write, unregister,
 };
@@ -660,6 +662,38 @@ impl TcpStream {
             }
         }
         (Ok(()), a, b)
+    }
+
+    /// `batch` を全量書き込む（B-1363: `sendmsg` の scatter-gather。部分送信は、書けた分の後ろから iovec を組み直して
+    /// 続ける。本文は写さない）。`batch` は返すので、入れ物を使い回せる
+    #[cfg(feature = "http2")]
+    pub(crate) async fn write_all_batch(&self, batch: WriteBatch) -> (io::Result<()>, WriteBatch) {
+        let total = batch.total();
+        let mut sent = 0usize;
+        let mut batch = batch;
+        while sent < total {
+            let (res, returned) = SendBatchFuture {
+                fd: self.fd,
+                batch: Some(batch),
+                skip: sent,
+            }
+            .await;
+            batch = returned;
+            match res {
+                Ok(0) => {
+                    return (
+                        Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "sendmsg returned zero",
+                        )),
+                        batch,
+                    );
+                }
+                Ok(n) => sent += n,
+                Err(e) => return (Err(e), batch),
+            }
+        }
+        (Ok(()), batch)
     }
 
     /// 読み取り可能になるまで待つ。
@@ -1441,6 +1475,71 @@ impl<A: IoBuf, B: IoBuf> Future for SendMsgFuture<A, B> {
     }
 }
 
+/// [`SendMsgFuture`] の束の版（B-1363: `WriteBatch` の区切りを 1 回の `sendmsg` で送る）
+#[cfg(feature = "http2")]
+struct SendBatchFuture {
+    fd: RawFd,
+    batch: Option<WriteBatch>,
+    skip: usize,
+}
+
+#[cfg(feature = "http2")]
+impl Future for SendBatchFuture {
+    type Output = (io::Result<usize>, WriteBatch);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if !coop_proceed(cx) {
+            return Poll::Pending;
+        }
+        // SendBatchFuture は自己参照を持たない（`Unpin`）
+        let this = self.get_mut();
+        loop {
+            let batch = this
+                .batch
+                .as_ref()
+                .expect("SendBatchFuture polled after completion");
+            let mut iovecs = [libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            }; BATCH_IOV];
+            let mut iov_count = 0usize;
+            for (iov, part) in iovecs.iter_mut().zip(batch.slices_from(this.skip)) {
+                *iov = libc::iovec {
+                    iov_base: part.as_ptr() as *mut libc::c_void,
+                    iov_len: part.len(),
+                };
+                iov_count += 1;
+            }
+
+            // SAFETY: msghdr は整数とポインタだけの POD で、全ビット 0（NULL・長さ 0）が有効な初期値。ポインタは直後に設定する。
+            let mut msghdr: libc::msghdr = unsafe { std::mem::zeroed() };
+            msghdr.msg_iov = iovecs.as_mut_ptr();
+            msghdr.msg_iovlen = iov_count as _;
+
+            #[cfg(target_os = "macos")]
+            const SENDMSG_FLAGS: libc::c_int = 0;
+            #[cfg(not(target_os = "macos"))]
+            const SENDMSG_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
+            // SAFETY: this.fd は有効なソケット。msghdr の msg_iov は上で構築した iovecs（ローカルに生存）を指し、各 iov_base は this.batch が持つ初期化済み領域を指す。
+            let ret = unsafe { libc::sendmsg(this.fd, &msghdr, SENDMSG_FLAGS) };
+            if ret >= 0 {
+                let batch = this.batch.take().expect("batch present at completion");
+                return Poll::Ready((Ok(ret as usize), batch));
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if is_would_block(&e) {
+                register_write(this.fd, cx.waker().clone());
+                return Poll::Pending;
+            }
+            let batch = this.batch.take().expect("batch present on error");
+            return Poll::Ready((Err(e), batch));
+        }
+    }
+}
+
 // ====================
 // Readable / Writable Future
 // ====================
@@ -1857,6 +1956,50 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(peer_addr, SocketAddr::from(([127, 0, 0, 1], 0)));
+    }
+
+    /// B-1363: 束の書きが、部分書きを挟んでも前置き・本文・後置きの順に送り切る（iovec の本数の上限を超える数も。
+    /// `uring::tcp` 側の試験と対）
+    #[cfg(feature = "http2")]
+    #[test]
+    // 理由付き allow: テストの受け側（別スレッドのブロッキング I/O）。
+    #[allow(clippy::disallowed_methods)]
+    fn b1363_write_all_batch_sends_every_part_in_order_on_the_reactor() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let sink = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut peer, _) = listener.accept().expect("accept");
+            // 読み始めを遅らせて、送り手の送信バッファを満たす
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).expect("read");
+            received
+        });
+
+        let body: Vec<bytes::Bytes> = (0..13u8)
+            .map(|i| bytes::Bytes::from(vec![i; 512 * 1024 + usize::from(i)]))
+            .collect();
+        let batch = WriteBatch {
+            head: b"head".to_vec(),
+            body,
+            tail: b"\r\n",
+        };
+        let expected: Vec<u8> = batch.slices_from(0).flatten().copied().collect();
+
+        crate::runtime::block_on(async move {
+            let stream = TcpStream::connect(addr).await.expect("connect");
+            let (res, batch) = stream.write_all_batch(batch).await;
+            res.expect("write_all_batch");
+            assert_eq!(batch.body.len(), 13, "the batch comes back");
+        });
+
+        let received = sink.join().expect("join");
+        assert_eq!(received.len(), expected.len());
+        assert!(
+            received == expected,
+            "byte order must be preserved across short writes"
+        );
     }
 
     /// テスト用の非ブロッキング pipe(2) を 1 組作る（読み取り端, 書き込み端）。

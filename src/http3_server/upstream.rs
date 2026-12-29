@@ -123,7 +123,7 @@ pub(super) async fn proxy_to_h2c_backend_async(
     let key = crate::http_utils::PoolKeyStr::plain_addr(addr.as_str());
     let body = (!request_body.is_empty()).then(|| request_body.clone());
     const LIMIT: usize = crate::pool::MAX_COLLECTED_RESPONSE_BODY;
-    let response = crate::http2::upstream_mux::request_h2c_buffered::<LIMIT, _>(
+    let response = crate::http2::upstream_mux::request_h2c_buffered::<LIMIT, _, _>(
         target,
         key.as_str(),
         Duration::from_secs(security.backend_connect_timeout_secs),
@@ -135,6 +135,8 @@ pub(super) async fn proxy_to_h2c_backend_async(
         headers.iter().map(|(k, v)| (k.as_slice(), v.as_slice())),
         body,
         crate::http_utils::is_idempotent_method(method),
+        // この経路は本文の全体を返すので、途中では返させない
+        |_| false,
     )
     .await
     .map_err(|unfinished| {

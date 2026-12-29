@@ -649,8 +649,8 @@ fn header_pair_is_grpc(name: &[u8], value: &[u8]) -> bool {
 /// ネイティブ gRPC Content-Type（`application/grpc` / `+proto` 等）かどうか。
 /// gRPC-Web（`application/grpc-web*`）は除外する（F-112）。
 ///
-/// ホットパス外: 単体テスト・fuzz_api から利用。本番 HTTP/1.1 経路は H2C ブリッジのため
-/// 現時点では拒否ポリシーに配線しない（将来切替用の純関数）。
+/// 単体テスト・fuzz_api と、HTTP/1.1 の下流へ h2c の応答を終わりの前に返すかの判定（分かれて届く応答で 1 回だけ。
+/// B-1354）から使う。拒否ポリシーには配線しない。
 #[inline]
 pub(crate) fn is_native_grpc_content_type(value: &[u8]) -> bool {
     // "application/grpc" = 16 bytes。それ未満は不一致。

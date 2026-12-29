@@ -169,6 +169,20 @@ impl RespRx {
         })
     }
 
+    /// 待たずに受ける。`None` は「次の断片は待つ事になる」。`Some` の中身は、[`Self::recv`] がその場で返す物と同じ。
+    #[inline]
+    pub(crate) fn try_recv(&self) -> Option<Option<UpResp>> {
+        match self.0.try_recv() {
+            TryRecv::Item(m) => Some(Some(m)),
+            TryRecv::Closed => Some(
+                self.0
+                    .is_cut_off()
+                    .then_some(UpResp::Reset { retryable: false }),
+            ),
+            TryRecv::Empty => None,
+        }
+    }
+
     /// 送信端が `finish` で閉じられていて、残りも無いか（= 次の `recv` は `None`）。
     pub(crate) fn is_finished(&self) -> bool {
         self.0.is_finished_cleanly()
@@ -2258,7 +2272,8 @@ pub(crate) enum CollectError {
 /// [`collect_up_to`] が応答の終わりまで行かずに止まった理由。
 enum Stopped {
     Failed(CollectError),
-    /// 本文が上限を超えた: 見出しと集めた本文、上限を超えた断片。ストリームは開いたまま
+    /// 本文が上限を超えたか、長さの無い応答の続きを待つ事になった: 見出しと集めた本文、続きの断片（待つ前なら空）。
+    /// ストリームは開いたまま
     Over(Box<(H2cResponse, Bytes)>),
 }
 
@@ -2266,17 +2281,17 @@ enum Stopped {
 pub(crate) enum Unfinished {
     /// 失敗した（下流へ返すステータス。502・504）。
     Failed(u16),
-    /// 本文が上限（`LIMIT`）を超えた。
+    /// 応答の終わりまで集めずに返した（本文が上限の `LIMIT` を超えた・呼び出し側が流せる応答の続きを待つ事になった）。
     Over(Box<OpenResponse>),
 }
 
-/// 本文が上限を超えた応答: 見出しと集めた分と、まだ開いている上流のストリーム（B-1353）。
+/// 開いたまま返す応答: 見出しと集めた分と、まだ開いている上流のストリーム（B-1353・B-1354）。
 ///
 /// `stream` から読まなければ、チャネルが満杯になって上流のウィンドウも返らないので、上流は止まる。
 pub(crate) struct OpenResponse {
     /// 見出しと、集めた本文（トレーラーは空）
     pub resp: H2cResponse,
-    /// `resp.body` に続く断片
+    /// `resp.body` に続く断片（待つ前に返した応答では空）
     pub next: Bytes,
     /// 残りを読むストリーム
     pub stream: UpStream,
@@ -2354,20 +2369,41 @@ pub(crate) async fn collect_response(
     read_timeout: Duration,
 ) -> Result<H2cResponse, CollectError> {
     const LIMIT: usize = crate::pool::MAX_COLLECTED_RESPONSE_BODY;
-    match collect_up_to::<LIMIT>(stream, idempotent, read_timeout).await {
+    match collect_up_to::<LIMIT, _>(stream, idempotent, read_timeout, |_| false).await {
         Ok(resp) => Ok(resp),
         Err(Stopped::Failed(e)) => Err(e),
         Err(Stopped::Over(_)) => Err(CollectError::Reset { retryable: false }),
     }
 }
 
+/// 続きを待つ前に、集めた分を返してよいか。長さを約束した応答は、今までどおり終わり（か上限）まで集める。
+/// `caller` は、呼び出し側がこの見出しの応答を流せるか
+#[cold]
+fn may_return_before_wait(resp: &H2cResponse, caller: impl Fn(&H2cResponse) -> bool) -> bool {
+    resp.trailers.is_empty()
+        && !resp
+            .headers
+            .iter()
+            .any(|(n, _)| n.eq_ignore_ascii_case(b"content-length"))
+        && caller(resp)
+}
+
 /// ストリームの応答を最後まで受けて 1 つにまとめる。`read_timeout` は断片ごとの待ち時間の上限。本文が `LIMIT` を
 /// 超えたら、そこまでを [`Stopped::Over`] で返す（`LIMIT` の内で終わる応答は、上限の値に依らず同じ道を通る）。
-async fn collect_up_to<const LIMIT: usize>(
+///
+/// B-1354: 見出しの後で次の断片を待つ事になり、応答に `content-length` が無く、`open_before_wait` が真なら、そこまでを
+/// [`Stopped::Over`] で返す（SSE・gRPC の server streaming を、終わりを待たずに届ける）。全部が届いている応答は通らない。
+/// ただしチャネルは [`RESP_CHAN_CAP`] 項目なので、見出し + DATA がそれを超える長さの無い応答は、全部が届いていても、残りが
+/// アクターの保留の列に在る間にここを通る事がある（返る中身は同じ）。
+async fn collect_up_to<const LIMIT: usize, W>(
     stream: &UpStream,
     idempotent: bool,
     read_timeout: Duration,
-) -> Result<H2cResponse, Stopped> {
+    open_before_wait: W,
+) -> Result<H2cResponse, Stopped>
+where
+    W: Fn(&H2cResponse) -> bool,
+{
     let mut resp = H2cResponse {
         status: 0,
         headers: Vec::new(),
@@ -2376,10 +2412,26 @@ async fn collect_up_to<const LIMIT: usize>(
     };
     // 本文が 1 断片なら所有権の移動だけで済ませる（2 断片目から連結する）。
     let mut joined: Option<BytesMut> = None;
+    // 待つ前に返すかは、応答ごとに 1 回だけ決める
+    let mut wait_for_end = false;
     loop {
-        let msg = match crate::runtime::time::timeout(read_timeout, stream.resp_rx.recv()).await {
-            Ok(m) => m,
-            Err(_) => return Err(Stopped::Failed(CollectError::Timeout)),
+        let msg = match stream.resp_rx.try_recv() {
+            Some(m) => m,
+            None => {
+                if !wait_for_end && resp.status != 0 {
+                    if may_return_before_wait(&resp, &open_before_wait) {
+                        if let Some(j) = joined {
+                            resp.body = j.freeze();
+                        }
+                        return Err(over(resp, Bytes::new()));
+                    }
+                    wait_for_end = true;
+                }
+                match crate::runtime::time::timeout(read_timeout, stream.resp_rx.recv()).await {
+                    Ok(m) => m,
+                    Err(_) => return Err(Stopped::Failed(CollectError::Timeout)),
+                }
+            }
         };
         match msg {
             Some(UpResp::Head { status, headers }) => {
@@ -2500,8 +2552,11 @@ where
 ///
 /// 上流が処理していないことが確実な失敗（REFUSED_STREAM・GOAWAY）と、冪等な要求の応答前の失敗は、
 /// 新しいストリームで 1 回だけ再送する（F-177）。
+///
+/// `open_before_wait` が真の見出しで長さの無い応答は、続きを待つ前にも [`Unfinished::Over`] で返す（B-1354）。開いたままの
+/// 応答を流せない呼び出し側は、常に偽を渡す。
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn request_h2c_buffered<'h, const LIMIT: usize, I>(
+pub(crate) async fn request_h2c_buffered<'h, const LIMIT: usize, I, W>(
     target: &crate::config::ProxyTarget,
     key: &str,
     connect_timeout: Duration,
@@ -2513,9 +2568,11 @@ pub(crate) async fn request_h2c_buffered<'h, const LIMIT: usize, I>(
     headers: I,
     body: Option<Bytes>,
     idempotent: bool,
+    open_before_wait: W,
 ) -> Result<H2cResponse, Unfinished>
 where
     I: Iterator<Item = (&'h [u8], &'h [u8])> + Clone,
+    W: Fn(&H2cResponse) -> bool,
 {
     let body = body.filter(|b| !b.is_empty());
     let mut attempt = 0;
@@ -2539,7 +2596,8 @@ where
             let _ = tx.send(b.clone()).await;
         }
         stream.finish_request();
-        match collect_up_to::<LIMIT>(&stream, idempotent, read_timeout).await {
+        match collect_up_to::<LIMIT, _>(&stream, idempotent, read_timeout, &open_before_wait).await
+        {
             Ok(resp) => return Ok(resp),
             Err(Stopped::Failed(CollectError::Reset { retryable: true })) if attempt == 1 => {
                 debug!("[h2-upstream] stream failed before processing; retrying once");
@@ -2703,7 +2761,7 @@ pub(crate) enum HttpsBuffered {
 /// HTTPS 上流へバッファ型で要求する（F-175）。HTTP/2 なら応答を全部受けて返し、
 /// 上流が HTTP/1.1 なら呼び出し側の HTTP/1.1 経路へ戻す。`LIMIT` と再送の規則は [`request_h2c_buffered`] と同じ。
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn request_https_buffered<'h, const LIMIT: usize, I>(
+pub(crate) async fn request_https_buffered<'h, const LIMIT: usize, I, W>(
     target: &crate::config::ProxyTarget,
     key: &str,
     insecure: crate::upstream_tls::TlsProfile,
@@ -2716,9 +2774,11 @@ pub(crate) async fn request_https_buffered<'h, const LIMIT: usize, I>(
     headers: I,
     body: Option<Bytes>,
     idempotent: bool,
+    open_before_wait: W,
 ) -> Result<HttpsBuffered, Unfinished>
 where
     I: Iterator<Item = (&'h [u8], &'h [u8])> + Clone,
+    W: Fn(&H2cResponse) -> bool,
 {
     let body = body.filter(|b| !b.is_empty());
     let mut attempt = 0;
@@ -2746,7 +2806,8 @@ where
             let _ = tx.send(b.clone()).await;
         }
         stream.finish_request();
-        match collect_up_to::<LIMIT>(&stream, idempotent, read_timeout).await {
+        match collect_up_to::<LIMIT, _>(&stream, idempotent, read_timeout, &open_before_wait).await
+        {
             Ok(resp) => return Ok(HttpsBuffered::H2(resp)),
             Err(Stopped::Failed(CollectError::Reset { retryable: true })) if attempt == 1 => {
                 crate::metrics::record_retry(target.conn_addr().as_str(), "stale_connection");
@@ -3722,9 +3783,9 @@ mod tests {
                     .open(b"GET", b"/x", b"up", std::iter::empty(), true)
                     .unwrap();
                 let result = match limit {
-                    LEN => collect_up_to::<LEN>(&stream, true, WAIT).await,
-                    LAST => collect_up_to::<LAST>(&stream, true, WAIT).await,
-                    _ => collect_up_to::<EARLY>(&stream, true, WAIT).await,
+                    LEN => collect_up_to::<LEN, _>(&stream, true, WAIT, |_| false).await,
+                    LAST => collect_up_to::<LAST, _>(&stream, true, WAIT, |_| false).await,
+                    _ => collect_up_to::<EARLY, _>(&stream, true, WAIT, |_| false).await,
                 };
                 let stopped = match result {
                     Ok(resp) => {
@@ -3827,7 +3888,108 @@ mod tests {
         }
     }
 
-    /// B-1353: HEADERS を送らずに上限を超える DATA を送る上流の応答は、502
+    /// B-1354: 見出しと本文の先を受けて次を待つ事になった時、長さの無い応答は開いたまま返る。長さを約束した応答と、
+    /// 呼び出し側が流せないと答えた応答は待つ。全部が届いている応答は 1 回で返る
+    #[test]
+    // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
+    #[allow(clippy::disallowed_methods)]
+    fn b1354_a_response_without_a_length_is_returned_before_waiting() {
+        const LIMIT: usize = 1500;
+        // 返らない組は、この期限で打ち切れる事を「待った」と見る
+        const WAIT: Duration = Duration::from_millis(300);
+        if !runtime_available() {
+            eprintln!("skip: async runtime unavailable");
+            return;
+        }
+        for (length, streamable, complete) in [
+            (false, true, false),
+            (true, true, false),
+            (false, false, false),
+            (false, true, true),
+        ] {
+            let case = format!("length={length} streamable={streamable} complete={complete}");
+            let (client, server) = pair();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let srv = std::thread::spawn(move || {
+                let mut p = Peer::new(server, &[]);
+                let (id, _, _) = p.read_headers();
+                let mut fields: Vec<(&[u8], &[u8], bool)> = vec![(b":status", b"200", false)];
+                if length {
+                    fields.push((b"content-length", b"8", false));
+                }
+                let block = p.henc.encode(&fields).unwrap();
+                let mut out = Vec::new();
+                p.enc
+                    .encode_headers_into(&mut out, id, &block, false, true, None);
+                p.enc.encode_data_into(&mut out, id, b"head", complete);
+                p.s.write_all(&out).unwrap();
+                if released.recv().is_ok() {
+                    let mut out = Vec::new();
+                    p.enc.encode_data_into(&mut out, id, b"tail", true);
+                    p.s.write_all(&out).unwrap();
+                    // 受け手が読み終えるまで閉じない
+                    let _ = released.recv();
+                }
+            });
+            run(async move {
+                let mux = H2Mux::start(client, false, Duration::from_secs(60));
+                let stream = mux
+                    .open(b"GET", b"/x", b"up", std::iter::empty(), true)
+                    .unwrap();
+                let result = collect_up_to::<LIMIT, _>(&stream, true, WAIT, |_| streamable).await;
+                match result {
+                    Ok(resp) => {
+                        assert!(complete, "{case}: completed");
+                        assert_eq!(&resp.body[..], b"head", "{case}");
+                    }
+                    Err(Stopped::Failed(e)) => {
+                        assert!(length || !streamable, "{case}: {e:?}");
+                        assert_eq!(e, CollectError::Timeout, "{case}");
+                    }
+                    Err(stopped) => {
+                        assert!(!length && streamable && !complete, "{case}: returned early");
+                        let Unfinished::Over(open) = unfinished(stopped, stream) else {
+                            panic!("{case}: failed");
+                        };
+                        assert_eq!(open.resp.status, 200, "{case}");
+                        assert_eq!(&open.resp.body[..], b"head", "{case}");
+                        assert!(open.next.is_empty(), "{case}");
+                        release.send(()).unwrap();
+                        let rest = Unfinished::Over(open)
+                            .collect_rest(Duration::from_secs(5))
+                            .await;
+                        assert!(rest.is_ok_and(|r| &r.body[..] == b"headtail"), "{case}");
+                    }
+                }
+            });
+            srv.join().unwrap();
+        }
+    }
+
+    /// B-1354: 待たない受け取りは、待つ事になる時だけ `None`。閉じたチャネルは `recv` と同じ終わり方を返す
+    #[test]
+    fn b1354_try_recv_tells_waiting_from_both_ends() {
+        let (tx, rx) = channel::<UpResp>(1);
+        let rx = RespRx(rx);
+        assert!(rx.try_recv().is_none(), "an empty channel");
+        assert!(tx.try_send(UpResp::Data(Bytes::from_static(b"x"))).is_ok());
+        assert!(matches!(rx.try_recv(), Some(Some(UpResp::Data(_)))));
+        tx.finish();
+        assert!(matches!(rx.try_recv(), Some(None)), "a finished response");
+        let (tx, rx) = channel::<UpResp>(1);
+        let rx = RespRx(rx);
+        drop(tx);
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Some(Some(UpResp::Reset { retryable: false }))
+            ),
+            "a cut-off response"
+        );
+    }
+
+    /// B-1353: HEADERS を送らずに DATA を送る上流の応答は、最初の DATA でストリームを断られて 502（上限の超過の道は
+    /// 通らない。上限を超えた見出し無しの応答は `b1353_an_over_limit_response_without_a_head_fails`）
     #[test]
     // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
     #[allow(clippy::disallowed_methods)]
@@ -3845,14 +4007,19 @@ mod tests {
             for i in 0..3 {
                 p.enc.encode_data_into(&mut out, id, &[b'x'; 1000], i == 2);
             }
-            b771_send(&mut p, out);
+            // B-1373: veil は応答を失敗にした時点で、残りを読まずに接続を閉じてよい。書きの失敗は失敗にせず、PING の返事も
+            // 待たない。502 の前にこちらから閉じないよう、veil が閉じるまで読み捨てる
+            let _ = p.s.write_all(&out);
+            let mut buf = [0u8; 256];
+            while matches!(p.s.read(&mut buf), Ok(n) if n > 0) {}
         });
         run(async move {
             let mux = H2Mux::start(client, false, Duration::from_secs(60));
             let stream = mux
                 .open(b"GET", b"/x", b"up", std::iter::empty(), true)
                 .unwrap();
-            let stopped = collect_up_to::<LIMIT>(&stream, true, Duration::from_secs(5))
+            let wait = Duration::from_secs(5);
+            let stopped = collect_up_to::<LIMIT, _>(&stream, true, wait, |_| false)
                 .await
                 .err()
                 .expect("a response without a head completed");

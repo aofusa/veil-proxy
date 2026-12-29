@@ -30,6 +30,8 @@ use windows_sys::Win32::Networking::WinSock::{
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
 use crate::runtime::buf::{IoBuf, IoBufMut};
+#[cfg(feature = "http2")]
+use crate::runtime::buf::{WriteBatch, BATCH_IOV};
 use crate::runtime::executor::{coop_proceed, register_read, register_write, unregister};
 use crate::runtime::handle::{win, AsRawFd, RawFd};
 
@@ -589,6 +591,38 @@ impl TcpStream {
         (Ok(()), a, b)
     }
 
+    /// `batch` を全量書き込む（B-1363: `WSASend` の scatter-gather。部分送信は、書けた分の後ろから組み直して続ける。
+    /// 本文は写さない）。`batch` は返すので、入れ物を使い回せる
+    #[cfg(feature = "http2")]
+    pub(crate) async fn write_all_batch(&self, batch: WriteBatch) -> (io::Result<()>, WriteBatch) {
+        let total = batch.total();
+        let mut sent = 0usize;
+        let mut batch = batch;
+        while sent < total {
+            let (res, returned) = SendBatchFuture {
+                fd: self.fd,
+                batch: Some(batch),
+                skip: sent,
+            }
+            .await;
+            batch = returned;
+            match res {
+                Ok(0) => {
+                    return (
+                        Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "sendmsg returned zero",
+                        )),
+                        batch,
+                    );
+                }
+                Ok(n) => sent += n,
+                Err(e) => return (Err(e), batch),
+            }
+        }
+        (Ok(()), batch)
+    }
+
     pub fn readable(&self) -> Readable<'_> {
         Readable {
             fd: self.fd,
@@ -1022,6 +1056,69 @@ impl<A: IoBuf, B: IoBuf> Future for SendMsgFuture<A, B> {
     }
 }
 
+/// [`SendMsgFuture`] の束の版（B-1363: `WriteBatch` の区切りを 1 回の `WSASend` で送る）
+#[cfg(feature = "http2")]
+struct SendBatchFuture {
+    fd: RawFd,
+    batch: Option<WriteBatch>,
+    skip: usize,
+}
+
+#[cfg(feature = "http2")]
+impl Future for SendBatchFuture {
+    type Output = (io::Result<usize>, WriteBatch);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // B-332: try-first の I/O が成功し続けるタスクにワーカーを占有させない
+        if !coop_proceed(cx) {
+            return Poll::Pending;
+        }
+        // SendBatchFuture は自己参照を持たない（`Unpin`）
+        let this = self.get_mut();
+        let batch = this
+            .batch
+            .as_ref()
+            .expect("SendBatchFuture polled after completion");
+        let mut wsabufs = [WinSock::WSABUF {
+            len: 0,
+            buf: std::ptr::null_mut(),
+        }; BATCH_IOV];
+        let mut count = 0u32;
+        for (buf, part) in wsabufs.iter_mut().zip(batch.slices_from(this.skip)) {
+            *buf = WinSock::WSABUF {
+                len: part.len() as u32,
+                buf: part.as_ptr() as *mut u8,
+            };
+            count += 1;
+        }
+
+        let mut sent: u32 = 0;
+        // SAFETY: this.fd は有効なソケット。各 WSABUF は this.batch が持つ初期化済み領域を指し、呼び出しの間は生きている。
+        let ret = unsafe {
+            WinSock::WSASend(
+                win::to_socket(this.fd),
+                wsabufs.as_ptr(),
+                count,
+                &mut sent,
+                0,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        if ret == 0 {
+            let batch = this.batch.take().expect("batch present at completion");
+            return Poll::Ready((Ok(sent as usize), batch));
+        }
+        let e = last_wsa_error();
+        if is_would_block(&e) {
+            register_write(this.fd, cx.waker().clone());
+            return Poll::Pending;
+        }
+        let batch = this.batch.take().expect("batch present on error");
+        Poll::Ready((Err(e), batch))
+    }
+}
+
 // ====================
 // Readable / Writable Future
 // ====================
@@ -1216,6 +1313,50 @@ mod tests {
         assert!(
             again.is_some(),
             "the port is free after every listener closed"
+        );
+    }
+
+    /// B-1363: 束の書きが、部分書きを挟んでも前置き・本文・後置きの順に送り切る（iovec の本数の上限を超える数も。
+    /// `unix` 側の試験と対）
+    #[cfg(feature = "http2")]
+    #[test]
+    // 理由付き allow: テストの受け側（別スレッドのブロッキング I/O）。
+    #[allow(clippy::disallowed_methods)]
+    fn b1363_write_all_batch_sends_every_part_in_order_on_windows() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let sink = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut peer, _) = listener.accept().expect("accept");
+            // 読み始めを遅らせて、送り手の送信バッファを満たす
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).expect("read");
+            received
+        });
+
+        let body: Vec<bytes::Bytes> = (0..13u8)
+            .map(|i| bytes::Bytes::from(vec![i; 512 * 1024 + usize::from(i)]))
+            .collect();
+        let batch = WriteBatch {
+            head: b"head".to_vec(),
+            body,
+            tail: b"\r\n",
+        };
+        let expected: Vec<u8> = batch.slices_from(0).flatten().copied().collect();
+
+        crate::runtime::block_on(async move {
+            let stream = TcpStream::connect(addr).await.expect("connect");
+            let (res, batch) = stream.write_all_batch(batch).await;
+            res.expect("write_all_batch");
+            assert_eq!(batch.body.len(), 13, "the batch comes back");
+        });
+
+        let received = sink.join().expect("join");
+        assert_eq!(received.len(), expected.len());
+        assert!(
+            received == expected,
+            "byte order must be preserved across short writes"
         );
     }
 

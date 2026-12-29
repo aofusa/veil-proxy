@@ -34,8 +34,8 @@ pub(super) async fn proxy_http_request_with_compression(
     cache_ctx: Option<&mut CacheSaveContext>,
     security: &SecurityConfig,
     wasm_modules: crate::wasm_plugin_config::WasmModules,
-    // 応答の後にクライアントの接続を閉じる（応答ヘッダに `Connection: close` を付ける。B-360）
-    close: bool,
+    // 下流の接続（閉じるなら応答ヘッダに `Connection: close` を付ける。B-360・B-598）
+    conn: ClientConn,
     // 本文の終わりより後ろまで読んだ分（次の要求）を足す先（B-626）
     pipelined: &mut BytesMut,
 ) -> Relay {
@@ -126,7 +126,7 @@ pub(super) async fn proxy_http_request_with_compression(
         security,
         wasm_modules,
         is_head,
-        close,
+        conn,
     )
     .await
 }
@@ -150,8 +150,9 @@ pub(super) async fn transfer_response_with_compression(
     security: &SecurityConfig,
     wasm_modules: crate::wasm_plugin_config::WasmModules,
     is_head: bool,
-    close: bool,
+    conn: ClientConn,
 ) -> Relay {
+    let close = conn.close();
     // 応答のヘッダの蓄積。最初の読み込みのバッファ（プールの 64KB）をそのまま使う（下の読み込みの箇所）
     let mut accumulated: Vec<u8> = Vec::new();
     let mut total = 0u64;
@@ -240,6 +241,11 @@ pub(super) async fn transfer_response_with_compression(
                 }
             }
             let body_kind = parsed.body(is_head);
+            // B-598: chunked のほかの転送符号は HTTP/1.0 のクライアントへ伝えられないので中継しない
+            if conn.http10() && uncarriable_to_http10(body_kind, &accumulated[..parsed.header_len])
+            {
+                return Relay::Client(502);
+            }
             let backend_wants_keep_alive = !parsed.is_connection_close;
 
             let header_len = parsed.header_len;
@@ -286,7 +292,7 @@ pub(super) async fn transfer_response_with_compression(
                     encoding,
                     compression,
                     backend_wants_keep_alive,
-                    close,
+                    conn,
                     security,
                     status_code,
                     #[cfg(feature = "wasm")]
@@ -315,7 +321,8 @@ pub(super) async fn transfer_response_with_compression(
                 let modified_headers = match finish_h1_upstream_head::<false>(
                     &accumulated[..header_len],
                     status_code,
-                    close,
+                    // B-598: HTTP/1.0 へは、長さの分からない本文は接続の終わりで示す
+                    conn.for_body(body_kind),
                     security,
                     #[cfg(feature = "wasm")]
                     &wasm_modules,
@@ -329,7 +336,7 @@ pub(super) async fn transfer_response_with_compression(
                             client_stream,
                             &resp,
                             false,
-                            close,
+                            conn,
                         )
                         .await
                         {
@@ -340,6 +347,26 @@ pub(super) async fn transfer_response_with_compression(
                         };
                     }
                 };
+
+                // B-598: HTTP/1.0 へは chunked の区切りを解いて流し、接続を閉じる
+                if conn.http10() && body_kind == ResponseBody::Chunked {
+                    let outcome = Box::pin(transfer_dechunked_body(
+                        backend_stream,
+                        client_stream,
+                        modified_headers,
+                        &body_start[..start.send],
+                        start.extra,
+                        cache_ctx,
+                    ))
+                    .await;
+                    recycle_read_vec(accumulated);
+                    return Relay::Answered(
+                        status_code,
+                        outcome.total,
+                        backend_wants_keep_alive && outcome.reusable(body_kind),
+                        true,
+                    );
+                }
 
                 // 修正したヘッダー + 初期ボディを送信
                 // F-59: 平文接続では 1 回の SENDMSG（scatter-gather）で送出
@@ -354,11 +381,16 @@ pub(super) async fn transfer_response_with_compression(
                 .await;
                 match write_result {
                     Ok((Ok(()), _, body_data)) => recycle_read_vec(body_data.into_inner()),
+                    // B-598: 接続の終わりで区切る応答の切り詰めを、正常な終わりに見せない（close_notify を送らない）
                     Ok((Err(_), _, body_data)) => {
                         recycle_read_vec(body_data.into_inner());
+                        client_stream.skip_close_notify();
                         return Relay::Answered(status_code, total, false, true);
                     }
-                    Err(_) => return Relay::Answered(status_code, total, false, true),
+                    Err(_) => {
+                        client_stream.skip_close_notify();
+                        return Relay::Answered(status_code, total, false, true);
+                    }
                 }
                 total += header_len as u64;
                 total += start.send as u64;
@@ -665,7 +697,7 @@ async fn wasm_on_full_head<const BODY_PHASE: bool>(
 pub(super) async fn finish_h1_upstream_head<const BODY_PHASE: bool>(
     raw: &[u8],
     status: u16,
-    close: bool,
+    conn: ClientConn,
     security: &SecurityConfig,
     #[cfg(feature = "wasm")] wasm_modules: &crate::wasm_plugin_config::WasmModules,
 ) -> Result<Vec<u8>, super::sendfile::HeadLocal> {
@@ -675,8 +707,11 @@ pub(super) async fn finish_h1_upstream_head<const BODY_PHASE: bool>(
     let mut head = head;
     // `[route.traffic.cors]` の実際の応答のヘッダ（F-273。CORS の無いルートは分岐だけ）
     crate::route_cors::apply_h1(&mut head, security);
-    if close {
-        set_h1_close(&mut head);
+    #[cfg(feature = "wasm")]
+    let conn = closing_if_requested(conn, wasm_modules);
+    // HTTP/1.1 の要求で続ける接続は、比較 1 つで抜ける
+    if conn != ClientConn::default() {
+        set_h1_connection(&mut head, conn);
     }
     Ok(head)
 }
@@ -688,6 +723,30 @@ pub(super) async fn finish_h1_upstream_head<const BODY_PHASE: bool>(
 /// クライアントは閉じられる接続で次の要求を送って失敗する（接続の集約で動かす接続・`Connection: close` の要求）。
 /// RFC 9112 §9.6: 閉じる側は最後の応答に `close` を付ける。
 pub(super) fn set_h1_close(head: &mut Vec<u8>) {
+    rewrite_h1_connection(head, false, b"Connection: close\r\n\r\n");
+}
+
+/// 下流の接続の扱いを、HTTP/1.1 の応答ヘッダ（空行まで）に書く。HTTP/1.1 の要求で続ける接続は何もしない。
+///
+/// B-598: HTTP/1.0 の要求への応答には `Transfer-Encoding`（と `Trailer`）を付けない（RFC 9112 §6.1）。本文の区切りは
+/// 呼び出し側が解く。
+pub(super) fn set_h1_connection(head: &mut Vec<u8>, conn: ClientConn) {
+    if conn.http10() {
+        // RFC 9112 付録 C.2.2: HTTP/1.0 で続ける接続は、応答にも `keep-alive` を書く（上流の行には依らない）
+        let end: &[u8] = if conn.close() {
+            b"Connection: close\r\n\r\n"
+        } else {
+            b"Connection: keep-alive\r\n\r\n"
+        };
+        rewrite_h1_connection(head, true, end);
+    } else if conn.close() {
+        set_h1_close(head);
+    }
+}
+
+/// `Connection`・`Keep-Alive`（`drop_coding` なら `Transfer-Encoding`・`Trailer` も）の行を除き、終わりの空行を `end` に
+/// 置き換える
+fn rewrite_h1_connection(head: &mut Vec<u8>, drop_coding: bool, end_lines: &[u8]) {
     if !head.ends_with(b"\r\n\r\n") {
         return;
     }
@@ -706,14 +765,32 @@ pub(super) fn set_h1_close(head: &mut Vec<u8>) {
             .next()
             .unwrap_or(b"")
             .trim_ascii();
-        if name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"keep-alive") {
+        if name.eq_ignore_ascii_case(b"connection")
+            || name.eq_ignore_ascii_case(b"keep-alive")
+            || (drop_coding
+                && (name.eq_ignore_ascii_case(b"transfer-encoding")
+                    || name.eq_ignore_ascii_case(b"trailer")))
+        {
             head.drain(pos..end);
         } else {
             pos = end;
         }
     }
     head.truncate(head.len() - 2);
-    head.extend_from_slice(b"Connection: close\r\n\r\n");
+    head.extend_from_slice(end_lines);
+}
+
+/// B-598: HTTP/1.0 の応答の見出しには、Wasm のフィルタが閉じるよう求めた事も書く（HTTP/1.1 は段の中で書いてある）
+#[cfg(feature = "wasm")]
+fn closing_if_requested(
+    conn: ClientConn,
+    wasm_modules: &crate::wasm_plugin_config::WasmModules,
+) -> ClientConn {
+    if conn.http10() {
+        conn.or_close(wasm_modules.close_requested())
+    } else {
+        conn
+    }
 }
 
 /// 上流の応答のヘッダ（ステータス行から空行まで）を、クライアントへ返す形にする（WASM のフィルタが無いとき）。
@@ -801,7 +878,7 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
     encoding: AcceptedEncoding,
     compression: &CompressionConfig,
     backend_wants_keep_alive: bool,
-    close: bool,
+    conn: ClientConn,
     security: &SecurityConfig,
     status_code: u16,
     #[cfg(feature = "wasm")] wasm_modules: &crate::wasm_plugin_config::WasmModules,
@@ -832,7 +909,7 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
                     client_stream,
                     original_headers,
                     &body_data,
-                    close,
+                    conn,
                     security,
                     status_code,
                     backend_wants_keep_alive,
@@ -849,7 +926,7 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
                     client_stream,
                     original_headers,
                     &body_data,
-                    close,
+                    conn,
                     security,
                     status_code,
                     backend_wants_keep_alive,
@@ -863,7 +940,7 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
                         client_stream,
                         original_headers,
                         &body_data,
-                        close,
+                        conn,
                         security,
                         status_code,
                         backend_wants_keep_alive,
@@ -881,7 +958,7 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
                     client_stream,
                     original_headers,
                     &body_data,
-                    close,
+                    conn,
                     security,
                     status_code,
                     backend_wants_keep_alive,
@@ -899,7 +976,7 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
                     client_stream,
                     original_headers,
                     &body_data,
-                    close,
+                    conn,
                     security,
                     status_code,
                     backend_wants_keep_alive,
@@ -913,7 +990,7 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
                         client_stream,
                         original_headers,
                         &body_data,
-                        close,
+                        conn,
                         security,
                         status_code,
                         backend_wants_keep_alive,
@@ -942,7 +1019,7 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
         Ok(h) => h,
         // 応答ヘッダの段のローカルレスポンス（B-300。上流の本文は読み切っている）
         Err(resp) => {
-            return match super::sendfile::write_h1_wasm_local(client_stream, &resp, false, close)
+            return match super::sendfile::write_h1_wasm_local(client_stream, &resp, false, conn)
                 .await
             {
                 // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
@@ -955,9 +1032,9 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
         }
     };
     let mut new_headers = new_headers;
-    if close {
-        set_h1_close(&mut new_headers);
-    }
+    #[cfg(feature = "wasm")]
+    let conn = closing_if_requested(conn, wasm_modules);
+    set_h1_connection(&mut new_headers, conn);
 
     // 4. ヘッダー送信（所有権を移動、clone 不要）
     let new_headers_len = new_headers.len();
@@ -992,7 +1069,7 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
     _encoding: AcceptedEncoding,
     _compression: &CompressionConfig,
     _backend_wants_keep_alive: bool,
-    _close: bool,
+    _conn: ClientConn,
     _security: &SecurityConfig,
     _status_code: u16,
     #[cfg(feature = "wasm")] _wasm_modules: &crate::wasm_plugin_config::WasmModules,
@@ -1007,15 +1084,13 @@ pub(super) async fn transfer_uncompressed_fallback(
     client_stream: &mut ServerTls,
     original_headers: &[u8],
     body_data: &[u8],
-    close: bool,
+    conn: ClientConn,
     security: &SecurityConfig,
     status_code: u16,
     backend_wants_keep_alive: bool,
 ) -> Relay {
     let mut head = build_compressed_headers(original_headers, None, body_data.len(), security);
-    if close {
-        set_h1_close(&mut head);
-    }
+    set_h1_connection(&mut head, conn);
     let total = (head.len() + body_data.len()) as u64;
     let write_result = timeout(
         WRITE_TIMEOUT,
@@ -1309,12 +1384,32 @@ keep-alive: timeout=5\r\nCONNECTION: Keep-Alive, foo\r\nX-Connection-Id: 7\r\n\r
         }
     }
 
+    /// B-598: HTTP/1.0 の応答ヘッダは `Transfer-Encoding`・`Trailer`・上流の `Connection` を持たず、閉じるか続けるかを書く。
+    /// HTTP/1.1 で続ける接続の応答ヘッダは変えない
+    #[test]
+    fn b598_http10_head_drops_chunk_framing_and_states_the_connection() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-T\r\n\
+                    Keep-Alive: timeout=5\r\nConnection: keep-alive\r\nX: y\r\n\r\n";
+        for (close, want) in [(false, "keep-alive"), (true, "close")] {
+            let mut head = raw.to_vec();
+            set_h1_connection(&mut head, ClientConn::new(close, true));
+            assert_eq!(
+                String::from_utf8(head).unwrap(),
+                format!("HTTP/1.1 200 OK\r\nX: y\r\nConnection: {want}\r\n\r\n")
+            );
+        }
+        let mut head = raw.to_vec();
+        set_h1_connection(&mut head, ClientConn::new(false, false));
+        assert_eq!(head, raw);
+    }
+
     /// B-360: `buffering = "full"` 等の経路の応答ヘッダも閉じるときだけ `Connection: close` になる
     #[test]
     fn finish_h1_upstream_head_marks_close() {
         let sec = SecurityConfig::default();
         let raw = b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 1\r\n\r\n";
         let run = |close| {
+            let close = ClientConn::new(close, false);
             // Wasm のモジュールが無ければ await しないので、io_uring の無い環境でも回せる実行器で足りる
             futures::executor::block_on(async {
                 finish_h1_upstream_head::<false>(

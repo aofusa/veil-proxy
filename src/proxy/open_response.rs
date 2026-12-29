@@ -1,15 +1,27 @@
 //! HTTP/2 の上流（h2c・ALPN で h2 を選んだ HTTPS）の応答のうち、溜めて 1 回で送る量
-//! （`http2::upstream_mux::RELAY_THRESHOLD`）を超えたものを、背圧つきでクライアントへ流す（B-1353）。
+//! （`http2::upstream_mux::RELAY_THRESHOLD`）を超えたものと、長さが無く続きを待つ事になったものを、背圧つきで
+//! クライアントへ流す（B-1353・B-1354）。
 //!
-//! 本文の揃った要求（普通の GET）は `request_h2c_buffered`・`request_https_buffered` が応答を集める。以前は最後まで
-//! （64 MiB まで）集めてから送っていたので、応答を読まない 1 接続が、ストリームの数だけ応答を丸ごと持たせられた。
-//! 今は、超えた時点で集めた分と開いたストリームがここへ来る。クライアントが受け取らなければ、書き込みが止まり、上流の
-//! ストリームから読まないので、上流のウィンドウが返らずに上流が止まる。
+//! 本文の揃った要求（普通の GET・unary の形の gRPC）は `request_h2c_buffered`・`request_https_buffered` が応答を集める。
+//! 最後まで集めてから送ると、応答を読まない 1 接続がストリームの数だけ応答を丸ごと持たせられ、SSE・gRPC の server
+//! streaming は終わるまで届かない。そのため、上限を超えた時点か、長さの無い応答の次の断片を待つ事になった時点で、集めた分と
+//! 開いたストリームがここへ来る。クライアントが受け取らなければ、書き込みが止まり、上流のストリームから読まないので、
+//! 上流のウィンドウが返らずに上流が止まる。
 //!
-//! ここへ来るのは大きい応答だけで、呼び出し側は `Box::pin` で呼ぶ（小さい応答の要求のフューチャに大きさを載せない）。
+//! 全部が届いている小さい応答はここへ来ない。ただし応答のチャネルは 8 項目なので、見出し + DATA 7 個を超える長さの無い
+//! 応答は、全部が届いていてもここへ移る事がある（中身は同じ）。呼び出し側は `Box::pin` で呼ぶ（その要求のフューチャに
+//! 大きさを載せない）。
 
 use super::*;
 use crate::http2::upstream_mux::{H2cResponse, OpenResponse, Unfinished, UpResp};
+use crate::runtime::buf::{WriteBatch, BATCH_IOV};
+
+/// 本文の無い応答（HEAD の要求・204・304）。終わりを待たずに返さない（B-1354）: 返すと、見出しを書いて上流のストリームを
+/// 落とすので、END_STREAM が遅れるだけの上流へ要求ごとに RST_STREAM を送る
+#[inline]
+pub(super) fn has_no_body(status: u16, is_head: bool) -> bool {
+    is_head || matches!(status, 204 | 304)
+}
 
 /// 本文の全体が揃うまで送れない応答か（溜める上限まで集める）: `buffering = "full"`、Wasm の応答本文の段、圧縮の対象。
 /// HEAD の要求・204・304 はクライアントへ本文を送らないので、どれでもない（本文を付ける不正な上流の応答を溜めない）
@@ -21,7 +33,7 @@ pub(super) fn needs_whole_body(
     client_encoding: crate::config::ClientAccept,
     #[cfg(feature = "wasm")] wasm_modules: &crate::wasm_plugin_config::WasmModules,
 ) -> bool {
-    if is_head || matches!(resp.status, 204 | 304) {
+    if has_no_body(resp.status, is_head) {
         return false;
     }
     if buffering_full {
@@ -79,8 +91,8 @@ fn capture_head<'a>(
     Some(ctx)
 }
 
-/// 上流 HTTP/2 への要求が、まとめた応答を返さなかったとき: 大きい応答は流す（本文の全体が要るなら集めてから送る）、
-/// 失敗は 502・504（stale-if-error の保存した応答があればそれ）。戻り値 `(status, 送った本文の長さ)`。
+/// 上流 HTTP/2 への要求が、まとめた応答を返さなかったとき: 開いたままの応答は流す（本文の全体が要るなら集めてから
+/// 送る）、失敗は 502・504（stale-if-error の保存した応答があればそれ）。戻り値 `(status, 送った本文の長さ)`。
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn h2_finish_unfinished(
     path: &[u8],
@@ -269,10 +281,24 @@ pub(super) async fn h2_relay_open_response(
     (status, sent)
 }
 
+/// HTTP/1.1 の下流への 1 回の書きにまとめる上流の断片の数と量の上限（B-1363）。まとめるのは、もう上流の応答のチャネルに
+/// 在る分だけ（待たない）。量が上限に達したら次の断片は取らない。
+///
+/// 不変条件（読まないクライアントのために 1 ストリームが持つ量。B-1353）: この中継が手元に持つ上流の断片が、1 個（16 KiB）
+/// から最大 [`RELAY_BATCH_CHUNKS`] 個（チャネルから取る分は 8 × 16 KiB = 128 KiB まで）になる（最大 +112 KiB）。ほかは
+/// 変わらない（上流の保留の列はストリームの受信ウィンドウ 256 KiB まで・応答のチャネル 8 個 = 128 KiB・下流の TLS の送信の列
+/// 64 KiB）。HTTP/1.1 の接続は 1 本で 1 ストリーム
+const RELAY_BATCH_CHUNKS: usize = 8;
+const RELAY_BATCH_BYTES: usize = 128 * 1024;
+// 前置き（大きさの行）と後置き（改行）を足しても、1 回の書きの iovec に収まる
+const _: () = assert!(RELAY_BATCH_CHUNKS + 2 <= BATCH_IOV);
+
 /// 流す応答を HTTP/1.1 のクライアントへ送る（[`proxy_h2c`]）。戻り値は `proxy_h2c` と同じ形。
 ///
 /// 長さは上流の `content-length`、無ければ chunked（トレーラーは chunked のトレーラー部へ）。見出しは最初の本文と 1 回で
-/// 書く。見出しを書いた後の失敗は、接続を閉じて切り詰めを示す。
+/// 書く。もう届いている上流の断片は、[`RELAY_BATCH_CHUNKS`] 個・[`RELAY_BATCH_BYTES`] までまとめて 1 回で書く（chunked なら
+/// まとめた分が 1 つの塊）。何も書く前の上流の失敗は 502（保存した応答があればそれ）、見出しを書いた後の失敗は、接続を
+/// 閉じて切り詰めを示す。
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn h1_relay_open_response(
     mut client_stream: ServerTls,
@@ -280,9 +306,10 @@ pub(super) async fn h1_relay_open_response(
     is_head: bool,
     security: &SecurityConfig,
     #[cfg(feature = "wasm")] wasm_modules: &crate::wasm_plugin_config::WasmModules,
-    client_wants_close: bool,
-    cache: Option<&mut CacheSaveContext>,
+    client_conn: ClientConn,
+    mut cache: Option<&mut CacheSaveContext>,
 ) -> Option<(ServerTls, u16, u64, bool)> {
+    let mut client_wants_close = client_conn.close();
     let OpenResponse { resp, next, stream } = *open;
     let status = resp.status;
     // stale-if-error: 上流の 502・504 は返さずに保存した応答を返す（B-492）
@@ -299,7 +326,7 @@ pub(super) async fn h1_relay_open_response(
             return Some((client_stream, st, len, client_wants_close || must_close));
         }
     }
-    let no_body = is_head || matches!(status, 204 | 304);
+    let no_body = has_no_body(status, is_head);
     // B-414: 長さは、すべての行が同じ 10 進の数のときだけ使う。もう届いた本文より短い長さも不正な応答
     let declared = match h2_upstream_content_length(&resp.headers) {
         Ok(None) => None,
@@ -308,7 +335,12 @@ pub(super) async fn h1_relay_open_response(
             return write_gateway_error(client_stream, 502, cache.as_deref(), security, false).await
         }
     };
-    let chunked = !no_body && declared.is_none();
+    let mut chunked = !no_body && declared.is_none();
+    // B-598: HTTP/1.0 へは chunked にせず、接続の終わりで本文の終わりを示す
+    if chunked && client_conn.http10() {
+        chunked = false;
+        client_wants_close = true;
+    }
     let mut framing = Vec::with_capacity(40);
     if chunked {
         framing.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
@@ -328,8 +360,8 @@ pub(super) async fn h1_relay_open_response(
         client_wants_close,
     )
     .await;
-    // 次の本文の前に書く分（見出し、chunked の枠）
-    let mut lead = match head {
+    // 次の本文の前に書く分（見出し、chunked の塊の大きさの行）
+    let lead = match head {
         Ok(h) => h,
         // 応答ヘッダの段のローカルレスポンス（B-300。上流の本文は読まずに捨てるので接続は続けられる）
         Err(local) => {
@@ -337,11 +369,13 @@ pub(super) async fn h1_relay_open_response(
                 &mut client_stream,
                 &local,
                 is_head,
-                client_wants_close,
+                client_conn,
             )
             .await;
             return match written {
-                Some((st, n, asked)) => Some((client_stream, st, n, client_wants_close || asked)),
+                // B-598: 閉じるかは、見出しの `Connection` と同じ `client_conn` で決める（`client_wants_close` は、送らない事に
+                // なった上流の長さの無い本文のために真になっている事がある）
+                Some((st, n, asked)) => Some((client_stream, st, n, client_conn.close() || asked)),
                 None => Some((client_stream, status, 0, true)),
             };
         }
@@ -354,8 +388,8 @@ pub(super) async fn h1_relay_open_response(
             _ => Some((client_stream, status, 0, true)),
         };
     }
-    let mut cache = capture_head(
-        cache,
+    let mut capture = capture_head(
+        cache.as_deref_mut(),
         &resp,
         #[cfg(feature = "wasm")]
         wasm_modules,
@@ -364,19 +398,51 @@ pub(super) async fn h1_relay_open_response(
     let mut sent = 0u64;
     let mut trailers = None;
     let mut collected = [resp.body, next].into_iter();
+    // B-1363: 前置き（見出し・chunked の塊の大きさの行）・本文・塊の終わりの改行を 1 回のベクタの書きで送る。塊は、その書きで
+    // 閉じる（次の塊を待つ間、受け手の手元が塊の途中で止まらない）。入れ物は応答 1 本で使い回す
+    let mut batch = WriteBatch {
+        head: lead,
+        body: Vec::with_capacity(RELAY_BATCH_CHUNKS),
+        tail: if chunked { b"\r\n" } else { b"" },
+    };
+    // まとめている途中で当たった DATA でない項目（1 個だけ持ち越し、まとめた分を書いた後で扱う。順序を変えない）
+    let mut held = None;
     let complete = loop {
         let chunk = match collected.next() {
             Some(b) => b,
-            None => match timeout(READ_TIMEOUT, stream.resp_rx.recv()).await {
-                Ok(Some(UpResp::Data(b))) => b,
-                Ok(Some(UpResp::Trailers(t))) => {
-                    trailers = Some(t);
-                    continue;
+            None => {
+                let msg = match held.take().or_else(|| stream.resp_rx.try_recv()) {
+                    Some(m) => Ok(m),
+                    None => {
+                        // B-1354: 上流を待つ前に、まだ書いていない見出しを送る（見出しだけを送って待つ上流）
+                        if sent == 0 && !batch.head.is_empty() {
+                            let head = std::mem::take(&mut batch.head);
+                            match timeout(WRITE_TIMEOUT, client_stream.write_all(head)).await {
+                                Ok((Ok(_), mut head)) => {
+                                    head.clear();
+                                    batch.head = head;
+                                }
+                                _ => {
+                                    // B-598: 接続の終わりで区切る応答の切り詰めを、正常な終わりに見せない
+                                    client_stream.skip_close_notify();
+                                    return Some((client_stream, status, 0, true));
+                                }
+                            }
+                        }
+                        timeout(READ_TIMEOUT, stream.resp_rx.recv()).await
+                    }
+                };
+                match msg {
+                    Ok(Some(UpResp::Data(b))) => b,
+                    Ok(Some(UpResp::Trailers(t))) => {
+                        trailers = Some(t);
+                        continue;
+                    }
+                    Ok(Some(UpResp::Head { .. })) => continue,
+                    Ok(None) => break declared.is_none_or(|n| sent == n),
+                    Ok(Some(UpResp::Reset { .. })) | Err(_) => break false,
                 }
-                Ok(Some(UpResp::Head { .. })) => continue,
-                Ok(None) => break declared.is_none_or(|n| sent == n),
-                Ok(Some(UpResp::Reset { .. })) | Err(_) => break false,
-            },
+            }
         };
         if chunk.is_empty() {
             continue;
@@ -385,35 +451,65 @@ pub(super) async fn h1_relay_open_response(
         if declared.is_some_and(|n| sent + chunk.len() as u64 > n) {
             break false;
         }
-        let len = chunk.len() as u64;
-        let chunk = cache_lookup::capture(cache.as_deref_mut(), chunk);
-        if chunked {
-            push_chunk_size_line(&mut lead, chunk.len());
+        let mut total = chunk.len();
+        batch
+            .body
+            .push(cache_lookup::capture(capture.as_deref_mut(), chunk));
+        // B-1363: もう届いている断片を、上限までまとめる（待たない）
+        let mut overrun = false;
+        while batch.body.len() < RELAY_BATCH_CHUNKS && total < RELAY_BATCH_BYTES {
+            let more = match collected.next() {
+                Some(b) => b,
+                None => match stream.resp_rx.try_recv() {
+                    Some(Some(UpResp::Data(b))) => b,
+                    Some(other) => {
+                        held = Some(other);
+                        break;
+                    }
+                    None => break,
+                },
+            };
+            if more.is_empty() {
+                continue;
+            }
+            // B-414: まとめた合計でも、宣言した長さを超えて書かない（超える断片の手前までを書いて、切り詰めの終わりにする）
+            if declared.is_some_and(|n| sent + (total + more.len()) as u64 > n) {
+                overrun = true;
+                break;
+            }
+            total += more.len();
+            batch
+                .body
+                .push(cache_lookup::capture(capture.as_deref_mut(), more));
         }
-        let written = if lead.is_empty() {
-            matches!(
-                timeout(WRITE_TIMEOUT, client_stream.write_all(chunk)).await,
-                Ok((Ok(_), _))
-            )
-        } else {
-            let lead = std::mem::take(&mut lead);
-            matches!(
-                timeout(WRITE_TIMEOUT, client_stream.write_all_vectored(lead, chunk)).await,
-                Ok((Ok(()), _, _))
-            )
+        if chunked {
+            push_chunk_size_line(&mut batch.head, total);
+        }
+        let written = timeout(WRITE_TIMEOUT, client_stream.write_all_batch(batch)).await;
+        batch = match written {
+            Ok((Ok(()), batch)) => batch,
+            // B-699: 同上。B-598: HTTP/1.0 の本文は接続の終わりで区切るので、close_notify を送ると、書き込みの期限で切れた
+            // 本文が完結して見える（HTTP/1.1 は長さ・終わりの塊で分かるので、送らなくても変わらない）
+            _ => {
+                client_stream.skip_close_notify();
+                return Some((client_stream, status, head_len + sent, true));
+            }
         };
-        if !written {
-            // B-699: 同上
-            return Some((client_stream, status, head_len + sent, true));
-        }
         // 書けた分だけを数える（アクセスログの送った量）
-        sent += len;
-        if chunked {
-            // 塊の終わりの改行は、次の枠と一緒に書く
-            lead.extend_from_slice(b"\r\n");
+        sent += total as u64;
+        batch.head.clear();
+        batch.body.clear();
+        if overrun {
+            break false;
         }
     };
     if !complete {
+        // B-1354: 1 バイトも書いていない（見出しも手元に在る）なら、空の応答で閉じずに 502（保存した応答があればそれ）。
+        // 応答ヘッダの段で待つ Wasm のルートは、待つ間に届いた上流のリセットをここで見る
+        if sent == 0 && !batch.head.is_empty() {
+            return write_gateway_error(client_stream, 502, cache.as_deref(), security, false)
+                .await;
+        }
         // 切り詰めた本文を正常な終わりに見せない（close_notify も送らない。F-284）
         client_stream.skip_close_notify();
         return Some((client_stream, status, head_len + sent, true));
@@ -428,17 +524,29 @@ pub(super) async fn h1_relay_open_response(
         } else {
             &[][..]
         };
-        push_h1_last_chunk(&mut lead, forwarded, security);
+        // 本文を 1 つも書いていなければ、前置きの見出しも一緒に出る
+        let mut last = batch.head;
+        push_h1_last_chunk(&mut last, forwarded, security);
         if !matches!(
-            timeout(WRITE_TIMEOUT, client_stream.write_all(lead)).await,
+            timeout(WRITE_TIMEOUT, client_stream.write_all(last)).await,
             Ok((Ok(_), _))
         ) {
             // B-699: 同上
             return Some((client_stream, status, head_len + sent, true));
         }
+    } else if !batch.head.is_empty() {
+        // B-598: 枠を付けない応答（HTTP/1.0）が、本文が空のまま正常に終わった。待つ前にも本文と一緒にも見出しを書いていないので、
+        // ここで書く（書かずに閉じると、クライアントは 1 バイトも受け取らない）
+        if !matches!(
+            timeout(WRITE_TIMEOUT, client_stream.write_all(batch.head)).await,
+            Ok((Ok(_), _))
+        ) {
+            client_stream.skip_close_notify();
+            return Some((client_stream, status, 0, true));
+        }
     }
     if trailers.is_none() {
-        if let Some(ctx) = cache {
+        if let Some(ctx) = capture {
             ctx.save_to_cache().await;
         }
     }

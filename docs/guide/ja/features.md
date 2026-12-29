@@ -37,6 +37,7 @@
 - **Viaヘッダー**: RFC 7230 Section 5.7.1準拠のViaヘッダー挿入（プロキシチェーン追跡）
 - **100 Continue**: RFC 7231 Section 5.1.1準拠のExpect: 100-continue対応
 - **Hostヘッダー検証**: RFC 9112 Section 3.2準拠のHTTP/1.1必須Hostヘッダーチェック（`Host` の無い要求は 400）。`Host` の無い HTTP/1.0 の要求は受け付け、空のホストで経路を選びます（`host` 条件のあるルートには当たらず、無いルートに当たります）。HTTP/1.0 の接続は、要求に `Connection: keep-alive` があるときだけ開いたままにします
+- **HTTP/1.0 への応答**: HTTP/1.0 の要求へ中継する応答には `Transfer-Encoding` を付けません。長さの分からない応答は、`Connection: keep-alive` があっても、veil が接続を閉じることで終わりを示します。開いたままの接続の応答には `Connection: keep-alive` を付けます。`Expect: 100-continue` へは `100 Continue` を返さず、`Transfer-Encoding` の付いた要求は応答の後に接続を閉じ、上流の応答が `chunked` 以外の転送符号を使うときは 502 を返します
 - **Hop-by-hopヘッダー**: RFC 7230 Section 6.1準拠のヘッダー削除（Connection, Keep-Alive, TE等）
 - **Rangeリクエスト**: RFC 7233準拠のRangeヘッダー解析と206 Partial Contentサポート
 - **TEヘッダー**: RFC 7230 Section 4.3準拠のTEヘッダー解析（trailersサポート）
