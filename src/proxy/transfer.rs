@@ -356,7 +356,10 @@ pub(super) enum Relay {
     /// `forward::answer_client_body_end` でこのステータス（400: チャンクの形の誤り、408: 止まった本文、413: 上限を超えた chunked の
     /// 本文〈B-555〉、0: クライアントが閉じた＝何も書かない）を返す。上流の結果に数えず、stale-if-error も返さず、上流の接続は
     /// プールへ戻さず（本文の終わりを送っていない）、クライアントの接続は閉じる（B-627: 以前は 413・本文の期限切れの 408 のほかは
-    /// 502 で、上流の失敗に数え、健全なサーバをサーキットブレーカー・外れ値の排除で外させ得た）
+    /// 502 で、上流の失敗に数え、健全なサーバをサーキットブレーカー・外れ値の排除で外させ得た）。
+    ///
+    /// 502 だけは、上流の正しい応答を HTTP/1.0 のクライアントへ伝えられない時（[`uncarriable_to_http10`]。B-598）: 上流の
+    /// 失敗に数えない事は同じで、返し方は `Unanswered(502)` と同じ（stale-if-error も返す）
     Client(u16),
 }
 
@@ -501,8 +504,16 @@ pub(super) async fn transfer_dechunked_body<R: AsyncReader, W: AsyncWriter>(
     let mut decoder = ChunkedDecoder::new_unlimited();
     let mut data = head;
     let mut step = push_chunk_data(&mut decoder, initial, &mut data);
+    let mut unwritten = 0u32;
     loop {
-        if !data.is_empty() {
+        if data.is_empty() {
+            // 区切りだけの断片（長い拡張・トレーラー）は書かないので、読み取りが待たずに返る間、譲る所が無い
+            unwritten += 1;
+            if unwritten == super::h1::DRAIN_YIELD_READS {
+                unwritten = 0;
+                crate::runtime::yield_now().await;
+            }
+        } else {
             let len = data.len() as u64;
             data = match timeout(WRITE_TIMEOUT, client.write_buf(data)).await {
                 Ok((Ok(_), returned)) => returned,
@@ -935,6 +946,146 @@ mod b598_client_conn_tests {
     }
 }
 
+/// B-598: 接続の終わりで区切る応答の、見出しと最初の本文の書き込みが失敗したら、close_notify を送らずに閉じる印を立てる
+/// （平文の上流・TLS の上流・`mode = "adaptive"` の溜めない応答）
+#[cfg(all(test, unix))]
+mod b598_failed_first_write_tests {
+    use super::*;
+    use crate::pool::idle_tls_test_util as util;
+    use std::io::Write as _;
+
+    #[cfg(all(veil_rt_uring, target_os = "linux"))]
+    fn runtime_available() -> bool {
+        crate::runtime::ring::IoUring::new(8, 0).is_ok()
+    }
+
+    #[cfg(not(all(veil_rt_uring, target_os = "linux")))]
+    fn runtime_available() -> bool {
+        true
+    }
+
+    /// 長さの無い応答（接続の終わりまで）
+    const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\n\r\nhello";
+
+    /// クライアントが去った接続（書き込みは誤りになる）
+    async fn gone_client() -> ServerTls {
+        let (ours, peer) = util::plain_pair();
+        drop(peer);
+        #[cfg(veil_ktls)]
+        let s = crate::ktls_rustls::accept_plain(ours, None).await;
+        #[cfg(not(veil_ktls))]
+        let s = crate::simple_tls::accept_plain(ours, None).await;
+        s.expect("plain stream")
+    }
+
+    fn assert_marked(relay: Relay, client: &ServerTls) {
+        assert!(
+            matches!(relay, Relay::Answered(200, _, false, true)),
+            "{relay:?}"
+        );
+        assert!(client.skips_close_notify());
+    }
+
+    /// 平文の上流
+    #[test]
+    fn b598_failed_first_write_from_a_plain_upstream_skips_close_notify() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
+            let mut client = gone_client().await;
+            assert!(!client.skips_close_notify());
+            let (mut backend, mut peer) = util::plain_pair();
+            peer.write_all(RESPONSE).unwrap();
+            let relay = transfer_response_with_compression(
+                &mut backend,
+                &mut client,
+                &CompressionConfig::default(),
+                crate::config::ClientAccept::default(),
+                None,
+                &SecurityConfig::default(),
+                Default::default(),
+                false,
+                ClientConn::default(),
+            )
+            .await;
+            assert_marked(relay, &client);
+        });
+    }
+
+    /// TLS の上流
+    #[test]
+    fn b598_failed_first_write_from_a_tls_upstream_skips_close_notify() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
+            let mut client = gone_client().await;
+            let (session, mut server, _) = util::handshake(0);
+            server.writer().write_all(RESPONSE).unwrap();
+            let (ours, mut peer) = util::plain_pair();
+            while server.wants_write() {
+                server.write_tls(&mut peer).unwrap();
+            }
+            let mut backend = ClientTls::for_test(ours, session);
+            let relay = super::super::https::transfer_https_response_with_compression(
+                &mut backend,
+                &mut client,
+                &CompressionConfig::default(),
+                crate::config::ClientAccept::default(),
+                &SecurityConfig::default(),
+                Default::default(),
+                false,
+                ClientConn::default(),
+                None,
+            )
+            .await;
+            assert_marked(relay, &client);
+        });
+    }
+
+    /// `mode = "adaptive"` の、溜めずに流す応答
+    #[test]
+    fn b598_failed_first_write_of_an_adaptive_route_skips_close_notify() {
+        if !runtime_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
+            let mut client = gone_client().await;
+            let (mut backend, mut peer) = util::plain_pair();
+            peer.write_all(RESPONSE).unwrap();
+            let buffering = buffering::BufferingConfig {
+                mode: buffering::BufferingMode::Adaptive,
+                ..Default::default()
+            };
+            let relay = proxy_request_buffered(
+                &mut client,
+                &mut backend,
+                b"GET / HTTP/1.1\r\n\r\n".to_vec(),
+                0,
+                false,
+                b"",
+                0,
+                &buffering,
+                None,
+                &SecurityConfig::default(),
+                #[cfg(feature = "wasm")]
+                &Default::default(),
+                #[cfg(feature = "wasm")]
+                None,
+                "",
+                ClientConn::default(),
+                &mut BytesMut::new(),
+            )
+            .await;
+            assert_marked(relay, &client);
+        });
+    }
+}
+
 #[cfg(test)]
 mod eof_tests {
     use super::*;
@@ -1045,6 +1196,79 @@ mod eof_tests {
                 // F-284: 切れた応答だけ close_notify を送らずに閉じる印を立てる
                 assert_eq!(sink.1, !complete, "clean EOF = {clean}");
             }
+        });
+    }
+
+    /// B-598: 区切りを解いて流す本文は、終端まで届いたときだけ完了とする。途中で切れた本文は、close_notify を送らずに閉じる
+    /// 印を立てる（HTTP/1.0 の本文の終わりは接続の終わりなので、送ると完結して見える）
+    #[test]
+    fn b598_a_cut_dechunked_body_skips_close_notify() {
+        if !runtime_available() {
+            return;
+        }
+        crate::runtime::block_on(async {
+            for (last, complete) in [(&b"\r\n0\r\n\r\n"[..], true), (b"\r\n6\r\n wo", false)] {
+                let mut up = Upstream {
+                    chunks: vec![b"5\r\nhello", last],
+                    clean: true,
+                };
+                let mut sink = Sink(Vec::new(), false);
+                let out = transfer_dechunked_body(
+                    &mut up,
+                    &mut sink,
+                    b"head:".to_vec(),
+                    b"",
+                    false,
+                    None,
+                )
+                .await;
+                assert_eq!(out.complete, complete);
+                assert_eq!(sink.1, !complete, "complete = {complete}");
+                let want: &[u8] = if complete {
+                    b"head:hello"
+                } else {
+                    b"head:hello wo"
+                };
+                assert_eq!(sink.0, want);
+            }
+        });
+    }
+
+    /// B-598: データの無い断片（長い拡張）が待たずに続いても、決まった回数ごとに譲る
+    #[test]
+    fn b598_dechunked_body_yields_while_nothing_is_written() {
+        if !runtime_available() {
+            return;
+        }
+        const ROUNDS: usize = 4;
+        crate::runtime::block_on(async {
+            let mut chunks: Vec<&'static [u8]> = vec![b"5;ext="];
+            chunks.resize(ROUNDS * crate::proxy::h1::DRAIN_YIELD_READS as usize, b"a");
+            chunks.push(b"\r\nhello\r\n0\r\n\r\n");
+            let mut up = Upstream {
+                chunks,
+                clean: true,
+            };
+            let mut sink = Sink(Vec::new(), false);
+            let mut polls = 0;
+            let out = {
+                let mut body = std::pin::pin!(transfer_dechunked_body(
+                    &mut up,
+                    &mut sink,
+                    b"head:".to_vec(),
+                    b"",
+                    false,
+                    None,
+                ));
+                std::future::poll_fn(|cx| {
+                    polls += 1;
+                    std::future::Future::poll(body.as_mut(), cx)
+                })
+                .await
+            };
+            assert!(out.complete);
+            assert_eq!(sink.0, b"head:hello");
+            assert!(polls > ROUNDS, "{polls} polls");
         });
     }
 

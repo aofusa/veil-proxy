@@ -412,11 +412,15 @@ impl<'a> H1Resp<'a> {
     }
 
     fn request(env: &'a Env, method: &str, path: &str, mode: &str) -> Self {
+        Self::request_as(env, method, path, "1.1", mode)
+    }
+
+    fn request_as(env: &'a Env, method: &str, path: &str, version: &str, mode: &str) -> Self {
         let mut s = connect_local(env.ports.clear, Duration::from_secs(5)).unwrap();
         s.set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
         let request = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-mode: {mode}\r\n\
+            "{method} {path} HTTP/{version}\r\nHost: localhost\r\nConnection: close\r\nx-mode: {mode}\r\n\
              Accept-Encoding: zstd\r\n\r\n"
         );
         s.write_all(request.as_bytes()).unwrap();
@@ -700,14 +704,29 @@ fn b1354_h1_native_grpc_keeps_grpc_status_in_the_head() {
     h1_native_grpc_is_collected(&env(), "/h2c");
 }
 
+/// 本文の無い応答の組（メソッド・上流の動き・ステータス）
+const BODYLESS: [(&str, &str, &str); 2] =
+    [("HEAD", "empty-end", "200"), ("GET", "no-content", "204")];
+
+/// 上流が、これまでの要求のどれにも RST_STREAM を受けていない
+fn assert_no_resets(env: &Env) {
+    // 上流は届いた順に読むので、後の要求に答えた時には、前のストリームの RST_STREAM も読み終えている
+    H1Resp::get(env, "/h2c", "one").until_close();
+    std::thread::sleep(SILENT);
+    assert_eq!(
+        env.gate.resets.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the upstream received RST_STREAM\n{}",
+        env.veil.log()
+    );
+}
+
 /// 本文の無い応答（HEAD の要求・204）は、上流が END_STREAM を後で送っても終わりまで待って返し、上流のストリームを
-/// リセットしない
+/// リセットしない: HTTP/1.1 の下流（h2c の上流）
 #[test]
-fn b1354_bodyless_responses_are_not_returned_before_the_end() {
+fn b1354_bodyless_responses_to_http1_are_not_returned_before_the_end() {
     let env = env();
-    let cases = [("HEAD", "empty-end", "200"), ("GET", "no-content", "204")];
-    // HTTP/1.1 の下流（h2c の上流）
-    for (method, mode, status) in cases {
+    for (method, mode, status) in BODYLESS {
         let mut r = H1Resp::request(&env, method, "/h2c", mode);
         // 終わりを待たずに返すなら、この間に上流のストリームを落とす
         std::thread::sleep(SILENT);
@@ -722,9 +741,15 @@ fn b1354_bodyless_responses_are_not_returned_before_the_end() {
         assert!(!head.contains("transfer-encoding"), "{mode}: {head}");
         assert!(body.is_empty(), "{mode}");
     }
-    // HTTP/2 の下流（h2c と TLS の h2 の上流）。上流が終えるまで、何も届かない
+    assert_no_resets(&env);
+}
+
+/// 同じ事: HTTP/2 の下流（h2c と TLS の h2 の上流）。上流が終えるまで、何も届かない
+#[test]
+fn b1354_bodyless_responses_are_not_returned_before_the_end() {
+    let env = env();
     for path in ["/h2c", "/tls"] {
-        for (method, mode, status) in cases {
+        for (method, mode, status) in BODYLESS {
             let mut r = H2Resp::open(&env);
             // HPACK: `:method`（名前は静的表の 2 番）・`:scheme: https`・`:path`・`:authority: localhost`
             let mut block = vec![0x02, method.len() as u8];
@@ -749,19 +774,11 @@ fn b1354_bodyless_responses_are_not_returned_before_the_end() {
             assert!(r.body.is_empty(), "{path} {mode}");
         }
     }
-    // 上流は届いた順に読むので、後の要求に答えた時には、前のストリームの RST_STREAM も読み終えている
     for path in ["/h2c", "/tls"] {
         let mut r = H2Resp::get(&env, path, "one");
         r.until_end();
     }
-    H1Resp::get(&env, "/h2c", "one").until_close();
-    std::thread::sleep(SILENT);
-    assert_eq!(
-        env.gate.resets.load(std::sync::atomic::Ordering::SeqCst),
-        0,
-        "the upstream received RST_STREAM\n{}",
-        env.veil.log()
-    );
+    assert_no_resets(&env);
 }
 
 /// Wasm のルートの台: `/pause`（応答ヘッダの段で上流 `hold` へ `http_call` を出して待つ）・`/pass`（何もしない）
@@ -865,5 +882,28 @@ mod wasm_routes {
             String::from_utf8_lossy(&r.raw),
             env.veil.log()
         );
+    }
+
+    /// B-598: 応答ヘッダの段で待つ間に、上流が本文を送らずに正常に終わる。HTTP/1.0 のクライアントも見出しを受け取る（空の
+    /// 応答で閉じない）。HTTP/1.1 は見出しと終わりの塊
+    #[test]
+    fn b598_http10_a_response_that_ends_empty_still_has_its_head() {
+        let env = wasm_env();
+        for (version, framing, body) in [
+            ("1.0", "\r\nconnection: close", ""),
+            ("1.1", "\r\ntransfer-encoding: chunked", "0\r\n\r\n"),
+        ] {
+            let mut r = H1Resp::request_as(&env, "GET", "/pause", version, "empty-end");
+            r.until_close();
+            assert!(
+                r.raw.starts_with(b"HTTP/1.1 200 "),
+                "HTTP/{version}: {:?}\n{}",
+                String::from_utf8_lossy(&r.raw),
+                env.veil.log()
+            );
+            let (head, got) = r.split();
+            assert!(head.contains(framing), "HTTP/{version}: {head}");
+            assert_eq!(String::from_utf8_lossy(got), body, "HTTP/{version}");
+        }
     }
 }

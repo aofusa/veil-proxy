@@ -546,7 +546,7 @@ pub(super) async fn transfer_https_response_with_compression(
             // B-598: chunked のほかの転送符号は HTTP/1.0 のクライアントへ伝えられないので中継しない
             if conn.http10() && uncarriable_to_http10(body_kind, &accumulated[..parsed.header_len])
             {
-                return Relay::Unanswered(502);
+                return Relay::Client(502);
             }
             let backend_wants_keep_alive = !parsed.is_connection_close;
 
@@ -668,11 +668,16 @@ pub(super) async fn transfer_https_response_with_compression(
                 .await;
                 match write_result {
                     Ok((Ok(()), _, body_data)) => recycle_read_vec(body_data.into_inner()),
+                    // B-598: 接続の終わりで区切る応答の切り詰めを、正常な終わりに見せない（close_notify を送らない）
                     Ok((Err(_), _, body_data)) => {
                         recycle_read_vec(body_data.into_inner());
+                        client_stream.skip_close_notify();
                         return Relay::Answered(status_code, total, false, true);
                     }
-                    Err(_) => return Relay::Answered(status_code, total, false, true),
+                    Err(_) => {
+                        client_stream.skip_close_notify();
+                        return Relay::Answered(status_code, total, false, true);
+                    }
                 }
                 total += header_len as u64;
                 total += start.send as u64;

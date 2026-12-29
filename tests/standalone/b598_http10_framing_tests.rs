@@ -25,6 +25,25 @@ fn big() -> Vec<u8> {
 /// 塊の大きさ（読み取りの区切りと合わない値）
 const CHUNK: usize = 7001;
 
+/// ディスクから読む断片（256 KiB）の境を、塊・大きさの行・改行がいろいろな位置でまたぐ大きさ
+const MIXED: [usize; 4] = [1, 7001, 65_536, 300_001];
+/// 応答 1 つの本文の大きさ（読まないクライアントの分がソケットのバッファに収まらない）
+const HUGE: usize = 24 * 1024 * 1024;
+
+fn pattern(len: usize) -> Vec<u8> {
+    (0..len).map(|i| b'a' + (i % 23) as u8).collect()
+}
+
+/// `mode` の応答の本文と、それを分ける塊の大きさの繰り返し
+fn spilled(mode: &str) -> Option<(Vec<u8>, &'static [usize])> {
+    match mode {
+        "tiny" => Some((pattern(100_000), &[1])),
+        "mixed" => Some((pattern(1_500_000), &MIXED)),
+        "huge" => Some((pattern(HUGE), &[65_521])),
+        _ => None,
+    }
+}
+
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
@@ -113,7 +132,39 @@ fn serve<S: Read + Write>(s: &mut S) -> std::io::Result<()> {
                 out.extend_from_slice(b"0\r\n\r\n");
                 s.write_all(&out)?;
             }
+            // いろいろな大きさの塊。大きさの行に拡張、終わりの塊の後ろにトレーラーを付ける
+            "tiny" | "mixed" | "huge" => {
+                let (body, sizes) = spilled(&mode).unwrap();
+                let mut out = format!("{ok}Transfer-Encoding: chunked\r\n\r\n").into_bytes();
+                let mut rest = body.as_slice();
+                for size in sizes.iter().cycle() {
+                    let (part, tail) = rest.split_at(rest.len().min(*size));
+                    if part.is_empty() {
+                        break;
+                    }
+                    let extension = if *size > 1 { ";ext=1" } else { "" };
+                    out.extend_from_slice(format!("{:x}{extension}\r\n", part.len()).as_bytes());
+                    out.extend_from_slice(part);
+                    out.extend_from_slice(b"\r\n");
+                    rest = tail;
+                }
+                out.extend_from_slice(b"0\r\nX-Trailer: v\r\n\r\n");
+                s.write_all(&out)?;
+            }
+            // 塊の途中で閉じる
+            "cut" => {
+                let out = format!("{ok}Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n wo");
+                s.write_all(out.as_bytes())?;
+                s.flush()?;
+                return Ok(());
+            }
             // 長さなし・接続の終わりまで
+            "close-big" => {
+                s.write_all(format!("{ok}\r\n").as_bytes())?;
+                s.write_all(&big())?;
+                s.flush()?;
+                return Ok(());
+            }
             "close" => {
                 let out = format!("{ok}\r\nhello world");
                 s.write_all(out.as_bytes())?;
@@ -205,6 +256,27 @@ fn env() -> Env {
             ),
         ),
         (
+            "/disk-split",
+            plain.clone(),
+            format!(
+                "[route.buffering]\nmode = \"full\"\nmax_memory_buffer = 1024\nbuffer_headers = false\n\
+                 disk_buffer_path = \"{}\"\n",
+                tp(&dir.path().join("spill-split"))
+            ),
+        ),
+        (
+            "/full-split",
+            plain.clone(),
+            "[route.buffering]\nmode = \"full\"\nbuffer_headers = false\n".to_string(),
+        ),
+        // 溜める上限を超える形
+        (
+            "/small-split",
+            plain.clone(),
+            "[route.buffering]\nmode = \"full\"\nbuffer_headers = false\nmax_memory_buffer = 1024\n"
+                .to_string(),
+        ),
+        (
             "/adaptive",
             plain.clone(),
             "[route.buffering]\nmode = \"adaptive\"\n".to_string(),
@@ -230,6 +302,14 @@ fn env() -> Env {
              url = \"{url}\"\n{extra}"
         ));
     }
+    // 2 回の失敗で開くサーキットブレーカーの付いた上流
+    config.push_str(&format!(
+        "[prometheus]\nenabled = true\n[upstreams.\"b598\"]\nservers = [\"http://127.0.0.1:{clear}\"]\n\
+         circuit_breaker = {{ enabled = true, failure_threshold = 2, failure_window_secs = 60, \
+         open_duration_secs = 120 }}\n\
+         [[route]]\n[route.conditions]\npath = \"/guarded\"\n[route.action]\ntype = \"Proxy\"\n\
+         upstream = \"b598\"\n"
+    ));
     let veil = spawn_config(dir.path(), ports, &config);
     Env {
         _dir: dir,
@@ -438,6 +518,49 @@ fn b598_http10_upstream_without_a_length_ends_with_close() {
     }
 }
 
+/// TLS のクライアントの 1 要求。戻り値は、届いたバイト列と終わり方（close_notify で終われば真、無しに切れたら偽）
+fn tls_get(env: &Env, path: &str, version: &str, mode: &str) -> (Vec<u8>, bool) {
+    let mut sock = connect_local(env.ports.tls, Duration::from_secs(5)).unwrap();
+    sock.set_read_timeout(Some(WAIT)).unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let mut conn =
+        rustls::ClientConnection::new(Arc::new(tls_client_config(b"http/1.1")), name).unwrap();
+    while conn.is_handshaking() {
+        conn.complete_io(&mut sock).unwrap();
+    }
+    let mut tls = rustls::StreamOwned::new(conn, sock);
+    let request = format!("GET {path} HTTP/{version}\r\nHost: localhost\r\nx-mode: {mode}\r\n\r\n");
+    tls.write_all(request.as_bytes()).unwrap();
+    let mut raw = Vec::new();
+    let clean = match tls.read_to_end(&mut raw) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+        Err(e) => panic!("{path} {mode}: {e}\n{}", env.veil.log()),
+    };
+    (raw, clean)
+}
+
+/// TLS のクライアント: 上流が塊の途中で切れた応答には close_notify を送らない（本文の終わりを接続の終わりで示すので、
+/// 送ると完結して見える）。終わりまで届いた応答には送る
+#[test]
+fn b598_http10_tls_cut_response_ends_without_close_notify() {
+    let env = env();
+    for path in ["/plain", "/https", "/adaptive"] {
+        for (mode, want, complete) in [
+            ("chunked", &b"\r\n\r\nhello world"[..], true),
+            ("cut", b"\r\n\r\nhello wo", false),
+        ] {
+            let (raw, clean) = tls_get(&env, path, "1.0", mode);
+            assert!(
+                raw.starts_with(b"HTTP/1.1 200") && raw.ends_with(want),
+                "{path} {mode}: {:?}",
+                String::from_utf8_lossy(&raw)
+            );
+            assert_eq!(clean, complete, "{path} {mode}\n{}", env.veil.log());
+        }
+    }
+}
+
 /// 長さの分かる応答は、続ける接続では `Connection: keep-alive` を付けて次の要求を受ける
 #[test]
 fn b598_http10_keep_alive_responses_with_a_length_keep_the_connection() {
@@ -475,6 +598,136 @@ fn b598_http10_keep_alive_responses_with_a_length_keep_the_connection() {
         assert!(r.has("connection: close"), "{path} {mode}: {}", r.head);
         assert!(r.body == want, "{path} {mode}");
         c.assert_closed();
+    }
+}
+
+/// 溜めた chunked の本文（ディスクへ溢れた分・メモリの分、見出しを一緒に送るかの両方）は、塊の境がどこに在っても 1 バイトも
+/// 違わずに届き、接続は続けられる
+#[test]
+fn b598_http10_buffered_chunked_bodies_arrive_unchanged() {
+    let env = env();
+    for path in ["/disk", "/disk-split", "/full", "/full-split"] {
+        let mut c = Client::connect(&env);
+        for mode in ["tiny", "mixed", "chunked"] {
+            let want = spilled(mode).map_or(b"hello world".to_vec(), |(body, _)| body);
+            c.request("GET", path, "1.0", mode, KEEP);
+            let r = c.response(false);
+            assert!(
+                r.head.starts_with("http/1.1 200"),
+                "{path} {mode}: {}",
+                r.head
+            );
+            assert!(
+                !r.until_close && r.has("connection: keep-alive"),
+                "{path} {mode}: {}",
+                r.head
+            );
+            assert!(
+                !r.head.contains("transfer-encoding"),
+                "{path} {mode}: {}",
+                r.head
+            );
+            assert_eq!(r.body.len(), want.len(), "{path} {mode}");
+            assert!(r.body == want, "{path} {mode}: the body differs");
+        }
+        // 上流が塊の途中で切れた本文は、何も書く前に分かるので 502
+        c.request("GET", path, "1.0", "cut", "");
+        let head = c.head();
+        assert!(head.starts_with("http/1.1 502"), "{path}: {head}");
+    }
+}
+
+/// `buffer_headers = false` で溜める上限を超えた応答: 本文の終わりを接続の終わりで示す組（HTTP/1.0 の要求・上流が接続を
+/// 閉じて終える応答）は、見出しを書く前に 507。HTTP/1.1 の要求への chunked の応答は、見出しの後に終わりの塊を送らずに閉じる
+#[test]
+fn b598_over_the_buffer_limit_is_a_507_when_the_body_would_end_with_close() {
+    let env = env();
+    for (version, mode) in [("1.0", "big"), ("1.0", "close-big"), ("1.1", "close-big")] {
+        let mut c = Client::connect(&env);
+        c.request("GET", "/small-split", version, mode, KEEP);
+        let r = c.response(false);
+        let what = format!("HTTP/{version} {mode}: {}", r.head);
+        assert!(r.head.starts_with("http/1.1 507"), "{what}");
+        assert!(r.has("connection: close"), "{what}");
+        c.assert_closed();
+    }
+    let mut c = Client::connect(&env);
+    c.request("GET", "/small-split", "1.1", "big", "");
+    let head = c.head();
+    assert!(
+        head.starts_with("http/1.1 200") && head.contains("\r\ntransfer-encoding: chunked"),
+        "{head}"
+    );
+    c.assert_closed();
+    // 上限に収まる応答は今までどおり
+    for version in ["1.0", "1.1"] {
+        let mut c = Client::connect(&env);
+        c.request("GET", "/small-split", version, "length", "");
+        let r = c.response(false);
+        assert!(r.head.starts_with("http/1.1 200"), "{}", r.head);
+        assert_eq!(r.body, b"hello world", "HTTP/{version}");
+    }
+}
+
+/// ディスクへ溢れた chunked の応答を読まない HTTP/1.0 のクライアントのために持つメモリは、本文の大きさに比例しない
+#[cfg(target_os = "linux")]
+#[test]
+fn b598_http10_spilled_response_memory_is_bounded() {
+    use super::b893_static_large_file_tests::rss;
+    const CLIENTS: usize = 6;
+    /// 増えの上限（本文の合計は 144 MiB。1 本が持つのは 256 KiB の断片 1 つで、残りはアロケータが返さない分などの余裕）
+    const LIMIT: u64 = 48 * 1024 * 1024;
+    let env = env();
+    let pid = env.veil.pid();
+    let mut c = Client::connect(&env);
+    c.request("GET", "/disk", "1.0", "mixed", "");
+    assert_eq!(c.response(false).body.len(), 1_500_000);
+    let before = rss(pid).0;
+    let mut clients: Vec<Client> = (0..CLIENTS)
+        .map(|_| {
+            let mut c = Client::connect(&env);
+            c.request("GET", "/disk", "1.0", "huge", "");
+            c
+        })
+        .collect();
+    // 見出しが届いた = 本文を溜め終わり、送り始めた。先は読まない
+    let deadline = Instant::now() + 6 * WAIT;
+    for c in &mut clients {
+        while find(&c.buf, b"\r\n\r\n").is_none() {
+            if !c.read() || Instant::now() >= deadline {
+                c.fail("no response head");
+            }
+        }
+    }
+    // 溜める間の確保が返るのを待つ（書き込みの期限〈60 秒〉より短い。期限が切れると、比例して持っていても減る）
+    let start = Instant::now();
+    let grown = loop {
+        let grown = rss(pid).0.saturating_sub(before);
+        if grown < LIMIT || start.elapsed() > Duration::from_secs(30) {
+            break grown;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let mib = |b: u64| b as f64 / (1024.0 * 1024.0);
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "B598 MEASURE: clients={CLIENTS} body_mib={} rss_growth_mib={:.1} after_secs={:.1} epoll={}",
+        HUGE / (1024 * 1024),
+        mib(grown),
+        start.elapsed().as_secs_f64(),
+        cfg!(feature = "epoll")
+    );
+    assert!(
+        grown < LIMIT,
+        "VmRSS grew by {:.1} MiB for {CLIENTS} clients",
+        mib(grown)
+    );
+    // 止まっていた応答は、読み始めれば最後まで届く
+    let want = pattern(HUGE);
+    for c in &mut clients {
+        let head = c.head();
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert!(c.read_to_close() == want, "the body differs");
     }
 }
 
@@ -609,6 +862,36 @@ fn b598_http10_other_transfer_coding_from_the_upstream_is_a_502() {
         let head = c.head();
         assert!(head.starts_with("http/1.1 502"), "{path}: {head}");
     }
+}
+
+/// その 502 は、上流が正しく返した応答を veil が伝えられないだけなので、上流の失敗に数えない（サーキットブレーカーが
+/// 開かない）
+#[test]
+fn b598_http10_uncarriable_responses_do_not_open_the_circuit_breaker() {
+    let env = env();
+    for i in 0..3 {
+        let mut c = Client::connect(&env);
+        c.request("GET", "/guarded", "1.0", "coded", "");
+        let head = c.head();
+        assert!(head.starts_with("http/1.1 502"), "{i}: {head}");
+        c.assert_closed();
+    }
+    let mut c = Client::connect(&env);
+    c.request("GET", "/guarded", "1.1", "length", "");
+    let r = c.response(false);
+    assert!(
+        r.head.starts_with("http/1.1 200"),
+        "{}\n{}",
+        r.head,
+        env.veil.log()
+    );
+    assert_eq!(r.body, b"hello world");
+    // サーバが 1 台だけの上流は、開いていても選ばれるので、開いた回数で見る
+    let metrics = http1_get(env.ports.clear, "/__metrics").unwrap().text();
+    let opened = "veil_circuit_breaker_open_total{upstream=\"b598\"}";
+    assert!(!metrics.contains(opened), "the breaker opened\n{metrics}");
+    let state = "veil_circuit_breaker_state{upstream=\"b598\"} 0";
+    assert!(metrics.contains(state), "{state} missing\n{metrics}");
 }
 
 /// HTTP/1.1 の要求への応答は変わらない
