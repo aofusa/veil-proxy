@@ -195,6 +195,15 @@ fn env() -> Env {
             plain.clone(),
             "[route.buffering]\nmode = \"full\"\n".to_string(),
         ),
+        // 溜める本文がディスクへ溢れる形
+        (
+            "/disk",
+            plain.clone(),
+            format!(
+                "[route.buffering]\nmode = \"full\"\nmax_memory_buffer = 1024\ndisk_buffer_path = \"{}\"\n",
+                tp(&dir.path().join("spill"))
+            ),
+        ),
         (
             "/adaptive",
             plain.clone(),
@@ -327,7 +336,7 @@ impl<'a> Client<'a> {
     }
 
     /// 接続が閉じるまで読む
-    fn to_close(&mut self) -> Vec<u8> {
+    fn read_to_close(&mut self) -> Vec<u8> {
         let deadline = Instant::now() + WAIT;
         while self.read() {
             if Instant::now() >= deadline {
@@ -366,7 +375,7 @@ impl<'a> Client<'a> {
             std::mem::take(&mut self.buf)
         } else {
             until_close = true;
-            self.to_close()
+            self.read_to_close()
         };
         Response {
             head,
@@ -376,7 +385,7 @@ impl<'a> Client<'a> {
     }
 
     fn assert_closed(&mut self) {
-        let rest = self.to_close();
+        let rest = self.read_to_close();
         assert!(rest.is_empty(), "{} bytes after the response", rest.len());
     }
 
@@ -440,6 +449,7 @@ fn b598_http10_keep_alive_responses_with_a_length_keep_the_connection() {
         ("/full", "length"),
         ("/full", "chunked"),
         ("/full", "big"),
+        ("/disk", "big"),
         ("/zip", "length"),
     ] {
         let want = if mode == "big" {
@@ -489,6 +499,12 @@ fn b598_http10_compressed_response_has_a_length() {
         zstd::stream::copy_decode(r.body.as_slice(), &mut plain).unwrap();
         assert!(plain == big(), "{i}: {} bytes", plain.len());
     }
+    let mut c = Client::connect(&env);
+    c.request("GET", "/zip", "1.0", "text", "Accept-Encoding: zstd\r\n");
+    let r = c.response(false);
+    assert!(r.has("connection: close"), "{}", r.head);
+    assert!(!r.head.contains("transfer-encoding"), "{}", r.head);
+    c.assert_closed();
 }
 
 /// HEAD の応答は本文が無いので続けられる（`Transfer-Encoding` は付けない）
@@ -533,7 +549,7 @@ fn b598_http10_h2_upstream_response_is_close_delimited_and_progressive() {
             assert!(!head.contains("content-length"), "{path}: {head}");
             assert!(head.contains("\r\nconnection: close"), "{path}: {head}");
             env.gate.open();
-            let body = c.to_close();
+            let body = c.read_to_close();
             assert_eq!(
                 String::from_utf8_lossy(&body),
                 "data: 1\n\ndata: 2\n\n",
@@ -639,7 +655,7 @@ fn b598_http11_responses_keep_chunk_framing_and_100_continue() {
             "{path}: {head}"
         );
         assert_eq!(
-            String::from_utf8_lossy(&c.to_close()),
+            String::from_utf8_lossy(&c.read_to_close()),
             "9\r\ndata: 1\n\n\r\n9\r\ndata: 2\n\n\r\n0\r\n\r\n",
             "{path}"
         );
