@@ -896,9 +896,9 @@ fn tls_restriction(
     // rustls の `ignore_client_order` は版ごとに分けられず、立てると TLS 1.3 の選び方まで veil の順に変わる（指定に無い変化で、
     // 暗号の費用が増え得る）。TLS 1.2 のスイートは全部 ECDHE + AEAD で、クライアントの順でも許す集合の中からしか選ばれないので、
     // TLS 1.3 を許す時は、一覧を許す集合としてだけ効かせる
-    let server_order = listed_only && !max13 && !prefer_client_ciphers;
+    let server_order = listed_only && !max13;
     let versions = match (tls12, max13) {
-        (true, true) if !listed_only && t.ecdh_curves.is_empty() => return Ok(None),
+        (true, true) if !server_order && t.ecdh_curves.is_empty() => return Ok(None),
         (true, true) => rustls::DEFAULT_VERSIONS,
         (true, false) => TLS12_ONLY,
         (false, _) => TLS13_ONLY,

@@ -2135,10 +2135,10 @@ pub struct TlsParameters {
     /// `TlsProtocol`（0 = `TLS_AUTO`・1 = 1.0・2 = 1.1・3 = 1.2・4 = 1.3）。範囲の外の値は、ここで指摘せず
     /// `tls_restriction` が断る（指摘すると、当てた版が残る側になる）
     #[prost(int32, tag = "1")]
-    #[wire(values(any, "checked in tls_restriction"))]
+    #[wire(values(0..=4))]
     pub tls_minimum_protocol_version: i32,
     #[prost(int32, tag = "2")]
-    #[wire(values(any, "checked in tls_restriction"))]
+    #[wire(values(0..=4))]
     pub tls_maximum_protocol_version: i32,
     #[prost(string, repeated, tag = "3")]
     pub cipher_suites: Vec<String>,

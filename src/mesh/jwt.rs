@@ -304,10 +304,6 @@ fn output_header(provider: &str, name: &str, all: &mut Vec<Bytes>) -> Result<Byt
         || dashed == b"content-length"
         || super::httpcore::is_hop_by_hop(&dashed)
         || super::l7::REWRITTEN_REQUEST_HEADERS.contains(&&dashed[..])
-        // B-1056: 本物の名前は通るが、別名は上流へ送る直前に消えるヘッダ
-        || super::l7::ALIASES_REMOVED_HEADERS
-            .iter()
-            .any(|h| super::l7::is_alias_of(n.as_bytes(), h))
     {
         return Err(format!(
             "jwt provider {}: \"{}\" cannot be used as an output header",

@@ -1571,7 +1571,7 @@ pub fn upstream_request_headers(
         // 物）からだけ
         if kb.eq_ignore_ascii_case(b"x-request-id") {
             has_req_id = true;
-        } else if ALIASES_REMOVED_HEADERS.iter().any(|n| is_alias_of(kb, n)) {
+        } else if is_alias_of(kb, XFF) || (!ctx.hcm.linkerd && is_alias_of(kb, XFP)) {
             continue;
         } else if kb.eq_ignore_ascii_case(XFP) {
             has_xfp = true;
