@@ -296,9 +296,10 @@ pub(super) async fn h1_relay_open_response(
     is_head: bool,
     security: &SecurityConfig,
     #[cfg(feature = "wasm")] wasm_modules: &crate::wasm_plugin_config::WasmModules,
-    client_wants_close: bool,
+    client_conn: ClientConn,
     cache: Option<&mut CacheSaveContext>,
 ) -> Option<(ServerTls, u16, u64, bool)> {
+    let client_wants_close = client_conn.close();
     let OpenResponse { resp, next, stream } = *open;
     let status = resp.status;
     // stale-if-error: 上流の 502・504 は返さずに保存した応答を返す（B-492）
@@ -353,7 +354,7 @@ pub(super) async fn h1_relay_open_response(
                 &mut client_stream,
                 &local,
                 is_head,
-                client_wants_close,
+                client_conn,
             )
             .await;
             return match written {

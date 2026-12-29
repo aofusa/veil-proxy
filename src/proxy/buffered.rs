@@ -65,7 +65,7 @@ pub(super) async fn proxy_request_buffered<R>(
     // `buffering` の適用を数えるホスト（`mode = "adaptive"` は溜めると決めたときだけ数える。B-296）
     metrics_host: &str,
     // 応答の後にクライアントの接続を閉じる（応答ヘッダに `Connection: close` を付ける。B-360）
-    close: bool,
+    conn: ClientConn,
     // 本文の終わりより後ろまで読んだ分（次の要求）を足す先（B-626）
     pipelined: &mut BytesMut,
 ) -> Relay
@@ -79,6 +79,7 @@ where
 {
     // B-245: HEAD への応答は本文を持たない（書く前に判定する）
     let is_head = request_is_head(&request);
+    let close = conn.close();
 
     // 1. リクエストヘッダー送信
     let write_result = timeout(WRITE_TIMEOUT, backend_stream.write_all(request)).await;
@@ -229,7 +230,7 @@ where
                         client_encoding,
                         security,
                         wasm_modules,
-                        close,
+                        conn,
                         backend_wants_keep_alive,
                         until_close,
                     ))
@@ -241,7 +242,7 @@ where
             let head = super::compress::finish_h1_upstream_head::<false>(
                 &headers_data,
                 status_code,
-                close,
+                conn,
                 security,
                 #[cfg(feature = "wasm")]
                 wasm_modules,
@@ -265,7 +266,7 @@ where
                         client_stream,
                         &resp,
                         is_head,
-                        close,
+                        conn,
                     )
                     .await
                     {
@@ -504,7 +505,7 @@ async fn send_wasm_filtered(
     client_encoding: crate::config::ClientAccept,
     security: &SecurityConfig,
     wasm_modules: &crate::wasm_plugin_config::WasmModules,
-    close: bool,
+    conn: ClientConn,
     reusable: bool,
     // 上流が接続を閉じて本文を終えた（クライアントの接続も閉じる。B-262）
     until_close: bool,
@@ -513,7 +514,7 @@ async fn send_wasm_filtered(
     let filtered = match super::compress::finish_h1_upstream_head::<true>(
         head,
         status_code,
-        close,
+        conn,
         security,
         wasm_modules,
     )
@@ -539,7 +540,7 @@ async fn send_wasm_filtered(
                 client_stream,
                 &mut local,
                 false,
-                close,
+                conn,
                 false,
                 write_timeout,
             )

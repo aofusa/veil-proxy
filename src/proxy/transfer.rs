@@ -379,6 +379,43 @@ impl Relay {
 }
 
 // ====================
+// 下流の接続（B-598）
+// ====================
+
+/// 応答の書き方に要る、下流の HTTP/1.x の接続の事（応答の後に閉じるか・要求が HTTP/1.0 か）。中継の経路は、閉じるかの
+/// `bool` の代わりにこれを渡す（引数の数と大きさは変わらない）。既定は、HTTP/1.1 で続ける接続
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct ClientConn(u8);
+
+impl ClientConn {
+    const CLOSE: u8 = 1;
+    const HTTP10: u8 = 2;
+
+    #[inline]
+    pub(super) const fn new(close: bool, http10: bool) -> Self {
+        Self(close as u8 | (http10 as u8) << 1)
+    }
+
+    /// 応答の後に閉じる
+    #[inline]
+    pub(super) const fn close(self) -> bool {
+        self.0 & Self::CLOSE != 0
+    }
+
+    /// 要求が HTTP/1.0
+    #[inline]
+    pub(super) const fn http10(self) -> bool {
+        self.0 & Self::HTTP10 != 0
+    }
+
+    /// `close` が真なら、応答の後に閉じる接続にする
+    #[inline]
+    pub(super) const fn or_close(self, close: bool) -> Self {
+        Self(self.0 | close as u8)
+    }
+}
+
+// ====================
 // 上流の応答の本文（B-244・B-245・B-246）
 // ====================
 //
