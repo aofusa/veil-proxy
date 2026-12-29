@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use crate::runtime::handle::{AsRawFd, RawFd};
 
+#[cfg(feature = "http2")]
+use crate::runtime::buf::WriteBatch;
 use crate::runtime::buf::{IoBuf, IoBufMut};
 use crate::runtime::io::{IoVecBuf, IoVecBufMut};
 use crate::runtime::tcp::TcpStream;
@@ -465,6 +467,31 @@ impl SimpleTlsServerStream {
             return (Err(e), a, b);
         }
         (Ok(()), a, b)
+    }
+
+    /// `batch` の区切り（前置き・本文の断片・後置き）を全量書き込む（B-1363）。平文は 1 回の SENDMSG、rustls は 1 つの
+    /// 平文の列として送る。`batch` は返す
+    #[cfg(feature = "http2")]
+    pub(crate) async fn write_all_batch(
+        &mut self,
+        batch: WriteBatch,
+    ) -> (io::Result<()>, WriteBatch) {
+        if !self.held.is_empty() {
+            // F-322: 溜めた応答を先に送る
+            if let Err(e) = Box::pin(self.flush_held()).await {
+                return (Err(e), batch);
+            }
+        }
+        if self.mode == TlsMode::Plain {
+            return self.inner.write_all_batch(batch).await;
+        }
+
+        let conn = match self.conn.as_mut() {
+            Some(c) => c,
+            None => return (Err(io::Error::other("TLS connection closed")), batch),
+        };
+        let res = crate::tls_writev::push_plaintext_batch(&self.inner, conn, &batch).await;
+        (res, batch)
     }
 }
 

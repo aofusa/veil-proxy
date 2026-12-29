@@ -14,6 +14,8 @@
 use std::io::{self, IoSlice, Write};
 
 use crate::runtime::buf::IoBuf;
+#[cfg(feature = "http2")]
+use crate::runtime::buf::{WriteBatch, BATCH_IOV};
 use crate::runtime::handle::{AsRawFd as _, RawFd};
 use crate::runtime::tcp::TcpStream;
 
@@ -853,6 +855,50 @@ pub(crate) fn write_plaintext_pair(
     } else {
         wr.write_vectored(&[IoSlice::new(a), IoSlice::new(b)])
     }
+}
+
+/// `batch` の区切りを 1 つの平文の列として rustls へ渡し、全部の暗号文を書き切る（B-1363。F-330 と同じく、区切りを 1 つの
+/// TLS の記録にまとめる）。rustls の送信の上限（既定 64 KiB）に当たった分は、書き出してから続ける
+#[cfg(feature = "http2")]
+pub(crate) async fn push_plaintext_batch(
+    stream: &TcpStream,
+    conn: &mut rustls::ServerConnection,
+    batch: &WriteBatch,
+) -> io::Result<()> {
+    let total = batch.total();
+    let mut sent = 0;
+    while sent < total {
+        let accepted = write_plaintext_batch(conn, batch, sent)?;
+        if accepted == 0 {
+            // 送信の列が上限に達している。書き出して空けてから続ける（書き出す物が無いのに 0 なら進めないのでエラー）
+            if !conn.wants_write() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "rustls writer accepted 0 bytes",
+                ));
+            }
+        }
+        sent += accepted;
+        flush_tls_writev(stream, conn).await?;
+    }
+    Ok(())
+}
+
+/// `batch` の `skip` バイトより後ろを、rustls が受け取れる分だけ送信の列へ積む（`IoSlice` を await をまたいで持たないために
+/// 分けている）
+#[cfg(feature = "http2")]
+fn write_plaintext_batch(
+    conn: &mut rustls::ServerConnection,
+    batch: &WriteBatch,
+    skip: usize,
+) -> io::Result<usize> {
+    let mut slices = [IoSlice::new(&[]); BATCH_IOV];
+    let mut count = 0;
+    for (slot, part) in slices.iter_mut().zip(batch.slices_from(skip)) {
+        *slot = IoSlice::new(part);
+        count += 1;
+    }
+    conn.writer().write_vectored(&slices[..count])
 }
 
 /// [`write_plaintext_pair`] が受理した `n` バイトを `a`・`b` の先頭から外す

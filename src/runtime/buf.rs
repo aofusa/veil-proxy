@@ -171,6 +171,47 @@ unsafe impl IoBuf for bytes::Bytes {
 }
 
 // ====================
+// WriteBatch（B-1363: 1 回のベクタの書きで送る応答の束）
+// ====================
+
+/// 1 回のベクタの書きに渡す iovec の最大本数（前置き + 本文の断片 8 個 + 後置き）。束がこれより長ければ、残りは次の書きで送る
+#[cfg(any(veil_rt_uring, feature = "http2"))]
+pub(crate) const BATCH_IOV: usize = 10;
+
+/// 応答の 1 回の書きにまとめる 3 部分: 前置き（見出し・chunked の塊の大きさの行）、本文の断片（写さずに持つ）、後置き
+/// （塊の終わりの改行）。入れ物は応答 1 本で使い回す
+#[cfg(feature = "http2")]
+pub(crate) struct WriteBatch {
+    pub(crate) head: Vec<u8>,
+    pub(crate) body: Vec<bytes::Bytes>,
+    pub(crate) tail: &'static [u8],
+}
+
+#[cfg(feature = "http2")]
+impl WriteBatch {
+    /// 送る全部のバイト数
+    pub(crate) fn total(&self) -> usize {
+        self.head.len() + self.body.iter().map(|b| b.len()).sum::<usize>() + self.tail.len()
+    }
+
+    /// 先頭の `skip` バイトを除いた残りを、空でない区切りの順に返す（部分書きの続きは、`skip` を書けた分だけ進めて呼び直す）
+    pub(crate) fn slices_from(&self, mut skip: usize) -> impl Iterator<Item = &[u8]> {
+        std::iter::once(self.head.as_slice())
+            .chain(self.body.iter().map(|b| &b[..]))
+            .chain(std::iter::once(self.tail))
+            .filter_map(move |s| {
+                if skip >= s.len() {
+                    skip -= s.len();
+                    return None;
+                }
+                let s = &s[skip..];
+                skip = 0;
+                Some(s)
+            })
+    }
+}
+
+// ====================
 // bytes::BytesMut の実装（書き込み可能・プール共有のゼロコピー受信バッファ）
 // ====================
 //
@@ -375,5 +416,44 @@ mod offset_buf_mut_tests {
             view.set_init(2);
         }
         assert_eq!(view.buf.len(), 10);
+    }
+}
+
+#[cfg(all(test, feature = "http2"))]
+mod write_batch_tests {
+    use super::WriteBatch;
+    use bytes::Bytes;
+
+    /// B-1363: 1 回に何バイトずつ書けても（1 バイトずつでも）、順序も全量も変わらない
+    #[test]
+    fn b1363_a_batch_written_in_pieces_keeps_order_and_length() {
+        let batch = WriteBatch {
+            head: b"abc".to_vec(),
+            body: vec![
+                Bytes::from_static(b"de"),
+                Bytes::new(),
+                Bytes::from_static(b"fghij"),
+            ],
+            tail: b"\r\n",
+        };
+        let expected = b"abcdefghij\r\n";
+        assert_eq!(batch.total(), expected.len());
+        for step in 1..=expected.len() + 1 {
+            let mut out = Vec::new();
+            while out.len() < batch.total() {
+                let mut left = step;
+                for s in batch.slices_from(out.len()) {
+                    assert!(!s.is_empty());
+                    let n = left.min(s.len());
+                    out.extend_from_slice(&s[..n]);
+                    left -= n;
+                    if left == 0 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(out, expected, "step={step}");
+        }
+        assert_eq!(batch.slices_from(expected.len()).count(), 0);
     }
 }

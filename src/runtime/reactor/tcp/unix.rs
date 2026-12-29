@@ -21,6 +21,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use crate::runtime::buf::{IoBuf, IoBufMut};
+#[cfg(feature = "http2")]
+use crate::runtime::buf::{WriteBatch, BATCH_IOV};
 use crate::runtime::executor::{
     coop_proceed, register_read, register_read_hinted, register_write, unregister,
 };
@@ -660,6 +662,38 @@ impl TcpStream {
             }
         }
         (Ok(()), a, b)
+    }
+
+    /// `batch` を全量書き込む（B-1363: `sendmsg` の scatter-gather。部分送信は、書けた分の後ろから iovec を組み直して
+    /// 続ける。本文は写さない）。`batch` は返すので、入れ物を使い回せる
+    #[cfg(feature = "http2")]
+    pub(crate) async fn write_all_batch(&self, batch: WriteBatch) -> (io::Result<()>, WriteBatch) {
+        let total = batch.total();
+        let mut sent = 0usize;
+        let mut batch = batch;
+        while sent < total {
+            let (res, returned) = SendBatchFuture {
+                fd: self.fd,
+                batch: Some(batch),
+                skip: sent,
+            }
+            .await;
+            batch = returned;
+            match res {
+                Ok(0) => {
+                    return (
+                        Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "sendmsg returned zero",
+                        )),
+                        batch,
+                    );
+                }
+                Ok(n) => sent += n,
+                Err(e) => return (Err(e), batch),
+            }
+        }
+        (Ok(()), batch)
     }
 
     /// 読み取り可能になるまで待つ。
@@ -1437,6 +1471,71 @@ impl<A: IoBuf, B: IoBuf> Future for SendMsgFuture<A, B> {
             }
             let (a, b) = this.bufs.take().expect("buffers present on error");
             return Poll::Ready((Err(e), a, b));
+        }
+    }
+}
+
+/// [`SendMsgFuture`] の束の版（B-1363: `WriteBatch` の区切りを 1 回の `sendmsg` で送る）
+#[cfg(feature = "http2")]
+struct SendBatchFuture {
+    fd: RawFd,
+    batch: Option<WriteBatch>,
+    skip: usize,
+}
+
+#[cfg(feature = "http2")]
+impl Future for SendBatchFuture {
+    type Output = (io::Result<usize>, WriteBatch);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if !coop_proceed(cx) {
+            return Poll::Pending;
+        }
+        // SendBatchFuture は自己参照を持たない（`Unpin`）
+        let this = self.get_mut();
+        loop {
+            let batch = this
+                .batch
+                .as_ref()
+                .expect("SendBatchFuture polled after completion");
+            let mut iovecs = [libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            }; BATCH_IOV];
+            let mut iov_count = 0usize;
+            for (iov, part) in iovecs.iter_mut().zip(batch.slices_from(this.skip)) {
+                *iov = libc::iovec {
+                    iov_base: part.as_ptr() as *mut libc::c_void,
+                    iov_len: part.len(),
+                };
+                iov_count += 1;
+            }
+
+            // SAFETY: msghdr は整数とポインタだけの POD で、全ビット 0（NULL・長さ 0）が有効な初期値。ポインタは直後に設定する。
+            let mut msghdr: libc::msghdr = unsafe { std::mem::zeroed() };
+            msghdr.msg_iov = iovecs.as_mut_ptr();
+            msghdr.msg_iovlen = iov_count as _;
+
+            #[cfg(target_os = "macos")]
+            const SENDMSG_FLAGS: libc::c_int = 0;
+            #[cfg(not(target_os = "macos"))]
+            const SENDMSG_FLAGS: libc::c_int = libc::MSG_NOSIGNAL;
+            // SAFETY: this.fd は有効なソケット。msghdr の msg_iov は上で構築した iovecs（ローカルに生存）を指し、各 iov_base は this.batch が持つ初期化済み領域を指す。
+            let ret = unsafe { libc::sendmsg(this.fd, &msghdr, SENDMSG_FLAGS) };
+            if ret >= 0 {
+                let batch = this.batch.take().expect("batch present at completion");
+                return Poll::Ready((Ok(ret as usize), batch));
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            if is_would_block(&e) {
+                register_write(this.fd, cx.waker().clone());
+                return Poll::Pending;
+            }
+            let batch = this.batch.take().expect("batch present on error");
+            return Poll::Ready((Err(e), batch));
         }
     }
 }
