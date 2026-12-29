@@ -1807,6 +1807,14 @@
 | B-1359 | P3（バグ・**次の版**） | 次の版（2026-12-29 起票） | [bugs/B-1359-h2-upstream-trailers-merged-into-h1-headers.md](bugs/B-1359-h2-upstream-trailers-merged-into-h1-headers.md) | HTTP/2 の上流のトレーラーを、HTTP/1.1 の応答の見出しへ混ぜる |
 | B-1360 | P3（バグ・**次の版**） | 次の版（2026-12-29 起票） | [bugs/B-1360-h2-sends-body-on-204-304.md](bugs/B-1360-h2-sends-body-on-204-304.md) | HTTP/2 の下流へ、上流が 204・304 に付けた本文をそのまま送る |
 | B-1361 | P3（性能・**次の版**） | 次の版（2026-12-29 起票） | [bugs/B-1361-h2-upstream-pool-dials-per-request-when-empty.md](bugs/B-1361-h2-upstream-pool-dials-per-request-when-empty.md) | HTTP/2 の上流のプールが空の時、同時の要求が 1 件ずつ接続を張る |
+| B-1371 | P2（安全性） | 未着手（2026-12-29 起票） | [bugs/B-1371-forwarded-header-underscore-alias.md](bugs/B-1371-forwarded-header-underscore-alias.md) | 信頼しない送信元の転送ヘッダの `_` の別名が、本体のプロキシから上流へ届く |
+| B-1372 | P3（安全性） | 未着手（2026-12-29 起票） | [bugs/B-1372-mesh-jwt-remove-and-header-ops-alias.md](bugs/B-1372-mesh-jwt-remove-and-header-ops-alias.md) | メッシュ: JWT の `forward = false` とルートのヘッダ操作が、別名のヘッダを残す |
+| B-1378 | P3（安全性） | 完了（2026-12-29。v0.12.0・未リリース） | [bugs/B-1378-mesh-tls-params-strengthening-keeps-previous-version.md](bugs/B-1378-mesh-tls-params-strengthening-keeps-previous-version.md) | メッシュ（xDS）: `tls_params` を強めた更新が丸ごと断られ、弱い前の版が残る |
+| B-1379 | P3（安全性） | 未着手（2026-12-29 起票） | [bugs/B-1379-mesh-open-connections-keep-old-tls-params.md](bugs/B-1379-mesh-open-connections-keep-old-tls-params.md) | メッシュ: `tls_params` を強めた後も、続いている HTTP の接続が要求を送り続ける |
+| B-1380 | P2（安全性） | 未着手（2026-12-29 起票） | [bugs/B-1380-mesh-upstream-pool-key-tls-pointer.md](bugs/B-1380-mesh-upstream-pool-key-tls-pointer.md) | メッシュ: 上流のプールの鍵の TLS の部分が番地だけで、設定の寿命を持たない |
+| B-1381 | P3（安全性） | 未着手（2026-12-29 起票） | [bugs/B-1381-mesh-hbone-pool-key-address-only.md](bugs/B-1381-mesh-hbone-pool-key-address-only.md) | メッシュ: HBONE のプールの鍵が宛先の番地だけで、TLS の設定の違う接続を共有する |
+| B-1382 | P3（安全性） | 未着手（2026-12-29 起票） | [bugs/B-1382-mesh-h1-request-trailers-identity-headers.md](bugs/B-1382-mesh-h1-request-trailers-identity-headers.md) | メッシュ: HTTP/1.1 の chunked の要求のトレーラが、身元・転送のヘッダの名前を見ない |
+| B-1383 | P4（文書・**次の版**） | 次の版（2026-12-29 起票） | [bugs/B-1383-rustdoc-api-link-without-api-feature.md](bugs/B-1383-rustdoc-api-link-without-api-feature.md) | `api` の feature が無い組では、rustdoc のリンクで doc が落ちる |
 
 ---
 
