@@ -2393,6 +2393,8 @@ fn may_return_before_wait(resp: &H2cResponse, caller: impl Fn(&H2cResponse) -> b
 ///
 /// B-1354: 見出しの後で次の断片を待つ事になり、応答に `content-length` が無く、`open_before_wait` が真なら、そこまでを
 /// [`Stopped::Over`] で返す（SSE・gRPC の server streaming を、終わりを待たずに届ける）。全部が届いている応答は通らない。
+/// ただしチャネルは [`RESP_CHAN_CAP`] 項目なので、見出し + DATA がそれを超える長さの無い応答は、全部が届いていても、残りが
+/// アクターの保留の列に在る間にここを通る事がある（返る中身は同じ）。
 async fn collect_up_to<const LIMIT: usize, W>(
     stream: &UpStream,
     idempotent: bool,
@@ -3986,7 +3988,8 @@ mod tests {
         );
     }
 
-    /// B-1353: HEADERS を送らずに上限を超える DATA を送る上流の応答は、502
+    /// B-1353: HEADERS を送らずに DATA を送る上流の応答は、最初の DATA でストリームを断られて 502（上限の超過の道は
+    /// 通らない。上限を超えた見出し無しの応答は `b1353_an_over_limit_response_without_a_head_fails`）
     #[test]
     // 理由付き allow: テストの模擬上流サーバ（std の同期ソケット・スレッド。データプレーンではない）
     #[allow(clippy::disallowed_methods)]
