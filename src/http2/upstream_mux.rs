@@ -2386,6 +2386,8 @@ fn may_return_before_wait(resp: &H2cResponse, caller: impl Fn(&H2cResponse) -> b
             .iter()
             .any(|(n, _)| n.eq_ignore_ascii_case(b"content-length"))
         && caller(resp)
+        // 変異: 待つ前に返さない
+        && false
 }
 
 /// ストリームの応答を最後まで受けて 1 つにまとめる。`read_timeout` は断片ごとの待ち時間の上限。本文が `LIMIT` を
