@@ -651,7 +651,7 @@ pub(super) fn h1_head_content_type_encoding(head: &[u8]) -> (Option<Vec<u8>>, Op
 /// B-598: 溜めた chunked の本文の区切りを解く。ディスクへ溢れた本文はメモリへ読む（[`send_disk_buffer_to_client`] も
 /// ファイルの全部を読んで送る）。本文を持たない結果はそのまま返す
 async fn dechunk_buffered(body: BufferedBodyResult) -> BufferedBodyResult {
-    let raw = match body {
+    let mut data = match body {
         BufferedBodyResult::Memory(raw) => raw,
         BufferedBodyResult::Disk { file, .. } => {
             let path = file.path().to_path_buf();
@@ -667,9 +667,26 @@ async fn dechunk_buffered(body: BufferedBodyResult) -> BufferedBodyResult {
         }
         other => return other,
     };
-    let mut data = Vec::with_capacity(raw.len());
-    push_chunk_data(&mut ChunkedDecoder::new_unlimited(), &raw, &mut data);
+    dechunk_in_place(&mut data);
     BufferedBodyResult::Memory(data)
+}
+
+/// chunked の区切りのままの `data` を、その場で本文のデータだけに詰める（[`push_chunk_data`] と同じ結果）。解いたデータは
+/// 元の位置より手前で短いので、本文と同じ大きさの 2 つ目の確保は要らない。終端の後ろは捨てる
+fn dechunk_in_place(data: &mut Vec<u8>) {
+    let mut decoder = ChunkedDecoder::new_unlimited();
+    let (mut read, mut write) = (0, 0);
+    while read < data.len() {
+        let span = decoder.next_data_span(&data[read..]);
+        let start = read + span.data_start;
+        data.copy_within(start..start + span.data_len, write);
+        write += span.data_len;
+        read += span.consumed;
+        if span.complete || span.limit_exceeded {
+            break;
+        }
+    }
+    data.truncate(write);
 }
 
 /// 応答ヘッダ（`\r\n\r\n` で終わる）の終わりに `Content-Length` を足す。`Transfer-Encoding` があるときは足さない
@@ -1023,6 +1040,45 @@ where
 #[cfg(test)]
 mod tests {
     use super::add_content_length;
+    use super::{dechunk_in_place, push_chunk_data, ChunkedDecoder};
+
+    /// B-598: その場で区切りを解いた結果は、[`push_chunk_data`] で別の入れ物へ解いた結果と同じ（1 バイトずつの区切り・
+    /// 拡張・トレーラー・終端の後ろ・途中で切れた入力・大きい本文）
+    #[test]
+    fn b598_dechunk_in_place_matches_push_chunk_data() {
+        let small: &[u8] = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: v\r\n\r\nNEXT";
+        let one_byte: Vec<u8> = b"abc"
+            .iter()
+            .flat_map(|&b| [b'1', b'\r', b'\n', b, b'\r', b'\n'])
+            .chain(*b"0\r\n\r\n")
+            .collect();
+        let part: Vec<u8> = (0..7001u32).map(|i| b'a' + (i % 23) as u8).collect();
+        let mut big = Vec::new();
+        for _ in 0..40 {
+            big.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            big.extend_from_slice(&part);
+            big.extend_from_slice(b"\r\n");
+        }
+        big.extend_from_slice(b"0\r\n\r\n");
+        let cut = &small[..small.len() - 20];
+        for (input, len) in [
+            (small, Some(11)),
+            (&one_byte[..], Some(3)),
+            (&big[..], Some(40 * 7001)),
+            (cut, None),
+            (b"5\r\nhello\r\nzz\r\nx", None),
+            (b"", Some(0)),
+        ] {
+            let mut want = Vec::new();
+            push_chunk_data(&mut ChunkedDecoder::new_unlimited(), input, &mut want);
+            let mut got = input.to_vec();
+            dechunk_in_place(&mut got);
+            assert_eq!(got, want);
+            if let Some(len) = len {
+                assert_eq!(got.len(), len);
+            }
+        }
+    }
 
     /// B-262: 接続の終わりで区切る応答に長さを足す（Transfer-Encoding があるときは足さない）
     #[test]

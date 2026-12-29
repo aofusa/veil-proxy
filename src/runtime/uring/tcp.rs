@@ -1396,10 +1396,13 @@ impl<T: IoBuf> Drop for WriteFuture<T> {
 /// 指すバッファを読むため、これらすべてのアドレスが in-flight 中に移動・解放されては
 /// ならない。`Box` によりヒープ上でアドレスを固定し、Future の drop 時（B-07 ガード）には
 /// バッファとまとめて detach ガードへ移して CQE 到着まで延命する。
+// `msghdr` を先に置く（B-1363）: 2 バッファの書き込み（小さい応答の道）が触るのは先頭の 88 バイトだけになり、
+// iovec の本数を増やしても触るキャッシュ行は 2 行のまま
+#[repr(C)]
 struct SendMsgState {
+    msghdr: libc::msghdr,
     /// 2 バッファの書き込みは先頭の 2 個だけを使う。束の書き込み（B-1363）は [`BATCH_IOV`] まで使う
     iovecs: [libc::iovec; BATCH_IOV],
-    msghdr: libc::msghdr,
 }
 
 impl SendMsgState {
@@ -2314,6 +2317,78 @@ mod tests {
             received == expected,
             "byte order must be preserved across short writes"
         );
+    }
+
+    /// B-1363: 束の書きを in-flight のまま落とすと（受け手が読まず、送信バッファが満ちて期限で打ち切る）、状態は
+    /// 取り消しの完了の後でプールへ返り、同じスレッドの次の束の書き・2 バッファの書きが使い回して正しく動く
+    #[cfg(feature = "http2")]
+    #[test]
+    // 理由付き allow: テストの受け側（別スレッドのブロッキング I/O）。
+    #[allow(clippy::disallowed_methods)]
+    fn b1363_a_dropped_batch_write_returns_its_state_to_the_pool() {
+        if !io_uring_available() {
+            eprintln!(
+                "io_uring unavailable; skipping b1363_a_dropped_batch_write_returns_its_state_to_the_pool"
+            );
+            return;
+        }
+        let stalled = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let stalled_addr = stalled.local_addr().expect("local_addr");
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        // 受けるだけで読まない
+        let peer = std::thread::spawn(move || {
+            let (s, _) = stalled.accept().expect("accept");
+            let _ = released.recv();
+            drop(s);
+        });
+        let (addr, handle) = spawn_sink_server();
+
+        let big = crate::runtime::buf::WriteBatch {
+            head: b"head".to_vec(),
+            body: (0..8u8)
+                .map(|i| bytes::Bytes::from(vec![i; 4 * 1024 * 1024]))
+                .collect(),
+            tail: b"\r\n",
+        };
+        let small = crate::runtime::buf::WriteBatch {
+            head: b"head".to_vec(),
+            body: vec![bytes::Bytes::from_static(b"body")],
+            tail: b"\r\n",
+        };
+
+        crate::runtime::block_on(async move {
+            let pooled = || SENDMSG_STATE_POOL.with(|p| p.borrow().len());
+            let stream = TcpStream::connect(stalled_addr).await.expect("connect");
+            let res = crate::runtime::timeout(
+                std::time::Duration::from_millis(300),
+                stream.write_all_batch(big),
+            )
+            .await;
+            assert!(res.is_err(), "the write did not stall");
+            // 状態は、取り消しの完了まで後始末が持つ
+            assert_eq!(pooled(), 0);
+            for _ in 0..500 {
+                if pooled() != 0 {
+                    break;
+                }
+                crate::runtime::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(pooled(), 1, "the state did not come back to the pool");
+            drop(stream);
+
+            let stream = TcpStream::connect(addr).await.expect("connect");
+            let (res, _) = stream.write_all_batch(small).await;
+            res.expect("write_all_batch");
+            let (res, _, _) = stream
+                .write_all_vectored(b"-a".to_vec(), bytes::Bytes::from_static(b"-b"))
+                .await;
+            res.expect("write_all_vectored");
+            assert_eq!(pooled(), 1, "the state was not reused");
+        });
+
+        release.send(()).expect("release");
+        peer.join().expect("join");
+        assert_eq!(handle.join().expect("join"), b"headbody\r\n-a-b");
     }
 
     /// F-164: AF_UNIX リスナー fd から `TcpListener` を作り、accept が成功すること

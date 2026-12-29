@@ -425,15 +425,16 @@ impl ClientConn {
 }
 
 /// HTTP/1.0 のクライアントへ中継できない応答か。本文があり、`Transfer-Encoding` が `chunked` 1 つのほか（`gzip` など）
-/// なら、区切りを解いても符号の掛かった本文が残り、`Transfer-Encoding` は付けられない（B-598）。`head` は応答の見出し
+/// なら、区切りを解いても符号の掛かった本文が残り、`Transfer-Encoding` は付けられない（B-598）。`head` は応答の見出し。
+/// 読めない見出し（途中まで・64 本を超える）は、符号を確かめられないので中継できないとする
 pub(super) fn uncarriable_to_http10(kind: ResponseBody, head: &[u8]) -> bool {
     if !matches!(kind, ResponseBody::Chunked | ResponseBody::UntilClose) {
         return false;
     }
     let mut storage = [httparse::EMPTY_HEADER; 64];
     let mut response = httparse::Response::new(&mut storage);
-    if response.parse(head).is_err() {
-        return false;
+    if !matches!(response.parse(head), Ok(httparse::Status::Complete(_))) {
+        return true;
     }
     let mut codings = response
         .headers
@@ -888,6 +889,22 @@ mod b598_client_conn_tests {
             // 本文の無い応答（HEAD・204・304）と長さの分かる応答は見ない
             assert!(!uncarriable_to_http10(ResponseBody::None, &head));
             assert!(!uncarriable_to_http10(ResponseBody::Length(1), &head));
+        }
+    }
+
+    /// 読めない見出し（64 本を超える・途中まで）は、符号を確かめられないので中継しない
+    #[test]
+    fn b598_an_unreadable_head_is_not_carriable_to_http10() {
+        let mut head = b"HTTP/1.1 200 OK\r\n".to_vec();
+        for i in 0..64 {
+            head.extend_from_slice(format!("x-{i}: v\r\n").as_bytes());
+        }
+        head.extend_from_slice(b"Transfer-Encoding: gzip, chunked\r\n\r\n");
+        for head in [&head[..], b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n"] {
+            for kind in [ResponseBody::Chunked, ResponseBody::UntilClose] {
+                assert!(uncarriable_to_http10(kind, head));
+            }
+            assert!(!uncarriable_to_http10(ResponseBody::Length(1), head));
         }
     }
 

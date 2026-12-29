@@ -31,6 +31,8 @@ const MSG2: &[u8] = b"\x00\x00\x00\x00\x06second";
 pub(super) struct Gate {
     opened: Mutex<usize>,
     cv: Condvar,
+    /// 上流が受けた RST_STREAM の数
+    resets: std::sync::atomic::AtomicUsize,
 }
 
 impl Gate {
@@ -109,6 +111,45 @@ fn respond<I: Write>(io: &mut I, stream: u32, mode: &str, gate: &Gate) -> std::i
             out.clear();
             data_frame(&mut out, stream, true, b"late");
         }
+        // ネイティブの gRPC の失敗の終わり方（`grpc13`）と gRPC-Web の 2 つに分けた本文
+        "grpc13" | "grpcweb" => {
+            let kind = if mode == "grpc13" {
+                "application/grpc"
+            } else {
+                "application/grpc-web+proto"
+            };
+            headers_frame(&mut out, stream, false, true, &[("content-type", kind)]);
+            data_frame(&mut out, stream, false, MSG1);
+            send(io, &out)?;
+            gate.wait();
+            out.clear();
+            if mode == "grpc13" {
+                headers_frame(&mut out, stream, true, false, &[("grpc-status", "13")]);
+            } else {
+                data_frame(&mut out, stream, true, MSG2);
+            }
+        }
+        // 見出しだけを送り、合図の後にストリームをリセットする
+        "head-reset" => {
+            headers_frame(&mut out, stream, false, true, &[bytes]);
+            send(io, &out)?;
+            gate.wait();
+            out.clear();
+            frame(&mut out, 3, 0, stream, &2u32.to_be_bytes());
+        }
+        // 本文の無い応答の見出し（`no-content` は 204）を END_STREAM 無しで送り、合図の後に空の DATA で終える
+        "empty-end" | "no-content" => {
+            if mode == "no-content" {
+                // HPACK の静的表の 9 番（`:status: 204`）
+                frame(&mut out, 1, 0x4, stream, &[0x89]);
+            } else {
+                headers_frame(&mut out, stream, false, true, &[bytes]);
+            }
+            send(io, &out)?;
+            gate.wait();
+            out.clear();
+            data_frame(&mut out, stream, true, b"");
+        }
         // `length`: 長さを約束して 2 つに分ける。`plain`: 長さを付けない圧縮の対象の型を 2 つに分ける
         "length" | "plain" => {
             if mode == "length" {
@@ -174,6 +215,10 @@ fn serve<I: Read + Write>(io: &mut I, gate: &Gate) -> std::io::Result<()> {
                 if let Some(mode) = modes.remove(&stream) {
                     respond(io, stream, &mode, gate)?;
                 }
+            }
+            3 => {
+                gate.resets
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
             _ => {}
         }
@@ -363,11 +408,15 @@ struct H1Resp<'a> {
 
 impl<'a> H1Resp<'a> {
     fn get(env: &'a Env, path: &str, mode: &str) -> Self {
+        Self::request(env, "GET", path, mode)
+    }
+
+    fn request(env: &'a Env, method: &str, path: &str, mode: &str) -> Self {
         let mut s = connect_local(env.ports.clear, Duration::from_secs(5)).unwrap();
         s.set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
         let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-mode: {mode}\r\n\
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-mode: {mode}\r\n\
              Accept-Encoding: zstd\r\n\r\n"
         );
         s.write_all(request.as_bytes()).unwrap();
@@ -616,5 +665,205 @@ fn b1354_routes_that_need_the_whole_body_still_collect_it() {
         assert!(head.contains("\r\ncontent-length: "), "{path}: {head}");
         let encoded = head.contains("\r\ncontent-encoding: zstd");
         assert_eq!(decode(path, encoded, body), whole, "{path}");
+    }
+}
+
+/// HTTP/1.1 の下流: ネイティブの gRPC は終わりまで集めて返し、`grpc-status` は応答ヘッダに在る。gRPC-Web（トレーラーを
+/// 本文の中に持つ）は、終わりを待たずに届ける
+fn h1_native_grpc_is_collected(env: &Env, path: &str) {
+    let mut r = H1Resp::get(env, path, "grpc13");
+    r.assert_silent();
+    env.gate.open();
+    r.until_close();
+    let (head, body) = r.split();
+    assert!(head.contains("\r\ngrpc-status: 13\r\n"), "{path}: {head}");
+    assert!(
+        head.contains("\r\ncontent-length: 10\r\n"),
+        "{path}: {head}"
+    );
+    assert!(!head.contains("transfer-encoding"), "{path}: {head}");
+    assert_eq!(body, MSG1, "{path}");
+
+    let mut r = H1Resp::get(env, path, "grpcweb");
+    r.until("the first message", MSG1);
+    env.gate.open();
+    r.until_close();
+    assert!(
+        r.split().0.contains("\r\ntransfer-encoding: chunked"),
+        "{path}: {}",
+        r.split().0
+    );
+}
+
+#[test]
+fn b1354_h1_native_grpc_keeps_grpc_status_in_the_head() {
+    h1_native_grpc_is_collected(&env(), "/h2c");
+}
+
+/// 本文の無い応答（HEAD の要求・204）は、上流が END_STREAM を後で送っても終わりまで待って返し、上流のストリームを
+/// リセットしない
+#[test]
+fn b1354_bodyless_responses_are_not_returned_before_the_end() {
+    let env = env();
+    let cases = [("HEAD", "empty-end", "200"), ("GET", "no-content", "204")];
+    // HTTP/1.1 の下流（h2c の上流）
+    for (method, mode, status) in cases {
+        let mut r = H1Resp::request(&env, method, "/h2c", mode);
+        // 終わりを待たずに返すなら、この間に上流のストリームを落とす
+        std::thread::sleep(SILENT);
+        env.gate.open();
+        r.until_close();
+        let (head, body) = r.split();
+        assert!(
+            head.starts_with(&format!("http/1.1 {status}")),
+            "{method} {mode}: {head}\n{}",
+            env.veil.log()
+        );
+        assert!(!head.contains("transfer-encoding"), "{mode}: {head}");
+        assert!(body.is_empty(), "{mode}");
+    }
+    // HTTP/2 の下流（h2c と TLS の h2 の上流）。上流が終えるまで、何も届かない
+    for path in ["/h2c", "/tls"] {
+        for (method, mode, status) in cases {
+            let mut r = H2Resp::open(&env);
+            // HPACK: `:method`（名前は静的表の 2 番）・`:scheme: https`・`:path`・`:authority: localhost`
+            let mut block = vec![0x02, method.len() as u8];
+            block.extend_from_slice(method.as_bytes());
+            block.extend_from_slice(&[0x87, 0x04, path.len() as u8]);
+            block.extend_from_slice(path.as_bytes());
+            block.extend_from_slice(b"\x01\x09localhost");
+            literals(&mut block, &[("x-mode", mode)]);
+            let mut out = Vec::new();
+            frame(&mut out, 1, 0x5, 1, &block);
+            r.client.send(&out);
+            r.assert_silent();
+            env.gate.open();
+            while r.head.is_empty() || !r.ended {
+                r.step("the response");
+            }
+            assert_eq!(
+                value(&r.head, ":status"),
+                Some(status.as_bytes()),
+                "{path} {method} {mode}"
+            );
+            assert!(r.body.is_empty(), "{path} {mode}");
+        }
+    }
+    // 上流は届いた順に読むので、後の要求に答えた時には、前のストリームの RST_STREAM も読み終えている
+    for path in ["/h2c", "/tls"] {
+        let mut r = H2Resp::get(&env, path, "one");
+        r.until_end();
+    }
+    H1Resp::get(&env, "/h2c", "one").until_close();
+    std::thread::sleep(SILENT);
+    assert_eq!(
+        env.gate.resets.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the upstream received RST_STREAM\n{}",
+        env.veil.log()
+    );
+}
+
+/// Wasm のルートの台: `/pause`（応答ヘッダの段で上流 `hold` へ `http_call` を出して待つ）・`/pass`（何もしない）
+#[cfg(feature = "wasm")]
+mod wasm_routes {
+    use super::super::b950_http_call_tests::{get_headers, spawn_upstream as spawn_h1_upstream};
+    use super::*;
+
+    /// 応答ヘッダの段で `hold` へ `http_call` を出して Pause し、応答が来たら再開するモジュール
+    fn pause_module() -> String {
+        let (hex, len) = get_headers("/");
+        format!(
+            r#"(module
+  (import "env" "proxy_http_call"
+    (func $call (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+  (import "env" "proxy_continue_stream" (func $continue (param i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 32) "hold")
+  (data (i32.const 256) "{hex}")
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_response_headers") (param i32 i32 i32) (result i32)
+    (if (call $call (i32.const 32) (i32.const 4) (i32.const 256) (i32.const {len})
+        (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 20000) (i32.const 128))
+      (then unreachable))
+    (i32.const 1))
+  (func (export "proxy_on_http_call_response") (param i32 i32 i32 i32 i32)
+    (drop (call $continue (i32.const 1))))
+)"#
+        )
+    }
+
+    /// 応答ヘッダの段を受けて、何もせずに続けるモジュール
+    const PASS: &str = r#"(module
+  (memory (export "memory") 1)
+  (func (export "proxy_on_memory_allocate") (param i32) (result i32) (i32.const 32768))
+  (func (export "proxy_on_context_create") (param i32 i32))
+  (func (export "proxy_on_vm_start") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_configure") (param i32 i32) (result i32) (i32.const 1))
+  (func (export "proxy_on_response_headers") (param i32 i32 i32) (result i32) (i32.const 0))
+)"#;
+
+    /// モジュールの在るルートでも、HTTP/1.1 の下流のネイティブの gRPC は `grpc-status` が応答ヘッダに在る
+    #[test]
+    fn b1354_h1_native_grpc_keeps_grpc_status_in_the_head_on_a_wasm_route() {
+        h1_native_grpc_is_collected(&wasm_env(), "/pass");
+    }
+
+    fn wasm_env() -> Env {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = write_self_signed(dir.path());
+        let gate = Arc::new(Gate::default());
+        let clear = spawn_upstream(None, gate.clone());
+        // veil は応答ヘッダの段でここを呼んで待つ（流す道に入った後）。上流にリセットさせ、届く間を置いて答える
+        let signal = gate.clone();
+        let hold = spawn_h1_upstream(move |mut s, _| {
+            signal.open();
+            std::thread::sleep(Duration::from_millis(500));
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        });
+        let ports = Ports::alloc();
+        let mut config = listeners_toml(ports, &cert, &key);
+        config.push_str("\n[wasm]\nenabled = true\n");
+        for (name, wat) in [("pause", pause_module()), ("pass", PASS.to_string())] {
+            let file = dir.path().join(format!("{name}.wat"));
+            std::fs::write(&file, wat).unwrap();
+            config.push_str(&format!(
+                "\n[[wasm.modules]]\nname = \"{name}\"\npath = \"{}\"\n[wasm.modules.capabilities]\n\
+                 allow_http_calls = true\n",
+                tp(&file)
+            ));
+        }
+        config.push_str(&format!(
+            "\n[upstreams.\"hold\"]\nservers = [\"http://127.0.0.1:{hold}\"]\n\
+             \n[[route]]\nmodules = [\"pause\"]\n[route.conditions]\npath = \"/pause\"\n\
+             [route.action]\ntype = \"Proxy\"\nurl = \"http://127.0.0.1:{clear}/\"\nuse_h2c = true\n\
+             \n[[route]]\nmodules = [\"pass\"]\n[route.conditions]\npath = \"/pass\"\n\
+             [route.action]\ntype = \"Proxy\"\nurl = \"http://127.0.0.1:{clear}/\"\nuse_h2c = true\n"
+        ));
+        let veil = spawn_config(dir.path(), ports, &config);
+        Env {
+            _dir: dir,
+            veil,
+            ports,
+            gate,
+        }
+    }
+
+    /// 応答ヘッダの段で外部の呼び出しを待つ間に上流がストリームをリセットしても、何も書いていないので 502 を返す
+    /// （空の応答で閉じない）
+    #[test]
+    fn b1354_h1_a_reset_before_anything_is_written_is_a_502() {
+        let env = wasm_env();
+        let mut r = H1Resp::get(&env, "/pause", "head-reset");
+        r.until_close();
+        assert!(
+            r.raw.starts_with(b"HTTP/1.1 502 "),
+            "{:?}\n{}",
+            String::from_utf8_lossy(&r.raw),
+            env.veil.log()
+        );
     }
 }

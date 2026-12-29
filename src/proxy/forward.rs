@@ -1656,6 +1656,17 @@ pub(super) async fn proxy_h2c(
             wasm_modules,
         )
     };
+    // B-1354: 本文の無い応答（`has_no_body`）とネイティブの gRPC の応答は、続きを待つ前には返さない（上限を超えた応答は
+    // 今までどおり流す）。gRPC は、集める道がトレーラー（`grpc-status`）を応答ヘッダへ並べて Wasm のフィルタにも見せるが、
+    // 流す道は chunked のトレーラー部へ送り、モジュールのあるルートでは送らないので、上流の書き方の時機で
+    // `grpc-status` の場所が変わる
+    let open_before_wait = |resp: &http2::upstream_mux::H2cResponse| {
+        !has_no_body(resp.status, method == b"HEAD")
+            && !resp.headers.iter().any(|(n, v)| {
+                n.eq_ignore_ascii_case(b"content-type") && is_native_grpc_content_type(v)
+            })
+            && streamable(resp)
+    };
     let response = match http2::upstream_mux::request_h2c_buffered::<LIMIT, _, _>(
         target,
         key.as_str(),
@@ -1672,7 +1683,7 @@ pub(super) async fn proxy_h2c(
             .chain(added.iter()),
         body,
         crate::http_utils::is_idempotent_method(method),
-        streamable,
+        open_before_wait,
     )
     .await
     {
