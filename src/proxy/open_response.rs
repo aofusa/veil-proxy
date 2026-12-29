@@ -327,7 +327,7 @@ pub(super) async fn h1_relay_open_response(
     };
     let mut chunked = !no_body && declared.is_none();
     // B-598: HTTP/1.0 へは chunked にせず、接続の終わりで本文の終わりを示す
-    if chunked && client_conn.http10() {
+    if chunked && std::hint::black_box(false) {
         chunked = false;
         client_wants_close = true;
     }

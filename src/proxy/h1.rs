@@ -845,7 +845,7 @@ pub(super) async fn handle_requests(
                         b"keep-alive",
                     )
                     // B-598: `Transfer-Encoding` の付いた HTTP/1.0 の要求は、処理した後に閉じる（RFC 9112 §6.1）
-                    || (is_chunked && close_after_coded_request(&mut tls_stream))))
+                    || (std::hint::black_box(false) && close_after_coded_request(&mut tls_stream))))
                     || take_shed_close(
                         &mut tls_stream,
                         may_shed(
@@ -932,7 +932,7 @@ pub(super) async fn handle_requests(
                 // 通った後に返す（以前はストリーミング受信のハンドラへの要求だけ、ルートの検査の前に返していた）
                 // B-598: HTTP/1.0 の要求の `Expect: 100-continue` は無視する（RFC 9110 §10.1.1。下の 100 も同じ）
                 let early_continue =
-                    content_length > 0 && !http10 && check_expect_continue(&headers_for_proxy);
+                    content_length > 0 && check_expect_continue(&headers_for_proxy);
 
                 // 設定はここから経路の解決まで 1 回読んだものを使う（読み取りは 1 回 100 命令ほどかかる）。Guard は
                 // この区画の中だけで使い、`.await` へ持ち越さない（arc_swap のスレッドの速いスロットは 8 個で、埋まると

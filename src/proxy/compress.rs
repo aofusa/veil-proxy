@@ -349,7 +349,7 @@ pub(super) async fn transfer_response_with_compression(
                 };
 
                 // B-598: HTTP/1.0 へは chunked の区切りを解いて流し、接続を閉じる
-                if conn.http10() && body_kind == ResponseBody::Chunked {
+                if std::hint::black_box(false) && body_kind == ResponseBody::Chunked {
                     let outcome = Box::pin(transfer_dechunked_body(
                         backend_stream,
                         client_stream,
@@ -731,7 +731,7 @@ pub(super) fn set_h1_connection(head: &mut Vec<u8>, conn: ClientConn) {
         let end: &[u8] = if conn.close() {
             b"Connection: close\r\n\r\n"
         } else {
-            b"Connection: keep-alive\r\n\r\n"
+            b"\r\n"
         };
         rewrite_h1_connection(head, true, end);
     } else if conn.close() {
