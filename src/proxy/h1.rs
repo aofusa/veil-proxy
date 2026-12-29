@@ -3465,9 +3465,11 @@ fn write_wasm_local_head_h1(
     out.push(b' ');
     out.extend_from_slice(crate::http_utils::status_reason_phrase(resp.status_code).as_bytes());
     out.extend_from_slice(b"\r\n");
+    // B-598: HTTP/1.0 で続ける接続は、モジュールのヘッダに依らず `keep-alive` を書く
+    let keep_alive_10 = conn.http10() && !close;
     for (k, v) in &resp.headers {
         if k.eq_ignore_ascii_case(b"content-length")
-            || (close
+            || ((close || keep_alive_10)
                 && (k.eq_ignore_ascii_case(b"connection") || k.eq_ignore_ascii_case(b"keep-alive")))
         {
             continue;
@@ -3479,6 +3481,8 @@ fn write_wasm_local_head_h1(
     }
     if close {
         out.extend_from_slice(b"Connection: close\r\n");
+    } else if keep_alive_10 {
+        out.extend_from_slice(b"Connection: keep-alive\r\n");
     }
     // F-62: 欠落するとクライアントは接続クローズまでボディを待ち続け、TLS では close_notify 無しの EOF エラーになる
     if !is_bodyless_status(resp.status_code) {
@@ -5038,6 +5042,25 @@ mod b188_wasm_local_response_tests {
             assert_eq!(
                 out, "HTTP/1.1 200 OK\r\nx-a: 1\r\nContent-Length: 5\r\n\r\nhello",
                 "{len}"
+            );
+        }
+    }
+
+    /// B-598: HTTP/1.0 で続ける接続の応答は、モジュールの `Connection` に依らず `keep-alive` を 1 つ書く
+    #[test]
+    fn b598_http10_local_response_says_keep_alive() {
+        let mut r = resp(200);
+        r.headers
+            .push((b"connection".to_vec(), b"keep-alive".to_vec()));
+        for (close, want) in [(false, "keep-alive"), (true, "close")] {
+            let out = super::wasm_local_response_h1(&r, false, ClientConn::new(close, true));
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!(
+                out,
+                format!(
+                    "HTTP/1.1 200 OK\r\nx-a: 1\r\nConnection: {want}\r\n\
+                     Content-Length: 5\r\n\r\nhello"
+                )
             );
         }
     }

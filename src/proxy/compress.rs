@@ -727,10 +727,11 @@ pub(super) fn set_h1_close(head: &mut Vec<u8>) {
 /// 呼び出し側が解く。
 pub(super) fn set_h1_connection(head: &mut Vec<u8>, conn: ClientConn) {
     if conn.http10() {
+        // RFC 9112 付録 C.2.2: HTTP/1.0 で続ける接続は、応答にも `keep-alive` を書く（上流の行には依らない）
         let end: &[u8] = if conn.close() {
             b"Connection: close\r\n\r\n"
         } else {
-            b"\r\n"
+            b"Connection: keep-alive\r\n\r\n"
         };
         rewrite_h1_connection(head, true, end);
     } else if conn.close() {
@@ -1376,6 +1377,25 @@ keep-alive: timeout=5\r\nCONNECTION: Keep-Alive, foo\r\nX-Connection-Id: 7\r\n\r
                 "{lines:?}"
             );
         }
+    }
+
+    /// B-598: HTTP/1.0 の応答ヘッダは `Transfer-Encoding`・`Trailer`・上流の `Connection` を持たず、閉じるか続けるかを書く。
+    /// HTTP/1.1 で続ける接続の応答ヘッダは変えない
+    #[test]
+    fn b598_http10_head_drops_chunk_framing_and_states_the_connection() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nTrailer: X-T\r\n\
+                    Keep-Alive: timeout=5\r\nConnection: keep-alive\r\nX: y\r\n\r\n";
+        for (close, want) in [(false, "keep-alive"), (true, "close")] {
+            let mut head = raw.to_vec();
+            set_h1_connection(&mut head, ClientConn::new(close, true));
+            assert_eq!(
+                String::from_utf8(head).unwrap(),
+                format!("HTTP/1.1 200 OK\r\nX: y\r\nConnection: {want}\r\n\r\n")
+            );
+        }
+        let mut head = raw.to_vec();
+        set_h1_connection(&mut head, ClientConn::new(false, false));
+        assert_eq!(head, raw);
     }
 
     /// B-360: `buffering = "full"` 等の経路の応答ヘッダも閉じるときだけ `Connection: close` になる
