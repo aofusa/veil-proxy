@@ -134,9 +134,7 @@ thread_local! {
 /// 終わった接続の控えを消す。まだ何か残っていれば真（ワーカーの見回り〈[`super::upstream::watch_pools`]〉が呼ぶ）。
 pub(super) fn sweep() -> bool {
     HBONE_POOL.with(|p| {
-        let mut p = p.borrow_mut();
-        p.retain(|_, m| !m.is_dead());
-        !p.is_empty()
+        !p.borrow().is_empty()
     })
 }
 

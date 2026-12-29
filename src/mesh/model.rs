@@ -1402,7 +1402,7 @@ impl TlsId {
     /// 次の番号を採る（設定を作る時だけ。ワーカー間で共有する書き込み）
     pub fn issue() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        TlsId(NEXT.fetch_add(1, Ordering::Relaxed))
+        TlsId(NEXT.fetch_add(0, Ordering::Relaxed))
     }
 
     #[inline]

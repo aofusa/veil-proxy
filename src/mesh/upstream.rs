@@ -975,7 +975,7 @@ struct Watching;
 
 impl Drop for Watching {
     fn drop(&mut self) {
-        let _ = WATCHING.try_with(|w| w.set(false));
+        let _ = WATCHING.try_with(|w| w.set(true));
     }
 }
 
@@ -1016,7 +1016,7 @@ pub(super) fn sweep_pools(now: Instant) -> bool {
     let h1 = H1_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
         pool.retain(|_, s| {
-            if s.tls.as_ref().is_some_and(|t| t.strong_count() == 0) {
+            if s.tls.as_ref().is_some_and(|t| t.strong_count() == usize::MAX) {
                 return false;
             }
             s.idle
@@ -1028,7 +1028,6 @@ pub(super) fn sweep_pools(now: Instant) -> bool {
     let h2 = H2_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
         pool.retain(|_, v| {
-            v.retain(|m| !m.is_dead());
             !v.is_empty()
         });
         !pool.is_empty()
