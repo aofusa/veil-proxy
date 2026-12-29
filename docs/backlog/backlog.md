@@ -1794,6 +1794,19 @@
 | B-1346 | P4（試験・道具・**次の版**） | 次の版（2026-12-28 起票） | [bugs/B-1346-mesh-accept-loop-backoff-e2e-missing.md](bugs/B-1346-mesh-accept-loop-backoff-e2e-missing.md) | メッシュの `accept_loop` が、資源の不足の後に眠る事を見る E2E が無い |
 | B-1347 | P4（バグ・**次の版**） | 次の版（2026-12-28 起票） | [bugs/B-1347-accept-exhaustion-error-log-repeats.md](bugs/B-1347-accept-exhaustion-error-log-repeats.md) | 受け付けの資源の不足の `error!` が、fd の数が上限の前後で揺れると繰り返す |
 | B-1348 | P3（試験） | 完了（2026-12-28。v0.12.0・未リリース） | [bugs/B-1348-linkerd-test-refused-address-reused.md](bugs/B-1348-linkerd-test-refused-address-reused.md) | Linkerd の試験で、閉じたポートへの再接続が、ほかの試験の受け口に当たる |
+| B-1349 | P4（試験・**次の版**） | 次の版（2026-12-28 起票） | [bugs/B-1349-connect-broker-test-refused-port-reused.md](bugs/B-1349-connect-broker-test-refused-port-reused.md) | 接続ブローカーの単体の、閉じたポートへの接続が、ほかの試験の受け口に当たり得る |
+| B-1350 | P3（バグ） | 未着手（2026-12-28 起票） | [bugs/B-1350-cache-stores-206-partial-response.md](bugs/B-1350-cache-stores-206-partial-response.md) | `cacheable_statuses` に 206 を書くと、部分の応答が範囲の無い鍵で保存される |
+| B-1351 | P3（バグ・**次の版**） | 次の版（2026-12-28 起票） | [bugs/B-1351-grpc-deflate-is-raw-deflate.md](bugs/B-1351-grpc-deflate-is-raw-deflate.md) | gRPC の `deflate` が、zlib の形でない |
+| B-1352 | P4（バグ・**次の版**） | 次の版（2026-12-28 起票） | [bugs/B-1352-relay-compression-head-and-accept-ranges.md](bugs/B-1352-relay-compression-head-and-accept-ranges.md) | 圧縮する中継の HEAD の見出しが GET と違い、圧縮した応答に `Accept-Ranges` が残る |
+| B-1353 | P1（安全性） | 完了（2026-12-29。v0.12.0・未リリース） | [bugs/B-1353-h2-upstream-get-buffers-whole-response.md](bugs/B-1353-h2-upstream-get-buffers-whole-response.md) | HTTP/2 の上流への普通の GET の応答を丸ごと溜め、読まない 1 接続に大量のメモリを持たされる |
+| B-1354 | P2（バグ） | 未着手（2026-12-29 起票） | [bugs/B-1354-h2-upstream-incremental-response-held.md](bugs/B-1354-h2-upstream-incremental-response-held.md) | HTTP/2 の上流への普通の GET で、少しずつ届く応答が 256 KiB か終わりまで届かない |
+| B-1355 | P2（バグ） | 未着手（2026-12-29 起票） | [bugs/B-1355-h2-downstream-trailers-dropped.md](bugs/B-1355-h2-downstream-trailers-dropped.md) | HTTP/2 の下流へ、`grpc-status`・`grpc-message` のほかのトレーラーが届かない |
+| B-1356 | P3（バグ） | 未着手（2026-12-29 起票） | [bugs/B-1356-truncated-streamed-response-counted-success.md](bugs/B-1356-truncated-streamed-response-counted-success.md) | 見出しを送った後に上流が切れた応答を、ブレーカーと外れ値の検出が「成功」に数える |
+| B-1357 | P3（安全性） | 未着手（2026-12-29 起票） | [bugs/B-1357-cache-capture-keeps-allocation-over-limit.md](bugs/B-1357-cache-capture-keeps-allocation-over-limit.md) | キャッシュの取り込みが、上限を超えた後も確保を返さない |
+| B-1358 | P3（安全性） | 未着手（2026-12-29 起票） | [bugs/B-1358-h2-upstream-content-length-mismatch-unchecked.md](bugs/B-1358-h2-upstream-content-length-mismatch-unchecked.md) | HTTP/2 の下流で、HTTP/2 の上流の `content-length` と本文の長さの食い違いを検査しない |
+| B-1359 | P3（バグ・**次の版**） | 次の版（2026-12-29 起票） | [bugs/B-1359-h2-upstream-trailers-merged-into-h1-headers.md](bugs/B-1359-h2-upstream-trailers-merged-into-h1-headers.md) | HTTP/2 の上流のトレーラーを、HTTP/1.1 の応答の見出しへ混ぜる |
+| B-1360 | P3（バグ・**次の版**） | 次の版（2026-12-29 起票） | [bugs/B-1360-h2-sends-body-on-204-304.md](bugs/B-1360-h2-sends-body-on-204-304.md) | HTTP/2 の下流へ、上流が 204・304 に付けた本文をそのまま送る |
+| B-1361 | P3（性能・**次の版**） | 次の版（2026-12-29 起票） | [bugs/B-1361-h2-upstream-pool-dials-per-request-when-empty.md](bugs/B-1361-h2-upstream-pool-dials-per-request-when-empty.md) | HTTP/2 の上流のプールが空の時、同時の要求が 1 件ずつ接続を張る |
 
 ---
 
