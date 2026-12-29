@@ -1,5 +1,5 @@
 //! 上流の接続のプール（HTTP/1.1・HTTP/2・HBONE）の試験: ある TLS の設定で張った接続を、別の設定を選んだ要求へ渡さない事
-//! （B-1380・B-1381）と、もう引かれない接続を限られた時間で閉じる事（B-1384）
+//! （B-1380・B-1381）、エンドポイントを持つクラスタへの HBONE のトンネルを断る事（B-1316）、もう引かれない接続を限られた時間で閉じる事（B-1384）
 
 use super::hbone::{self, connect_internal, socketpair};
 use super::model::*;
@@ -7,6 +7,7 @@ use super::refresh_tests::publish_internal;
 use super::route_condition_tests::no_runtime;
 use super::testing::{self, Opts};
 use super::upstream::{h1_put, h1_take, h2_mux, pool_keys, sweep_pools, Picked, UpIo, SWEEP_EVERY};
+use super::wire;
 use crate::http2::frame::{Frame, FrameDecoder, FrameEncoder};
 use crate::http2::settings::defaults;
 use crate::http2::upstream_mux::{UpResp, UpStream};
@@ -280,15 +281,23 @@ impl Tunnels {
 
     /// クラスタを、新しい TLS の設定に替える
     fn update(&self) {
+        self.update_to(ClusterKind::OriginalDst);
+    }
+
+    fn update_to(&self, kind: ClusterKind) {
         let mut cfg = cluster(Some(self.up.tls()), SHORT);
-        cfg.kind = ClusterKind::OriginalDst;
+        cfg.kind = kind;
         cfg.port_override = Some(self.up.addr.port());
         self.slot.cfg.store(Arc::new(Some(Arc::new(cfg))));
     }
 
-    async fn open(&self) -> TcpStream {
+    async fn try_open(&self) -> std::io::Result<TcpStream> {
         let dst = SocketAddr::new(self.up.addr.ip(), 80);
-        connect_internal("main_internal", dst).await.unwrap()
+        connect_internal("main_internal", dst).await
+    }
+
+    async fn open(&self) -> TcpStream {
+        self.try_open().await.unwrap()
     }
 }
 
@@ -324,6 +333,39 @@ fn b1381_tunnel_uses_a_connection_of_the_current_tls_config() {
         for t in [&mut first, &mut second, &mut third] {
             tunnel_echo(t, b"still").await;
         }
+    });
+    publish_internal(None);
+}
+
+/// HBONE: エンドポイントを持つ種類のクラスタ（istiod の二重 HBONE の `inner_connect_originate` は STATIC）へのトンネルは、元の
+/// 宛先へ直に繋がずに断り、警告は 1 回だけ出す。ORIGINAL_DST に替われば張る
+#[test]
+#[serial_test::serial(trust_gen)]
+fn b1316_tunnel_to_a_cluster_with_endpoints_is_refused() {
+    if no_runtime() {
+        return;
+    }
+    crate::runtime::block_on(async {
+        let t = Tunnels::new();
+        wire::take_told();
+        for kind in [
+            ClusterKind::Static,
+            ClusterKind::StrictDns,
+            ClusterKind::Eds,
+        ] {
+            t.update_to(kind);
+            for _ in 0..2 {
+                assert!(t.try_open().await.is_err(), "{kind:?}: a tunnel was opened");
+            }
+        }
+        let told = wire::take_told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        let line = told.first().unwrap();
+        assert!(line.contains("cluster connect_originate"), "{line}");
+        assert!(line.contains("not ORIGINAL_DST"), "{line}");
+        t.update();
+        tunnel_echo(&mut t.open().await, b"one").await;
+        assert_eq!(t.up.accepted(), 1, "a refused tunnel connected");
     });
     publish_internal(None);
 }
