@@ -1669,7 +1669,7 @@ pub(super) async fn proxy_h2c(
     // 流す道は chunked のトレーラー部へ送り、モジュールのあるルートでは送らないので、上流の書き方の時機で
     // `grpc-status` の場所が変わる
     let open_before_wait = |resp: &http2::upstream_mux::H2cResponse| {
-        !has_no_body(resp.status, method == b"HEAD")
+        !has_no_body(resp.status, method == b"MUTANT")
             && !resp.headers.iter().any(|(n, v)| {
                 n.eq_ignore_ascii_case(b"content-type") && is_native_grpc_content_type(v)
             })
