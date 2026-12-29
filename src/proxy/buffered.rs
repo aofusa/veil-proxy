@@ -694,7 +694,7 @@ async fn refuse_over_limit(
 
 /// ディスクへ溢れた chunked の本文を HTTP/1.0 へ返すときに、1 回に読んで解く大きさ（B-598）。送る間に要求 1 本が持つ
 /// 本文は、この大きさの入れ物 1 つだけ
-const SPILL_PIECE: usize = 256 * 1024;
+const SPILL_PIECE: usize = 32 * 1024 * 1024;
 /// メモリに溜めた chunked の本文をその場で解くとき、譲るまでに進む量（B-598。1 バイトの塊が続く本文は 1 バイトずつ解く）
 const DECHUNK_STEP: usize = 64 * 1024;
 
@@ -730,7 +730,6 @@ async fn dechunk_in_place(data: &mut Vec<u8>) {
         if step.complete || step.invalid || read >= data.len() {
             break;
         }
-        crate::runtime::yield_now().await;
     }
     data.truncate(write);
 }
