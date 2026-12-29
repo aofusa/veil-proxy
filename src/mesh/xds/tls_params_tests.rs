@@ -59,11 +59,21 @@ fn listener(
     tls: Option<&[u8]>,
     cert: &str,
 ) -> Result<Arc<crate::mesh::model::DownstreamTls>, String> {
+    listener_with_context(tls, cert, &[])
+}
+
+/// [`listener`] の、`DownstreamTlsContext` の欄 `extra` を足す形
+fn listener_with_context(
+    tls: Option<&[u8]>,
+    cert: &str,
+    extra: &[u8],
+) -> Result<Arc<crate::mesh::model::DownstreamTls>, String> {
     let mut common = tls.map(|t| f(1, t)).unwrap_or_default();
     common.extend(f(6, f(1, cert)));
+    let context = [f(1, common), extra.to_vec()].concat();
     let socket = [
         f(1, "envoy.transport_sockets.tls"),
-        f(3, [f(1, p::T_DOWNSTREAM_TLS), f(2, f(1, common))].concat()),
+        f(3, [f(1, p::T_DOWNSTREAM_TLS), f(2, context)].concat()),
     ]
     .concat();
     let l = p::Listener {
@@ -165,7 +175,13 @@ impl Peer {
     fn provider(self) -> Arc<rustls::crypto::CryptoProvider> {
         let mut p = (**PROVIDER).clone();
         if !self.suites.is_empty() {
-            p.cipher_suites.retain(|s| self.suites.contains(&s.suite()));
+            // `suites` の順を、相手の好みの順にする
+            p.cipher_suites = self
+                .suites
+                .iter()
+                .filter_map(|id| PROVIDER.cipher_suites.iter().find(|s| s.suite() == *id))
+                .copied()
+                .collect();
         }
         if !self.groups.is_empty() {
             p.kx_groups.retain(|g| self.groups.contains(&g.name()));
@@ -257,16 +273,100 @@ fn b1027_inbound_prefers_the_order_of_the_list() {
             C::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
         ),
     ] {
-        let t = params(0, 0, &[first, "ECDHE-ECDSA-AES256-GCM-SHA384"], &[]);
+        // 最大が TLS 1.2 の時だけ一覧の順（TLS 1.3 を許す時はクライアントの順）
+        let t = params(0, 3, &[first, "ECDHE-ECDSA-AES256-GCM-SHA384"], &[]);
         let cfg = listener(Some(&t), "b1027-in-order")
             .unwrap()
             .server_config
             .clone();
+        assert!(cfg.ignore_client_order, "{first}");
         assert_eq!(
             shake(ONLY12.client(&ca), cfg),
             Some((V::TLSv1_2, want)),
             "{first}"
         );
+    }
+}
+
+/// `prefer_client_ciphers` が真なら、最大が TLS 1.2 の一覧でもクライアントの順（偽と指定なしは一覧の順）
+#[test]
+fn b1027_prefer_client_ciphers_keeps_the_client_order() {
+    let ca = inbound_pki("b1027-in-prefer", 0x1027_000a);
+    let t = params(
+        0,
+        3,
+        &[
+            "ECDHE-ECDSA-AES128-GCM-SHA256",
+            "ECDHE-ECDSA-CHACHA20-POLY1305",
+        ],
+        &[],
+    );
+    let prefers_chacha = Peer {
+        suites: &[
+            C::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+            C::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        ],
+        ..ONLY12
+    };
+    for (extra, want) in [
+        (n(11, 1), C::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256),
+        (n(11, 0), C::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256),
+        (Vec::new(), C::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256),
+    ] {
+        let cfg = listener_with_context(Some(&t), "b1027-in-prefer", &extra)
+            .unwrap()
+            .server_config
+            .clone();
+        assert_eq!(
+            shake(prefers_chacha.client(&ca), cfg),
+            Some((V::TLSv1_2, want)),
+            "{extra:?}"
+        );
+    }
+}
+
+/// 一覧は許す集合で、TLS 1.3 を許す構成では、選ぶ順はクライアントの順のまま（TLS 1.2 も TLS 1.3 も）
+#[test]
+fn b1027_inbound_keeps_the_client_order_when_tls13_is_allowed() {
+    let ca = inbound_pki("b1027-in-client-order", 0x1027_0009);
+    let t = params(
+        0,
+        0,
+        &[
+            "ECDHE-ECDSA-AES128-GCM-SHA256",
+            "ECDHE-ECDSA-CHACHA20-POLY1305",
+        ],
+        &[],
+    );
+    let tls = listener(Some(&t), "b1027-in-client-order").unwrap();
+    // クライアントの順は、一覧の順とも提供者の順とも違う
+    let prefers_chacha12 = Peer {
+        suites: &[
+            C::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+            C::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        ],
+        ..ONLY12
+    };
+    let prefers_chacha13 = Peer {
+        suites: &[
+            C::TLS13_CHACHA20_POLY1305_SHA256,
+            C::TLS13_AES_128_GCM_SHA256,
+            C::TLS13_AES_256_GCM_SHA384,
+        ],
+        ..ONLY13
+    };
+    for cfg in [&tls.server_config, &tls.server_config_no_alpn] {
+        assert!(!cfg.ignore_client_order);
+        assert_eq!(
+            shake(prefers_chacha12.client(&ca), cfg.clone()),
+            Some((V::TLSv1_2, C::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256))
+        );
+        assert_eq!(
+            shake(prefers_chacha13.client(&ca), cfg.clone()),
+            Some((V::TLSv1_3, C::TLS13_CHACHA20_POLY1305_SHA256))
+        );
+        // 一覧に無い TLS 1.2 のスイートだけのクライアントは断られる
+        assert_eq!(shake(AES256_12.client(&ca), cfg.clone()), None);
     }
 }
 
@@ -311,17 +411,25 @@ fn b1027_unsupported_list_entries_never_widen_the_allowed_set() {
     );
 }
 
-/// 一覧に使えるスイートが 1 つも無ければ、TLS 1.2 を止める
+/// 一覧に使えるスイートが 1 つも無ければ、TLS 1.2 を止める。止めた事は警告に出す（空の一覧は、捨てた名前が無くても）
 #[test]
 fn b1027_list_without_a_usable_suite_disables_tls12() {
     let ca = inbound_pki("b1027-in-none", 0x1027_0004);
-    let t = params(0, 0, &["AES128-GCM-SHA256"], &[]);
-    let cfg = listener(Some(&t), "b1027-in-none")
-        .unwrap()
-        .server_config
-        .clone();
-    assert_eq!(shake(ONLY12.client(&ca), cfg.clone()), None);
-    assert!(shake(ANY.client(&ca), cfg).is_some_and(|(v, _)| v == V::TLSv1_3));
+    for list in ["AES128-GCM-SHA256", "", ":, "] {
+        let t = params(0, 0, &[list], &[]);
+        let _ = crate::mesh::wire::take_told();
+        let cfg = listener(Some(&t), "b1027-in-none")
+            .unwrap()
+            .server_config
+            .clone();
+        let told = crate::mesh::wire::take_told();
+        assert!(
+            told.iter().any(|l| l.contains("TLS 1.2 is turned off")),
+            "{list:?}: {told:?}"
+        );
+        assert_eq!(shake(ONLY12.client(&ca), cfg.clone()), None);
+        assert!(shake(ANY.client(&ca), cfg).is_some_and(|(v, _)| v == V::TLSv1_3));
+    }
 }
 
 #[test]
@@ -442,12 +550,12 @@ fn b1027_unenforceable_params_are_refused() {
         (
             "unknown minimum",
             params(7, 0, &[], &[]),
-            "tls_minimum_protocol_version = 7",
+            "tls_minimum_protocol_version 7",
         ),
         (
             "unknown maximum",
             params(0, 9, &[], &[]),
-            "tls_maximum_protocol_version = 9",
+            "tls_maximum_protocol_version 9",
         ),
         (
             "signature algorithms",

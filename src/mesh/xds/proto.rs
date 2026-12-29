@@ -2073,12 +2073,14 @@ pub struct FaultAbort {
 #[wire(warn(8, "ocsp_staple_policy"))]
 #[wire(warn(9, "full_scan_certs_on_sni_mismatch"))]
 #[wire(warn(10, "disable_stateful_session_resumption"))]
-#[wire(warn(11, "prefer_client_ciphers"))]
 pub struct DownstreamTlsContext {
     #[prost(message, optional, tag = "1")]
     pub common_tls_context: Option<CommonTlsContext>,
     #[prost(message, optional, tag = "2")]
     pub require_client_certificate: Option<BoolValue>,
+    /// 真なら、`tls_params` のスイートの一覧が在っても、受け側はクライアントの順で選ぶ
+    #[prost(bool, tag = "11")]
+    pub prefer_client_ciphers: bool,
 }
 
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
@@ -2124,17 +2126,19 @@ pub struct CommonTlsContext {
     pub custom_handshaker: Option<Unparsed>,
 }
 
-/// TLS の版・暗号スイート・鍵交換の群の指定（B-1027）。`compliance_policies`（6）など、ほかの欄は守れないので
-/// 宣言せず、在れば拒否する
+/// TLS の版・暗号スイート・鍵交換の群の指定（B-1027）。ほかの欄は守れないので、在れば拒否する。`compliance_policies`
+/// は絞りを強める指定なので `deny` で宣言し、当てた版を残さずに閉じる（宣言の無い番号は、当てた版が在れば残る）
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
+#[wire(deny(6, "compliance_policies"))]
 pub struct TlsParameters {
-    /// `TlsProtocol`（0 = `TLS_AUTO`・1 = 1.0・2 = 1.1・3 = 1.2・4 = 1.3）
+    /// `TlsProtocol`（0 = `TLS_AUTO`・1 = 1.0・2 = 1.1・3 = 1.2・4 = 1.3）。範囲の外の値は、ここで指摘せず
+    /// `tls_restriction` が断る（指摘すると、当てた版が残る側になる）
     #[prost(int32, tag = "1")]
-    #[wire(values(0..=4))]
+    #[wire(values(any, "checked in tls_restriction"))]
     pub tls_minimum_protocol_version: i32,
     #[prost(int32, tag = "2")]
-    #[wire(values(0..=4))]
+    #[wire(values(any, "checked in tls_restriction"))]
     pub tls_maximum_protocol_version: i32,
     #[prost(string, repeated, tag = "3")]
     pub cipher_suites: Vec<String>,

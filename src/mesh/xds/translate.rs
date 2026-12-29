@@ -786,9 +786,11 @@ fn dropped_names(field: &str, names: &[&str]) {
 
 /// `tls_params` から rustls の構成の絞り（B-1027）。`None` = 絞りなし（指定の無い時と同じ構成）。守れない指定は誤り
 /// （NACK）。一覧は許す物の並びなので、使えない名前は捨ててよい（名指しの無い物は増えない）。除く指定（`!`・`-`）は、
-/// 捨てると許す範囲が広がるので断る。制御のスレッドで、訳す時にだけ呼ぶ。
+/// 捨てると許す範囲が広がるので断る。`prefer_client_ciphers` は受け側の欄（真なら、一覧の順でなくクライアントの順）。
+/// 制御のスレッドで、訳す時にだけ呼ぶ。
 fn tls_restriction(
     params: Option<&p::TlsParameters>,
+    prefer_client_ciphers: bool,
 ) -> R<Option<crate::mesh::identity::TlsRestriction>> {
     use crate::mesh::identity::{TlsRestriction, PROVIDER};
     static TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
@@ -828,7 +830,8 @@ fn tls_restriction(
     let mut provider = (**PROVIDER).clone();
 
     // `cipher_suites` は TLS 1.2 だけに効く（TLS 1.3 のスイートは変えない）
-    let mut server_order = false;
+    let mut listed_only = false;
+    let mut tls12_off = false;
     let mut dropped = Vec::new();
     if tls12 && !t.cipher_suites.is_empty() {
         let mut listed: Vec<rustls::SupportedCipherSuite> = Vec::new();
@@ -853,8 +856,9 @@ fn tls_restriction(
                 return Err("tls_params.cipher_suites: none of the listed suites is supported, and TLS 1.3 is not allowed".into());
             }
             tls12 = false;
+            tls12_off = true;
         } else {
-            server_order = true;
+            listed_only = true;
             provider.cipher_suites.extend(listed);
         }
     }
@@ -882,8 +886,19 @@ fn tls_restriction(
 
     dropped_names("cipher_suites", &dropped);
     dropped_names("ecdh_curves", &unknown_curves);
+    if tls12_off {
+        // 捨てた名前の行だけでは、TLS 1.2 のクライアントが断られる理由が分からない（空の一覧は捨てた名前も無い）
+        wire::tell_once(
+            "[mesh] tls_params.cipher_suites: no listed name is supported, so TLS 1.2 is turned off (TLS 1.3 only)"
+                .to_string(),
+        );
+    }
+    // rustls の `ignore_client_order` は版ごとに分けられず、立てると TLS 1.3 の選び方まで veil の順に変わる（指定に無い変化で、
+    // 暗号の費用が増え得る）。TLS 1.2 のスイートは全部 ECDHE + AEAD で、クライアントの順でも許す集合の中からしか選ばれないので、
+    // TLS 1.3 を許す時は、一覧を許す集合としてだけ効かせる
+    let server_order = listed_only && !max13 && !prefer_client_ciphers;
     let versions = match (tls12, max13) {
-        (true, true) if !server_order && t.ecdh_curves.is_empty() => return Ok(None),
+        (true, true) if !listed_only && t.ecdh_curves.is_empty() => return Ok(None),
         (true, true) => rustls::DEFAULT_VERSIONS,
         (true, false) => TLS12_ONLY,
         (false, _) => TLS13_ONLY,
@@ -898,7 +913,7 @@ fn tls_restriction(
 fn downstream_tls(ctx: &p::DownstreamTlsContext) -> R<Arc<DownstreamTls>> {
     let common = ctx.common_tls_context.clone().unwrap_or_default();
     let (cert, roots, sans, _lease) = common_tls(&common)?;
-    let restriction = tls_restriction(common.tls_params.as_ref())?;
+    let restriction = tls_restriction(common.tls_params.as_ref(), ctx.prefer_client_ciphers)?;
     let cert_name = cert.unwrap_or_else(|| "default".to_string());
     let require = ctx
         .require_client_certificate
@@ -952,7 +967,7 @@ fn downstream_tls(ctx: &p::DownstreamTlsContext) -> R<Arc<DownstreamTls>> {
 pub fn upstream_tls(ctx: &p::UpstreamTlsContext, auto_sni: bool) -> R<Arc<UpstreamTls>> {
     let common = ctx.common_tls_context.clone().unwrap_or_default();
     let (cert, roots, sans, _lease) = common_tls(&common)?;
-    let restriction = tls_restriction(common.tls_params.as_ref())?;
+    let restriction = tls_restriction(common.tls_params.as_ref(), false)?;
     // B-1025: SNI の名前での SAN の検査。SAN の条件の無い検証は SNI の名前を検査するので、信頼アンカーと SNI が在れば
     // そのまま効く（IP の名前も検査する）。効かない形は拒否する（以前は読まなかった）
     let by_sni = ctx.auto_sni_san_validation;
@@ -3242,6 +3257,7 @@ mod tests {
         let downstream = |require: bool| p::DownstreamTlsContext {
             common_tls_context: Some(ctx(Default::default())),
             require_client_certificate: Some(p::BoolValue { value: require }),
+            ..Default::default()
         };
         assert!(downstream_tls(&downstream(true)).is_err());
     }

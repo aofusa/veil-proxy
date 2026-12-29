@@ -137,12 +137,14 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
     Istio の既定）は、クライアントの書いた転送系のヘッダを信頼しません。フィルタの前に、
     `x-forwarded-proto` を実際の接続の方式で置き換え、
     `x-real-ip`・`Forwarded`・`x-envoy-external-address`・`x-envoy-internal` を捨てます。
-    `numTrustedProxies` が 1 以上なら、受けたまま渡します。
+    `numTrustedProxies` が 1 以上なら、この名前のヘッダは受けたまま渡します。
   - veil が上流へ送るときに消す・付ける要求ヘッダは、大文字小文字や区切りの字だけが違う名前
     （`x-forwarded-client-cert` に対する `x_forwarded_client_cert`・`x.forwarded.client.cert`）も消し、その値は使いません。
     多くのアプリケーションサーバが同じ変数として読むためです。対象は `x-forwarded-client-cert`・`x-forwarded-for`・
-    `x-envoy-peer-metadata`・`x-envoy-peer-metadata-id`・`x-envoy-attempt-count`・`x-forwarded-proto`（Linkerd を除く）・
-    `l5d-client-id` と `l5d-orig-proto`（Linkerd）、手前に信頼するプロキシの無いゲートウェイでは上に挙げた転送系のヘッダです。
+    `x-envoy-peer-metadata`・`x-envoy-peer-metadata-id`・`x-envoy-attempt-count`・`l5d-client-id` と `l5d-orig-proto`
+    （Linkerd）です。転送系の `x-forwarded-proto`・`x-real-ip`・`x-envoy-external-address`・`x-envoy-internal` の別名は、
+    本来の名前のヘッダを渡す構成でも、どの受け口でも（Linkerd でも）消します。JWT の出力先に、この別名
+    （`x_real_ip` など）は指定できません（拒否します）。
   - 評価できない値（UTF-8 でないヘッダと正規表現、読めない `X-Forwarded-For` の項目）は、一致とも不一致とも決めません。
     認可では、ほかの条件だけで結果が決まる要求は、そのとおりに扱います。結果がその値に依って変わる要求だけを 403 で
     断り、規則を書いた順やポリシーの名前には依りません。ルートは上から順に見て、一致するかを決められないルートに
@@ -390,9 +392,22 @@ init コンテナ（`linkerd-init`）も同じイメージで動くので、veil
 - TLS の秘密の証明書・秘密鍵の `watched_directory` は、警告して無視します（検証コンテキストの物は拒否します）。veil は
   ディレクトリの変化を見張らず、新しい SDS の応答が届いた時か再起動で、ファイルを読み直します。TLS の秘密の失効リストの
   ファイルは、今までどおり約 5 秒ごとに変化を確かめます。
-- 効かない設定が在ります。TLS の最小の版と暗号スイート（Gateway の `minProtocolVersion`・`cipherSuites`）と、リスナの 2 つ目
-  以降のアドレス（`additional_addresses`）は、警告をログに出すだけです。`connection_limit` のネットワークフィルタは、何も
-  出さずに読み飛ばします。
+- 効かない設定が在ります。リスナの 2 つ目以降のアドレス（`additional_addresses`）は、警告をログに出すだけです。
+  `connection_limit` のネットワークフィルタは、何も出さずに読み飛ばします。
+- 制御プレーンが指定する TLS の版・暗号スイート・鍵交換の群（Gateway の `minProtocolVersion`・`maxProtocolVersion`・
+  `cipherSuites` など）は、受け口と上流の両方の TLS に効きます。veil が話すのは TLS 1.2 と 1.3 なので、1.2 より古い最小の版は
+  1.2 からになります。暗号スイートの一覧が絞るのは TLS 1.2 だけです。対応しない名前は警告して無視し、使える物が残らなければ
+  TLS 1.2 を止めます（警告します）。リスナが一覧の順でスイートを選ぶのは、最大の版が TLS 1.2 で `prefer_client_ciphers` が
+  指定されていない時だけです。TLS 1.3 を許す時はクライアントの順で選び、一覧は受けるスイートを絞るだけです。群は
+  `X25519`・`P-256`・`P-384`・`X25519MLKEM768` です。
+- 次の TLS の指定は拒否（NACK）します。その指定を持つリスナのフィルタチェーンは閉じ、クラスタは 503 を返します
+  （前の版は残りません）:
+  - 暗号スイートの一覧の除く指定（`!`・`-`）
+  - 署名アルゴリズムの一覧（`signature_algorithms`）
+  - `compliance_policies`
+  - 最大の版が TLS 1.1 以下・veil の知らない版の値・最小が最大より上
+  - veil が使える群の無い群の一覧
+  - TLS 1.3 を許さず、対応する名前の無い暗号スイートの一覧
 - Linkerd では、ルートのフィルタの値が検査に通らない時は、その規則だけを 500 にします。ポリシー全体を読めなくする失敗は、
   最初のポリシーでも更新でも、通るポリシーが届くまで、そのポート・宛先への接続を断ります。
 - veil が読めない・検査しない検証の設定は拒否（NACK）します（検証なしの接続にはしません）。拒否した SDS の秘密は前の秘密の

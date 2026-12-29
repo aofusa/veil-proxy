@@ -22,13 +22,15 @@
 - 手前にプロキシの無い受け口（`replace_forwarding_headers`）: `x-forwarded-proto`・`x-real-ip`・`forwarded`・
   `x-envoy-external-address`・`x-envoy-internal`。
 - 上流へ送る時（`upstream_request_headers`。HTTP/1.1・HTTP/2・ミラー）: `x-forwarded-client-cert`・`x-envoy-peer-metadata`・
-  `x-envoy-peer-metadata-id`・`x-envoy-attempt-count`・`x-forwarded-for`・`x-forwarded-proto`（Linkerd を除く）・
-  `l5d-client-id`・`l5d-orig-proto`（Linkerd）。
+  `x-envoy-peer-metadata-id`・`x-envoy-attempt-count`・`l5d-client-id`・`l5d-orig-proto`（Linkerd）。
+  転送のヘッダ（`ALIASES_REMOVED_HEADERS`: `x-forwarded-for`・`x-forwarded-proto`・`x-real-ip`・`x-envoy-external-address`・
+  `x-envoy-internal`）の別名は、受け口の種類・`numTrustedProxies`・Linkerd に依らず消す（本物の名前の扱いは変えない）。
+- JWT の出力ヘッダに、後の 4 つ（`x-forwarded-proto` 以下）の別名を書いた設定は断る（検証した値がここで消えるため）。
 - 応答のヘッダ・ルートの照合・認可の条件のヘッダ名の比べ方は変えていない。
 
 ## 試験と確かめ
 
-単体 `b1056_`（`src/mesh/l7.rs`）5 本。直す前は 3 本が赤（probe 52456416631）、別名の値を本物として読む変異でも 3 本が赤
+単体 `b1056_`（`src/mesh/l7.rs` 6 本・`src/mesh/jwt.rs` 1 本）。直す前は 3 本が赤（probe 52456416631）、別名の値を本物として読む変異でも 3 本が赤
 （52457384148）。直した後は `repeat=20`（io_uring 52458543733・epoll 52457096928）、lib の全部（52457101247）、
 `mesh_istio_fixtures`（52457797198）、clippy 3 組（52456603791・52458138121・52458142312）、doc（52458548568）が緑。
 各アプリのサーバの `_` の扱いと、kind の E2E は確かめていない。

@@ -168,7 +168,7 @@ fn istio_sidecar_secret_references_wait_without_a_bound() {
 }
 
 /// B-1027: istiod がサイドカーの受け口へ出す `tls_params` の TLS 1.2 のスイートの一覧が、受け口の rustls の構成に
-/// 効く。rustls に無い 2 つ（静的 RSA）は捨てる
+/// 効く。rustls に無い 2 つ（静的 RSA）は捨てる。最大が TLS 1.3 なので、選ぶ順はクライアントの順のまま
 #[test]
 fn istio_inbound_tls_params_limit_the_tls12_suites() {
     use rustls::CipherSuite as C;
@@ -202,7 +202,7 @@ fn istio_inbound_tls_params_limit_the_tls12_suites() {
                     ],
                     "{v}"
                 );
-                assert!(cfg.ignore_client_order, "{v}");
+                assert!(!cfg.ignore_client_order, "{v}");
             }
         }
     }

@@ -931,7 +931,7 @@ pub struct TlsRestriction {
     /// [`PROVIDER`] の写しの、スイートと群を絞った物
     pub provider: Arc<CryptoProvider>,
     pub versions: &'static [&'static rustls::SupportedProtocolVersion],
-    /// 受け側がスイートを一覧の順で選ぶ（`ignore_client_order`）
+    /// 受け側がスイートを一覧の順で選ぶ（`ignore_client_order`）。TLS 1.3 を許さない時だけ立てる（版ごとに分けられない）
     pub server_order: bool,
 }
 

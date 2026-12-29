@@ -289,6 +289,7 @@ fn requirement(r: &JwtRequirement) -> Result<Requirement, String> {
 /// - ヘッダの名前でない物
 /// - 要求の区切りや接続に関わる名前（クライアントの値を消す対象なので、`host`・`content-length` 等を許すと要求が壊れる）
 /// - 後の段が消す・付け直す・値を足す名前（検証した値がアプリへ届かない。[`super::l7::REWRITTEN_REQUEST_HEADERS`]）
+/// - 後の段が別名を消すヘッダの別名（`x_real_ip` など。[`super::l7::ALIASES_REMOVED_HEADERS`]。本物の名前は通る）
 ///
 /// 消す側（[`JwtCfg::apply_headers`]）が別名も消すので、断る側も別名（`content_length` など）で比べる
 fn output_header(provider: &str, name: &str, all: &mut Vec<Bytes>) -> Result<Bytes, String> {
@@ -303,9 +304,15 @@ fn output_header(provider: &str, name: &str, all: &mut Vec<Bytes>) -> Result<Byt
         || dashed == b"content-length"
         || super::httpcore::is_hop_by_hop(&dashed)
         || super::l7::REWRITTEN_REQUEST_HEADERS.contains(&&dashed[..])
+        // B-1056: 本物の名前は通るが、別名は上流へ送る直前に消えるヘッダ
+        || super::l7::ALIASES_REMOVED_HEADERS
+            .iter()
+            .any(|h| super::l7::is_alias_of(n.as_bytes(), h))
     {
         return Err(format!(
-            "jwt provider {provider}: {name:?} cannot be used as an output header"
+            "jwt provider {}: \"{}\" cannot be used as an output header",
+            crate::config::shown(provider),
+            crate::config::shown(name)
         ));
     }
     let n = Bytes::from(n);
@@ -1460,6 +1467,40 @@ mod tests {
             jwt_requirement::Type::ExtractOnlyWithoutValidation(p::Unparsed {})
         )
         .is_err());
+    }
+
+    /// B-1056: 上流へ送る直前に別名を消すヘッダの別名は、出力ヘッダにできない（検証した値が黙って消える）。本物の名前は通る
+    #[test]
+    fn b1056_output_header_aliases_of_forwarding_headers_are_rejected() {
+        let with = |payload: &str, claims: &[(&str, &str)]| {
+            let req = jwt_requirement::Type::ProviderName("a".into());
+            translate(&any(&JwtAuthentication {
+                providers: [("a".to_string(), provider("a", "", payload, claims))].into(),
+                rules: vec![rule("/", need(req))],
+                ..Default::default()
+            }))
+        };
+        for bad in [
+            "X_Forwarded_Proto",
+            "x.forwarded.proto",
+            "x_real_ip",
+            "X_Envoy_External_Address",
+            "x_envoy_internal",
+        ] {
+            let e = with(bad, &[]).err().unwrap_or_else(|| panic!("{bad}"));
+            assert!(e.contains(bad), "{e}");
+            assert!(with("", &[(bad, "sub")]).is_err(), "claim {bad:?}");
+        }
+        for good in [
+            "X-Forwarded-Proto",
+            "x-real-ip",
+            "x-envoy-external-address",
+            "x-envoy-internal",
+            "x_real_ips",
+        ] {
+            assert!(with(good, &[]).is_ok(), "payload {good:?}");
+            assert!(with("", &[(good, "sub")]).is_ok(), "claim {good:?}");
+        }
     }
 
     /// B-1020: payload のヘッダはトークンの payload の部分そのもの。詰める設定なら 4 の倍数まで `=` を足す
