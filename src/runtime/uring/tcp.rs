@@ -22,7 +22,9 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::runtime::buf::{IoBuf, IoBufMut};
+#[cfg(feature = "http2")]
+use crate::runtime::buf::WriteBatch;
+use crate::runtime::buf::{IoBuf, IoBufMut, BATCH_IOV};
 use crate::runtime::executor::{
     alloc_op, cancel_op, detach_op, peek_op_result, remove_op, set_op_waker, take_op_result,
     with_ring, OpGuard,
@@ -653,6 +655,41 @@ impl TcpStream {
             }
         }
         (Ok(()), a, b)
+    }
+
+    /// `batch` を全量書き込む（B-1363: SENDMSG の scatter-gather。部分送信は、書けた分の後ろから iovec を組み直して
+    /// 続ける。本文は写さない）。`batch` は返すので、入れ物を使い回せる
+    #[cfg(feature = "http2")]
+    pub(crate) async fn write_all_batch(&self, batch: WriteBatch) -> (io::Result<()>, WriteBatch) {
+        let total = batch.total();
+        let mut sent = 0usize;
+        let mut batch = batch;
+        while sent < total {
+            let (res, returned) = SendBatchFuture {
+                fd: self.fd,
+                batch: Some(batch),
+                skip: sent,
+                state: None,
+                user_data: 0,
+                submitted: false,
+            }
+            .await;
+            batch = returned;
+            match res {
+                Ok(0) => {
+                    return (
+                        Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "sendmsg returned zero",
+                        )),
+                        batch,
+                    );
+                }
+                Ok(n) => sent += n,
+                Err(e) => return (Err(e), batch),
+            }
+        }
+        (Ok(()), batch)
     }
 
     /// 読み取り可能になるまで待つ（POLL_ADD POLLIN）
@@ -1360,7 +1397,8 @@ impl<T: IoBuf> Drop for WriteFuture<T> {
 /// ならない。`Box` によりヒープ上でアドレスを固定し、Future の drop 時（B-07 ガード）には
 /// バッファとまとめて detach ガードへ移して CQE 到着まで延命する。
 struct SendMsgState {
-    iovecs: [libc::iovec; 2],
+    /// 2 バッファの書き込みは先頭の 2 個だけを使う。束の書き込み（B-1363）は [`BATCH_IOV`] まで使う
+    iovecs: [libc::iovec; BATCH_IOV],
     msghdr: libc::msghdr,
 }
 
@@ -1538,6 +1576,114 @@ impl<A: IoBuf, B: IoBuf> Drop for SendMsgFuture<A, B> {
                     self.user_data,
                     OpGuard::Cleanup(Box::new(move |_res| {
                         drop(bufs);
+                        release_sendmsg_state(state);
+                    })),
+                );
+            }
+        }
+    }
+}
+
+/// [`SendMsgFuture`] の束の版（B-1363: `WriteBatch` の区切りを 1 回の SENDMSG で送る）。メモリ安全性は同じ
+/// （`msghdr`・`iovec` は `Box`、各バッファは `batch` が持ち、in-flight のまま drop されたら両方を detach ガードへ移す）。
+/// `batch` の中身は submit 後に触らない（`Vec` の容量も伸びないので、指すアドレスは変わらない）
+#[cfg(feature = "http2")]
+struct SendBatchFuture {
+    fd: RawFd,
+    batch: Option<WriteBatch>,
+    skip: usize,
+    state: Option<Box<SendMsgState>>,
+    user_data: u64,
+    submitted: bool,
+}
+
+#[cfg(feature = "http2")]
+impl Future for SendBatchFuture {
+    type Output = (io::Result<usize>, WriteBatch);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SendBatchFuture は自己参照を持たない（`Unpin`）
+        let this = self.get_mut();
+
+        if !this.submitted {
+            let mut state = acquire_sendmsg_state();
+            let batch = this
+                .batch
+                .as_ref()
+                .expect("SendBatchFuture polled after completion");
+            let mut iov_count = 0usize;
+            for (iov, part) in state.iovecs.iter_mut().zip(batch.slices_from(this.skip)) {
+                *iov = libc::iovec {
+                    iov_base: part.as_ptr() as *mut libc::c_void,
+                    iov_len: part.len(),
+                };
+                iov_count += 1;
+            }
+
+            // SAFETY: msghdr は整数とポインタだけの POD で、全ビット 0（NULL・長さ 0）が有効な初期値。ポインタは直後に設定する。
+            state.msghdr = unsafe { std::mem::zeroed() };
+            state.msghdr.msg_iov = state.iovecs.as_mut_ptr();
+            // msg_iovlen はターゲットにより型が異なる（glibc: usize / musl: c_int）
+            state.msghdr.msg_iovlen = iov_count as _;
+
+            let user_data = alloc_op();
+            this.user_data = user_data;
+
+            let fd = this.fd;
+            let msghdr_ptr = &state.msghdr as *const libc::msghdr as u64;
+            let acquired = with_ring(|ring| {
+                if let Some(sqe) = ring.get_sqe_or_submit() {
+                    sqe.opcode = IORING_OP_SENDMSG;
+                    sqe.fd = fd;
+                    sqe.addr_or_splice_off_in = msghdr_ptr;
+                    sqe.len = 1;
+                    sqe.op_flags = libc::MSG_NOSIGNAL as u32;
+                    sqe.user_data = user_data;
+                    true
+                } else {
+                    false
+                }
+            });
+            this.state = Some(state);
+
+            if !acquired {
+                // B-24: SQ/CQ 枯渇で SQE を確保できず。[`SendMsgFuture`] と同じく WouldBlock で失敗する
+                remove_op(user_data);
+                release_sendmsg_state(this.state.take().expect("state present on SQ-full"));
+                let batch = this.batch.take().expect("batch present on SQ-full");
+                return Poll::Ready((Err(io::Error::from(io::ErrorKind::WouldBlock)), batch));
+            }
+
+            this.submitted = true;
+        }
+
+        match take_op_result(this.user_data) {
+            Some(n) => {
+                release_sendmsg_state(this.state.take().expect("state present at completion"));
+                let batch = this.batch.take().expect("batch present at completion");
+                if n < 0 {
+                    Poll::Ready((Err(io::Error::from_raw_os_error(-n)), batch))
+                } else {
+                    Poll::Ready((Ok(n as usize), batch))
+                }
+            }
+            None => {
+                set_op_waker(this.user_data, cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+#[cfg(feature = "http2")]
+impl Drop for SendBatchFuture {
+    fn drop(&mut self) {
+        if self.submitted {
+            if let (Some(batch), Some(state)) = (self.batch.take(), self.state.take()) {
+                detach_op(
+                    self.user_data,
+                    OpGuard::Cleanup(Box::new(move |_res| {
+                        drop(batch);
                         release_sendmsg_state(state);
                     })),
                 );
@@ -2128,6 +2274,44 @@ mod tests {
         assert_eq!(received.len(), expected.len());
         assert_eq!(
             received, expected,
+            "byte order must be preserved across short writes"
+        );
+    }
+
+    /// B-1363: 前置き・複数の本文の断片・後置きが順序どおりに全量届く（送信バッファを超える大きさで、部分書きも通る。
+    /// iovec の本数の上限を超える断片の数も送り切る）
+    #[cfg(feature = "http2")]
+    #[test]
+    fn b1363_write_all_batch_sends_every_part_in_order() {
+        if !io_uring_available() {
+            eprintln!(
+                "io_uring unavailable; skipping b1363_write_all_batch_sends_every_part_in_order"
+            );
+            return;
+        }
+        let (addr, handle) = spawn_sink_server();
+
+        let body: Vec<bytes::Bytes> = (0..13u8)
+            .map(|i| bytes::Bytes::from(vec![i; 512 * 1024 + usize::from(i)]))
+            .collect();
+        let batch = crate::runtime::buf::WriteBatch {
+            head: b"head".to_vec(),
+            body,
+            tail: b"\r\n",
+        };
+        let expected: Vec<u8> = batch.slices_from(0).flatten().copied().collect();
+
+        crate::runtime::block_on(async move {
+            let stream = TcpStream::connect(addr).await.expect("connect");
+            let (res, batch) = stream.write_all_batch(batch).await;
+            res.expect("write_all_batch");
+            assert_eq!(batch.body.len(), 13, "the batch comes back");
+        });
+
+        let received = handle.join().expect("join");
+        assert_eq!(received.len(), expected.len());
+        assert!(
+            received == expected,
             "byte order must be preserved across short writes"
         );
     }

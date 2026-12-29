@@ -22,10 +22,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const KIB: usize = 1024;
-const MIB: usize = 1024 * KIB;
+pub(super) const KIB: usize = 1024;
+pub(super) const MIB: usize = 1024 * KIB;
 /// 流し始める境（`upstream_mux::RELAY_THRESHOLD`）
-const T: usize = 256 * KIB;
+pub(super) const T: usize = 256 * KIB;
 /// 本文の繰り返しの周期（フレーム・チャネル・境の大きさの倍数にしない）
 const PERIOD: usize = MIB + 7;
 
@@ -43,7 +43,7 @@ fn block() -> Vec<u8> {
 }
 
 /// `body` が、上流の送る `len` バイトの本文と同じか（違えば、違いの場所）
-fn check_body(body: &[u8], len: usize) -> Result<(), String> {
+pub(super) fn check_body(body: &[u8], len: usize) -> Result<(), String> {
     if body.len() != len {
         return Err(format!("{} of {len} body bytes arrived", body.len()));
     }
@@ -260,10 +260,10 @@ fn spawn_headless_upstream() -> u16 {
     port
 }
 
-struct Env {
+pub(super) struct Env {
     _dir: tempfile::TempDir,
-    veil: VeilProcess,
-    ports: Ports,
+    pub(super) veil: VeilProcess,
+    pub(super) ports: Ports,
     seen: Arc<Seen>,
 }
 
@@ -278,7 +278,7 @@ fn push_route(config: &mut String, head: &str, path: &str, url: &str, extra: &st
 /// `/h2c`・`/tls`（上流の形）と、h2c の上流への `/zip`（圧縮）・`/full`（`buffering = "full"`）・`/cache-1`〜`/cache-3`・
 /// `/sie-h2`・`/sie-h1`（stale-if-error）、`X-Secret` を消す `/strip`・`/strip-tls`（`http2 = "on"`）、見出しの無い上流の
 /// `/raw`
-fn env() -> Env {
+pub(super) fn env() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_self_signed(dir.path());
     let seen = Arc::new(Seen::default());
@@ -429,7 +429,7 @@ allow_send_local_response = true
     }
 }
 
-fn get(env: &Env, proto: Proto, path: &str, len: usize, flags: &str) -> HttpResponse {
+pub(super) fn get(env: &Env, proto: Proto, path: &str, len: usize, flags: &str) -> HttpResponse {
     let len = len.to_string();
     let headers = [
         ("x-len", len.as_str()),
@@ -440,14 +440,14 @@ fn get(env: &Env, proto: Proto, path: &str, len: usize, flags: &str) -> HttpResp
 }
 
 /// HTTP/2 の応答の見出しの後の、届いた本文の長さ・トレーラー・終わり方（`Err` はリセットなどの誤り）
-struct H2Tail {
-    status: u16,
-    received: usize,
+pub(super) struct H2Tail {
+    pub(super) status: u16,
+    pub(super) received: usize,
     trailers: Option<http::HeaderMap>,
-    end: Result<(), String>,
+    pub(super) end: Result<(), String>,
 }
 
-fn h2_get(env: &Env, path: &str, len: usize, flags: &str) -> H2Tail {
+pub(super) fn h2_get(env: &Env, path: &str, len: usize, flags: &str) -> H2Tail {
     let ports = env.ports;
     let request = h2_request(
         true,

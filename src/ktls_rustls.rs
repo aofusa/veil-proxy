@@ -31,6 +31,8 @@ use std::io;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::Arc;
 
+#[cfg(feature = "http2")]
+use crate::runtime::buf::WriteBatch;
 use crate::runtime::buf::{IoBuf, IoBufMut};
 use crate::runtime::io::{IoVecBuf, IoVecBufMut};
 use crate::runtime::tcp::TcpStream;
@@ -445,6 +447,55 @@ impl KtlsServerStream {
             return (Err(e), a, b);
         }
         (Ok(()), a, b)
+    }
+
+    /// `batch` の区切り（前置き・本文の断片・後置き）を全量書き込む（B-1363）。平文は 1 回の SENDMSG、rustls は 1 つの
+    /// 平文の列として送る。kTLS の送信は、[`Self::write_all_vectored`] と同じく区切りを順に書く。`batch` は返す
+    #[cfg(feature = "http2")]
+    pub(crate) async fn write_all_batch(
+        &mut self,
+        mut batch: WriteBatch,
+    ) -> (io::Result<()>, WriteBatch) {
+        if !self.held.is_empty() {
+            // F-322: 溜めた応答を先に送る
+            if let Err(e) = Box::pin(self.flush_held()).await {
+                return (Err(e), batch);
+            }
+        }
+        if self.mode == TlsMode::Plain {
+            return self.inner.write_all_batch(batch).await;
+        }
+        if self.mode != TlsMode::Rustls {
+            use crate::runtime::io::AsyncWriteRentExt;
+            if !batch.head.is_empty() {
+                let (res, head) = self.write_all(std::mem::take(&mut batch.head)).await;
+                batch.head = head;
+                if let Err(e) = res {
+                    return (Err(e), batch);
+                }
+            }
+            for i in 0..batch.body.len() {
+                let (res, chunk) = self.write_all(std::mem::take(&mut batch.body[i])).await;
+                batch.body[i] = chunk;
+                if let Err(e) = res {
+                    return (Err(e), batch);
+                }
+            }
+            if !batch.tail.is_empty() {
+                let (res, _) = self.write_all(bytes::Bytes::from_static(batch.tail)).await;
+                if let Err(e) = res {
+                    return (Err(e), batch);
+                }
+            }
+            return (Ok(()), batch);
+        }
+
+        let conn = match self.conn.as_mut() {
+            Some(c) => c,
+            None => return (Err(io::Error::other("No TLS connection")), batch),
+        };
+        let res = crate::tls_writev::push_plaintext_batch(&self.inner, conn, &batch).await;
+        (res, batch)
     }
 }
 

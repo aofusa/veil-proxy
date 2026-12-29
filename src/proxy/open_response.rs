@@ -12,6 +12,7 @@
 
 use super::*;
 use crate::http2::upstream_mux::{H2cResponse, OpenResponse, Unfinished, UpResp};
+use crate::runtime::buf::{WriteBatch, BATCH_IOV};
 
 /// 本文の全体が揃うまで送れない応答か（溜める上限まで集める）: `buffering = "full"`、Wasm の応答本文の段、圧縮の対象。
 /// HEAD の要求・204・304 はクライアントへ本文を送らないので、どれでもない（本文を付ける不正な上流の応答を溜めない）
@@ -271,10 +272,23 @@ pub(super) async fn h2_relay_open_response(
     (status, sent)
 }
 
+/// HTTP/1.1 の下流への 1 回の書きにまとめる上流の断片の数と量の上限（B-1363）。まとめるのは、もう上流の応答のチャネルに
+/// 在る分だけ（待たない）。量が上限に達したら次の断片は取らない。
+///
+/// 不変条件（読まないクライアントのために 1 ストリームが持つ量。B-1353）: この中継が手元に持つ上流の断片が、1 個（16 KiB）
+/// から最大 [`RELAY_BATCH_CHUNKS`] 個（チャネルから取る分は 8 × 16 KiB = 128 KiB まで）になる（最大 +112 KiB）。ほかは
+/// 変わらない（上流の保留の列はストリームの受信ウィンドウ 256 KiB まで・応答のチャネル 8 個 = 128 KiB・下流の TLS の送信の列
+/// 64 KiB）。HTTP/1.1 の接続は 1 本で 1 ストリーム
+const RELAY_BATCH_CHUNKS: usize = 8;
+const RELAY_BATCH_BYTES: usize = 128 * 1024;
+// 前置き（大きさの行）と後置き（改行）を足しても、1 回の書きの iovec に収まる
+const _: () = assert!(RELAY_BATCH_CHUNKS + 2 <= BATCH_IOV);
+
 /// 流す応答を HTTP/1.1 のクライアントへ送る（[`proxy_h2c`]）。戻り値は `proxy_h2c` と同じ形。
 ///
 /// 長さは上流の `content-length`、無ければ chunked（トレーラーは chunked のトレーラー部へ）。見出しは最初の本文と 1 回で
-/// 書く。見出しを書いた後の失敗は、接続を閉じて切り詰めを示す。
+/// 書く。もう届いている上流の断片は、[`RELAY_BATCH_CHUNKS`] 個・[`RELAY_BATCH_BYTES`] までまとめて 1 回で書く（chunked なら
+/// まとめた分が 1 つの塊）。見出しを書いた後の失敗は、接続を閉じて切り詰めを示す。
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn h1_relay_open_response(
     mut client_stream: ServerTls,
@@ -330,8 +344,8 @@ pub(super) async fn h1_relay_open_response(
         client_wants_close,
     )
     .await;
-    // 次の本文の前に書く分（見出し、chunked の枠）
-    let mut lead = match head {
+    // 次の本文の前に書く分（見出し、chunked の塊の大きさの行）
+    let lead = match head {
         Ok(h) => h,
         // 応答ヘッダの段のローカルレスポンス（B-300。上流の本文は読まずに捨てるので接続は続けられる）
         Err(local) => {
@@ -366,26 +380,32 @@ pub(super) async fn h1_relay_open_response(
     let mut sent = 0u64;
     let mut trailers = None;
     let mut collected = [resp.body, next].into_iter();
+    // B-1363: 前置き（見出し・chunked の塊の大きさの行）・本文・塊の終わりの改行を 1 回のベクタの書きで送る。塊は、その書きで
+    // 閉じる（次の塊を待つ間、受け手の手元が塊の途中で止まらない）。入れ物は応答 1 本で使い回す
+    let mut batch = WriteBatch {
+        head: lead,
+        body: Vec::with_capacity(RELAY_BATCH_CHUNKS),
+        tail: if chunked { b"\r\n" } else { b"" },
+    };
+    // まとめている途中で当たった DATA でない項目（1 個だけ持ち越し、まとめた分を書いた後で扱う。順序を変えない）
+    let mut held = None;
     let complete = loop {
         let chunk = match collected.next() {
             Some(b) => b,
             None => {
-                let msg = match stream.resp_rx.try_recv() {
+                let msg = match held.take().or_else(|| stream.resp_rx.try_recv()) {
                     Some(m) => Ok(m),
                     None => {
                         // B-1354: 上流を待つ前に、まだ書いていない見出しを送る（見出しだけを送って待つ上流）
-                        if sent == 0
-                            && !lead.is_empty()
-                            && !matches!(
-                                timeout(
-                                    WRITE_TIMEOUT,
-                                    client_stream.write_all(std::mem::take(&mut lead))
-                                )
-                                .await,
-                                Ok((Ok(_), _))
-                            )
-                        {
-                            return Some((client_stream, status, 0, true));
+                        if sent == 0 && !batch.head.is_empty() {
+                            let head = std::mem::take(&mut batch.head);
+                            match timeout(WRITE_TIMEOUT, client_stream.write_all(head)).await {
+                                Ok((Ok(_), mut head)) => {
+                                    head.clear();
+                                    batch.head = head;
+                                }
+                                _ => return Some((client_stream, status, 0, true)),
+                            }
                         }
                         timeout(READ_TIMEOUT, stream.resp_rx.recv()).await
                     }
@@ -409,32 +429,52 @@ pub(super) async fn h1_relay_open_response(
         if declared.is_some_and(|n| sent + chunk.len() as u64 > n) {
             break false;
         }
-        let len = chunk.len() as u64;
-        let chunk = cache_lookup::capture(cache.as_deref_mut(), chunk);
-        if chunked {
-            push_chunk_size_line(&mut lead, chunk.len());
+        let mut total = chunk.len();
+        batch
+            .body
+            .push(cache_lookup::capture(cache.as_deref_mut(), chunk));
+        // B-1363: もう届いている断片を、上限までまとめる（待たない）
+        let mut overrun = false;
+        while batch.body.len() < RELAY_BATCH_CHUNKS && total < RELAY_BATCH_BYTES {
+            let more = match collected.next() {
+                Some(b) => b,
+                None => match stream.resp_rx.try_recv() {
+                    Some(Some(UpResp::Data(b))) => b,
+                    Some(other) => {
+                        held = Some(other);
+                        break;
+                    }
+                    None => break,
+                },
+            };
+            if more.is_empty() {
+                continue;
+            }
+            // B-414: まとめた合計でも、宣言した長さを超えて書かない（超える断片の手前までを書いて、切り詰めの終わりにする）
+            if declared.is_some_and(|n| sent + (total + more.len()) as u64 > n) {
+                overrun = true;
+                break;
+            }
+            total += more.len();
+            batch
+                .body
+                .push(cache_lookup::capture(cache.as_deref_mut(), more));
         }
-        let written = if lead.is_empty() {
-            matches!(
-                timeout(WRITE_TIMEOUT, client_stream.write_all(chunk)).await,
-                Ok((Ok(_), _))
-            )
-        } else {
-            let lead = std::mem::take(&mut lead);
-            matches!(
-                timeout(WRITE_TIMEOUT, client_stream.write_all_vectored(lead, chunk)).await,
-                Ok((Ok(()), _, _))
-            )
-        };
-        if !written {
+        if chunked {
+            push_chunk_size_line(&mut batch.head, total);
+        }
+        let written = timeout(WRITE_TIMEOUT, client_stream.write_all_batch(batch)).await;
+        batch = match written {
+            Ok((Ok(()), batch)) => batch,
             // B-699: 同上
-            return Some((client_stream, status, head_len + sent, true));
-        }
+            _ => return Some((client_stream, status, head_len + sent, true)),
+        };
         // 書けた分だけを数える（アクセスログの送った量）
-        sent += len;
-        if chunked {
-            // 塊の終わりの改行は、次の枠と一緒に書く
-            lead.extend_from_slice(b"\r\n");
+        sent += total as u64;
+        batch.head.clear();
+        batch.body.clear();
+        if overrun {
+            break false;
         }
     };
     if !complete {
@@ -452,9 +492,11 @@ pub(super) async fn h1_relay_open_response(
         } else {
             &[][..]
         };
-        push_h1_last_chunk(&mut lead, forwarded, security);
+        // 本文を 1 つも書いていなければ、前置きの見出しも一緒に出る
+        let mut last = batch.head;
+        push_h1_last_chunk(&mut last, forwarded, security);
         if !matches!(
-            timeout(WRITE_TIMEOUT, client_stream.write_all(lead)).await,
+            timeout(WRITE_TIMEOUT, client_stream.write_all(last)).await,
             Ok((Ok(_), _))
         ) {
             // B-699: 同上

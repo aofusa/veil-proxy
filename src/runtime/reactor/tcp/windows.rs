@@ -30,6 +30,8 @@ use windows_sys::Win32::Networking::WinSock::{
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 
 use crate::runtime::buf::{IoBuf, IoBufMut};
+#[cfg(feature = "http2")]
+use crate::runtime::buf::{WriteBatch, BATCH_IOV};
 use crate::runtime::executor::{coop_proceed, register_read, register_write, unregister};
 use crate::runtime::handle::{win, AsRawFd, RawFd};
 
@@ -589,6 +591,38 @@ impl TcpStream {
         (Ok(()), a, b)
     }
 
+    /// `batch` を全量書き込む（B-1363: `WSASend` の scatter-gather。部分送信は、書けた分の後ろから組み直して続ける。
+    /// 本文は写さない）。`batch` は返すので、入れ物を使い回せる
+    #[cfg(feature = "http2")]
+    pub(crate) async fn write_all_batch(&self, batch: WriteBatch) -> (io::Result<()>, WriteBatch) {
+        let total = batch.total();
+        let mut sent = 0usize;
+        let mut batch = batch;
+        while sent < total {
+            let (res, returned) = SendBatchFuture {
+                fd: self.fd,
+                batch: Some(batch),
+                skip: sent,
+            }
+            .await;
+            batch = returned;
+            match res {
+                Ok(0) => {
+                    return (
+                        Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "sendmsg returned zero",
+                        )),
+                        batch,
+                    );
+                }
+                Ok(n) => sent += n,
+                Err(e) => return (Err(e), batch),
+            }
+        }
+        (Ok(()), batch)
+    }
+
     pub fn readable(&self) -> Readable<'_> {
         Readable {
             fd: self.fd,
@@ -1019,6 +1053,69 @@ impl<A: IoBuf, B: IoBuf> Future for SendMsgFuture<A, B> {
         }
         let (a, b) = this.bufs.take().expect("buffers present on error");
         Poll::Ready((Err(e), a, b))
+    }
+}
+
+/// [`SendMsgFuture`] の束の版（B-1363: `WriteBatch` の区切りを 1 回の `WSASend` で送る）
+#[cfg(feature = "http2")]
+struct SendBatchFuture {
+    fd: RawFd,
+    batch: Option<WriteBatch>,
+    skip: usize,
+}
+
+#[cfg(feature = "http2")]
+impl Future for SendBatchFuture {
+    type Output = (io::Result<usize>, WriteBatch);
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // B-332: try-first の I/O が成功し続けるタスクにワーカーを占有させない
+        if !coop_proceed(cx) {
+            return Poll::Pending;
+        }
+        // SendBatchFuture は自己参照を持たない（`Unpin`）
+        let this = self.get_mut();
+        let batch = this
+            .batch
+            .as_ref()
+            .expect("SendBatchFuture polled after completion");
+        let mut wsabufs = [WinSock::WSABUF {
+            len: 0,
+            buf: std::ptr::null_mut(),
+        }; BATCH_IOV];
+        let mut count = 0u32;
+        for (buf, part) in wsabufs.iter_mut().zip(batch.slices_from(this.skip)) {
+            *buf = WinSock::WSABUF {
+                len: part.len() as u32,
+                buf: part.as_ptr() as *mut u8,
+            };
+            count += 1;
+        }
+
+        let mut sent: u32 = 0;
+        // SAFETY: this.fd は有効なソケット。各 WSABUF は this.batch が持つ初期化済み領域を指し、呼び出しの間は生きている。
+        let ret = unsafe {
+            WinSock::WSASend(
+                win::to_socket(this.fd),
+                wsabufs.as_ptr(),
+                count,
+                &mut sent,
+                0,
+                std::ptr::null_mut(),
+                None,
+            )
+        };
+        if ret == 0 {
+            let batch = this.batch.take().expect("batch present at completion");
+            return Poll::Ready((Ok(sent as usize), batch));
+        }
+        let e = last_wsa_error();
+        if is_would_block(&e) {
+            register_write(this.fd, cx.waker().clone());
+            return Poll::Pending;
+        }
+        let batch = this.batch.take().expect("batch present on error");
+        Poll::Ready((Err(e), batch))
     }
 }
 

@@ -240,6 +240,11 @@ mod b1353_h2_upstream_get_tests;
 #[path = "standalone/b1354_h2_upstream_progressive_tests.rs"]
 mod b1354_h2_upstream_progressive_tests;
 
+// B-1363: HTTP/2 の上流の応答を流す道は、届いている断片をまとめて 1 回で下流へ書く（上流の偽物は b1353_ の台も使う）
+#[cfg(all(unix, feature = "compression", feature = "http2"))]
+#[path = "standalone/b1363_open_response_relay_tests.rs"]
+mod b1363_open_response_relay_tests;
+
 use standalone::*;
 use std::time::Duration;
 
