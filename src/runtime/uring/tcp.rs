@@ -1396,10 +1396,13 @@ impl<T: IoBuf> Drop for WriteFuture<T> {
 /// 指すバッファを読むため、これらすべてのアドレスが in-flight 中に移動・解放されては
 /// ならない。`Box` によりヒープ上でアドレスを固定し、Future の drop 時（B-07 ガード）には
 /// バッファとまとめて detach ガードへ移して CQE 到着まで延命する。
+// `msghdr` を先に置く（B-1363）: 2 バッファの書き込み（小さい応答の道）が触るのは先頭の 88 バイトだけになり、
+// iovec の本数を増やしても触るキャッシュ行は 2 行のまま
+#[repr(C)]
 struct SendMsgState {
+    msghdr: libc::msghdr,
     /// 2 バッファの書き込みは先頭の 2 個だけを使う。束の書き込み（B-1363）は [`BATCH_IOV`] まで使う
     iovecs: [libc::iovec; BATCH_IOV],
-    msghdr: libc::msghdr,
 }
 
 impl SendMsgState {
