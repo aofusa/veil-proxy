@@ -439,8 +439,16 @@ fn b1027_unenforceable_params_are_refused() {
         ("maximum 1.0", params(0, 1, &[], &[]), "maximum"),
         ("maximum 1.1", params(0, 2, &[], &[]), "maximum"),
         ("minimum above maximum", params(4, 3, &[], &[]), "above"),
-        ("unknown minimum", params(7, 0, &[], &[]), "unknown"),
-        ("unknown maximum", params(0, 9, &[], &[]), "unknown"),
+        (
+            "unknown minimum",
+            params(7, 0, &[], &[]),
+            "tls_minimum_protocol_version = 7",
+        ),
+        (
+            "unknown maximum",
+            params(0, 9, &[], &[]),
+            "tls_maximum_protocol_version = 9",
+        ),
         (
             "signature algorithms",
             f(5, "ecdsa_secp256r1_sha256"),
