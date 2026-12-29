@@ -200,7 +200,12 @@ pub(super) async fn h2_relay_open_response(
     }
 
     let mut sent = 0u64;
-    let mut collected = [resp.body, next].into_iter();
+    // 変異: 下流が受け取るのを待たずに、上流から読み続ける
+    let mut ahead = vec![resp.body, next];
+    while let Ok(Some(UpResp::Data(b))) = timeout(READ_TIMEOUT, stream.resp_rx.recv()).await {
+        ahead.push(b);
+    }
+    let mut collected = ahead.into_iter();
     loop {
         let chunk = match collected.next() {
             Some(b) => b,

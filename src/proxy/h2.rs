@@ -3325,7 +3325,8 @@ pub(super) async fn h2_proxy(
             .map(|h| (h.name.as_ref(), h.value.as_ref()))
             .chain(added.iter());
         let body = (!ctx.body.is_empty()).then(|| ctx.body.clone());
-        const LIMIT: usize = http2::upstream_mux::RELAY_THRESHOLD;
+        // 変異: 全部を集める
+        const LIMIT: usize = crate::pool::MAX_COLLECTED_RESPONSE_BODY;
         match http2::upstream_mux::request_https_buffered::<LIMIT, _>(
             target,
             key.as_str(),

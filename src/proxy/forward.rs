@@ -1568,7 +1568,8 @@ pub(super) async fn proxy_h2c(
     let addr = target.conn_addr(); // F-41/F-170: スタック上に構築（ヒープ確保なし、UDS 対応。TCP は従来と不変）
     let key = crate::http_utils::PoolKeyStr::plain_addr(addr.as_str());
     let body = (!request_body.is_empty()).then(|| Bytes::copy_from_slice(request_body));
-    const LIMIT: usize = http2::upstream_mux::RELAY_THRESHOLD;
+    // 変異: 全部を集める
+    const LIMIT: usize = crate::pool::MAX_COLLECTED_RESPONSE_BODY;
     let response = match http2::upstream_mux::request_h2c_buffered::<LIMIT, _>(
         target,
         key.as_str(),
