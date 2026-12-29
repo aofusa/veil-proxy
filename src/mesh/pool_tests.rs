@@ -393,7 +393,7 @@ fn b1384_h1_connection_of_a_released_tls_config_is_closed() {
     });
 }
 
-/// HTTP/2: 終わった接続の控えは、引かれなくても消える。繋げなかった宛先は鍵を残さない
+/// HTTP/2: 終わった接続の控えは、引かれなくても消える
 #[test]
 fn b1384_ended_h2_connection_leaves_the_pool() {
     if no_runtime() {
@@ -410,10 +410,18 @@ fn b1384_ended_h2_connection_leaves_the_pool() {
             left.upgrade().is_none()
         })
         .await;
+    });
+}
 
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = closed.local_addr().unwrap();
-        drop(closed);
+/// HTTP/2: 繋がらなかった宛先は鍵を残さない
+#[test]
+fn b1384_failed_h2_connection_leaves_no_key() {
+    if no_runtime() {
+        return;
+    }
+    crate::runtime::block_on(async {
+        // `bind(:0)` が配らないポート（B-1348）
+        let addr = "127.0.0.1:1".parse().unwrap();
         let before = pool_keys();
         assert!(h2_mux(&picked(addr, None, LONG)).await.is_err());
         assert!(pool_keys() <= before, "a failed connection left a key");
