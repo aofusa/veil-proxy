@@ -943,6 +943,9 @@ fn b1353_resetting_unread_responses_leaves_the_upstream_connection_usable() {
     const GROWTH_LIMIT: u64 = 16 * MIB as u64;
     #[cfg(target_os = "linux")]
     let mut after = Vec::new();
+    // 上流の接続を 1 本張ってプールに入れる（空のプールへ同時に来た要求は、1 件ずつ接続を張る）
+    let r = get(&env, Proto::H2Tls, "/h2c", KIB, "l");
+    assert_eq!(r.status, 200, "{}", env.veil.log());
     for _ in 0..ROUNDS {
         open_unread_responses_and_reset(&env);
         #[cfg(target_os = "linux")]
