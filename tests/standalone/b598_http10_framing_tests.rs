@@ -304,7 +304,7 @@ fn env() -> Env {
     }
     // 2 回の失敗で開くサーキットブレーカーの付いた上流
     config.push_str(&format!(
-        "[upstreams.\"b598\"]\nservers = [\"http://127.0.0.1:{clear}\"]\n\
+        "[prometheus]\nenabled = true\n[upstreams.\"b598\"]\nservers = [\"http://127.0.0.1:{clear}\"]\n\
          circuit_breaker = {{ enabled = true, failure_threshold = 2, failure_window_secs = 60, \
          open_duration_secs = 120 }}\n\
          [[route]]\n[route.conditions]\npath = \"/guarded\"\n[route.action]\ntype = \"Proxy\"\n\
@@ -865,7 +865,7 @@ fn b598_http10_other_transfer_coding_from_the_upstream_is_a_502() {
 }
 
 /// その 502 は、上流が正しく返した応答を veil が伝えられないだけなので、上流の失敗に数えない（サーキットブレーカーが
-/// 開かず、ほかのクライアントの要求は通る）
+/// 開かない）
 #[test]
 fn b598_http10_uncarriable_responses_do_not_open_the_circuit_breaker() {
     let env = env();
@@ -886,6 +886,12 @@ fn b598_http10_uncarriable_responses_do_not_open_the_circuit_breaker() {
         env.veil.log()
     );
     assert_eq!(r.body, b"hello world");
+    // サーバが 1 台だけの上流は、開いていても選ばれるので、開いた回数で見る
+    let metrics = http1_get(env.ports.clear, "/__metrics").unwrap().text();
+    let opened = "veil_circuit_breaker_open_total{upstream=\"b598\"}";
+    assert!(!metrics.contains(opened), "the breaker opened\n{metrics}");
+    let state = "veil_circuit_breaker_state{upstream=\"b598\"} 0";
+    assert!(metrics.contains(state), "{state} missing\n{metrics}");
 }
 
 /// HTTP/1.1 の要求への応答は変わらない
