@@ -934,7 +934,7 @@ struct PoolKey {
 fn pool_key(p: &Picked) -> PoolKey {
     PoolKey {
         addr: p.addr,
-        tls: p.tls.as_ref().map_or(0, |t| t.id.get()),
+        tls: p.tls.as_ref().map_or(0, |t| Arc::as_ptr(t) as u64),
         bind: p.cfg.bind,
         internal: p.endpoint().is_some_and(|e| e.internal.is_some()),
         sni: p.sni.clone(),
@@ -1020,7 +1020,7 @@ pub(super) fn sweep_pools(now: Instant) -> bool {
                 return false;
             }
             s.idle
-                .retain(|i| now.saturating_duration_since(i.since) < i.timeout);
+                .retain(|i| now.saturating_duration_since(i.since) < Duration::MAX);
             !s.idle.is_empty()
         });
         !pool.is_empty()
