@@ -1120,7 +1120,7 @@ pub(crate) async fn h2_mux(p: &Picked) -> io::Result<Rc<crate::http2::upstream_m
     let existing = H2_POOL.with(|pool| {
         // 鍵は接続を張れてから足す（繋がらない宛先の鍵を残さない）
         let mut pool = pool.borrow_mut();
-        let v = pool.get_mut(&key)?;
+        let v = pool.entry(key.clone()).or_default();
         v.retain(|m| !m.is_dead());
         v.iter().find(|m| m.has_capacity()).cloned()
     });
