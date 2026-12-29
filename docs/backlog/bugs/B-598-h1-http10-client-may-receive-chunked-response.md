@@ -1,6 +1,8 @@
 # B-598: HTTP/1.0 のクライアントへ `Transfer-Encoding: chunked` の応答を返し得る
 
-**状態: 未着手（2026-12-09。[B-590](B-590-h1-http10-without-host-rejected.md) の作業で報告された。コードの読みで、動かして確かめていない）**
+**状態: 未着手（2026-12-09。[B-590](B-590-h1-http10-without-host-rejected.md) の作業で報告された。コードの読みで、動かして確かめていない）。優先度 P2（2026-12-29 に P3 から上げた）**
+
+2026-12-29: [B-1353](B-1353-h2-upstream-get-buffers-whole-response.md) の後、h2c の上流の長さ不明の大きい応答（256 KiB 超）も chunked になり、HTTP/1.0 のクライアントに当たる組が増えた（以前は全部を集めて `Content-Length` を付けていた）。B-1353 の統合の次に直す。
 
 ## 事象
 

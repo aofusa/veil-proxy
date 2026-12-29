@@ -143,6 +143,12 @@ Regardless of these settings, veil never compresses:
 
 A compressed response carries a weak `ETag` (`W/"..."`), also when the backend sent a strong one.
 
+When a client sends that weak `ETag` back in `If-Match` or `If-Range`, a backend that compares strongly answers `412`
+(`If-Match`) or with the whole response (`If-Range`). Disable compression on API routes that use `If-Match` for optimistic
+concurrency. A `Cache-Control: no-transform` that you add with `add_response_headers` does not stop veil's own compression;
+use the route's compression settings for that. `Content-Encoding: deflate` is sent in the zlib format (RFC 9110, section
+8.4.1.2). `deflate` is not in the default `preferred_encodings`.
+
 At most 256 MiB of static files are read for compression at the same time across the process; beyond that, a file is
 sent uncompressed. Files up to 64 KiB and files served from the static content cache do not count, and files up to
 256 KiB have a separate limit of their own first. A file counts only until it is compressed, so a client that reads the

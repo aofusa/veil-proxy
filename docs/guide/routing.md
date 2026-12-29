@@ -533,6 +533,15 @@ compression is applied the same way as for HTTP/1.1 backends (gRPC is never comp
 `http2 = "off"` for backends whose HTTP/2 implementation you do not trust or that serve very large
 responses that should not share one TCP connection.
 
+**Large responses from HTTP/2 backends** (`use_h2c = true`, or an HTTPS backend that picks `h2`): for HTTP/2 clients, and
+for HTTP/1.1 clients of an h2c backend, veil sends a response of up to 256 KiB in one piece and streams a larger one at the
+speed the client reads it. A response that veil compresses, passes to a Proxy-Wasm response-body phase, or holds because the
+route uses `buffering = "full"` is still collected whole, up to 64 MiB (`502` beyond that). When a streamed response reaches
+an HTTP/1.1 client chunked, the backend's trailers arrive in the chunked trailer section, without framing, authentication and
+similar fields and without the names in `remove_response_headers`; routes with a Proxy-Wasm filter send no trailers there.
+Limitation: a response that arrives a little at a time (Server-Sent Events, gRPC server streaming after a complete request)
+can reach these clients only once 256 KiB have arrived or the response ends.
+
 ### H2C (HTTP/2 over cleartext) Proxy
 
 When the backend supports H2C (HTTP/2 without TLS), specify `use_h2c = true` to communicate via HTTP/2.
