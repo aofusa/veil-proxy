@@ -41,7 +41,7 @@ pub(super) async fn handle_sendfile(
     index_filename: Option<&str>,
     req_path: &[u8],
     prefix: &[u8],
-    client_wants_close: bool,
+    client_conn: ClientConn,
     security: &SecurityConfig,
     // HEAD・Range・条件付き要求・Accept-Encoding（B-266・F-286・F-287）
     sreq: &crate::static_response::StaticRequest<'_>,
@@ -52,6 +52,7 @@ pub(super) async fn handle_sendfile(
     static_file_cache_config: Option<&cache::StaticContentCacheRouteConfig>, // F-150: HTTP/1.1 ユーザー空間 TLS 経路向け静的コンテンツキャッシュ設定
     precompressed: crate::config::Precompressed, // F-294: 事前圧縮した兄弟ファイル
 ) -> Option<(ServerTls, u16, u64, bool)> {
+    let client_wants_close = client_conn.close();
     // --- パス解決ロジック（Nginx風） ---
     //
     // 1. ファイル指定（is_dir=false）: 完全一致のみ
@@ -318,7 +319,7 @@ pub(super) async fn handle_sendfile(
         {
             Ok(h) => (h, client_wants_close || wasm_modules.close_requested()),
             Err(resp) => {
-                return write_h1_wasm_local(&mut tls_stream, &resp, sreq.head, client_wants_close)
+                return write_h1_wasm_local(&mut tls_stream, &resp, sreq.head, client_conn)
                     .await
                     // B-736: モジュールが閉じるよう求めた応答は、応答の後に閉じる
                     .map(|(st, n, asked)| (tls_stream, st, n, client_wants_close || asked));
@@ -1193,11 +1194,11 @@ pub(super) async fn write_h1_wasm_local<S: crate::runtime::io::AsyncWriteRentExt
     stream: &mut S,
     resp: &HeadLocal,
     head_method: bool,
-    close: bool,
+    conn: ClientConn,
 ) -> Option<(u16, u64, bool)> {
     #[cfg(feature = "wasm")]
     {
-        let bytes = super::h1::wasm_local_response_h1(resp, head_method, close);
+        let bytes = super::h1::wasm_local_response_h1(resp, head_method, conn);
         let len = bytes.len() as u64;
         match timeout(WRITE_TIMEOUT, stream.write_all(bytes)).await {
             Ok((Ok(_), _)) => Some((resp.status_code, len, resp.close)),
@@ -1206,7 +1207,7 @@ pub(super) async fn write_h1_wasm_local<S: crate::runtime::io::AsyncWriteRentExt
     }
     #[cfg(not(feature = "wasm"))]
     {
-        let _ = (stream, head_method, close);
+        let _ = (stream, head_method, conn);
         match *resp {}
     }
 }

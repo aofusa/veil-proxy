@@ -1656,14 +1656,7 @@ pub(crate) enum ChunkedFeedResult {
 /// スカラのみで表す（ヒープ確保なし・`Copy`）。ストリーミング転送（F-32）で、読み取り
 /// バッファのサブスライスを中間 `Vec` なしに下流へそのまま送出するために使う。
 // ストリーミング転送（F-32）の http2 / http3 経路と、本文を溜めるハンドラ・Wasm の経路（B-372）、
-// キャッシュへ保存する応答の本文（F-257）
-#[cfg(any(
-    feature = "http2",
-    feature = "http3",
-    feature = "handler",
-    feature = "wasm",
-    feature = "cache"
-))]
+// キャッシュへ保存する応答の本文（F-257）、HTTP/1.0 のクライアントへの中継（B-598）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChunkedSpan {
     /// 入力スライス内のボディデータ開始オフセット。
@@ -2008,14 +2001,7 @@ impl ChunkedDecoder {
     /// `consumed == input.len()` になるまでループする。`complete`/`limit_exceeded` が立った
     /// 時点でループを終える。
     // ストリーミング転送（F-32）の http2 / http3 経路と、本文を溜めるハンドラ・Wasm の経路（B-372）、
-    // キャッシュへ保存する応答の本文（F-257）
-    #[cfg(any(
-        feature = "http2",
-        feature = "http3",
-        feature = "handler",
-        feature = "wasm",
-        feature = "cache"
-    ))]
+    // キャッシュへ保存する応答の本文（F-257）、HTTP/1.0 のクライアントへの中継（B-598）
     pub(crate) fn next_data_span(&mut self, input: &[u8]) -> ChunkedSpan {
         // 既に終端・制限超過に達していれば、これ以上入力を消費しない。
         match self.state {

@@ -27,12 +27,13 @@ pub(super) async fn handle_proxy(
     is_chunked: bool,
     headers: &[(Bytes, Bytes)],
     initial_body: &[u8],
-    client_wants_close: bool,
+    client_conn: ClientConn,
     wasm_modules: crate::wasm_plugin_config::WasmModules,
     client_ip: &str,
     // 本文の終わりより後ろまで読んだ分（次の要求）を足す先（B-626。呼び出し側が蓄積へ戻す）
     pipelined: &mut BytesMut,
 ) -> Option<(ServerTls, u16, u64, bool)> {
+    let client_wants_close = client_conn.close();
     // クライアントの Accept-Encoding を解析
     let client_encoding = headers
         .iter()
@@ -242,7 +243,7 @@ pub(super) async fn handle_proxy(
             final_path.as_bytes(),
             headers,
             initial_body,
-            client_wants_close,
+            client_conn,
             tls_profile,
             &added,
             cache_save_ctx.as_deref_mut(),
@@ -277,7 +278,7 @@ pub(super) async fn handle_proxy(
             content_length,
             is_chunked,
             initial_body,
-            client_wants_close,
+            client_conn,
             tls_profile,
             wasm_modules,
             cache_save_ctx.as_deref_mut(),
@@ -314,6 +315,7 @@ pub(super) async fn handle_proxy(
                         is_grpc,
                         initial_body,
                         pipelined,
+                        client_conn,
                     )
                     .await
                     {
@@ -351,7 +353,7 @@ pub(super) async fn handle_proxy(
                             final_path.as_bytes(),
                             headers,
                             body,
-                            client_wants_close,
+                            client_conn,
                             &added,
                             cache_save_ctx.as_deref_mut(),
                         )
@@ -382,7 +384,7 @@ pub(super) async fn handle_proxy(
                 content_length,
                 is_chunked,
                 initial_body,
-                client_wants_close,
+                client_conn,
                 cache_save_ctx.as_deref_mut(),
                 wasm_modules.clone(),
                 pipelined,
@@ -403,7 +405,7 @@ pub(super) async fn handle_proxy(
             content_length,
             is_chunked,
             initial_body,
-            client_wants_close,
+            client_conn,
             cache_save_ctx.as_deref_mut(),
             wasm_modules,
             pipelined,
@@ -526,6 +528,7 @@ async fn answer_early_or_unrelayed(
     wasm_modules: &crate::wasm_plugin_config::WasmModules,
     cache_ctx: Option<&CacheSaveContext>,
     body_unread: bool,
+    client_conn: ClientConn,
 ) -> Option<(ServerTls, u16, u64, bool)> {
     #[cfg(feature = "wasm")]
     let try_early = try_early && !super::compress::wasm_wants_response_body(wasm_modules);
@@ -550,7 +553,7 @@ async fn answer_early_or_unrelayed(
             security,
             wasm_modules.clone(),
             false,
-            true,
+            client_conn.or_close(true),
         )
         .await
         {
@@ -632,12 +635,13 @@ pub(super) async fn proxy_http_pooled(
     content_length: usize,
     is_chunked: bool,
     initial_body: &[u8],
-    client_wants_close: bool,
+    client_conn: ClientConn,
     cache_ctx: Option<&mut CacheSaveContext>,
     wasm_modules: crate::wasm_plugin_config::WasmModules,
     // 本文の終わりより後ろまで読んだ分（次の要求）を足す先（B-626）
     pipelined: &mut BytesMut,
 ) -> Option<(ServerTls, u16, u64, bool)> {
+    let client_wants_close = client_conn.close();
     // セキュリティ設定からタイムアウトを取得
     let connect_timeout = Duration::from_secs(security.backend_connect_timeout_secs);
 
@@ -770,6 +774,8 @@ pub(super) async fn proxy_http_pooled(
                 && !wasm_modules_active
                 // CORS のあるルートは応答のヘッダを足すのでユーザー空間の経路（F-273）
                 && security.cors_actual.is_none()
+                // B-598: splice は上流の chunked の枠をそのまま渡すので、HTTP/1.0 はユーザー空間の経路
+                && !client_conn.http10()
             {
                 let splice_result = try_splice_proxy(
                     &client_stream,
@@ -800,7 +806,7 @@ pub(super) async fn proxy_http_pooled(
                         cache_ctx.as_deref_mut(),
                         security,
                         wasm_modules.clone(),
-                        client_wants_close,
+                        client_conn,
                         pipelined,
                     )
                     .await
@@ -832,7 +838,7 @@ pub(super) async fn proxy_http_pooled(
                     #[cfg(feature = "wasm")]
                     wasm_body.then_some((compression, client_encoding)),
                     host_str_for_metrics,
-                    client_wants_close,
+                    client_conn,
                     pipelined,
                 )
                 .await
@@ -853,7 +859,7 @@ pub(super) async fn proxy_http_pooled(
                     cache_ctx.as_deref_mut(),
                     security,
                     wasm_modules.clone(),
-                    client_wants_close,
+                    client_conn,
                     pipelined,
                 )
                 .await
@@ -884,7 +890,7 @@ pub(super) async fn proxy_http_pooled(
                 #[cfg(feature = "wasm")]
                 wasm_body.then_some((compression, client_encoding)),
                 host_str_for_metrics,
-                client_wants_close,
+                client_conn,
                 pipelined,
             )
             .await
@@ -902,7 +908,7 @@ pub(super) async fn proxy_http_pooled(
                 cache_ctx.as_deref_mut(),
                 security,
                 wasm_modules.clone(),
-                client_wants_close,
+                client_conn,
                 pipelined,
             )
             .await
@@ -954,6 +960,7 @@ pub(super) async fn proxy_http_pooled(
                     &wasm_modules,
                     cache_ctx.as_deref(),
                     request_body_unread(content_length, is_chunked, initial_body),
+                    client_conn,
                 ))
                 .await
             }
@@ -1158,13 +1165,14 @@ pub(super) async fn proxy_h1_via_https_h2(
     path: &[u8],
     headers: &[(Bytes, Bytes)],
     request_body: &[u8],
-    client_wants_close: bool,
+    client_conn: ClientConn,
     tls_profile: crate::upstream_tls::TlsProfile,
     added: &AddedHeaders,
     // キャッシュの外れの要求の応答を取り込む（圧縮しない応答だけ。F-257）
     mut cache_ctx: Option<&mut CacheSaveContext>,
 ) -> H1ViaH2 {
     use crate::http2::upstream_mux::{HttpsOpen, UpResp};
+    let mut client_wants_close = client_conn.close();
     let addr = target.conn_addr();
     let key = crate::http_utils::PoolKeyStr::tls_addr(addr.as_str(), target.sni(), tls_profile);
     let opened = http2::upstream_mux::open_https(
@@ -1359,7 +1367,12 @@ pub(super) async fn proxy_h1_via_https_h2(
 
     // 長さ既知なら自分の Content-Length の行、本文なしなら上流のまま、不明なら chunked で書く。
     // B-414: 長さ既知でも上流の行は写さない（検証した 1 行だけにする）
-    let chunked = !no_body && content_length.is_none();
+    let mut chunked = !no_body && content_length.is_none();
+    // B-598: HTTP/1.0 へは chunked にせず、接続の終わりで本文の終わりを示す
+    if chunked && client_conn.http10() {
+        chunked = false;
+        client_wants_close = true;
+    }
     let mut cl_line = [0u8; 40];
     let framing: &[u8] = match content_length {
         _ if chunked => b"Transfer-Encoding: chunked\r\n",
@@ -1492,9 +1505,11 @@ async fn read_h2c_request_body(
     initial_body: &[u8],
     // 本文の終わりより後ろまで読んだ分（次の要求）を足す先（B-626）
     pipelined: &mut BytesMut,
+    client_conn: ClientConn,
 ) -> Result<Bytes, u16> {
-    // chunked はクライアントが 100 Continue を待つことがある（Content-Length の要求は h1 の経路が先に返している）
-    if is_chunked && crate::http_utils::check_expect_continue(headers) {
+    // chunked はクライアントが 100 Continue を待つことがある（Content-Length の要求は h1 の経路が先に返している）。
+    // HTTP/1.0 の要求の `Expect` は無視する（B-598）
+    if is_chunked && !client_conn.http10() && crate::http_utils::check_expect_continue(headers) {
         match timeout(
             WRITE_TIMEOUT,
             client_stream.write_all(HTTP_100_CONTINUE.to_vec()),
@@ -1538,8 +1553,9 @@ async fn send_h2c_wasm_filtered(
     client_encoding: crate::config::ClientAccept,
     security: &SecurityConfig,
     wasm_modules: &crate::wasm_plugin_config::WasmModules,
-    client_wants_close: bool,
+    client_conn: ClientConn,
 ) -> (u16, u64, bool) {
+    let client_wants_close = client_conn.close();
     let status = response.status;
     // `Content-Length` は上流のままフィルタに見せ、本文の段の後で付け直す（HTTP/1.1 の上流と同じ）
     let filtered = match render_h2_upstream_head::<true>(
@@ -1573,7 +1589,7 @@ async fn send_h2c_wasm_filtered(
                 client_stream,
                 &mut local,
                 false,
-                client_wants_close,
+                client_conn,
                 false,
                 WRITE_TIMEOUT,
             )
@@ -1614,11 +1630,12 @@ pub(super) async fn proxy_h2c(
     path: &[u8],
     headers: &[(Bytes, Bytes)],
     request_body: &[u8],
-    client_wants_close: bool,
+    client_conn: ClientConn,
     added: &AddedHeaders,
     // キャッシュの外れの要求の応答を取り込む（圧縮しない・トレーラの無い・Wasm で書き換えない応答だけ。F-257）
     mut cache_ctx: Option<&mut CacheSaveContext>,
 ) -> Option<(ServerTls, u16, u64, bool)> {
+    let client_wants_close = client_conn.close();
     // F-174: 多重化した上流 HTTP/2 接続（ワーカーごとのプール）を使う
     // （従来は要求ごとに TCP 接続 + HTTP/2 ハンドシェイクしていた）。
     let addr = target.conn_addr(); // F-41/F-170: スタック上に構築（ヒープ確保なし、UDS 対応。TCP は従来と不変）
@@ -1669,7 +1686,7 @@ pub(super) async fn proxy_h2c(
                 security,
                 #[cfg(feature = "wasm")]
                 wasm_modules,
-                client_wants_close,
+                client_conn,
                 cache_ctx,
             ))
             .await;
@@ -1751,7 +1768,7 @@ pub(super) async fn proxy_h2c(
             client_encoding,
             security,
             wasm_modules,
-            client_wants_close,
+            client_conn,
         ))
         .await;
         return Some((client_stream, status, sent, must_close));
@@ -1838,7 +1855,7 @@ pub(super) async fn proxy_h2c(
                     &mut client_stream,
                     &resp,
                     method == b"HEAD",
-                    client_wants_close,
+                    client_conn,
                 )
                 .await;
                 return match written {

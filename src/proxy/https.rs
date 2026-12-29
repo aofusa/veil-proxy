@@ -92,7 +92,7 @@ pub(super) async fn proxy_https_pooled(
     content_length: usize,
     is_chunked: bool,
     initial_body: &[u8],
-    client_wants_close: bool,
+    client_conn: ClientConn,
     tls_profile: crate::upstream_tls::TlsProfile,
     wasm_modules: crate::wasm_plugin_config::WasmModules,
     // キャッシュの外れの要求の応答を取り込む（平文の上流と同じ。F-257）
@@ -100,6 +100,7 @@ pub(super) async fn proxy_https_pooled(
     // 本文の終わりより後ろまで読んだ分（次の要求）を足す先（B-626）
     pipelined: &mut BytesMut,
 ) -> Option<(ServerTls, u16, u64, bool)> {
+    let client_wants_close = client_conn.close();
     // セキュリティ設定からタイムアウトを取得
     let connect_timeout = Duration::from_secs(security.backend_connect_timeout_secs);
     // セキュリティ設定からchunked最大サイズを取得
@@ -201,7 +202,7 @@ pub(super) async fn proxy_https_pooled(
                 #[cfg(feature = "wasm")]
                 wasm_body.then_some((compression, client_encoding)),
                 &target.host,
-                client_wants_close,
+                client_conn,
                 pipelined,
             )
             .await
@@ -219,7 +220,7 @@ pub(super) async fn proxy_https_pooled(
                 client_encoding,
                 security,
                 wasm_mods,
-                client_wants_close,
+                client_conn,
                 cache_ctx.as_deref_mut(),
                 pipelined,
             )
@@ -265,6 +266,7 @@ pub(super) async fn proxy_https_pooled(
                     &wasm_modules,
                     cache_ctx.as_deref(),
                     request_body_unread(content_length, is_chunked, initial_body),
+                    client_conn,
                 ))
                 .await;
             }
@@ -292,6 +294,7 @@ async fn answer_early_or_unrelayed_tls(
     wasm_modules: &crate::wasm_plugin_config::WasmModules,
     cache_ctx: Option<&CacheSaveContext>,
     body_unread: bool,
+    client_conn: ClientConn,
 ) -> Option<(ServerTls, u16, u64, bool)> {
     use crate::runtime::io::BufferedReadState as _;
     #[cfg(feature = "wasm")]
@@ -316,7 +319,7 @@ async fn answer_early_or_unrelayed_tls(
             security,
             wasm_modules.clone(),
             false,
-            true,
+            client_conn.or_close(true),
             None,
         )
         .await
@@ -341,8 +344,8 @@ pub(super) async fn proxy_https_request_with_compression(
     client_encoding: crate::config::ClientAccept,
     security: &SecurityConfig,
     wasm_modules: crate::wasm_plugin_config::WasmModules,
-    // 応答の後にクライアントの接続を閉じる（応答ヘッダに `Connection: close` を付ける。B-360）
-    close: bool,
+    // 下流の接続（閉じるなら応答ヘッダに `Connection: close` を付ける。B-360・B-598）
+    conn: ClientConn,
     cache_ctx: Option<&mut CacheSaveContext>,
     // 本文の終わりより後ろまで読んだ分（次の要求）を足す先（B-626）
     pipelined: &mut BytesMut,
@@ -431,7 +434,7 @@ pub(super) async fn proxy_https_request_with_compression(
         security,
         wasm_modules,
         is_head,
-        close,
+        conn,
         cache_ctx,
     )
     .await
@@ -447,10 +450,11 @@ pub(super) async fn transfer_https_response_with_compression(
     security: &SecurityConfig,
     wasm_modules: crate::wasm_plugin_config::WasmModules,
     is_head: bool,
-    close: bool,
+    conn: ClientConn,
     // キャッシュの外れの要求の応答を取り込む（圧縮しない応答だけ。平文の上流と同じ。F-257）
     mut cache_ctx: Option<&mut CacheSaveContext>,
 ) -> Relay {
+    let close = conn.close();
     // 応答のヘッダの蓄積。最初の読み込みのバッファをそのまま使う（`compress` の平文の経路と同じ）
     let mut accumulated: Vec<u8> = Vec::new();
     let mut total = 0u64;
@@ -539,6 +543,11 @@ pub(super) async fn transfer_https_response_with_compression(
                 }
             }
             let body_kind = parsed.body(is_head);
+            // B-598: chunked のほかの転送符号は HTTP/1.0 のクライアントへ伝えられないので中継しない
+            if conn.http10() && uncarriable_to_http10(body_kind, &accumulated[..parsed.header_len])
+            {
+                return Relay::Unanswered(502);
+            }
             let backend_wants_keep_alive = !parsed.is_connection_close;
 
             let header_len = parsed.header_len;
@@ -579,7 +588,7 @@ pub(super) async fn transfer_https_response_with_compression(
                     encoding,
                     compression,
                     backend_wants_keep_alive,
-                    close,
+                    conn,
                     security,
                     status_code,
                     #[cfg(feature = "wasm")]
@@ -593,7 +602,8 @@ pub(super) async fn transfer_https_response_with_compression(
                 let modified_headers = match finish_h1_upstream_head::<false>(
                     &accumulated[..header_len],
                     status_code,
-                    close,
+                    // B-598: HTTP/1.0 へは、長さの分からない本文は接続の終わりで示す
+                    conn.for_body(body_kind),
                     security,
                     #[cfg(feature = "wasm")]
                     &wasm_modules,
@@ -607,7 +617,7 @@ pub(super) async fn transfer_https_response_with_compression(
                             client_stream,
                             &resp,
                             false,
-                            close,
+                            conn,
                         )
                         .await
                         {
@@ -627,6 +637,25 @@ pub(super) async fn transfer_https_response_with_compression(
                         &accumulated[..header_len],
                         status_code,
                         &accumulated[header_len..header_len + start.send],
+                    );
+                }
+                // B-598: HTTP/1.0 へは chunked の区切りを解いて流し、接続を閉じる
+                if conn.http10() && body_kind == ResponseBody::Chunked {
+                    let outcome = Box::pin(transfer_dechunked_body(
+                        backend_stream,
+                        client_stream,
+                        modified_headers,
+                        &accumulated[header_len..header_len + start.send],
+                        start.extra,
+                        cache_ctx,
+                    ))
+                    .await;
+                    recycle_read_vec(accumulated);
+                    return Relay::Answered(
+                        status_code,
+                        outcome.total,
+                        backend_wants_keep_alive && outcome.reusable(body_kind),
+                        true,
                     );
                 }
                 accumulated.truncate(header_len + start.send);

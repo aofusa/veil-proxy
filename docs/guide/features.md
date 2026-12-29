@@ -37,6 +37,7 @@
 - **Via Header**: RFC 7230 Section 5.7.1 compliant Via header insertion for proxy chain tracking
 - **100 Continue**: RFC 7231 Section 5.1.1 compliant Expect: 100-continue handling
 - **Host Validation**: RFC 9112 Section 3.2 compliant mandatory Host header check for HTTP/1.1 (a request without `Host` gets 400). An HTTP/1.0 request without `Host` is accepted and routed with an empty host: routes with a `host` condition do not match it, routes without one do. An HTTP/1.0 connection stays open only when the request carries `Connection: keep-alive`
+- **HTTP/1.0 responses**: a relayed response to an HTTP/1.0 request never carries `Transfer-Encoding`. A response whose length is unknown ends when veil closes the connection, even with `Connection: keep-alive`; on a connection that stays open the response carries `Connection: keep-alive`. `Expect: 100-continue` gets no `100 Continue`, a request with `Transfer-Encoding` closes the connection after its response, and an upstream response with a transfer coding other than `chunked` is answered with 502
 - **Hop-by-hop Headers**: RFC 7230 Section 6.1 compliant header stripping (Connection, Keep-Alive, TE, etc.)
 - **Range Requests**: RFC 7233 compliant Range header parsing and 206 Partial Content support
 - **TE Header**: RFC 7230 Section 4.3 compliant TE header parsing (trailers support)
