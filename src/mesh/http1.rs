@@ -1339,13 +1339,11 @@ where
         out.upstream = Some(picked.addr);
         out.ep_labels = picked.endpoint().and_then(|e| e.metric_labels.clone());
         out.server_id = picked
-            .tls
-            .as_ref()
+            .tls()
             .filter(|t| t.mesh_mtls && t.transport.is_some())
             .map(|t| Arc::<str>::from(t.sni.as_str()));
         out.up_principal = picked
-            .tls
-            .as_ref()
+            .tls()
             .filter(|t| t.mesh_mtls)
             .and_then(|t| t.principal.clone());
         out.cluster = Some(picked.cfg.clone());

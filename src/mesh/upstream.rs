@@ -246,9 +246,10 @@ impl Picked {
         }
     }
 
-    /// 上流へ TLS で繋ぐか
-    pub fn is_tls(&self) -> bool {
-        self.tls.is_some()
+    /// 上流への TLS の設定（平文は `None`）
+    #[inline(always)]
+    pub fn tls(&self) -> Option<&Arc<UpstreamTls>> {
+        self.tls.as_ref()
     }
 
     pub fn endpoint(&self) -> Option<&MeshEndpoint> {

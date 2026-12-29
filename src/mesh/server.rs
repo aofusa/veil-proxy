@@ -847,7 +847,7 @@ async fn serve_tcp(
     ftlog::debug!(
         "[mesh] tcp connecting to {} (tls={})",
         picked.addr,
-        picked.is_tls()
+        picked.tls().is_some()
     );
     let mut up = match super::upstream::connect(&picked, super::upstream::Alpn::Tcp).await {
         Ok(u) => u,
@@ -878,7 +878,7 @@ async fn serve_tcp(
         dst,
         picked.addr,
         chain.tls.is_some(),
-        picked.is_tls()
+        picked.tls().is_some()
     );
     let start_sys = std::time::SystemTime::now();
     let started = std::time::Instant::now();
