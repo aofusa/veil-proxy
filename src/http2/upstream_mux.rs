@@ -4004,7 +4004,11 @@ mod tests {
             for i in 0..3 {
                 p.enc.encode_data_into(&mut out, id, &[b'x'; 1000], i == 2);
             }
-            b771_send(&mut p, out);
+            // B-1373: veil は応答を失敗にした時点で、残りを読まずに接続を閉じてよい。書きの失敗は失敗にせず、PING の返事も
+            // 待たない。502 の前にこちらから閉じないよう、veil が閉じるまで読み捨てる
+            let _ = p.s.write_all(&out);
+            let mut buf = [0u8; 256];
+            while matches!(p.s.read(&mut buf), Ok(n) if n > 0) {}
         });
         run(async move {
             let mux = H2Mux::start(client, false, Duration::from_secs(60));
