@@ -28,13 +28,13 @@ const MSG2: &[u8] = b"\x00\x00\x00\x00\x06second";
 
 /// 上流が続きを送る合図
 #[derive(Default)]
-struct Gate {
+pub(super) struct Gate {
     opened: Mutex<usize>,
     cv: Condvar,
 }
 
 impl Gate {
-    fn open(&self) {
+    pub(super) fn open(&self) {
         *self.opened.lock().unwrap() += 1;
         self.cv.notify_all();
     }
@@ -180,7 +180,7 @@ fn serve<I: Read + Write>(io: &mut I, gate: &Gate) -> std::io::Result<()> {
     }
 }
 
-fn spawn_upstream(tls: Option<Arc<rustls::ServerConfig>>, gate: Arc<Gate>) -> u16 {
+pub(super) fn spawn_upstream(tls: Option<Arc<rustls::ServerConfig>>, gate: Arc<Gate>) -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = l.local_addr().unwrap().port();
     let incoming = incoming_until_test_end(l);
