@@ -299,7 +299,7 @@ pub(super) async fn h1_relay_open_response(
     client_conn: ClientConn,
     cache: Option<&mut CacheSaveContext>,
 ) -> Option<(ServerTls, u16, u64, bool)> {
-    let client_wants_close = client_conn.close();
+    let mut client_wants_close = client_conn.close();
     let OpenResponse { resp, next, stream } = *open;
     let status = resp.status;
     // stale-if-error: 上流の 502・504 は返さずに保存した応答を返す（B-492）
@@ -325,7 +325,12 @@ pub(super) async fn h1_relay_open_response(
             return write_gateway_error(client_stream, 502, cache.as_deref(), security, false).await
         }
     };
-    let chunked = !no_body && declared.is_none();
+    let mut chunked = !no_body && declared.is_none();
+    // B-598: HTTP/1.0 へは chunked にせず、接続の終わりで本文の終わりを示す
+    if chunked && client_conn.http10() {
+        chunked = false;
+        client_wants_close = true;
+    }
     let mut framing = Vec::with_capacity(40);
     if chunked {
         framing.extend_from_slice(b"Transfer-Encoding: chunked\r\n");

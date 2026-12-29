@@ -543,6 +543,11 @@ pub(super) async fn transfer_https_response_with_compression(
                 }
             }
             let body_kind = parsed.body(is_head);
+            // B-598: chunked のほかの転送符号は HTTP/1.0 のクライアントへ伝えられないので中継しない
+            if conn.http10() && uncarriable_to_http10(body_kind, &accumulated[..parsed.header_len])
+            {
+                return Relay::Unanswered(502);
+            }
             let backend_wants_keep_alive = !parsed.is_connection_close;
 
             let header_len = parsed.header_len;
@@ -597,7 +602,8 @@ pub(super) async fn transfer_https_response_with_compression(
                 let modified_headers = match finish_h1_upstream_head::<false>(
                     &accumulated[..header_len],
                     status_code,
-                    conn,
+                    // B-598: HTTP/1.0 へは、長さの分からない本文は接続の終わりで示す
+                    conn.for_body(body_kind),
                     security,
                     #[cfg(feature = "wasm")]
                     &wasm_modules,
@@ -631,6 +637,25 @@ pub(super) async fn transfer_https_response_with_compression(
                         &accumulated[..header_len],
                         status_code,
                         &accumulated[header_len..header_len + start.send],
+                    );
+                }
+                // B-598: HTTP/1.0 へは chunked の区切りを解いて流し、接続を閉じる
+                if conn.http10() && body_kind == ResponseBody::Chunked {
+                    let outcome = Box::pin(transfer_dechunked_body(
+                        backend_stream,
+                        client_stream,
+                        modified_headers,
+                        &accumulated[header_len..header_len + start.send],
+                        start.extra,
+                        cache_ctx,
+                    ))
+                    .await;
+                    recycle_read_vec(accumulated);
+                    return Relay::Answered(
+                        status_code,
+                        outcome.total,
+                        backend_wants_keep_alive && outcome.reusable(body_kind),
+                        true,
                     );
                 }
                 accumulated.truncate(header_len + start.send);

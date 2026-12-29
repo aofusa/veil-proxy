@@ -413,6 +413,136 @@ impl ClientConn {
     pub(super) const fn or_close(self, close: bool) -> Self {
         Self(self.0 | close as u8)
     }
+
+    /// 応答の本文の区切りが `kind` のときの接続。HTTP/1.0 へは chunked を使えないので、長さの分からない本文
+    /// （chunked・接続の終わりまで）は接続を閉じて終わりを示す。HTTP/1.1 は変わらない
+    #[inline]
+    pub(super) fn for_body(self, kind: ResponseBody) -> Self {
+        self.or_close(
+            self.http10() && matches!(kind, ResponseBody::Chunked | ResponseBody::UntilClose),
+        )
+    }
+}
+
+/// HTTP/1.0 のクライアントへ中継できない応答か。本文があり、`Transfer-Encoding` が `chunked` 1 つのほか（`gzip` など）
+/// なら、区切りを解いても符号の掛かった本文が残り、`Transfer-Encoding` は付けられない（B-598）。`head` は応答の見出し
+pub(super) fn uncarriable_to_http10(kind: ResponseBody, head: &[u8]) -> bool {
+    if !matches!(kind, ResponseBody::Chunked | ResponseBody::UntilClose) {
+        return false;
+    }
+    let mut storage = [httparse::EMPTY_HEADER; 64];
+    let mut response = httparse::Response::new(&mut storage);
+    if response.parse(head).is_err() {
+        return false;
+    }
+    let mut codings = response
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case("transfer-encoding"))
+        .map(|h| h.value.trim_ascii());
+    match (codings.next(), codings.next()) {
+        (None, _) => false,
+        (Some(coding), None) => !coding.eq_ignore_ascii_case(b"chunked"),
+        _ => true,
+    }
+}
+
+/// [`push_chunk_data`] の進み具合
+#[derive(Clone, Copy)]
+pub(super) struct ChunkStep {
+    /// 読み進めた長さ（終端の後ろは含まない）
+    pub(super) consumed: usize,
+    /// 終端に達した
+    pub(super) complete: bool,
+    /// 区切りが壊れている
+    pub(super) invalid: bool,
+}
+
+/// chunked の区切りのままの `input` から、本文のデータだけを `out` へ足す（塊の行・トレーラーは足さない。B-598）
+pub(super) fn push_chunk_data(
+    decoder: &mut ChunkedDecoder,
+    input: &[u8],
+    out: &mut Vec<u8>,
+) -> ChunkStep {
+    let mut step = ChunkStep {
+        consumed: 0,
+        complete: false,
+        invalid: false,
+    };
+    while step.consumed < input.len() && !step.complete && !step.invalid {
+        let rest = &input[step.consumed..];
+        let span = decoder.next_data_span(rest);
+        out.extend_from_slice(&rest[span.data_start..span.data_start + span.data_len]);
+        step.consumed += span.consumed;
+        step.complete = span.complete;
+        step.invalid = span.limit_exceeded;
+    }
+    step
+}
+
+/// B-598: HTTP/1.0 のクライアントへ、chunked の本文の区切りを解きながら流す。本文の終わりは接続の終わりで示すので、
+/// 呼び出し側は必ず閉じる。`head` は応答の見出し、`initial` は見出しと一緒に読んだ本文（区切りのまま。終端より後ろは
+/// 含まず、キャッシュには呼び出し側が取り込み済み）、`extra` は終端の後ろにバイトがあったか。`cache` には区切りのままの
+/// 本文を足す（[`transfer_response_body_rest`] と同じ）。戻り値の `total` は見出しを含む、書いた長さ
+pub(super) async fn transfer_dechunked_body<R: AsyncReader, W: AsyncWriter>(
+    backend: &mut R,
+    client: &mut W,
+    head: Vec<u8>,
+    initial: &[u8],
+    extra: bool,
+    mut cache: Option<&mut CacheSaveContext>,
+) -> ResponseBodyOutcome {
+    let mut out = ResponseBodyOutcome {
+        total: 0,
+        complete: false,
+        extra,
+    };
+    let mut decoder = ChunkedDecoder::new_unlimited();
+    let mut data = head;
+    let mut step = push_chunk_data(&mut decoder, initial, &mut data);
+    loop {
+        if !data.is_empty() {
+            let len = data.len() as u64;
+            data = match timeout(WRITE_TIMEOUT, client.write_buf(data)).await {
+                Ok((Ok(_), returned)) => returned,
+                _ => break,
+            };
+            out.total += len;
+        }
+        if step.complete {
+            out.complete = true;
+            break;
+        }
+        if step.invalid {
+            break;
+        }
+        let Ok((res, mut buf)) = timeout(READ_TIMEOUT, backend.read_buf(buf_get())).await else {
+            break;
+        };
+        let n = match res {
+            Ok(n) if n > 0 => n,
+            _ => {
+                buf_put(buf);
+                break;
+            }
+        };
+        buf.set_valid_len(n);
+        data.clear();
+        step = push_chunk_data(&mut decoder, buf.as_valid_slice(), &mut data);
+        if let Some(ctx) = cache.as_deref_mut() {
+            ctx.append_body(&buf.as_valid_slice()[..step.consumed]);
+        }
+        out.extra |= step.complete && step.consumed < n;
+        buf_put(buf);
+    }
+    if out.complete {
+        if let Some(ctx) = cache {
+            ctx.save_to_cache().await;
+        }
+    } else {
+        client.response_truncated();
+    }
+    out
 }
 
 // ====================
@@ -698,6 +828,93 @@ pub(super) async fn collect_response_body<R: AsyncReadRent + Unpin>(
         return Some((decode_chunked_body(&raw), extra));
     }
     Some((raw, extra))
+}
+
+#[cfg(test)]
+mod b598_client_conn_tests {
+    use super::*;
+
+    #[test]
+    fn b598_client_conn_keeps_the_version_and_the_close_flag_apart() {
+        assert_eq!(ClientConn::default(), ClientConn::new(false, false));
+        for close in [false, true] {
+            for http10 in [false, true] {
+                let conn = ClientConn::new(close, http10);
+                assert_eq!((conn.close(), conn.http10()), (close, http10));
+                assert_eq!(conn.or_close(false), conn);
+                assert!(conn.or_close(true).close());
+                assert_eq!(conn.or_close(true).http10(), http10);
+            }
+        }
+    }
+
+    /// 長さの分からない本文で閉じるのは HTTP/1.0 だけ。HTTP/1.1 はどの区切りでも変わらない
+    #[test]
+    fn b598_only_http10_closes_for_a_body_of_unknown_length() {
+        let kinds = [
+            (ResponseBody::None, false),
+            (ResponseBody::Length(3), false),
+            (ResponseBody::Chunked, true),
+            (ResponseBody::UntilClose, true),
+        ];
+        for (kind, unknown) in kinds {
+            for close in [false, true] {
+                let v11 = ClientConn::new(close, false);
+                assert_eq!(v11.for_body(kind), v11, "{kind:?}");
+                let v10 = ClientConn::new(close, true).for_body(kind);
+                assert_eq!(v10, ClientConn::new(close || unknown, true), "{kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn b598_only_plain_chunked_is_carriable_to_http10() {
+        let head = |lines: &str| format!("HTTP/1.1 200 OK\r\n{lines}\r\n").into_bytes();
+        for (lines, refused) in [
+            ("", false),
+            ("Transfer-Encoding: chunked\r\n", false),
+            ("Transfer-Encoding: Chunked \r\n", false),
+            ("Transfer-Encoding: gzip, chunked\r\n", true),
+            ("Transfer-Encoding: gzip\r\n", true),
+            (
+                "Transfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n",
+                true,
+            ),
+        ] {
+            let head = head(lines);
+            for kind in [ResponseBody::Chunked, ResponseBody::UntilClose] {
+                assert_eq!(uncarriable_to_http10(kind, &head), refused, "{lines:?}");
+            }
+            // 本文の無い応答（HEAD・204・304）と長さの分かる応答は見ない
+            assert!(!uncarriable_to_http10(ResponseBody::None, &head));
+            assert!(!uncarriable_to_http10(ResponseBody::Length(1), &head));
+        }
+    }
+
+    /// 1 バイトずつでも一度にでも、本文のデータだけが残り、終端の後ろは読み進めない
+    #[test]
+    fn b598_push_chunk_data_keeps_only_the_data() {
+        let input = b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: v\r\n\r\nNEXT";
+        for size in [1, 2, 3, 7, input.len()] {
+            let mut decoder = ChunkedDecoder::new_unlimited();
+            let (mut data, mut consumed, mut complete) = (b"head:".to_vec(), 0, false);
+            for part in input.chunks(size) {
+                let step = push_chunk_data(&mut decoder, part, &mut data);
+                assert!(!step.invalid);
+                consumed += step.consumed;
+                if step.complete {
+                    complete = true;
+                    break;
+                }
+            }
+            assert!(complete, "{size}");
+            assert_eq!(consumed, input.len() - 4, "{size}");
+            assert_eq!(data, b"head:hello world", "{size}");
+        }
+        let mut data = Vec::new();
+        let step = push_chunk_data(&mut ChunkedDecoder::new_unlimited(), b"zz\r\n", &mut data);
+        assert!(step.invalid && !step.complete);
+    }
 }
 
 #[cfg(test)]

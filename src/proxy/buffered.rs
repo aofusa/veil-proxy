@@ -204,6 +204,19 @@ where
                     return Relay::Answered(st, len, false, must_close);
                 }
             }
+            // B-598: chunked のほかの転送符号は HTTP/1.0 のクライアントへ伝えられないので中継しない
+            if conn.http10() {
+                let kind = if _chunked {
+                    ResponseBody::Chunked
+                } else if until_close {
+                    ResponseBody::UntilClose
+                } else {
+                    ResponseBody::None
+                };
+                if uncarriable_to_http10(kind, &headers_data) {
+                    return Relay::Unanswered(502);
+                }
+            }
             // F-285: Wasm の応答本文のフェーズ（メモリに溜まった本文だけ。ディスクへ溢れた本文はかけずに流す）。B-758: 本文の
             // 段を呼ぶ応答はここで分け、応答ヘッダの段から先を別の関数で送る（下の経路のヘッダの段の `end_of_stream` は真）
             #[cfg(feature = "wasm")]
@@ -230,19 +243,33 @@ where
                         client_encoding,
                         security,
                         wasm_modules,
-                        conn,
+                        // B-598: 上流が接続を閉じて終えた本文は veil も閉じるので、HTTP/1.0 には `close` を書く
+                        conn.or_close(conn.http10() && until_close),
                         backend_wants_keep_alive,
                         until_close,
                     ))
                     .await;
                 }
             }
+            // B-598: HTTP/1.0 へは chunked で送れない。溜めた本文は区切りを解いて長さを付け、流す本文は接続の終わりで示す
+            let dechunk = conn.http10() && _chunked;
+            #[cfg(not(feature = "wasm"))]
+            let mut body_result = body_result;
+            if dechunk {
+                body_result = Box::pin(dechunk_buffered(body_result)).await;
+            }
+            // 上流が接続を閉じて終えた本文と流す chunked は veil も閉じるので、HTTP/1.0 には `close` を書く
+            let head_conn = conn.or_close(
+                conn.http10()
+                    && (until_close
+                        || (dechunk && matches!(body_result, BufferedBodyResult::Stream { .. }))),
+            );
             // ステータス行を HTTP/1.1 に直し、応答ヘッダの方針・Alt-Svc・Wasm・CORS をかける（他の HTTP/1.1 の
             // 経路と同じ。以前は上流の head をそのまま返していた。B-267・B-268・B-271）
             let head = super::compress::finish_h1_upstream_head::<false>(
                 &headers_data,
                 status_code,
-                conn,
+                head_conn,
                 security,
                 #[cfg(feature = "wasm")]
                 wasm_modules,
@@ -283,6 +310,23 @@ where
                 if let Some(ctx) = cache_ctx.as_deref_mut() {
                     ctx.append_body(&initial[..start.send]);
                 }
+                if dechunk {
+                    let out = Box::pin(super::transfer::transfer_dechunked_body(
+                        backend_stream,
+                        client_stream,
+                        headers_data,
+                        &initial[..start.send],
+                        start.extra,
+                        cache_ctx,
+                    ))
+                    .await;
+                    return Relay::Answered(
+                        status_code,
+                        out.total,
+                        backend_wants_keep_alive && out.reusable(kind),
+                        true,
+                    );
+                }
                 let mut first = headers_data;
                 let head_len = first.len() as u64;
                 first.extend_from_slice(&initial[..start.send]);
@@ -313,7 +357,8 @@ where
             }
             // B-262: 接続の終わりで区切る本文は長さが分かったので Content-Length を付ける。veil はクライアントの
             // 接続を閉じるときに close_notify を送らないので、閉じるだけでは厳格な TLS クライアントは切り詰めと区別できない
-            if until_close {
+            // B-598: 区切りを解いた本文も長さを付ける
+            if until_close || dechunk {
                 let len = match &body_result {
                     BufferedBodyResult::Memory(b) => Some(b.len() as u64),
                     BufferedBodyResult::Disk { size, .. } => Some(*size),
@@ -601,6 +646,30 @@ pub(super) fn h1_head_content_type_encoding(head: &[u8]) -> (Option<Vec<u8>>, Op
             .map(|h| h.value),
     );
     (find("content-type"), encoding.map(<[u8]>::to_vec))
+}
+
+/// B-598: 溜めた chunked の本文の区切りを解く。ディスクへ溢れた本文はメモリへ読む（[`send_disk_buffer_to_client`] も
+/// ファイルの全部を読んで送る）。本文を持たない結果はそのまま返す
+async fn dechunk_buffered(body: BufferedBodyResult) -> BufferedBodyResult {
+    let raw = match body {
+        BufferedBodyResult::Memory(raw) => raw,
+        BufferedBodyResult::Disk { file, .. } => {
+            let path = file.path().to_path_buf();
+            // 理由付き allow: 同期 FS は offload 閉包内（専用ワーカースレッド）で実行され、イベントループを塞がない。
+            #[allow(clippy::disallowed_methods)]
+            match crate::runtime::offload::offload(move || std::fs::read(path)).await {
+                Ok(data) => data,
+                Err(e) => {
+                    error!("Failed to read disk buffer: {}", e);
+                    return BufferedBodyResult::Failed;
+                }
+            }
+        }
+        other => return other,
+    };
+    let mut data = Vec::with_capacity(raw.len());
+    push_chunk_data(&mut ChunkedDecoder::new_unlimited(), &raw, &mut data);
+    BufferedBodyResult::Memory(data)
 }
 
 /// 応答ヘッダ（`\r\n\r\n` で終わる）の終わりに `Content-Length` を足す。`Transfer-Encoding` があるときは足さない

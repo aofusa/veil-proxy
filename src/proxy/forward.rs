@@ -773,6 +773,8 @@ pub(super) async fn proxy_http_pooled(
                 && !wasm_modules_active
                 // CORS のあるルートは応答のヘッダを足すのでユーザー空間の経路（F-273）
                 && security.cors_actual.is_none()
+                // B-598: splice は上流の chunked の枠をそのまま渡すので、HTTP/1.0 はユーザー空間の経路
+                && !client_conn.http10()
             {
                 let splice_result = try_splice_proxy(
                     &client_stream,
@@ -1169,7 +1171,7 @@ pub(super) async fn proxy_h1_via_https_h2(
     mut cache_ctx: Option<&mut CacheSaveContext>,
 ) -> H1ViaH2 {
     use crate::http2::upstream_mux::{HttpsOpen, UpResp};
-    let client_wants_close = client_conn.close();
+    let mut client_wants_close = client_conn.close();
     let addr = target.conn_addr();
     let key = crate::http_utils::PoolKeyStr::tls_addr(addr.as_str(), target.sni(), tls_profile);
     let opened = http2::upstream_mux::open_https(
@@ -1364,7 +1366,12 @@ pub(super) async fn proxy_h1_via_https_h2(
 
     // 長さ既知なら自分の Content-Length の行、本文なしなら上流のまま、不明なら chunked で書く。
     // B-414: 長さ既知でも上流の行は写さない（検証した 1 行だけにする）
-    let chunked = !no_body && content_length.is_none();
+    let mut chunked = !no_body && content_length.is_none();
+    // B-598: HTTP/1.0 へは chunked にせず、接続の終わりで本文の終わりを示す
+    if chunked && client_conn.http10() {
+        chunked = false;
+        client_wants_close = true;
+    }
     let mut cl_line = [0u8; 40];
     let framing: &[u8] = match content_length {
         _ if chunked => b"Transfer-Encoding: chunked\r\n",

@@ -241,6 +241,11 @@ pub(super) async fn transfer_response_with_compression(
                 }
             }
             let body_kind = parsed.body(is_head);
+            // B-598: chunked のほかの転送符号は HTTP/1.0 のクライアントへ伝えられないので中継しない
+            if conn.http10() && uncarriable_to_http10(body_kind, &accumulated[..parsed.header_len])
+            {
+                return Relay::Unanswered(502);
+            }
             let backend_wants_keep_alive = !parsed.is_connection_close;
 
             let header_len = parsed.header_len;
@@ -316,7 +321,8 @@ pub(super) async fn transfer_response_with_compression(
                 let modified_headers = match finish_h1_upstream_head::<false>(
                     &accumulated[..header_len],
                     status_code,
-                    conn,
+                    // B-598: HTTP/1.0 へは、長さの分からない本文は接続の終わりで示す
+                    conn.for_body(body_kind),
                     security,
                     #[cfg(feature = "wasm")]
                     &wasm_modules,
@@ -341,6 +347,26 @@ pub(super) async fn transfer_response_with_compression(
                         };
                     }
                 };
+
+                // B-598: HTTP/1.0 へは chunked の区切りを解いて流し、接続を閉じる
+                if conn.http10() && body_kind == ResponseBody::Chunked {
+                    let outcome = Box::pin(transfer_dechunked_body(
+                        backend_stream,
+                        client_stream,
+                        modified_headers,
+                        &body_start[..start.send],
+                        start.extra,
+                        cache_ctx,
+                    ))
+                    .await;
+                    recycle_read_vec(accumulated);
+                    return Relay::Answered(
+                        status_code,
+                        outcome.total,
+                        backend_wants_keep_alive && outcome.reusable(body_kind),
+                        true,
+                    );
+                }
 
                 // 修正したヘッダー + 初期ボディを送信
                 // F-59: 平文接続では 1 回の SENDMSG（scatter-gather）で送出
@@ -676,8 +702,11 @@ pub(super) async fn finish_h1_upstream_head<const BODY_PHASE: bool>(
     let mut head = head;
     // `[route.traffic.cors]` の実際の応答のヘッダ（F-273。CORS の無いルートは分岐だけ）
     crate::route_cors::apply_h1(&mut head, security);
-    if conn.close() {
-        set_h1_close(&mut head);
+    #[cfg(feature = "wasm")]
+    let conn = closing_if_requested(conn, wasm_modules);
+    // HTTP/1.1 の要求で続ける接続は、比較 1 つで抜ける
+    if conn != ClientConn::default() {
+        set_h1_connection(&mut head, conn);
     }
     Ok(head)
 }
@@ -689,6 +718,29 @@ pub(super) async fn finish_h1_upstream_head<const BODY_PHASE: bool>(
 /// クライアントは閉じられる接続で次の要求を送って失敗する（接続の集約で動かす接続・`Connection: close` の要求）。
 /// RFC 9112 §9.6: 閉じる側は最後の応答に `close` を付ける。
 pub(super) fn set_h1_close(head: &mut Vec<u8>) {
+    rewrite_h1_connection(head, false, b"Connection: close\r\n\r\n");
+}
+
+/// 下流の接続の扱いを、HTTP/1.1 の応答ヘッダ（空行まで）に書く。HTTP/1.1 の要求で続ける接続は何もしない。
+///
+/// B-598: HTTP/1.0 の要求への応答には `Transfer-Encoding`（と `Trailer`）を付けない（RFC 9112 §6.1）。本文の区切りは
+/// 呼び出し側が解く。
+pub(super) fn set_h1_connection(head: &mut Vec<u8>, conn: ClientConn) {
+    if conn.http10() {
+        let end: &[u8] = if conn.close() {
+            b"Connection: close\r\n\r\n"
+        } else {
+            b"\r\n"
+        };
+        rewrite_h1_connection(head, true, end);
+    } else if conn.close() {
+        set_h1_close(head);
+    }
+}
+
+/// `Connection`・`Keep-Alive`（`drop_coding` なら `Transfer-Encoding`・`Trailer` も）の行を除き、終わりの空行を `end` に
+/// 置き換える
+fn rewrite_h1_connection(head: &mut Vec<u8>, drop_coding: bool, end_lines: &[u8]) {
     if !head.ends_with(b"\r\n\r\n") {
         return;
     }
@@ -707,14 +759,32 @@ pub(super) fn set_h1_close(head: &mut Vec<u8>) {
             .next()
             .unwrap_or(b"")
             .trim_ascii();
-        if name.eq_ignore_ascii_case(b"connection") || name.eq_ignore_ascii_case(b"keep-alive") {
+        if name.eq_ignore_ascii_case(b"connection")
+            || name.eq_ignore_ascii_case(b"keep-alive")
+            || (drop_coding
+                && (name.eq_ignore_ascii_case(b"transfer-encoding")
+                    || name.eq_ignore_ascii_case(b"trailer")))
+        {
             head.drain(pos..end);
         } else {
             pos = end;
         }
     }
     head.truncate(head.len() - 2);
-    head.extend_from_slice(b"Connection: close\r\n\r\n");
+    head.extend_from_slice(end_lines);
+}
+
+/// B-598: HTTP/1.0 の応答の見出しには、Wasm のフィルタが閉じるよう求めた事も書く（HTTP/1.1 は段の中で書いてある）
+#[cfg(feature = "wasm")]
+fn closing_if_requested(
+    conn: ClientConn,
+    wasm_modules: &crate::wasm_plugin_config::WasmModules,
+) -> ClientConn {
+    if conn.http10() {
+        conn.or_close(wasm_modules.close_requested())
+    } else {
+        conn
+    }
 }
 
 /// 上流の応答のヘッダ（ステータス行から空行まで）を、クライアントへ返す形にする（WASM のフィルタが無いとき）。
@@ -956,9 +1026,9 @@ pub(super) async fn transfer_compressed_response<R: AsyncReader + AsyncReadRent 
         }
     };
     let mut new_headers = new_headers;
-    if conn.close() {
-        set_h1_close(&mut new_headers);
-    }
+    #[cfg(feature = "wasm")]
+    let conn = closing_if_requested(conn, wasm_modules);
+    set_h1_connection(&mut new_headers, conn);
 
     // 4. ヘッダー送信（所有権を移動、clone 不要）
     let new_headers_len = new_headers.len();
@@ -1014,9 +1084,7 @@ pub(super) async fn transfer_uncompressed_fallback(
     backend_wants_keep_alive: bool,
 ) -> Relay {
     let mut head = build_compressed_headers(original_headers, None, body_data.len(), security);
-    if conn.close() {
-        set_h1_close(&mut head);
-    }
+    set_h1_connection(&mut head, conn);
     let total = (head.len() + body_data.len()) as u64;
     let write_result = timeout(
         WRITE_TIMEOUT,

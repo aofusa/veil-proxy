@@ -245,6 +245,11 @@ mod b1354_h2_upstream_progressive_tests;
 #[path = "standalone/b1363_open_response_relay_tests.rs"]
 mod b1363_open_response_relay_tests;
 
+// B-598: HTTP/1.0 の要求への応答に Transfer-Encoding を付けない（HTTP/2 の上流の偽物は b1354_ の台を使う）
+#[cfg(all(unix, feature = "compression", feature = "grpc", feature = "http2"))]
+#[path = "standalone/b598_http10_framing_tests.rs"]
+mod b598_http10_framing_tests;
+
 use standalone::*;
 use std::time::Duration;
 
