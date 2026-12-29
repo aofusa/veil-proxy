@@ -138,6 +138,11 @@ docker build -f docker/Dockerfile.mesh-linkerd -t veil.local/linkerd-proxy:edge-
     `x-forwarded-proto` を実際の接続の方式で置き換え、
     `x-real-ip`・`Forwarded`・`x-envoy-external-address`・`x-envoy-internal` を捨てます。
     `numTrustedProxies` が 1 以上なら、受けたまま渡します。
+  - veil が上流へ送るときに消す・付ける要求ヘッダは、大文字小文字や区切りの字だけが違う名前
+    （`x-forwarded-client-cert` に対する `x_forwarded_client_cert`・`x.forwarded.client.cert`）も消し、その値は使いません。
+    多くのアプリケーションサーバが同じ変数として読むためです。対象は `x-forwarded-client-cert`・`x-forwarded-for`・
+    `x-envoy-peer-metadata`・`x-envoy-peer-metadata-id`・`x-envoy-attempt-count`・`x-forwarded-proto`（Linkerd を除く）・
+    `l5d-client-id` と `l5d-orig-proto`（Linkerd）、手前に信頼するプロキシの無いゲートウェイでは上に挙げた転送系のヘッダです。
   - 評価できない値（UTF-8 でないヘッダと正規表現、読めない `X-Forwarded-For` の項目）は、一致とも不一致とも決めません。
     認可では、ほかの条件だけで結果が決まる要求は、そのとおりに扱います。結果がその値に依って変わる要求だけを 403 で
     断り、規則を書いた順やポリシーの名前には依りません。ルートは上から順に見て、一致するかを決められないルートに

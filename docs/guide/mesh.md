@@ -153,6 +153,12 @@ Supported (checked with stock, veil and mixed proxies in one mesh):
     not trust forwarding headers written by the client: before the filters run it replaces `x-forwarded-proto` with
     the scheme of the actual connection and drops `x-real-ip`, `Forwarded`, `x-envoy-external-address` and
     `x-envoy-internal`. With `numTrustedProxies` 1 or more they are passed on as received.
+  - For the request headers that veil removes or sets on the way upstream, names that differ only in case or in the
+    separator (`x_forwarded_client_cert` or `x.forwarded.client.cert` for `x-forwarded-client-cert`) are removed, and
+    their values are never used, because many application servers read them as the same variable. This applies to
+    `x-forwarded-client-cert`, `x-forwarded-for`, `x-envoy-peer-metadata`, `x-envoy-peer-metadata-id`,
+    `x-envoy-attempt-count`, `x-forwarded-proto` (not with Linkerd), `l5d-client-id` and `l5d-orig-proto` (with
+    Linkerd), and, on a gateway with no trusted proxy in front, the forwarding headers listed above.
   - veil does not guess when it cannot evaluate a value (a regular expression on a header that is not valid UTF-8, or
     an unreadable `X-Forwarded-For` entry). For authorization, if the other conditions already decide the result, the
     request is handled accordingly; only a request whose result would depend on that value is refused with 403, and
