@@ -831,6 +831,7 @@ fn tls_restriction(
 
     // `cipher_suites` は TLS 1.2 だけに効く（TLS 1.3 のスイートは変えない）
     let mut listed_only = false;
+    let mut tls12_off = false;
     let mut dropped = Vec::new();
     if tls12 && !t.cipher_suites.is_empty() {
         let mut listed: Vec<rustls::SupportedCipherSuite> = Vec::new();
@@ -855,6 +856,7 @@ fn tls_restriction(
                 return Err("tls_params.cipher_suites: none of the listed suites is supported, and TLS 1.3 is not allowed".into());
             }
             tls12 = false;
+            tls12_off = true;
         } else {
             listed_only = true;
             provider.cipher_suites.extend(listed);
@@ -884,6 +886,13 @@ fn tls_restriction(
 
     dropped_names("cipher_suites", &dropped);
     dropped_names("ecdh_curves", &unknown_curves);
+    if tls12_off {
+        // 捨てた名前の行だけでは、TLS 1.2 のクライアントが断られる理由が分からない（空の一覧は捨てた名前も無い）
+        wire::tell_once(
+            "[mesh] tls_params.cipher_suites: no listed name is supported, so TLS 1.2 is turned off (TLS 1.3 only)"
+                .to_string(),
+        );
+    }
     // rustls の `ignore_client_order` は版ごとに分けられず、立てると TLS 1.3 の選び方まで veil の順に変わる（指定に無い変化で、
     // 暗号の費用が増え得る）。TLS 1.2 のスイートは全部 ECDHE + AEAD で、クライアントの順でも許す集合の中からしか選ばれないので、
     // TLS 1.3 を許す時は、一覧を許す集合としてだけ効かせる

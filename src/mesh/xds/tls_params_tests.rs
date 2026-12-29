@@ -414,17 +414,25 @@ fn b1027_unsupported_list_entries_never_widen_the_allowed_set() {
     );
 }
 
-/// 一覧に使えるスイートが 1 つも無ければ、TLS 1.2 を止める
+/// 一覧に使えるスイートが 1 つも無ければ、TLS 1.2 を止める。止めた事は警告に出す（空の一覧は、捨てた名前が無くても）
 #[test]
 fn b1027_list_without_a_usable_suite_disables_tls12() {
     let ca = inbound_pki("b1027-in-none", 0x1027_0004);
-    let t = params(0, 0, &["AES128-GCM-SHA256"], &[]);
-    let cfg = listener(Some(&t), "b1027-in-none")
-        .unwrap()
-        .server_config
-        .clone();
-    assert_eq!(shake(ONLY12.client(&ca), cfg.clone()), None);
-    assert!(shake(ANY.client(&ca), cfg).is_some_and(|(v, _)| v == V::TLSv1_3));
+    for list in ["AES128-GCM-SHA256", "", ":, "] {
+        let t = params(0, 0, &[list], &[]);
+        let _ = crate::mesh::wire::take_told();
+        let cfg = listener(Some(&t), "b1027-in-none")
+            .unwrap()
+            .server_config
+            .clone();
+        let told = crate::mesh::wire::take_told();
+        assert!(
+            told.iter().any(|l| l.contains("TLS 1.2 is turned off")),
+            "{list:?}: {told:?}"
+        );
+        assert_eq!(shake(ONLY12.client(&ca), cfg.clone()), None);
+        assert!(shake(ANY.client(&ca), cfg).is_some_and(|(v, _)| v == V::TLSv1_3));
+    }
 }
 
 #[test]
