@@ -147,9 +147,10 @@
   消え、切れた応答が 200 の完了としてキャッシュにまで入った。B-771）。終わりを知らせる新しいチャネルも、印の無い閉じ方が誤りに
   なる向きに作る。
 - 上流 HTTP/2 の応答をまとめて送ってよいのは `upstream_mux` の `RELAY_THRESHOLD` まで。超えたら `Unfinished::Over` を受けて流す。
-  下流 HTTP/1.1・HTTP/2 の中継で `MAX_COLLECTED_RESPONSE_BODY`（64 MiB）まで集めてよいのは、本文の全体が要ると `needs_whole_body`
-  （`src/proxy/open_response.rs`）が答えた応答だけ（HTTP/3 の溜める経路と API のクライアントは `LIMIT` = 64 MiB で呼ぶ）。応答の
-  本文を加工する機能を足すときは、この関数の条件にも足す（足さないと、大きい応答だけ加工されない）（B-1353）。
+  `Unfinished::Over` を受けた後に `MAX_COLLECTED_RESPONSE_BODY`（64 MiB）まで集めてよいのは、本文の全体が要ると
+  `needs_whole_body`（`src/proxy/open_response.rs`）が答えた応答だけ（HTTP/3 の溜める経路と API のクライアントは `LIMIT` = 64 MiB で
+  呼ぶ。HTTP/1.1 → TLS の h2 の `proxy_h1_via_https_h2` は、圧縮する時だけ自分で集める）。応答の本文を加工する機能を足すときは、
+  `needs_whole_body` の条件にも足す（足さないと、大きい応答だけ加工されない）（B-1353）。
 - 上流のトレーラーを HTTP/1.1 の chunked のトレーラー部へ書く所は、必ず判定の関数（`push_h1_last_chunk` → `h1_forwards_trailer`）を
   通す（B-1353）。
 - HTTP/2 の上流の多重化は、HEADERS より前の DATA を `ST_AWAIT_HEAD` で断る。受け手は「本文の前に必ず見出しがある」と仮定してよい
