@@ -2130,7 +2130,6 @@ pub struct CommonTlsContext {
 /// は絞りを強める指定なので `deny` で宣言し、当てた版を残さずに閉じる（宣言の無い番号は、当てた版が在れば残る）
 #[derive(Clone, PartialEq, prost::Message, veil_macros::WireKnown)]
 #[wire(refuse)]
-#[wire(deny(6, "compliance_policies"))]
 pub struct TlsParameters {
     /// `TlsProtocol`（0 = `TLS_AUTO`・1 = 1.0・2 = 1.1・3 = 1.2・4 = 1.3）。範囲の外の値は、ここで指摘せず
     /// `tls_restriction` が断る（指摘すると、当てた版が残る側になる）
