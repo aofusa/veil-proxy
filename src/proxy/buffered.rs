@@ -367,7 +367,7 @@ where
                     BufferedBodyResult::Disk { size, .. } if until_close || dechunk => Some(*size),
                     // B-598: 上限を超えた本文は送らない。`buffer_headers = false` でも、見出しを書く前に 507 を返す
                     // （接続の終わりで区切る応答の見出しだけを書いて閉じると、空の本文の完結した応答に見える）
-                    BufferedBodyResult::LimitExceeded => {
+                    BufferedBodyResult::LimitExceeded if status_code == 999 => {
                         return Box::pin(refuse_over_limit(client_stream, buffering_config)).await;
                     }
                     _ => None,
