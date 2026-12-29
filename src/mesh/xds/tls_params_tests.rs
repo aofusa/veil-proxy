@@ -302,12 +302,11 @@ fn b1027_prefer_client_ciphers_keeps_the_client_order() {
         &[],
     );
     let prefers_chacha = Peer {
-        versions: &[&TLS12],
         suites: &[
             C::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
             C::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
         ],
-        ..ANY
+        ..ONLY12
     };
     for (extra, want) in [
         (n(11, 1), C::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256),
@@ -342,21 +341,19 @@ fn b1027_inbound_keeps_the_client_order_when_tls13_is_allowed() {
     let tls = listener(Some(&t), "b1027-in-client-order").unwrap();
     // クライアントの順は、一覧の順とも提供者の順とも違う
     let prefers_chacha12 = Peer {
-        versions: &[&TLS12],
         suites: &[
             C::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
             C::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
         ],
-        ..ANY
+        ..ONLY12
     };
     let prefers_chacha13 = Peer {
-        versions: &[&TLS13],
         suites: &[
             C::TLS13_CHACHA20_POLY1305_SHA256,
             C::TLS13_AES_128_GCM_SHA256,
             C::TLS13_AES_256_GCM_SHA384,
         ],
-        ..ANY
+        ..ONLY13
     };
     for cfg in [&tls.server_config, &tls.server_config_no_alpn] {
         assert!(!cfg.ignore_client_order);
