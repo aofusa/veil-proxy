@@ -1625,7 +1625,21 @@ pub(super) async fn proxy_h2c(
     let key = crate::http_utils::PoolKeyStr::plain_addr(addr.as_str());
     let body = (!request_body.is_empty()).then(|| Bytes::copy_from_slice(request_body));
     const LIMIT: usize = http2::upstream_mux::RELAY_THRESHOLD;
-    let response = match http2::upstream_mux::request_h2c_buffered::<LIMIT, _>(
+    // 流してよい（本文の全体が要らない）応答。上限を超えた応答と、続きを待つ事になる長さの無い応答（B-1354）で聞く
+    let streamable = |resp: &http2::upstream_mux::H2cResponse| {
+        !needs_whole_body(
+            resp,
+            method == b"HEAD",
+            // gRPC は `buffering = "full"` を使わない（F-97）
+            buffering_config.mode == crate::buffering::BufferingMode::Full
+                && !headers.iter().any(|(n, v)| header_pair_is_grpc(n, v)),
+            compression,
+            client_encoding,
+            #[cfg(feature = "wasm")]
+            wasm_modules,
+        )
+    };
+    let response = match http2::upstream_mux::request_h2c_buffered::<LIMIT, _, _>(
         target,
         key.as_str(),
         Duration::from_secs(security.backend_connect_timeout_secs),
@@ -1641,24 +1655,13 @@ pub(super) async fn proxy_h2c(
             .chain(added.iter()),
         body,
         crate::http_utils::is_idempotent_method(method),
+        streamable,
     )
     .await
     {
         Ok(resp) => resp,
         // B-1353: 大きい応答は溜めずに流す（以前は 64 MiB まで溜め、見出しと繋いだ写しも作ってから送っていた）
-        Err(http2::upstream_mux::Unfinished::Over(open))
-            if !needs_whole_body(
-                &open.resp,
-                method == b"HEAD",
-                // gRPC は `buffering = "full"` を使わない（F-97）
-                buffering_config.mode == crate::buffering::BufferingMode::Full
-                    && !headers.iter().any(|(n, v)| header_pair_is_grpc(n, v)),
-                compression,
-                client_encoding,
-                #[cfg(feature = "wasm")]
-                wasm_modules,
-            ) =>
-        {
+        Err(http2::upstream_mux::Unfinished::Over(open)) if streamable(&open.resp) => {
             return Box::pin(h1_relay_open_response(
                 client_stream,
                 open,

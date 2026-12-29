@@ -633,7 +633,7 @@ impl Client {
             }
             const LIMIT: usize = crate::pool::MAX_COLLECTED_RESPONSE_BODY;
             let r = if t.use_tls {
-                upstream_mux::request_https_buffered::<LIMIT, _>(
+                upstream_mux::request_https_buffered::<LIMIT, _, _>(
                     t,
                     &origin.pool_key,
                     self.inner.tls,
@@ -646,11 +646,13 @@ impl Client {
                     hs,
                     body_opt,
                     idempotent,
+                    // 本文の全体を返すので、途中では返させない
+                    |_| false,
                 )
                 .await
                 .map_err(|unfinished| status_error(unfinished.status()))?
             } else {
-                let r = upstream_mux::request_h2c_buffered::<LIMIT, _>(
+                let r = upstream_mux::request_h2c_buffered::<LIMIT, _, _>(
                     t,
                     &origin.pool_key,
                     self.inner.cfg.connect_timeout,
@@ -662,6 +664,7 @@ impl Client {
                     hs,
                     body_opt,
                     idempotent,
+                    |_| false,
                 )
                 .await
                 .map_err(|unfinished| status_error(unfinished.status()))?;

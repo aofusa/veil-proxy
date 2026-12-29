@@ -1776,7 +1776,7 @@ impl H3BufferedTask {
                 );
                 let body = (!request_body.is_empty()).then(|| request_body.clone());
                 const LIMIT: usize = crate::pool::MAX_COLLECTED_RESPONSE_BODY;
-                let sent = crate::http2::upstream_mux::request_https_buffered::<LIMIT, _>(
+                let sent = crate::http2::upstream_mux::request_https_buffered::<LIMIT, _, _>(
                     target,
                     key.as_str(),
                     upstream_group.tls_profile(),
@@ -1791,6 +1791,8 @@ impl H3BufferedTask {
                         .map(|(k, v)| (k.as_slice(), v.as_slice())),
                     body,
                     crate::http_utils::is_idempotent_method(method),
+                    // この経路は本文の全体を返すので、途中では返させない
+                    |_| false,
                 );
                 match watch.until_client_gone(sent).await {
                     Err(e) => Some(Err(e)),

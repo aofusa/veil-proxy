@@ -3144,16 +3144,17 @@ fn b771_h2_upstream_closing_does_not_turn_a_cut_off_response_into_a_complete_one
                         assert_eq!(hit, from_cache, "{}", ctx());
                     } else {
                         // 溜めてから返す経路は 502。流す経路は 200 の見出しの後で、HTTP/1.1 は最後のチャンクの無いまま接続が
-                        // 終わり、HTTP/2・HTTP/3 はストリームがリセットされる（時間切れ・接続ごとの誤りは数えない）
+                        // 終わり、HTTP/2・HTTP/3 はストリームがリセットされる（時間切れ・接続ごとの誤りは数えない）。
+                        // 長さの無い応答を集める経路は、切れた事が分かる前に待つ事になれば流す経路へ移るので、どちらにもなる
+                        // （B-1354。上流の書き込みと veil の読みの順で決まる）
                         let over_tls = name.ends_with("-tls");
-                        let buffered = match proto {
+                        let may_collect = match proto {
                             Proto::H1 => !over_tls,
                             Proto::H2c | Proto::H2Tls => cached,
                             Proto::H3 => false,
                         };
                         let as_expected = match &r {
-                            Ok(r) => buffered && r.status == 502,
-                            Err(_) if buffered => false,
+                            Ok(r) => may_collect && r.status == 502,
                             Err(e) => match proto {
                                 Proto::H1 => e == "bad chunked body",
                                 Proto::H2c | Proto::H2Tls => e.starts_with("stream error received"),

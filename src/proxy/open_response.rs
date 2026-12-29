@@ -1,12 +1,14 @@
 //! HTTP/2 の上流（h2c・ALPN で h2 を選んだ HTTPS）の応答のうち、溜めて 1 回で送る量
-//! （`http2::upstream_mux::RELAY_THRESHOLD`）を超えたものを、背圧つきでクライアントへ流す（B-1353）。
+//! （`http2::upstream_mux::RELAY_THRESHOLD`）を超えたものと、長さが無く続きを待つ事になったものを、背圧つきで
+//! クライアントへ流す（B-1353・B-1354）。
 //!
-//! 本文の揃った要求（普通の GET）は `request_h2c_buffered`・`request_https_buffered` が応答を集める。以前は最後まで
-//! （64 MiB まで）集めてから送っていたので、応答を読まない 1 接続が、ストリームの数だけ応答を丸ごと持たせられた。
-//! 今は、超えた時点で集めた分と開いたストリームがここへ来る。クライアントが受け取らなければ、書き込みが止まり、上流の
-//! ストリームから読まないので、上流のウィンドウが返らずに上流が止まる。
+//! 本文の揃った要求（普通の GET・unary の形の gRPC）は `request_h2c_buffered`・`request_https_buffered` が応答を集める。
+//! 最後まで集めてから送ると、応答を読まない 1 接続がストリームの数だけ応答を丸ごと持たせられ、SSE・gRPC の server
+//! streaming は終わるまで届かない。そのため、上限を超えた時点か、長さの無い応答の次の断片を待つ事になった時点で、集めた分と
+//! 開いたストリームがここへ来る。クライアントが受け取らなければ、書き込みが止まり、上流のストリームから読まないので、
+//! 上流のウィンドウが返らずに上流が止まる。
 //!
-//! ここへ来るのは大きい応答だけで、呼び出し側は `Box::pin` で呼ぶ（小さい応答の要求のフューチャに大きさを載せない）。
+//! 全部が届いている小さい応答はここへ来ない。呼び出し側は `Box::pin` で呼ぶ（その要求のフューチャに大きさを載せない）。
 
 use super::*;
 use crate::http2::upstream_mux::{H2cResponse, OpenResponse, Unfinished, UpResp};
@@ -79,8 +81,8 @@ fn capture_head<'a>(
     Some(ctx)
 }
 
-/// 上流 HTTP/2 への要求が、まとめた応答を返さなかったとき: 大きい応答は流す（本文の全体が要るなら集めてから送る）、
-/// 失敗は 502・504（stale-if-error の保存した応答があればそれ）。戻り値 `(status, 送った本文の長さ)`。
+/// 上流 HTTP/2 への要求が、まとめた応答を返さなかったとき: 開いたままの応答は流す（本文の全体が要るなら集めてから
+/// 送る）、失敗は 502・504（stale-if-error の保存した応答があればそれ）。戻り値 `(status, 送った本文の長さ)`。
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn h2_finish_unfinished(
     path: &[u8],
@@ -367,16 +369,38 @@ pub(super) async fn h1_relay_open_response(
     let complete = loop {
         let chunk = match collected.next() {
             Some(b) => b,
-            None => match timeout(READ_TIMEOUT, stream.resp_rx.recv()).await {
-                Ok(Some(UpResp::Data(b))) => b,
-                Ok(Some(UpResp::Trailers(t))) => {
-                    trailers = Some(t);
-                    continue;
+            None => {
+                let msg = match stream.resp_rx.try_recv() {
+                    Some(m) => Ok(m),
+                    None => {
+                        // B-1354: 上流を待つ前に、まだ書いていない見出しを送る（見出しだけを送って待つ上流）
+                        if sent == 0
+                            && !lead.is_empty()
+                            && !matches!(
+                                timeout(
+                                    WRITE_TIMEOUT,
+                                    client_stream.write_all(std::mem::take(&mut lead))
+                                )
+                                .await,
+                                Ok((Ok(_), _))
+                            )
+                        {
+                            return Some((client_stream, status, 0, true));
+                        }
+                        timeout(READ_TIMEOUT, stream.resp_rx.recv()).await
+                    }
+                };
+                match msg {
+                    Ok(Some(UpResp::Data(b))) => b,
+                    Ok(Some(UpResp::Trailers(t))) => {
+                        trailers = Some(t);
+                        continue;
+                    }
+                    Ok(Some(UpResp::Head { .. })) => continue,
+                    Ok(None) => break declared.is_none_or(|n| sent == n),
+                    Ok(Some(UpResp::Reset { .. })) | Err(_) => break false,
                 }
-                Ok(Some(UpResp::Head { .. })) => continue,
-                Ok(None) => break declared.is_none_or(|n| sent == n),
-                Ok(Some(UpResp::Reset { .. })) | Err(_) => break false,
-            },
+            }
         };
         if chunk.is_empty() {
             continue;
