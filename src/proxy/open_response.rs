@@ -33,7 +33,7 @@ pub(super) fn needs_whole_body(
     client_encoding: crate::config::ClientAccept,
     #[cfg(feature = "wasm")] wasm_modules: &crate::wasm_plugin_config::WasmModules,
 ) -> bool {
-    if has_no_body(resp.status, is_head) {
+    if is_head || matches!(resp.status, 204 | 304) {
         return false;
     }
     if buffering_full {
@@ -326,7 +326,7 @@ pub(super) async fn h1_relay_open_response(
             return Some((client_stream, st, len, client_wants_close || must_close));
         }
     }
-    let no_body = has_no_body(status, is_head);
+    let no_body = is_head || matches!(status, 204 | 304);
     // B-414: 長さは、すべての行が同じ 10 進の数のときだけ使う。もう届いた本文より短い長さも不正な応答
     let declared = match h2_upstream_content_length(&resp.headers) {
         Ok(None) => None,
@@ -373,9 +373,7 @@ pub(super) async fn h1_relay_open_response(
             )
             .await;
             return match written {
-                // B-598: 閉じるかは、見出しの `Connection` と同じ `client_conn` で決める（`client_wants_close` は、送らない事に
-                // なった上流の長さの無い本文のために真になっている事がある）
-                Some((st, n, asked)) => Some((client_stream, st, n, client_conn.close() || asked)),
+                Some((st, n, asked)) => Some((client_stream, st, n, client_wants_close || asked)),
                 None => Some((client_stream, status, 0, true)),
             };
         }
@@ -422,11 +420,7 @@ pub(super) async fn h1_relay_open_response(
                                     head.clear();
                                     batch.head = head;
                                 }
-                                _ => {
-                                    // B-598: 接続の終わりで区切る応答の切り詰めを、正常な終わりに見せない
-                                    client_stream.skip_close_notify();
-                                    return Some((client_stream, status, 0, true));
-                                }
+                                _ => return Some((client_stream, status, 0, true)),
                             }
                         }
                         timeout(READ_TIMEOUT, stream.resp_rx.recv()).await
@@ -488,12 +482,8 @@ pub(super) async fn h1_relay_open_response(
         let written = timeout(WRITE_TIMEOUT, client_stream.write_all_batch(batch)).await;
         batch = match written {
             Ok((Ok(()), batch)) => batch,
-            // B-699: 同上。B-598: HTTP/1.0 の本文は接続の終わりで区切るので、close_notify を送ると、書き込みの期限で切れた
-            // 本文が完結して見える（HTTP/1.1 は長さ・終わりの塊で分かるので、送らなくても変わらない）
-            _ => {
-                client_stream.skip_close_notify();
-                return Some((client_stream, status, head_len + sent, true));
-            }
+            // B-699: 同上
+            _ => return Some((client_stream, status, head_len + sent, true)),
         };
         // 書けた分だけを数える（アクセスログの送った量）
         sent += total as u64;
@@ -533,16 +523,6 @@ pub(super) async fn h1_relay_open_response(
         ) {
             // B-699: 同上
             return Some((client_stream, status, head_len + sent, true));
-        }
-    } else if !batch.head.is_empty() {
-        // B-598: 枠を付けない応答（HTTP/1.0）が、本文が空のまま正常に終わった。待つ前にも本文と一緒にも見出しを書いていないので、
-        // ここで書く（書かずに閉じると、クライアントは 1 バイトも受け取らない）
-        if !matches!(
-            timeout(WRITE_TIMEOUT, client_stream.write_all(batch.head)).await,
-            Ok((Ok(_), _))
-        ) {
-            client_stream.skip_close_notify();
-            return Some((client_stream, status, 0, true));
         }
     }
     if trailers.is_none() {
