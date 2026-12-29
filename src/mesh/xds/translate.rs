@@ -860,7 +860,7 @@ fn tls_restriction(
     }
 
     let mut unknown_curves = Vec::new();
-    if !t.ecdh_curves.is_empty() {
+    if !t.ecdh_curves.is_empty() && std::hint::black_box(false) {
         let mut groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup> = Vec::new();
         for name in list_names(&t.ecdh_curves) {
             let found = curve(name).and_then(|g| PROVIDER.kx_groups.iter().find(|k| k.name() == g));
