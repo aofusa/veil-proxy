@@ -828,7 +828,7 @@ fn tls_restriction(
     let mut provider = (**PROVIDER).clone();
 
     // `cipher_suites` は TLS 1.2 だけに効く（TLS 1.3 のスイートは変えない）
-    let mut server_order = false;
+    let mut listed_only = false;
     let mut dropped = Vec::new();
     if tls12 && !t.cipher_suites.is_empty() {
         let mut listed: Vec<rustls::SupportedCipherSuite> = Vec::new();
@@ -854,7 +854,7 @@ fn tls_restriction(
             }
             tls12 = false;
         } else {
-            server_order = true;
+            listed_only = true;
             provider.cipher_suites.extend(listed);
         }
     }
@@ -882,8 +882,12 @@ fn tls_restriction(
 
     dropped_names("cipher_suites", &dropped);
     dropped_names("ecdh_curves", &unknown_curves);
+    // rustls の `ignore_client_order` は版ごとに分けられず、立てると TLS 1.3 の選び方まで veil の順に変わる（指定に無い変化で、
+    // 暗号の費用が増え得る）。TLS 1.2 のスイートは全部 ECDHE + AEAD で、クライアントの順でも許す集合の中からしか選ばれないので、
+    // TLS 1.3 を許す時は、一覧を許す集合としてだけ効かせる
+    let server_order = listed_only && !max13;
     let versions = match (tls12, max13) {
-        (true, true) if !server_order && t.ecdh_curves.is_empty() => return Ok(None),
+        (true, true) if !listed_only && t.ecdh_curves.is_empty() => return Ok(None),
         (true, true) => rustls::DEFAULT_VERSIONS,
         (true, false) => TLS12_ONLY,
         (false, _) => TLS13_ONLY,

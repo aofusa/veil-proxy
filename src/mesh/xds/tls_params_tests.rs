@@ -165,7 +165,13 @@ impl Peer {
     fn provider(self) -> Arc<rustls::crypto::CryptoProvider> {
         let mut p = (**PROVIDER).clone();
         if !self.suites.is_empty() {
-            p.cipher_suites.retain(|s| self.suites.contains(&s.suite()));
+            // `suites` の順を、相手の好みの順にする
+            p.cipher_suites = self
+                .suites
+                .iter()
+                .filter_map(|id| PROVIDER.cipher_suites.iter().find(|s| s.suite() == *id))
+                .copied()
+                .collect();
         }
         if !self.groups.is_empty() {
             p.kx_groups.retain(|g| self.groups.contains(&g.name()));
@@ -257,16 +263,65 @@ fn b1027_inbound_prefers_the_order_of_the_list() {
             C::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
         ),
     ] {
-        let t = params(0, 0, &[first, "ECDHE-ECDSA-AES256-GCM-SHA384"], &[]);
+        // 最大が TLS 1.2 の時だけ一覧の順（TLS 1.3 を許す時はクライアントの順）
+        let t = params(0, 3, &[first, "ECDHE-ECDSA-AES256-GCM-SHA384"], &[]);
         let cfg = listener(Some(&t), "b1027-in-order")
             .unwrap()
             .server_config
             .clone();
+        assert!(cfg.ignore_client_order, "{first}");
         assert_eq!(
             shake(ONLY12.client(&ca), cfg),
             Some((V::TLSv1_2, want)),
             "{first}"
         );
+    }
+}
+
+/// 一覧は許す集合で、TLS 1.3 を許す構成では、選ぶ順はクライアントの順のまま（TLS 1.2 も TLS 1.3 も）
+#[test]
+fn b1027_inbound_keeps_the_client_order_when_tls13_is_allowed() {
+    let ca = inbound_pki("b1027-in-client-order", 0x1027_0009);
+    let t = params(
+        0,
+        0,
+        &[
+            "ECDHE-ECDSA-AES128-GCM-SHA256",
+            "ECDHE-ECDSA-CHACHA20-POLY1305",
+        ],
+        &[],
+    );
+    let tls = listener(Some(&t), "b1027-in-client-order").unwrap();
+    // クライアントの順は、一覧の順とも提供者の順とも違う
+    let prefers_chacha12 = Peer {
+        versions: &[&TLS12],
+        suites: &[
+            C::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+            C::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        ],
+        ..ANY
+    };
+    let prefers_chacha13 = Peer {
+        versions: &[&TLS13],
+        suites: &[
+            C::TLS13_CHACHA20_POLY1305_SHA256,
+            C::TLS13_AES_128_GCM_SHA256,
+            C::TLS13_AES_256_GCM_SHA384,
+        ],
+        ..ANY
+    };
+    for cfg in [&tls.server_config, &tls.server_config_no_alpn] {
+        assert!(!cfg.ignore_client_order);
+        assert_eq!(
+            shake(prefers_chacha12.client(&ca), cfg.clone()),
+            Some((V::TLSv1_2, C::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256))
+        );
+        assert_eq!(
+            shake(prefers_chacha13.client(&ca), cfg.clone()),
+            Some((V::TLSv1_3, C::TLS13_CHACHA20_POLY1305_SHA256))
+        );
+        // 一覧に無い TLS 1.2 のスイートだけのクライアントは断られる
+        assert_eq!(shake(AES256_12.client(&ca), cfg.clone()), None);
     }
 }
 
