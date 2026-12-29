@@ -362,7 +362,10 @@ fn measure(case: &str, upstream: Upstream, compress: bool, body_follows: bool) -
     let (mut resets, mut closed) = (0, false);
     let mut last = (0, 0, 0);
     let mut last_change = start;
-    while last_change.elapsed() < QUIET && start.elapsed() < MEASURE_LIMIT {
+    // 同期の圧縮がワーカーを塞ぐ間は何も届かないので、見出しが揃うまでは静かでも終えない
+    while ((heads < STREAMS && !closed) || last_change.elapsed() < QUIET)
+        && start.elapsed() < MEASURE_LIMIT
+    {
         if closed {
             std::thread::sleep(Duration::from_millis(100));
         } else {
