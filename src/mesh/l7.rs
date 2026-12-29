@@ -6,6 +6,7 @@
 //!   peer metadata・ルートのヘッダ操作・`server`・`x-envoy-upstream-service-time`）
 
 use super::httpcore::{self, ResponseFlag};
+use super::jwt::same_variable;
 use super::model::*;
 use super::stats::{Proto, Reporter, ReqLabels};
 use bytes::{BufMut, Bytes, BytesMut};
@@ -497,14 +498,15 @@ pub(super) fn client_address(
 /// を接続の実際の方式にする。フィルタより前なので、認可・ルートの条件も実際の方式を見て、フィルタ・設定が付けた値は残る。
 /// `X-Forwarded-For` は上流へ送る時に接続の相手を足す（[`upstream_request_headers`]）
 // B-1086: 以前は次の段へそのまま渡した。取り除いてから 1 つ足すだけなので、下流の余分の容量（8）に収まり確保しない
+// B-1056: 別名（`x_real_ip` など。`same_variable`）も捨てる
 fn replace_forwarding_headers(headers: &mut Vec<(Bytes, Bytes)>, tls: bool) {
     headers.retain(|(k, _)| {
-        !(k.eq_ignore_ascii_case(XFP)
-            || k.eq_ignore_ascii_case(b"x-real-ip")
-            || k.eq_ignore_ascii_case(b"forwarded")
-            || k.eq_ignore_ascii_case(b"x-envoy-external-address")
+        !(same_variable(k, XFP)
+            || same_variable(k, b"x-real-ip")
+            || same_variable(k, b"forwarded")
+            || same_variable(k, b"x-envoy-external-address")
             // 内部の要求かはプロキシが決めて付ける印。外から書けると意味が逆になる（veil は付け直さない）
-            || k.eq_ignore_ascii_case(b"x-envoy-internal"))
+            || same_variable(k, b"x-envoy-internal"))
     });
     headers.push((
         Bytes::from_static(XFP),
@@ -1513,6 +1515,9 @@ pub const REWRITTEN_REQUEST_HEADERS: &[&[u8]] = &[
 
 /// 上流へ送る要求ヘッダを作る（ホップバイホップを除いた下流のヘッダに Envoy の書き換えを足す）。
 /// `attempt` は 1 から。戻り値は `(ヘッダ, 要求の相手のワークロード（inbound の peer metadata）)`。
+///
+/// ここで消す・付け直す・値を足す名前は、区切りの字だけが違う別名（`x_forwarded_client_cert` など。`same_variable`）も消し、
+/// 別名の値は本物として読まない。
 pub fn upstream_request_headers(
     ctx: &ConnCtx,
     f: &Forward,
@@ -1544,24 +1549,38 @@ pub fn upstream_request_headers(
                 continue;
             }
         }
+        // B-1056: 消す・付け直す名前は `same_variable` で比べ、別名も捨てる。値を読むのは本物の名前（大小文字だけが違う
+        // 物）からだけ
         if kb.eq_ignore_ascii_case(b"x-request-id") {
             has_req_id = true;
-        } else if kb.eq_ignore_ascii_case(XFP) {
-            has_xfp = true;
-        } else if kb.eq_ignore_ascii_case(b"x-forwarded-client-cert") {
-            xfcc = Some(v.clone());
+        } else if same_variable(kb, XFP) {
+            if kb.eq_ignore_ascii_case(XFP) {
+                has_xfp = true;
+            } else if !ctx.hcm.linkerd {
+                // Linkerd はこのヘッダを扱わない
+                continue;
+            }
+        } else if same_variable(kb, b"x-forwarded-client-cert") {
+            if kb.eq_ignore_ascii_case(b"x-forwarded-client-cert") {
+                xfcc = Some(v.clone());
+            }
             continue;
-        } else if kb.eq_ignore_ascii_case(super::peer::HDR_METADATA) {
-            peer_md = Some(v.clone());
+        } else if same_variable(kb, super::peer::HDR_METADATA) {
+            if kb.eq_ignore_ascii_case(super::peer::HDR_METADATA) {
+                peer_md = Some(v.clone());
+            }
             continue;
-        } else if kb.eq_ignore_ascii_case(super::peer::HDR_METADATA_ID) {
-            peer_md_id = Some(v.clone());
+        } else if same_variable(kb, super::peer::HDR_METADATA_ID) {
+            if kb.eq_ignore_ascii_case(super::peer::HDR_METADATA_ID) {
+                peer_md_id = Some(v.clone());
+            }
             continue;
-        } else if kb.eq_ignore_ascii_case(b"x-envoy-attempt-count")
+        } else if same_variable(kb, b"x-envoy-attempt-count")
             || kb.eq_ignore_ascii_case(b"expect")
             || (ctx.hcm.linkerd
-                && (kb.eq_ignore_ascii_case(b"l5d-client-id")
-                    || kb.eq_ignore_ascii_case(b"l5d-orig-proto")))
+                && (same_variable(kb, b"l5d-client-id") || same_variable(kb, b"l5d-orig-proto")))
+            // XFF の本物の行は残し、下で接続の相手を足す。別名は `use_remote_address` でなくても捨てる
+            || (same_variable(kb, XFF) && !kb.eq_ignore_ascii_case(XFF))
         {
             continue;
         }
