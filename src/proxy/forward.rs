@@ -1461,7 +1461,6 @@ pub(super) async fn proxy_h1_via_https_h2(
                 if !ok {
                     // B-699: クライアントへ書けなかった（上流のステータスで記録して閉じる）。B-598: HTTP/1.0 の本文は接続の
                     // 終わりで区切るので、close_notify を送ると、書き込みの期限で切れた本文が完結して見える
-                    client_stream.skip_close_notify();
                     return H1ViaH2::Done(Some((client_stream, status, sent, true)));
                 }
             }

@@ -338,7 +338,6 @@ where
                     Ok((Ok(_), _)) => {}
                     // B-598: 接続の終わりで区切る応答の切り詰めを、正常な終わりに見せない（close_notify を送らない）
                     _ => {
-                        client_stream.skip_close_notify();
                         return Relay::Answered(status_code, 0, false, true);
                     }
                 }

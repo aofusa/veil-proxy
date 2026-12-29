@@ -491,7 +491,6 @@ pub(super) async fn h1_relay_open_response(
             // B-699: 同上。B-598: HTTP/1.0 の本文は接続の終わりで区切るので、close_notify を送ると、書き込みの期限で切れた
             // 本文が完結して見える（HTTP/1.1 は長さ・終わりの塊で分かるので、送らなくても変わらない）
             _ => {
-                client_stream.skip_close_notify();
                 return Some((client_stream, status, head_len + sent, true));
             }
         };
