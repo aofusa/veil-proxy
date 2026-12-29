@@ -361,10 +361,15 @@ where
             // B-262: 接続の終わりで区切る本文は長さが分かったので Content-Length を付ける。veil はクライアントの
             // 接続を閉じるときに close_notify を送らないので、閉じるだけでは厳格な TLS クライアントは切り詰めと区別できない
             // B-598: 区切りを解いた本文も長さを付ける
-            if until_close || dechunk {
+            if until_close || conn.http10() {
                 let len = match &body_result {
-                    BufferedBodyResult::Memory(b) => Some(b.len() as u64),
-                    BufferedBodyResult::Disk { size, .. } => Some(*size),
+                    BufferedBodyResult::Memory(b) if until_close || dechunk => Some(b.len() as u64),
+                    BufferedBodyResult::Disk { size, .. } if until_close || dechunk => Some(*size),
+                    // B-598: 上限を超えた本文は送らない。`buffer_headers = false` でも、見出しを書く前に 507 を返す
+                    // （接続の終わりで区切る応答の見出しだけを書いて閉じると、空の本文の完結した応答に見える）
+                    BufferedBodyResult::LimitExceeded => {
+                        return Box::pin(refuse_over_limit(client_stream, buffering_config)).await;
+                    }
                     _ => None,
                 };
                 if let Some(len) = len {
@@ -662,6 +667,29 @@ pub(super) fn h1_head_content_type_encoding(head: &[u8]) -> (Option<Vec<u8>>, Op
             .map(|h| h.value),
     );
     (find("content-type"), encoding.map(<[u8]>::to_vec))
+}
+
+/// 溜める上限を超えた応答の代わりに 507 を返して閉じる（B-598。HTTP/1.0 の要求・上流が接続を閉じて終える応答）。まだ何も
+/// 書いていない。`buffer_headers = false` の応答は、以前は上流のステータスで見出しを書いて閉じ、上流の失敗に数えなかったので、
+/// ここでも数えない（要求の版はクライアントが選ぶので、上限を超える応答を HTTP/1.0 で求め続けるだけで、ほかの要求には
+/// 応えている上流のサーキットブレーカーが開き得る）
+#[cold]
+async fn refuse_over_limit(
+    client_stream: &mut ServerTls,
+    buffering_config: &buffering::BufferingConfig,
+) -> Relay {
+    let _ = timeout(
+        Duration::from_secs(buffering_config.client_write_timeout_secs),
+        client_stream.write_all(ERR_MSG_INSUFFICIENT_STORAGE.to_vec()),
+    )
+    .await;
+    // 書いた印を返す（呼び出し側は 502 を続けて書かない。B-602）
+    let status = if buffering_config.buffer_headers {
+        507
+    } else {
+        507 | super::forward::CLIENT_ENDED
+    };
+    Relay::Answered(status, 0, false, true)
 }
 
 /// ディスクへ溢れた chunked の本文を HTTP/1.0 へ返すときに、1 回に読んで解く大きさ（B-598）。送る間に要求 1 本が持つ

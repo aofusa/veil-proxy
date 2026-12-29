@@ -159,6 +159,12 @@ fn serve<S: Read + Write>(s: &mut S) -> std::io::Result<()> {
                 return Ok(());
             }
             // 長さなし・接続の終わりまで
+            "close-big" => {
+                s.write_all(format!("{ok}\r\n").as_bytes())?;
+                s.write_all(&big())?;
+                s.flush()?;
+                return Ok(());
+            }
             "close" => {
                 let out = format!("{ok}\r\nhello world");
                 s.write_all(out.as_bytes())?;
@@ -262,6 +268,13 @@ fn env() -> Env {
             "/full-split",
             plain.clone(),
             "[route.buffering]\nmode = \"full\"\nbuffer_headers = false\n".to_string(),
+        ),
+        // 溜める上限を超える形
+        (
+            "/small-split",
+            plain.clone(),
+            "[route.buffering]\nmode = \"full\"\nbuffer_headers = false\nmax_memory_buffer = 1024\n"
+                .to_string(),
         ),
         (
             "/adaptive",
@@ -613,6 +626,38 @@ fn b598_http10_buffered_chunked_bodies_arrive_unchanged() {
         c.request("GET", path, "1.0", "cut", "");
         let head = c.head();
         assert!(head.starts_with("http/1.1 502"), "{path}: {head}");
+    }
+}
+
+/// `buffer_headers = false` で溜める上限を超えた応答: 本文の終わりを接続の終わりで示す組（HTTP/1.0 の要求・上流が接続を
+/// 閉じて終える応答）は、見出しを書く前に 507。HTTP/1.1 の要求への chunked の応答は、見出しの後に終わりの塊を送らずに閉じる
+#[test]
+fn b598_over_the_buffer_limit_is_a_507_when_the_body_would_end_with_close() {
+    let env = env();
+    for (version, mode) in [("1.0", "big"), ("1.0", "close-big"), ("1.1", "close-big")] {
+        let mut c = Client::connect(&env);
+        c.request("GET", "/small-split", version, mode, KEEP);
+        let r = c.response(false);
+        let what = format!("HTTP/{version} {mode}: {}", r.head);
+        assert!(r.head.starts_with("http/1.1 507"), "{what}");
+        assert!(r.has("connection: close"), "{what}");
+        c.assert_closed();
+    }
+    let mut c = Client::connect(&env);
+    c.request("GET", "/small-split", "1.1", "big", "");
+    let head = c.head();
+    assert!(
+        head.starts_with("http/1.1 200") && head.contains("\r\ntransfer-encoding: chunked"),
+        "{head}"
+    );
+    c.assert_closed();
+    // 上限に収まる応答は今までどおり
+    for version in ["1.0", "1.1"] {
+        let mut c = Client::connect(&env);
+        c.request("GET", "/small-split", version, "length", "");
+        let r = c.response(false);
+        assert!(r.head.starts_with("http/1.1 200"), "{}", r.head);
+        assert_eq!(r.body, b"hello world", "HTTP/{version}");
     }
 }
 
