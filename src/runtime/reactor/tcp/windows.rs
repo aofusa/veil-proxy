@@ -1316,6 +1316,50 @@ mod tests {
         );
     }
 
+    /// B-1363: 束の書きが、部分書きを挟んでも前置き・本文・後置きの順に送り切る（iovec の本数の上限を超える数も。
+    /// `unix` 側の試験と対）
+    #[cfg(feature = "http2")]
+    #[test]
+    // 理由付き allow: テストの受け側（別スレッドのブロッキング I/O）。
+    #[allow(clippy::disallowed_methods)]
+    fn b1363_write_all_batch_sends_every_part_in_order_on_windows() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let sink = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut peer, _) = listener.accept().expect("accept");
+            // 読み始めを遅らせて、送り手の送信バッファを満たす
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let mut received = Vec::new();
+            peer.read_to_end(&mut received).expect("read");
+            received
+        });
+
+        let body: Vec<bytes::Bytes> = (0..13u8)
+            .map(|i| bytes::Bytes::from(vec![i; 512 * 1024 + usize::from(i)]))
+            .collect();
+        let batch = WriteBatch {
+            head: b"head".to_vec(),
+            body,
+            tail: b"\r\n",
+        };
+        let expected: Vec<u8> = batch.slices_from(0).flatten().copied().collect();
+
+        crate::runtime::block_on(async move {
+            let stream = TcpStream::connect(addr).await.expect("connect");
+            let (res, batch) = stream.write_all_batch(batch).await;
+            res.expect("write_all_batch");
+            assert_eq!(batch.body.len(), 13, "the batch comes back");
+        });
+
+        let received = sink.join().expect("join");
+        assert_eq!(received.len(), expected.len());
+        assert!(
+            received == expected,
+            "byte order must be preserved across short writes"
+        );
+    }
+
     /// B-534: 受理しないまま 200 本を超える接続が並ぶ（`listen(sock, 1024)` だと Windows は 200 本で頭打ちにし、
     /// 201 本目の SYN を断る。クライアントは約 2 秒送り直してから接続を諦める）
     // 理由付き allow: 試験で空いているポートを探し、受け手の無い同期の接続を張る（データプレーン外）
