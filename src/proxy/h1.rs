@@ -928,8 +928,9 @@ pub(super) async fn handle_requests(
                 // Windows では未読の本文を残して閉じた RST で 413 が届かなかった）
                 // B-709: 10 MiB を超える本文の要求（ライブラリのビルドでは経路を見るまで断らない）も、ルートの検査を
                 // 通った後に返す（以前はストリーミング受信のハンドラへの要求だけ、ルートの検査の前に返していた）
+                // B-598: HTTP/1.0 の要求の `Expect: 100-continue` は無視する（RFC 9110 §10.1.1。下の 100 も同じ）
                 let early_continue =
-                    content_length > 0 && check_expect_continue(&headers_for_proxy);
+                    content_length > 0 && !http10 && check_expect_continue(&headers_for_proxy);
 
                 // 設定はここから経路の解決まで 1 回読んだものを使う（読み取りは 1 回 100 命令ほどかかる）。Guard は
                 // この区画の中だけで使い、`.await` へ持ち越さない（arc_swap のスレッドの速いスロットは 8 個で、埋まると
@@ -1530,7 +1531,7 @@ pub(super) async fn handle_requests(
                             // B-189: 本文を読む前に 100 Continue を返す（Content-Length の要求は上で返して
                             // いる。chunked は上流の 100 Continue に任せているが、この段は上流へつなぐ前に
                             // 本文を読むので、送らないとクライアントは本文を送らずに待ち続ける）
-                            if is_chunked && check_expect_continue(&headers_for_proxy) {
+                            if is_chunked && !http10 && check_expect_continue(&headers_for_proxy) {
                                 let write_result = timeout(
                                     WRITE_TIMEOUT,
                                     tls_stream.write_all(HTTP_100_CONTINUE.to_vec()),
@@ -2861,7 +2862,7 @@ pub(super) async fn handle_backend(
                 is_chunked,
                 headers,
                 initial_body,
-                client_wants_close,
+                client_conn,
                 client_ip,
                 api_cache,
                 pipelined,
@@ -2956,14 +2957,15 @@ pub(super) async fn handle_api_handler(
     is_chunked: bool,
     headers: Vec<(Bytes, Bytes)>,
     initial_body: &[u8],
-    client_wants_close: bool,
+    client_conn: ClientConn,
     client_ip: &str,
     api_cache: &mut crate::api::dispatch::CallCache,
     overflow: &mut BytesMut,
 ) -> Option<(ServerTls, u16, u64, bool)> {
+    let client_wants_close = client_conn.close();
     // F-315: chunked の本文は自分で読むので、読む前に 100 Continue を返す（`Content-Length` の要求は経路の検査の後に
     // 要求の処理のループが返している。chunked を上流へ流す経路は上流の 100 に任せる。B-189 の Wasm の段と同じ）
-    if is_chunked && check_expect_continue(&headers) {
+    if is_chunked && !client_conn.http10() && check_expect_continue(&headers) {
         match timeout(
             WRITE_TIMEOUT,
             tls_stream.write_all(HTTP_100_CONTINUE.to_vec()),

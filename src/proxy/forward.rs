@@ -315,6 +315,7 @@ pub(super) async fn handle_proxy(
                         is_grpc,
                         initial_body,
                         pipelined,
+                        client_conn,
                     )
                     .await
                     {
@@ -1504,9 +1505,11 @@ async fn read_h2c_request_body(
     initial_body: &[u8],
     // 本文の終わりより後ろまで読んだ分（次の要求）を足す先（B-626）
     pipelined: &mut BytesMut,
+    client_conn: ClientConn,
 ) -> Result<Bytes, u16> {
-    // chunked はクライアントが 100 Continue を待つことがある（Content-Length の要求は h1 の経路が先に返している）
-    if is_chunked && crate::http_utils::check_expect_continue(headers) {
+    // chunked はクライアントが 100 Continue を待つことがある（Content-Length の要求は h1 の経路が先に返している）。
+    // HTTP/1.0 の要求の `Expect` は無視する（B-598）
+    if is_chunked && !client_conn.http10() && crate::http_utils::check_expect_continue(headers) {
         match timeout(
             WRITE_TIMEOUT,
             client_stream.write_all(HTTP_100_CONTINUE.to_vec()),
