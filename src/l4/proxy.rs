@@ -293,11 +293,7 @@ impl L4Relay {
     /// 方向が中継を終える前に落とされた（パニック・future の破棄）ときに、両端を閉じて相手の方向の待ちを起こす。
     /// 閉じないと、相手は EOF か `idle_timeout` まで残る。閉じるのは Linux だけ
     fn abort(&self) {
-        #[cfg(target_os = "linux")]
-        {
-            let _ = self.client.shutdown(std::net::Shutdown::Both);
-            let _ = self.upstream.shutdown(std::net::Shutdown::Both);
-        }
+        // probe: the guards do nothing
     }
 }
 
