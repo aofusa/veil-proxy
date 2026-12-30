@@ -279,28 +279,59 @@ pub fn select_upstream<'a>(
 /// バッファサイズ（64KB: io_uring の一般的な推奨値）
 const BUF_SIZE: usize = 64 * 1024;
 
+/// 平文の中継の 2 方向（2 つのタスク）が共有する物。接続ごとに 1 回だけ確保する（`Rc`。単一スレッド）
+struct L4Relay {
+    client: IoUringTcpStream,
+    upstream: IoUringTcpStream,
+    /// spawn した方向（c→u）の終わり
+    done: DirectionDone,
+    /// ログに出すリスナー名のために持つ（呼び出し元の `Arc` を移すので、名前の複製も参照の数えも増えない）
+    config: Arc<L4ListenerConfig>,
+}
+
+impl L4Relay {
+    /// 方向が中継を終える前に落とされた（パニック・future の破棄）ときに、両端を閉じて相手の方向の待ちを起こす。
+    /// 閉じないと、相手は EOF か `idle_timeout` まで残る。閉じるのは Linux だけ
+    fn abort(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = self.client.shutdown(std::net::Shutdown::Both);
+            let _ = self.upstream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
 /// spawn した方向の転送の終わり（単一スレッドの実行器の中だけで使う。転送バイト数と、待っているタスクの Waker）
-#[cfg(not(target_os = "linux"))]
 #[derive(Default)]
 struct DirectionDone {
     bytes: std::cell::Cell<Option<usize>>,
     waker: std::cell::Cell<Option<std::task::Waker>>,
 }
 
-/// 片方向のタスクが完了を通知せずに終わった（パニック）ときに 0 バイトで完了させる（B-319）
-#[cfg(not(target_os = "linux"))]
-struct CompleteOnDrop(std::rc::Rc<DirectionDone>);
+/// spawn した方向が持つ。完了を通知せずに終わった（パニック）ときは、相手の方向を起こして 0 バイトで完了させる（B-319）
+struct CompleteOnDrop(std::rc::Rc<L4Relay>);
 
-#[cfg(not(target_os = "linux"))]
 impl Drop for CompleteOnDrop {
     fn drop(&mut self) {
-        if self.0.bytes.get().is_none() {
-            self.0.complete(0);
+        if self.0.done.bytes.get().is_none() {
+            self.0.abort();
+            self.0.done.complete(0);
         }
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+/// [`relay_in_two_tasks`] の future が持つ。spawn した方向が終わる前に落とされた（このタスクの方向のパニック・future の
+/// 破棄）ときは、spawn した方向を残さないように起こす。普通の終わりでは何もしない
+struct AbortOnDrop<'a>(&'a L4Relay);
+
+impl Drop for AbortOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.0.done.bytes.get().is_none() {
+            self.0.abort();
+        }
+    }
+}
+
 impl DirectionDone {
     fn complete(&self, n: usize) {
         self.bytes.set(Some(n));
@@ -321,40 +352,29 @@ impl DirectionDone {
     }
 }
 
-/// c→u / u→c の 2 方向転送を同時に走らせ、両方の転送バイト数を返す。
+/// c→u を別のタスクにし、u→c はこのタスクで回して、両方の転送バイト数（c→u・u→c）を返す。
 ///
-/// `futures::join!` は**どちらか片方が起床するたびに両方を poll する**（子ごとの Waker を
-/// 持たない）。reactor（kqueue/epoll）の `read`/`readable` は poll されるたびに
-/// まず `read(2)`/`poll(2)` を試すので、起床していない側が毎回 EAGAIN を空打ちしていた
-/// （FreeBSD aarch64 の `l4_tcp` 3B で `read` 6.0/req = 1 方向 3 回のうち 1 回が空打ち）。
-/// `FuturesUnordered` は起床した子だけを poll する。子タスクのノード確保は接続あたり 2 回で、
-/// リクエストごとには発生しない（既存の 64KB 転送バッファと同じ接続単位の固定費）。
-/// Linux 以外は 2 方向を別々のタスクにする（`bidirectional_forward` 参照）ので、splice の経路だけが使う。
-#[cfg(target_os = "linux")]
-async fn join_directions<F>(c2u: F, u2c: F) -> (usize, usize)
+/// 2 方向を同じタスクの中で合成しない: `futures::join!` はどちらかが起床するたびに両方を poll し（reactor では
+/// 起床していない側が `read(2)`/`poll(2)` を空打ちする）、`FuturesUnordered` は起床のたびに `Arc` の Waker・キューの
+/// 操作・`Map`/`Fuse` の層を通る。確保は接続あたり、呼び出し元の `Rc` とここの spawn の 1 回ずつ。
+///
+/// Linux では、どちらの方向がパニックしても、この future が途中で落とされても、もう一方は残らない（[`L4Relay::abort`]）。
+async fn relay_in_two_tasks<A, B>(relay: &std::rc::Rc<L4Relay>, c2u: A, u2c: B) -> (usize, usize)
 where
-    F: std::future::Future<Output = usize>,
+    A: std::future::Future<Output = usize> + 'static,
+    B: std::future::Future<Output = usize>,
 {
-    use futures::stream::{FuturesUnordered, StreamExt};
-    use futures::FutureExt;
-    // 2 つの `map` が同じ型になるよう、クロージャではなく関数ポインタで方向を付ける。
-    fn tag_c2u(n: usize) -> (bool, usize) {
-        (true, n)
-    }
-    fn tag_u2c(n: usize) -> (bool, usize) {
-        (false, n)
-    }
-    let mut set = FuturesUnordered::new();
-    set.push(c2u.map(tag_c2u as fn(usize) -> (bool, usize)));
-    set.push(u2c.map(tag_u2c as fn(usize) -> (bool, usize)));
-    let (mut c2u_bytes, mut u2c_bytes) = (0, 0);
-    while let Some((is_c2u, n)) = set.next().await {
-        if is_c2u {
-            c2u_bytes = n;
-        } else {
-            u2c_bytes = n;
-        }
-    }
+    let shared = std::rc::Rc::clone(relay);
+    // B-319: パニックはタスクで止め（ワーカーのスレッドを落とさない）、そのときも相手の方向が待ち続けないように
+    // 完了を通知する
+    crate::system::spawn_with_panic_catch(async move {
+        let done = CompleteOnDrop(shared);
+        let n = c2u.await;
+        done.0.done.complete(n);
+    });
+    let _abort = AbortOnDrop(relay);
+    let u2c_bytes = u2c.await;
+    let c2u_bytes = relay.done.wait().await;
     (c2u_bytes, u2c_bytes)
 }
 
@@ -923,95 +943,90 @@ async fn bidirectional_forward_wasm(
 /// クライアントと upstream の間でバイダイレクショナル転送を行う（Proxy-Wasm のネットワークフィルタの無い接続。フィルタの
 /// ある接続は `bidirectional_forward_wasm`）。
 ///
-/// 各方向に pipe を 1 本割り当て、その場の非ブロッキングの `splice(2)` でカーネル内ゼロコピー
-/// 転送する（F-400）。ユーザースペースのバッファ確保・コピーが発生しない。pipe 作成に失敗した場合
-/// （fd 上限等）のみ、従来のユーザースペース read/write フォールバックを使う。
+/// 2 方向は別々のタスク（`relay_in_two_tasks`）。Linux は各方向に pipe を 1 本割り当て、その場の非ブロッキングの
+/// `splice(2)` でカーネル内ゼロコピー転送する（F-400）。ユーザースペースのバッファ確保・コピーが発生しない。
+/// Linux 以外と、Linux で pipe 作成に失敗した場合（fd 上限等）は、ユーザースペースの read/write（`forward_direction`）。
 pub async fn bidirectional_forward(
     client: IoUringTcpStream,
     upstream: IoUringTcpStream,
     idle_timeout: Duration,
-    listener_name: &str,
+    config: Arc<L4ListenerConfig>,
 ) {
-    // BSD（`splice(2)` 非搭載）: 設計ドキュメント 3.3 節のとおり、splice/パイプ経路は
-    // Linux 専用のため使わず、常にユーザースペース read/write 転送（`forward_direction`。
-    // コネクション確立時に一度だけバッファを確保しリクエストごとの再確保は発生しない）
-    // へフォールバックする。
-    // 2 方向は別々のタスクにする（c→u を spawn し、u→c はこのタスクで回す）。同じタスクで FuturesUnordered に
-    // 入れると、起床のたびに Arc の Waker・キューの操作・Map/Fuse の層を通っていた（FreeBSD の l4_tcp 3B の
-    // プロファイルで約 6%）。タスクの確保は接続あたり 1 回だけ。
-    #[cfg(not(target_os = "linux"))]
-    {
-        let client = std::rc::Rc::new(client);
-        let upstream = std::rc::Rc::new(upstream);
-        let done = std::rc::Rc::new(DirectionDone::default());
-        {
-            let (c, u, d) = (client.clone(), upstream.clone(), done.clone());
-            let name: std::rc::Rc<str> = std::rc::Rc::from(listener_name);
-            // B-319: パニックはタスクで止め（ワーカーのスレッドを落とさない）、そのときも相手の方向が
-            // 待ち続けないように完了を通知する
-            crate::system::spawn_with_panic_catch(async move {
-                let done = CompleteOnDrop(d);
-                let n = forward_direction(&c, &u, idle_timeout, &name).await;
-                done.0.complete(n);
-            });
-        }
-        let u2c_bytes = forward_direction(&upstream, &client, idle_timeout, listener_name).await;
-        let c2u_bytes = done.wait().await;
-        debug!(
-            "[L4:{}] connection closed: c→u {} bytes, u→c {} bytes",
-            listener_name, c2u_bytes, u2c_bytes
-        );
-        // 以降は Linux 専用（splice）なので、非 Linux ではここが関数の末尾になる。
-    }
+    let relay = std::rc::Rc::new(L4Relay {
+        client,
+        upstream,
+        done: DirectionDone::default(),
+        config,
+    });
 
-    // join_directions は両 Future を同一タスク内でインターリーブするため、
-    // &TcpStream / &Pipe の同時借用は安全。
-    // パイプはスレッドローカルプール（F-40）から取得し、接続ごとの pipe2(2) を排除する。
+    // パイプはスレッドローカルプール（F-40）から取得し、接続ごとの pipe2(2) を排除する。パイプはその方向が持ち、
+    // 中継を終えた方向だけがプールへ返す（パニックで落ちた方向のパイプは中身が残り得るので、返らずに閉じる）
     #[cfg(target_os = "linux")]
     match (acquire_pipe(), acquire_pipe()) {
         (Ok(c2u_pipe), Ok(u2c_pipe)) => {
-            let (c2u_bytes, u2c_bytes) = join_directions(
-                forward_direction_splice(
-                    &client,
-                    &upstream,
+            let shared = std::rc::Rc::clone(&relay);
+            let c2u = async move {
+                let n = forward_direction_splice(
+                    &shared.client,
+                    &shared.upstream,
                     &c2u_pipe,
                     idle_timeout,
-                    listener_name,
-                ),
-                forward_direction_splice(
-                    &upstream,
-                    &client,
+                    &shared.config.name,
+                )
+                .await;
+                release_pipe(c2u_pipe);
+                n
+            };
+            let u2c = async {
+                let n = forward_direction_splice(
+                    &relay.upstream,
+                    &relay.client,
                     &u2c_pipe,
                     idle_timeout,
-                    listener_name,
-                ),
-            )
-            .await;
+                    &relay.config.name,
+                )
+                .await;
+                release_pipe(u2c_pipe);
+                n
+            };
+            let (c2u_bytes, u2c_bytes) = relay_in_two_tasks(&relay, c2u, u2c).await;
             debug!(
                 "[L4:{}] connection closed (splice): c→u {} bytes, u→c {} bytes",
-                listener_name, c2u_bytes, u2c_bytes
+                relay.config.name, c2u_bytes, u2c_bytes
             );
-            // 空であることを確認できたパイプのみ再利用のためプールへ返却する。
-            release_pipe(c2u_pipe);
-            release_pipe(u2c_pipe);
+            return;
         }
         _ => {
             // pipe 作成失敗時はユーザースペースコピーへフォールバック。
             warn!(
                 "[L4:{}] pipe creation failed; falling back to userspace copy",
-                listener_name
-            );
-            let (c2u_bytes, u2c_bytes) = join_directions(
-                forward_direction(&client, &upstream, idle_timeout, listener_name),
-                forward_direction(&upstream, &client, idle_timeout, listener_name),
-            )
-            .await;
-            debug!(
-                "[L4:{}] connection closed: c→u {} bytes, u→c {} bytes",
-                listener_name, c2u_bytes, u2c_bytes
+                relay.config.name
             );
         }
     }
+
+    // BSD 等（`splice(2)` 非搭載）と、Linux で pipe が作れないとき。バッファは方向ごとに接続で 1 回だけ確保する
+    let shared = std::rc::Rc::clone(&relay);
+    let c2u = async move {
+        forward_direction(
+            &shared.client,
+            &shared.upstream,
+            idle_timeout,
+            &shared.config.name,
+        )
+        .await
+    };
+    let u2c = forward_direction(
+        &relay.upstream,
+        &relay.client,
+        idle_timeout,
+        &relay.config.name,
+    );
+    let (c2u_bytes, u2c_bytes) = relay_in_two_tasks(&relay, c2u, u2c).await;
+    debug!(
+        "[L4:{}] connection closed: c→u {} bytes, u→c {} bytes",
+        relay.config.name, c2u_bytes, u2c_bytes
+    );
 }
 
 /// L4 接続を処理する（upstream 選択 → 接続 → バイダイレクショナル転送）
@@ -1163,7 +1178,7 @@ pub async fn handle_l4_connection(
         .await;
         return;
     }
-    bidirectional_forward(client, upstream, idle_timeout, &config.name).await;
+    bidirectional_forward(client, upstream, idle_timeout, config).await;
 }
 
 /// L4 TLS 終端用のサーバー TLS 設定を取得する。
@@ -2138,6 +2153,205 @@ mod tests {
 
         src_peer_handle.join().expect("join src peer thread");
         dst_peer_handle.join().expect("join dst peer thread");
+    }
+
+    // ====================
+    // F-400 第 2 段: 2 方向を別々のタスクで回す
+    // ====================
+
+    /// 中継の両端（`client`・`upstream`）と、それぞれの向こうのピア（`client_peer`・`upstream_peer`）。ループバックで接続済み
+    #[cfg(target_os = "linux")]
+    async fn connected_ends() -> (
+        IoUringTcpStream,
+        IoUringTcpStream,
+        std::net::TcpStream,
+        std::net::TcpStream,
+    ) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        // connect の終わった接続は backlog に在るので、accept は待たない
+        let client = IoUringTcpStream::connect(addr)
+            .await
+            .expect("connect client");
+        let (client_peer, _) = listener.accept().expect("accept client peer");
+        let upstream = IoUringTcpStream::connect(addr)
+            .await
+            .expect("connect upstream");
+        let (upstream_peer, _) = listener.accept().expect("accept upstream peer");
+        for peer in [&client_peer, &upstream_peer] {
+            peer.set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("set_read_timeout");
+            peer.set_write_timeout(Some(Duration::from_secs(10)))
+                .expect("set_write_timeout");
+        }
+        (client, upstream, client_peer, upstream_peer)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn relay_of(client: IoUringTcpStream, upstream: IoUringTcpStream) -> std::rc::Rc<L4Relay> {
+        std::rc::Rc::new(L4Relay {
+            client,
+            upstream,
+            done: DirectionDone::default(),
+            config: Arc::new(make_config(vec!["127.0.0.1:1"], L4LbAlgorithm::RoundRobin)),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn panicking_direction() -> usize {
+        panic!("injected panic in the spawned direction");
+    }
+
+    /// spawn した方向がパニックしたら、もう一方は待ち続けず、両端が閉じる
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn f400_relay_panic_in_spawned_direction_closes_both_ends() {
+        if !io_uring_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
+            use std::io::Read;
+            let (client, upstream, mut client_peer, mut upstream_peer) = connected_ends().await;
+            let relay = relay_of(client, upstream);
+            let pipe = Pipe::new().expect("pipe");
+            let c2u = async { panicking_direction() };
+            let u2c = forward_direction_splice(
+                &relay.upstream,
+                &relay.client,
+                &pipe,
+                Duration::from_secs(60),
+                "test-f400",
+            );
+            let result = timeout(
+                Duration::from_secs(10),
+                relay_in_two_tasks(&relay, c2u, u2c),
+            )
+            .await;
+            assert_eq!(
+                result,
+                Ok((0, 0)),
+                "a panic in the spawned direction must end the other direction without waiting for idle_timeout"
+            );
+            // 両端を持ったまま確かめる（drop による close でなく、shutdown が届いていること）
+            let mut buf = [0u8; 8];
+            assert_eq!(client_peer.read(&mut buf).expect("client peer read"), 0);
+            assert_eq!(upstream_peer.read(&mut buf).expect("upstream peer read"), 0);
+        });
+    }
+
+    /// 中継の future が途中で落とされたら（このタスクの方向のパニックと同じ道）、spawn した方向は残らない
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn f400_relay_dropped_outer_stops_spawned_direction() {
+        if !io_uring_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        crate::runtime::block_on(async {
+            use std::io::Read;
+            let (client, upstream, mut client_peer, mut upstream_peer) = connected_ends().await;
+            let relay = relay_of(client, upstream);
+            let shared = std::rc::Rc::clone(&relay);
+            let c2u = async move {
+                let pipe = Pipe::new().expect("pipe");
+                forward_direction_splice(
+                    &shared.client,
+                    &shared.upstream,
+                    &pipe,
+                    Duration::from_secs(60),
+                    "test-f400",
+                )
+                .await
+            };
+            let pipe = Pipe::new().expect("pipe");
+            let u2c = forward_direction_splice(
+                &relay.upstream,
+                &relay.client,
+                &pipe,
+                Duration::from_secs(60),
+                "test-f400",
+            );
+            let result = timeout(
+                Duration::from_millis(200),
+                relay_in_two_tasks(&relay, c2u, u2c),
+            )
+            .await;
+            assert!(
+                result.is_err(),
+                "neither peer sends or closes, so the relay must still be running"
+            );
+
+            // spawn した方向が終われば、その方向の持つ `Rc` が落ちる
+            let start = std::time::Instant::now();
+            while std::rc::Rc::strong_count(&relay) > 1 {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "the spawned direction must end when the relay future is dropped"
+                );
+                sleep(Duration::from_millis(10)).await;
+            }
+            let mut buf = [0u8; 8];
+            assert_eq!(client_peer.read(&mut buf).expect("client peer read"), 0);
+            assert_eq!(upstream_peer.read(&mut buf).expect("upstream peer read"), 0);
+        });
+    }
+
+    /// 片方が半クローズした後も、逆の方向は流し切る。先に閉じる側を入れ替える（クライアント = spawn した方向が先に
+    /// 終わる。上流 = このタスクの方向が先に終わり、spawn した方向の終わりを待つ）
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn f400_relay_half_close_lets_the_reverse_direction_finish() {
+        if !io_uring_available() {
+            eprintln!("io_uring unavailable; skipping");
+            return;
+        }
+        const LEN: usize = 4 * 1024 * 1024;
+        for client_closes_first in [true, false] {
+            let (first, second) = crate::runtime::block_on(async move {
+                use std::io::{Read, Write};
+                let (client, upstream, client_peer, upstream_peer) = connected_ends().await;
+                let (first, second) = if client_closes_first {
+                    (client_peer, upstream_peer)
+                } else {
+                    (upstream_peer, client_peer)
+                };
+                // 先に送って半クローズし、相手の送る分を全部受ける
+                let first = std::thread::spawn(move || {
+                    let mut s = first;
+                    s.write_all(b"ping").expect("write");
+                    s.shutdown(std::net::Shutdown::Write).expect("shutdown");
+                    let mut got = Vec::new();
+                    s.read_to_end(&mut got).expect("read");
+                    got
+                });
+                // 半クローズが届くまで受けてから送る
+                let second = std::thread::spawn(move || {
+                    let mut s = second;
+                    let mut got = Vec::new();
+                    s.read_to_end(&mut got).expect("read until the half close");
+                    s.write_all(&vec![0x5a; LEN])
+                        .expect("write after the half close");
+                    got
+                });
+                let config = Arc::new(make_config(vec!["127.0.0.1:1"], L4LbAlgorithm::RoundRobin));
+                let result = timeout(
+                    Duration::from_secs(30),
+                    bidirectional_forward(client, upstream, Duration::from_secs(60), config),
+                )
+                .await;
+                assert!(result.is_ok(), "the relay must end after both half closes");
+                (first, second)
+            });
+            let received = first.join().expect("first peer");
+            assert_eq!(
+                received.len(),
+                LEN,
+                "client_closes_first={client_closes_first}"
+            );
+            assert!(received.iter().all(|&b| b == 0x5a));
+            assert_eq!(second.join().expect("second peer"), b"ping");
+        }
     }
 
     // ====================
