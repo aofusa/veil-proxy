@@ -961,7 +961,8 @@ pub async fn bidirectional_forward(
 
     // パイプはスレッドローカルプール（F-40）から取得し、接続ごとの pipe2(2) を排除する。パイプはその方向が持ち、
     // 中継を終えた方向だけがプールへ返す（パニックで落ちた方向のパイプは中身が残り得るので、返らずに閉じる）
-    #[cfg(target_os = "linux")]
+    // probe: always use the read/write relay on Linux (measurement only, not for main)
+    #[cfg(any())]
     match (acquire_pipe(), acquire_pipe()) {
         (Ok(c2u_pipe), Ok(u2c_pipe)) => {
             let shared = std::rc::Rc::clone(&relay);
