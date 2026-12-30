@@ -1807,6 +1807,15 @@
 | B-1359 | P3（バグ・**次の版**） | 次の版（2026-12-29 起票） | [bugs/B-1359-h2-upstream-trailers-merged-into-h1-headers.md](bugs/B-1359-h2-upstream-trailers-merged-into-h1-headers.md) | HTTP/2 の上流のトレーラーを、HTTP/1.1 の応答の見出しへ混ぜる |
 | B-1360 | P3（バグ・**次の版**） | 次の版（2026-12-29 起票） | [bugs/B-1360-h2-sends-body-on-204-304.md](bugs/B-1360-h2-sends-body-on-204-304.md) | HTTP/2 の下流へ、上流が 204・304 に付けた本文をそのまま送る |
 | B-1361 | P3（性能・**次の版**） | 次の版（2026-12-29 起票） | [bugs/B-1361-h2-upstream-pool-dials-per-request-when-empty.md](bugs/B-1361-h2-upstream-pool-dials-per-request-when-empty.md) | HTTP/2 の上流のプールが空の時、同時の要求が 1 件ずつ接続を張る |
+| B-1362 | P4（試験・道具・**次の版**） | 次の版（2026-12-29 起票） | [bugs/B-1362-wasm-resident-test-unused-import-openbsd.md](bugs/B-1362-wasm-resident-test-unused-import-openbsd.md) | OpenBSD の単体の試験のビルドに、使わない import の警告が 1 件ある |
+| B-1363 | P2（性能） | 進行中（第 1 段〈HTTP/1.1 の下流〉は完了 2026-12-29。第 2 段〈HTTP/2 の下流〉は未着手） | [bugs/B-1363-h2-upstream-relay-writes-per-frame.md](bugs/B-1363-h2-upstream-relay-writes-per-frame.md) | HTTP/2 の上流の応答を流す道が、DATA フレーム 1 個ごとに 1 回書く（v0.12.0 の中の退行） |
+| B-1364 | P2（バグ） | 未着手（2026-12-29 起票。再現が先） | [bugs/B-1364-h3-wasm-route-grpc-stream-buffered.md](bugs/B-1364-h3-wasm-route-grpc-stream-buffered.md) | HTTP/3 の下流で、Wasm のルートなどは HTTP/2 の上流の少しずつ届く応答を終わりまで集める |
+| B-1365 | P3（バグ・**次の版**） | 次の版（2026-12-29 起票） | [bugs/B-1365-h2-upstream-stream-fixed-read-timeout.md](bugs/B-1365-h2-upstream-stream-fixed-read-timeout.md) | HTTP/2 の上流の流す応答は、上流が 30 秒黙ると切れる（ルートの設定で変えられない） |
+| B-1366 | P3（性能・**次の版**） | 次の版（2026-12-29 起票） | [bugs/B-1366-h2-upstream-stream-client-cancel-late.md](bugs/B-1366-h2-upstream-stream-client-cancel-late.md) | 上流が黙っている間、流す道はクライアントの取り消しにすぐ気づかない |
+| B-1367 | P3（性能・**次の版**） | 次の版（2026-12-29 起票） | [bugs/B-1367-ktls-vectored-write-per-segment.md](bugs/B-1367-ktls-vectored-write-per-segment.md) | kTLS の下流への 2 バッファのベクタの書きが、区切りごとの 2 回の書きになる |
+| B-1368 | P3（性能・**次の版**） | 次の版（2026-12-29 起票） | [bugs/B-1368-h1-tls-h2-upstream-chunked-two-writes.md](bugs/B-1368-h1-tls-h2-upstream-chunked-two-writes.md) | HTTP/1.1 → TLS の h2 の上流の chunked の中継が、項目ごとに 2 回書き 2 回確保する |
+| B-1369 | P3（退行） | 未着手（2026-12-29 起票） | [bugs/B-1369-wasm-route-streamed-response-trailers-dropped.md](bugs/B-1369-wasm-route-streamed-response-trailers-dropped.md) | Wasm のルートで、HTTP/1.1 のクライアントへの流す応答にトレーラーが付かない |
+| B-1370 | P3（退行） | 未着手（2026-12-29 起票） | [bugs/B-1370-truncated-h2-upstream-stream-not-counted.md](bugs/B-1370-truncated-h2-upstream-stream-not-counted.md) | 流す道で、本文の途中で切った上流を、ブレーカー・外れ値の排除が失敗に数えない |
 | B-1371 | P2（安全性） | 未着手（2026-12-29 起票） | [bugs/B-1371-forwarded-header-underscore-alias.md](bugs/B-1371-forwarded-header-underscore-alias.md) | 信頼しない送信元の転送ヘッダの `_` の別名が、本体のプロキシから上流へ届く |
 | B-1372 | P3（安全性） | 未着手（2026-12-29 起票） | [bugs/B-1372-mesh-jwt-remove-and-header-ops-alias.md](bugs/B-1372-mesh-jwt-remove-and-header-ops-alias.md) | メッシュ: JWT の `forward = false` とルートのヘッダ操作が、別名のヘッダを残す |
 | B-1378 | P3（安全性） | 完了（2026-12-29。v0.12.0・未リリース） | [bugs/B-1378-mesh-tls-params-strengthening-keeps-previous-version.md](bugs/B-1378-mesh-tls-params-strengthening-keeps-previous-version.md) | メッシュ（xDS）: `tls_params` を強めた更新が丸ごと断られ、弱い前の版が残る |
