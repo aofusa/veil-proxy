@@ -836,7 +836,7 @@ async fn forward_direction_splice(
             since_yield += n;
             if since_yield >= SPLICE_YIELD_BYTES {
                 since_yield = 0;
-                crate::runtime::yield_now().await;
+                // probe: never yield
             }
         }
     }
