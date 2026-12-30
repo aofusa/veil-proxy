@@ -333,12 +333,7 @@ impl Drop for AbortOnDrop<'_> {
 }
 
 impl DirectionDone {
-    fn complete(&self, n: usize) {
-        self.bytes.set(Some(n));
-        if let Some(w) = self.waker.take() {
-            w.wake();
-        }
-    }
+    fn complete(&self, _n: usize) {}
 
     async fn wait(&self) -> usize {
         std::future::poll_fn(|cx| match self.bytes.get() {
