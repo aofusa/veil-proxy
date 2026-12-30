@@ -135,6 +135,9 @@ relaying. HTTP/3 does the same for a stream the client stops granting `MAX_STREA
 with `H3_REQUEST_CANCELLED`; a client that stops responding altogether is closed by the QUIC idle timeout
 (`[http3] max_idle_timeout`).
 
+HTTP/1.1 counts `client_write_timeout_secs` differently: there it is not a no-progress timeout but a limit on writing
+the whole collected body (see [Buffering Control](compression-cache.md#buffering-control)).
+
 ### HTTP/1.1 Fallback
 
 Clients that don't support HTTP/2 automatically fall back to HTTP/1.1.

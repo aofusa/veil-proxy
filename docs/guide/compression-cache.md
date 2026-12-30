@@ -563,7 +563,7 @@ url = "http://localhost:8080"
 | `adaptive_threshold` | Size threshold for adaptive mode (bytes) | 1MB |
 | `disk_buffer_path` | Disk spillover directory (optional) | none |
 | `max_disk_buffer` | Maximum disk buffer size (bytes) | 100MB |
-| `client_write_timeout_secs` | How long sending the buffered response to the client may make no progress before veil gives up (HTTP/1.1 closes the connection; HTTP/2 and HTTP/3 reset the stream). Other responses use the fixed 30-second write timeout | 60 |
+| `client_write_timeout_secs` | Write timeout for sending the buffered response to the client, counted differently per protocol (see below). HTTP/1.1 closes the connection; HTTP/2 and HTTP/3 reset the stream. Other responses use the fixed 30-second write timeout | 60 |
 | `buffer_headers` | Buffer headers along with body | true |
 
 A response is sent only after its whole body has arrived. If the upstream stops before the end of the body, the
@@ -573,9 +573,17 @@ the headers; HTTP/1.0 clients, and responses that the upstream ends by closing t
 
 With `disk_buffer_path`, the directory has to hold up to `max_disk_buffer` for each response that is being collected or
 sent at the same time; veil does not limit the total size of the directory. A spilled response stays on disk until it has
-been written to the client or the write times out. For HTTP/1.0 requests `client_write_timeout_secs` applies to each
-256 KiB piece, so a client that keeps reading slowly can hold it for a long time; size the directory together with the
-limit on the number of connections.
+been written to the client or the write times out. When veil sends a spilled chunked response to an HTTP/1.0 client,
+`client_write_timeout_secs` applies to each 256 KiB piece, so a client that keeps reading slowly can hold it for a long
+time; size the directory together with the limit on the number of connections.
+
+For HTTP/1.1 clients, `client_write_timeout_secs` is not a no-progress timeout: it limits how long writing the whole
+collected body may take. A client that needs longer than that to read the body has its connection closed partway
+through, so raise the value on routes that return large buffered responses to slow clients. HTTP/1.1 clients of an h2c
+backend, and of a route with response compression (unless a Proxy-Wasm response-body phase runs), get the fixed
+30-second write timeout instead. For HTTP/2 and HTTP/3 (`mode = "full"`) it is a no-progress timeout: the stream is
+reset when flow control has let nothing more of the response be sent for that long (see
+[HTTP/2 and HTTP/3 timeouts](protocols.md)).
 
 ### Configuration Example
 

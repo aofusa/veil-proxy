@@ -126,6 +126,9 @@ stream_idle_timeout_secs = 60
 中継していた上流の接続を放します。HTTP/3 もクライアントが `MAX_STREAM_DATA`・`MAX_DATA` を出さなくなったストリームを同じに扱い、
 `H3_REQUEST_CANCELLED` で打ち切ります（何も返さなくなったクライアントは QUIC のアイドルの時間切れ `[http3] max_idle_timeout` で閉じます）。
 
+HTTP/1.1 は `client_write_timeout_secs` の数え方が違います。「進みの無い時間」ではなく、溜めた本文の全部を書き終えるまでの
+時間の上限です（[バッファリング制御](compression-cache.md#バッファリング制御)を参照）。
+
 ### HTTP/1.1フォールバック
 
 HTTP/2をサポートしないクライアントは自動的にHTTP/1.1にフォールバックします。
