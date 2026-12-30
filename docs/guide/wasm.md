@@ -315,7 +315,7 @@ local response ran after veil wrote the response.
 As in Envoy, the request header map shows `:authority`, `:path`, `:method` and `:scheme` before the other headers, and
 the response header map shows `:status`, on HTTP/1.1, HTTP/2, HTTP/3 and WebSocket over HTTP/2 and HTTP/3, so filters
 written for Envoy can read `get_http_request_header(":path")`. `:path` includes the query string. `:authority` is the
-request's `:authority`, or the `Host` header on HTTP/1.1 (missing for an HTTP/1.0 request without `Host`). `:scheme` is
+request's `:authority`, or the `Host` header on HTTP/1.1 (empty for an HTTP/1.0 request without `Host`). `:scheme` is
 `https` on TLS connections and `http` on cleartext HTTP/1.1; on HTTP/2 it is the request's own `:scheme`. A WebSocket
 request over HTTP/2 and HTTP/3 (extended CONNECT) shows `:method` as `GET`, the method veil uses for the upstream.
 The response phases and `on_log` see the request's pseudo-headers too, but not its other headers; a filter that needs

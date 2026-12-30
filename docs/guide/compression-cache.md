@@ -569,7 +569,13 @@ url = "http://localhost:8080"
 A response is sent only after its whole body has arrived. If the upstream stops before the end of the body, the
 client gets 502. If the body is larger than `max_disk_buffer` (or `max_memory_buffer` when `disk_buffer_path` is not
 set), the client gets 507 Insufficient Storage (or, with `buffer_headers = false`, the connection is closed after
-the headers).
+the headers; HTTP/1.0 clients, and responses that the upstream ends by closing the connection, still get 507).
+
+With `disk_buffer_path`, the directory has to hold up to `max_disk_buffer` for each response that is being collected or
+sent at the same time; veil does not limit the total size of the directory. A spilled response stays on disk until it has
+been written to the client or the write times out. For HTTP/1.0 requests `client_write_timeout_secs` applies to each
+256 KiB piece, so a client that keeps reading slowly can hold it for a long time; size the directory together with the
+limit on the number of connections.
 
 ### Configuration Example
 

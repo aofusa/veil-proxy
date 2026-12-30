@@ -539,8 +539,11 @@ speed the client reads it. A response that veil compresses, passes to a Proxy-Wa
 route uses `buffering = "full"` is still collected whole, up to 64 MiB (`502` beyond that). When a streamed response reaches
 an HTTP/1.1 client chunked, the backend's trailers arrive in the chunked trailer section, without framing, authentication and
 similar fields and without the names in `remove_response_headers`; routes with a Proxy-Wasm filter send no trailers there.
-Limitation: a response that arrives a little at a time (Server-Sent Events, gRPC server streaming after a complete request)
-can reach these clients only once 256 KiB have arrived or the response ends.
+A response without `content-length` that arrives a little at a time (Server-Sent Events, gRPC server streaming) does not wait
+for 256 KiB: as soon as veil would have to wait for the next piece, it starts streaming what it has, even if the response is
+small. An HTTP/1.1 client then gets it chunked. Responses that veil compresses, passes to a Proxy-Wasm response-body phase or
+holds for `buffering = "full"`, responses to `HEAD`, `204` and `304` responses, and native gRPC responses to HTTP/1.1 clients
+are not sent early: they are sent as described above.
 
 ### H2C (HTTP/2 over cleartext) Proxy
 

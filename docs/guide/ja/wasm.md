@@ -294,7 +294,7 @@ veil 0.11 からの変更: `on_log` から応答のステータス・ローカ�
 Envoy と同じく、要求ヘッダの表には他のヘッダの前に `:authority`・`:path`・`:method`・`:scheme`、応答ヘッダの表には `:status` が
 見えます。HTTP/1.1・HTTP/2・HTTP/3 と、HTTP/2・HTTP/3 の WebSocket のどれでも同じで、Envoy 向けのフィルタは
 `get_http_request_header(":path")` をそのまま読めます。`:path` はクエリ文字列を含みます。`:authority` は要求の `:authority`、HTTP/1.1 では
-`Host` ヘッダ（`Host` の無い HTTP/1.0 の要求には無い）。`:scheme` は TLS の接続では `https`、平文の HTTP/1.1 では `http`、HTTP/2 では
+`Host` ヘッダ（`Host` の無い HTTP/1.0 の要求では空の値）。`:scheme` は TLS の接続では `https`、平文の HTTP/1.1 では `http`、HTTP/2 では
 要求の `:scheme`。HTTP/2・HTTP/3 の WebSocket の要求（拡張 CONNECT）の `:method` は、veil が上流へ送る `GET` になります。
 応答の段と `on_log` からも要求の疑似ヘッダは見えるが、それ以外の要求ヘッダは見えません。必要なフィルタは `instance_reuse = true` に
 して HTTP の context に持っておきます。
