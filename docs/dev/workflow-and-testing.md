@@ -115,8 +115,8 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 
 - CI（`ci.yml`）は E2E の類を回さない。nightly（`container-security-nightly.yml`）が、E2E（`tests/e2e_setup.sh`）・自己完結型
   E2E の全部（`standalone-e2e`。io_uring と epoll。F-365）・Windows と macOS の単体試験と clippy（F-346）を回す。ライブラリの
-  E2E（`tests/api/library_e2e.sh all`）は `bindings.yml`。どのジョブが何を回すかは workflow のファイルで確かめる（ジョブの
-  名前から推し量らない。自己完結型 E2E は 2026-12-13 まで `privileged_` の試験しか回っておらず、v0.11.0 から 1 件失敗して
+  E2E（`tests/api/library_e2e.sh`）のうち `bindings.yml` が回すのは `c`・`c-kit`・`python` だけ。どのジョブが何を回すかは
+  workflow のファイルで確かめる（ジョブの名前から推し量らない。自己完結型 E2E は 2026-12-13 まで `privileged_` の試験しか回っておらず、v0.11.0 から 1 件失敗して
   いたこともある。B-347）。
 - 試験の中から別のクレートを cargo でビルドするときは、本体の `.cargo/config.toml` の `[env]`（`AWS_LC_SYS_NO_PREFIX`）が
   そのビルドにも効くことに注意する（cargo は設定を作業ディレクトリから探す。接頭辞なしを求められたクレートは束縛を作り
@@ -148,6 +148,11 @@ cargo test --test standalone_e2e --features full                   # 自己完�
   確かめられない語は入れない（同じ 104 件の約 12% が、試験名などの指定の誤りだった）。
 - 変異と、修正の前の再現を確かめる probe の枝は、意図した失敗なので、段階分けを必須にしない（絞り込みの語の確かめは行う）。試験の範囲・
   新しい試験の 20 回の繰り返し・独立の見直し・main へ入れる前の門（ci・nightly・bindings・計測・BSD のゲスト）は、この規則で減らさない。
+- macOS・Windows の自己完結型 E2E は、ci・nightly・bindings のどれにも入っていない（nightly の `standalone-e2e` は Linux だけ）。
+  main へ入れる前の門で、dev-check の `test-target`（`target=standalone_e2e`。`os=macos`・`features=full-macos`／`os=windows`・
+  `features=full-windows`。どちらも `no_default_features=true`）を 1 回ずつ流し、赤を既知の票（B-1399・B-1400）と照らす。
+- Rust のライブラリの E2E（`tests/api/library_e2e.sh` の `rust` ほか）も、どの門にも入っていない（B-1402）。L4 のハンドラ・
+  `veil::api` に触る変更は、dev-check の `test-target`（`target=l4_handler_shutdown`・`features=full,l4-handler`）を流す。
 - 実行の結果の問い合わせは、下の「GitHub の API の回数」の項に従う（`gh run list` の 1 回でまとめて、150 秒以上あける）。
 - CI の clippy の組に無い feature の組（例: `--no-default-features --features http2`）は、rustc の警告が残っていても見えない（B-895）。
 - `src/` の単体の試験から、`tests/` の下のファイルを `include_str!`・`include_bytes!` で読まない。コンテナのイメージの
@@ -619,3 +624,7 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - `[profile.release]` は cargo 既定のまま。配布は `[profile.dist]`（fat LTO）。`panic = "abort"` は禁止（F-147）。
 - 計測で、1 行だけが増えて見えた時は、その行の A/A の揺れを見て、同じ組を測り直してから退行と決める（上流が TLS の HTTP/3 の小さい応答の
   行は、命令数が回ごとに ±6% 揺れる）。
+- ゲストで 2 つの木を比べる時は、時刻をずらして別々に測らない。同じゲストの中で、試験のバイナリを 1 つにして、製品のバイナリを
+  交互に入れ替えて測る（別の時刻に測った 2 つは、ゲストの速さの揺れで結論が逆になった。2026-12-30）。
+- 計測のために、ゲストの写しだけソースを書き換えた時は、戻した後に `touch` して作り直し、バイナリがソースより新しい事を同じ鎖の
+  中で確かめる（sync が時刻を戻すので、cargo が作り直さず、書き換えた版のバイナリが残る）。

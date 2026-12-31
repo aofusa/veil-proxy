@@ -1,7 +1,8 @@
 # B-507: 特権の降格の後にリスナーを bind するので、root で起動して `drop_privileges_user` で降格すると 1024 未満のポートを開けない（しかも起動の失敗にならない）
 
 **状態: 実装済み・確かめの途中（2026-11-30、fix/v0120-startup-config。案 A と案 C。Linux の非 root の試験〈io_uring・epoll〉まで通した。
-root・Docker・BSD・Windows・macOS での確かめは下の「対応」の「残り」。2026-11-28 起票、feat/v0120-docs-cleanup。
+root・Docker・BSD・Windows・macOS の確かめは済み。残りはライブラリの E2E の箱だけ（[B-1402](B-1402-library-e2e-rust-modes-not-in-any-gate.md)。
+下の「対応」の「残り」）。2026-11-28 起票、feat/v0120-docs-cleanup。
 [F-341](../features/F-341-user-docs-structure.md) で `[security]` の説明を `security.md` へ移した後の独立のレビューの指摘を、コードで確かめた。
 2026-11-29 に、降格の後と同じ状態〈非 root・capability 無し〉の release ビルドで、443 の bind が EACCES になり、全リスナーが失敗すると
 終了コード 0 で終わることを確かめた）**
@@ -177,9 +178,16 @@ root・Docker・BSD・Windows・macOS での確かめは下の「対応」の「
   image-smoke は 14 項目とも ok（足した `container-privileged-ports`〈1024 未満を特権に戻したコンテナ〉で HTTP/1.1・HTTP/2・HTTP/3 が
   応答する）。そのバイナリで作った deb の test-package（debian:13）は 22 項目とも ok（足した「privileged port: GET / on port 80」
   「runs as the veil user」を含む）。
-- [ ] BSD の VM（`bsd-security-e2e` の 443 番の段。FreeBSD・OpenBSD・NetBSD）
-- [ ] Windows・macOS の実機（`cargo test` と自己完結型 E2E。起動のスレッドが作ったリスナーをワーカーへ渡す経路）
-- [ ] ライブラリの E2E（`tests/api/library_e2e.sh all`。l4-handler の引数の変更）
+- [x] BSD の VM（`bsd-security-e2e` の 443 番の段。FreeBSD・OpenBSD・NetBSD）: 2026-12-30、main（fcff5168）の木で 3 つの OS とも
+  通った。FreeBSD = `LOW-PORT http=200 user=[www]`・`SECURITY_E2E=PASS`、NetBSD = `LOW-PORT http=200 user=[nobody]`・`SECURITY_E2E=PASS`、
+  OpenBSD = `LOW-PORT http=200 user=[www]`・`SECURITY_E2E=PASS`（3 つとも終了コード 0）。
+- [x] Windows・macOS の実機（`cargo test` と自己完結型 E2E。起動のスレッドが作ったリスナーをワーカーへ渡す経路）: 2026-12-30、main
+  （fcff5168）の dev-check。Windows = 自己完結型 E2E 52748250679 が 235 本とも通過（`b507_*` の 4 本を含む）。macOS = 自己完結型
+  E2E 52748237598 で `b507_*` の 4 本が ok（全体は 416 本通過・赤 3 本。赤は B-507 と無関係 = B-1399・B-1400）。単体は macOS
+  52624461751・Windows 52624475029 が成功。
+- [ ] ライブラリの E2E（`tests/api/library_e2e.sh all`。l4-handler の引数の変更）: 2026-12-31、`library_e2e.sh` の `rust` ほかの
+  モードは、GitHub のどの workflow にも入っていない（bindings.yml は `c`・`c-kit`・`python` だけ）→
+  [B-1402](B-1402-library-e2e-rust-modes-not-in-any-gate.md)。入口ができてから確かめる。
 
 ## 文書の今の扱い（直す前の記録）
 
