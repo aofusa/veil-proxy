@@ -63,11 +63,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: macos-arm64, runner: macos-15, modes: "c c-kit python" }
-          - { name: windows-x86_64, runner: windows-2022, modes: "c c-kit python" }
-          # Linux の wheel は ci.yml の python-docs（stubtest）が作る。ここでは C のライブラリと例だけ
-          # （c-kit は Windows では MSVC のビルド手順が無いので library_e2e.sh が飛ばす。F-291）
-          - { name: linux-x86_64, runner: ubuntu-24.04, modes: "c c-kit" }
+          # probe（main へ入れない）: B-1402 で足した Linux の行だけ
           # B-1402: Rust の経路と Python・production の E2E。1 行あたり冷えたビルドで 60 分以内になるように分けた
           - { name: linux-x86_64-rust, runner: ubuntu-24.04, modes: "nonregression rust", readonly_cache: true, dev_debug: "0" }
           # ktls_module: upgrade・websocket の ktls=1 の回がカーネルの kTLS を使うように tls モジュールを読み込む
