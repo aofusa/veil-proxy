@@ -1,6 +1,6 @@
 # F-400: L4 の平文の中継（Linux の splice。`src/l4/proxy.rs` の `forward_direction_splice`）は、io_uring のビルドで `IORING_OP_SPLICE` を使う = 毎回カーネルのワーカースレッドへ回る。実測（aofish・dist・`full`）: `l4_proxy_3b` 96.5k rps・CPU 80.7 µs/要求に対し、TLS 終端の `l4tls_proxy_3b` は 250k rps・24.2 µs/要求（ユーザー空間の命令数は同じ 8.5k）。その場の非ブロッキングの `splice(2)` に替える（HTTP の `splice_body_transfer` の `direct` と同じ）
 
-**状態: 第 1 段 完了（2026-12-23）。第 2 段は計測の後に決める。2026-12-23 起票（F-397 の道具の最初の実走で親が見つけた）**。優先度 P1。
+**状態: 第 1 段 完了（2026-12-23）。第 2 段 実装済み・計測待ち（2026-12-30）。2026-12-23 起票（F-397 の道具の最初の実走で親が見つけた）**。優先度 P1。
 
 ## 内容
 
@@ -33,6 +33,74 @@
 - 待ちは今のまま（`readable()`・`writable()` を時間切れ付き）。B-857 の 1 MiB ごとの譲りを Linux の全部のビルドに掛けた。
 - 非ブロッキングの条件（Linux の io_uring のビルド）: accept は `IORING_OP_ACCEPT`・`accept4` の `SOCK_NONBLOCK`
   （`src/runtime/uring/tcp.rs`）、上流の TCP と Unix ドメインは `create_nonblocking_socket`、パイプは `Pipe::new` の `O_NONBLOCK`。
+
+## 第 2 段: 2 方向を別々のタスクで回す（2026-12-30）
+
+### 直し
+
+- `src/l4/proxy.rs` の `bidirectional_forward`: Linux の 2 つの道（splice・パイプが取れない時の read/write）を、Linux 以外と同じ形に
+  した。c→u は `spawn_with_panic_catch`、u→c は自分のタスク。回し方は `relay_in_two_tasks` にまとめ、OS と道で共用する。
+  `join_directions`（`FuturesUnordered`）は使い手が無くなったので消した。中継の中身（`forward_direction_splice`・
+  `forward_direction`・`splice_nonblocking`・譲り・半クローズ）は変えていない。
+- 両端・`DirectionDone`・リスナーの設定の `Arc` を 1 つの `Rc<L4Relay>` にまとめた。設定の `Arc` は呼び出し元から移すので、名前の
+  複製（`Rc<str>`）も共有のアトミックも増えない。
+- パイプは方向ごとに 1 本を、その方向のタスクが持つ。中継を終えた方向だけが `release_pipe` でプールへ返す。パニックで落ちた方向の
+  パイプは返らずに閉じる。
+- Linux では、方向が中継を終える前に落とされたら両端を `shutdown(SHUT_RDWR)` して、もう一方の待ちを起こす
+  （spawn した方向の `CompleteOnDrop`、このタスクの側の `AbortOnDrop`）。普通の終わりでは呼ばない。
+
+### 接続ごとの確保の数（中継の回し方の分。コードの行で数えた。実測はしていない）
+
+| 道 | 前 | 後 |
+|---|---|---|
+| Linux | 4（`FuturesUnordered::new` の 2 = 番兵の `Arc` と起床の列の `Arc`、`push` の 2 = 子ごとの `Arc`。futures-util 0.3.34 の `futures_unordered/mod.rs`） | 2（`Rc<L4Relay>`、`spawn` の `Box::pin`） |
+| Linux 以外 | 5（`Rc` 3 つ・`Rc<str>`・`spawn` の `Box::pin`） | 2 |
+
+方向ごとの 64 KiB のバッファ（read/write の道）とパイプ（splice の道。スレッドローカルのプール）は変わらない。要求（往復）ごとの確保・
+ロック・共有のアトミックは足していない。実行器のタスクは接続ごとに 1 つ増える（スロットは再利用する）。
+
+### 外側の future が途中で落とされる道の調べ
+
+- `bidirectional_forward` を待つのは `handle_l4_connection` だけで、それを待つのは `src/l4/server.rs` の受理の輪が
+  `spawn_pooled_with_panic_catch` で起こすタスクだけ。時間切れ・`select!` で包む所は無い。実行器にタスクの取り消しは無い。
+- 停止の猶予の期限切れ・リロード: リロードは接続を落とさない。停止は `wait_for_connections` の後の `shutdown_thread` →
+  `drop_tasks`（`src/runtime/uring/executor.rs`）が、spawn した方向を含む全部のタスクを落とす（残らない）。
+- **残る道はパニック**: このタスクの側の方向がパニックすると、`CatchUnwindFuture`（`src/system.rs`）が外側の future を落とし、spawn
+  した方向だけが残り得る。同じタスクで回していた形には無かった道なので、`AbortOnDrop` で塞いだ。
+- Linux 以外の形は同じ穴を持つ（変えていない）: どちらの方向がパニックしても、もう一方は EOF か `idle_timeout` まで残る。外側が先に
+  落ちると、接続の数（`max_connections`・停止の待ち）から外れたまま残る。
+
+### 試験（`src/l4/proxy.rs` の単体。Linux）
+
+- `f400_relay_panic_in_spawned_direction_closes_both_ends`: spawn した方向がパニックしても、もう一方が待たずに終わり、両端が閉じる。
+- `f400_relay_dropped_outer_stops_spawned_direction`: 中継の future を落としたら、spawn した方向が残らない。
+- `f400_relay_half_close_lets_the_reverse_direction_finish`: クライアント・上流のどちらが先に半クローズしても、逆の方向が 4 MiB を
+  流し切る。
+
+### 確かめ（GitHub の dev-check。枝 `perf/v0120-f400-stage2-two-tasks` の 32c4d6c0）
+
+| 内容 | 番号 | 結果 |
+|---|---|---|
+| clippy `full`（1.96.0） | 52848251646 | 成功 |
+| clippy `full,epoll`（1.96.0） | 52850729466 | 成功 |
+| clippy `l4-proxy,system-allocator`（`--no-default-features`・1.96.0） | 52851983091 | 成功 |
+| clippy macOS `full-macos`（1.96.0） | 52852476007 | 成功 |
+| clippy Windows `full-windows`（1.96.0） | 52852480543 | 成功 |
+| 単体 `l4::`×20（`full`・`full,epoll`） | 52849160891・52849165354 | 各回 58 件成功 |
+| 単体の全部（`full`） | 52852956561 | 2555 件成功・1 件 ignored |
+| E2E `f400_ b857_ b518_ b507_ b562_ l4`×20（`full`・`full,epoll`） | 52849170002・52850724748 | 各回 44 件成功 |
+| doc `full,api` | 52854363049 | 成功 |
+| 変異: spawn した方向が完了を知らせない（`probe/f400s2-mut1`） | 52849730609 | 赤（パニックの試験が `Err(Elapsed)`・半クローズの試験が「the relay must end after both half closes」） |
+| 変異: 番人が何も閉じない（`probe/f400s2-mut3`） | 52849773423 | 赤（パニックの試験が `Err(Elapsed)`・破棄の試験が「the spawned direction must end when the relay future is dropped」） |
+| 変異: splice の輪が譲らない（`probe/f400s2-mut2`）`b857_`・`full` | 52850258443 | 2 本とも赤（下り 0.90 秒・上り 2.42 秒待たされた） |
+| 同 `full,epoll` | 52850263157 | 2 本とも赤（下り 3.53 秒・上り 4.00 秒） |
+
+### 確かめていないこと
+
+- 性能（CPU µs/要求・rps・命令数）。親が aofish で、直した枝と `probe/f400-rw`（Linux でも read/write の道だけを使う。e9b8b2d5）を
+  比べる。`probe/f400-rw` は build（`full`・52853453315）の成功だけを確かめた。
+- kTLS・BSD の実機。macOS・Windows は clippy だけ（試験は走らせていない）。
+- `bidirectional_forward` の read/write の道（パイプが取れない時）を Linux で通す試験は無い（`forward_direction` の中身は変えていない）。
 
 ## 試験
 
