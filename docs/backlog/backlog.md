@@ -1846,6 +1846,7 @@
 | B-1400 | P2（バグ） | 未着手（2026-12-30 起票。診断済み） | [bugs/B-1400-h3-static-starved-next-to-relay.md](bugs/B-1400-h3-static-starved-next-to-relay.md) | HTTP/3 の同じ接続で中継と静的配信を並べると、静的配信の取り分が小さい（macOS では `b938` が赤） |
 | B-1401 | P3（バグ） | 未着手（2026-12-30 起票） | [bugs/B-1401-l4-relay-abort-is-linux-only.md](bugs/B-1401-l4-relay-abort-is-linux-only.md) | L4 の平文の中継は、Linux 以外では片方向が落ちてももう一方が残る |
 | B-1402 | P2（試験・CI・道具） | 完了（2026-12-31、integ/v0120-p45。bindings.yml に Linux の 3 行。bindings 52969478025） | [bugs/B-1402-library-e2e-rust-modes-not-in-any-gate.md](bugs/B-1402-library-e2e-rust-modes-not-in-any-gate.md) | Rust のライブラリの E2E（`library_e2e.sh` の `rust` ほか）が、どの門にも入っていない |
+| B-1403 | P2（バグ） | 未着手（2026-12-31 起票） | [bugs/B-1403-freebsd-l4-relayed-connection-closed-during-drain.md](bugs/B-1403-freebsd-l4-relayed-connection-closed-during-drain.md) | FreeBSD で、L4 の試験を並べて回すと、停止の待ちの間に中継中の TCP の接続が閉じられている |
 
 ---
 
