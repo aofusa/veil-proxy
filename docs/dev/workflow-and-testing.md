@@ -114,15 +114,16 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 ```
 
 - CI（`ci.yml`）は E2E の類を回さない。nightly（`container-security-nightly.yml`）が、E2E（`tests/e2e_setup.sh`）・自己完結型
-  E2E の全部（`standalone-e2e`。io_uring と epoll。F-365）・Windows と macOS の単体試験と clippy（F-346）を回す。ライブラリの
-  E2E（`tests/api/library_e2e.sh`）のうち `bindings.yml` が回すのは `c`・`c-kit`・`python` だけ。どのジョブが何を回すかは
+  E2E の全部（`standalone-e2e`。io_uring と epoll。F-365）・Windows と macOS の単体試験と clippy（F-346）を回す。ライブラリの E2E
+  （`tests/api/library_e2e.sh`）は `bindings.yml` が回す。Linux は 4 行で `all` に当たる全部のモード
+  （`autobahn`・`external` は入らない）、macOS・Windows は `c`・`c-kit`・`python` だけ（B-1402）。どのジョブが何を回すかは
   workflow のファイルで確かめる（ジョブの名前から推し量らない。自己完結型 E2E は 2026-12-13 まで `privileged_` の試験しか回っておらず、v0.11.0 から 1 件失敗して
   いたこともある。B-347）。
 - 試験の中から別のクレートを cargo でビルドするときは、本体の `.cargo/config.toml` の `[env]`（`AWS_LC_SYS_NO_PREFIX`）が
   そのビルドにも効くことに注意する（cargo は設定を作業ディレクトリから探す。接頭辞なしを求められたクレートは束縛を作り
   直し、`bindgen` の feature が無ければ bindgen の CLI が要る。B-662）。
 - main へ入れる前の枝は、同じ検査を GitHub のランナーで回せる（F-364）: `gh workflow run ci.yml --ref <枝>`、
-  `gh workflow run container-security-nightly.yml --ref <枝>`（Windows・macOS の単体試験と自己完結型 E2E）、
+  `gh workflow run container-security-nightly.yml --ref <枝>`（Windows・macOS の単体試験と、Linux の自己完結型 E2E）、
   `gh workflow run bindings.yml --ref <枝>`。手動の実行は、その枝にある workflow のファイルで走る（手動のトリガーは既定の枝の
   ファイルにも要る）。共有の計測機の列に検証を並べずに済む。
 - 途中の確かめ（コンパイルが通るか・足した試験が通るか・新しい試験の 20 回）は、全部のジョブを回さずに `dev-check.yml` で
@@ -151,8 +152,13 @@ cargo test --test standalone_e2e --features full                   # 自己完�
 - macOS・Windows の自己完結型 E2E は、ci・nightly・bindings のどれにも入っていない（nightly の `standalone-e2e` は Linux だけ）。
   main へ入れる前の門で、dev-check の `test-target`（`target=standalone_e2e`。`os=macos`・`features=full-macos`／`os=windows`・
   `features=full-windows`。どちらも `no_default_features=true`）を 1 回ずつ流し、赤を既知の票（B-1399・B-1400）と照らす。
-- Rust のライブラリの E2E（`tests/api/library_e2e.sh` の `rust` ほか）も、どの門にも入っていない（B-1402）。L4 のハンドラ・
-  `veil::api` に触る変更は、dev-check の `test-target`（`target=l4_handler_shutdown`・`features=full,l4-handler`）を流す。
+- `library_e2e.sh` にモードを足したら、`bindings.yml` のどれかの Linux の行の `modes` へ足す（足さないと、どの門でも回らない。
+  B-1402）。`production` の Python の確認は同じ行で先に `python` を回した時だけ走る。kit の pip が入らない時は
+  `skip` の行を出して緑になるので、依存を変えた時はログの `skip` を見る。`library_e2e.sh` が `cargo test --test <名前>` で
+  回す `tests/<名前>.rs`（今は `library_startup`・`l4_handler_shutdown`）は、`bindings.yml` の起動の `paths` に入れてある。
+  足したら `paths` にも足す。
+- `bindings.yml` に行を足す時は、キャッシュを保存させない（`readonly_cache: true`。リポジトリのキャッシュは上限の 10 GB に
+  当たっている）。
 - 実行の結果の問い合わせは、下の「GitHub の API の回数」の項に従う（`gh run list` の 1 回でまとめて、150 秒以上あける）。
 - CI の clippy の組に無い feature の組（例: `--no-default-features --features http2`）は、rustc の警告が残っていても見えない（B-895）。
 - `src/` の単体の試験から、`tests/` の下のファイルを `include_str!`・`include_bytes!` で読まない。コンテナのイメージの

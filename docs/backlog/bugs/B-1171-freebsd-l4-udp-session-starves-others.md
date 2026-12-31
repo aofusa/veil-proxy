@@ -11,6 +11,10 @@ FreeBSD で、L4 の UDP の中継が、1 つのセッションの送り続け�
 上の「OpenBSD・NetBSD・Linux では 0」は、FreeBSD の `b859_l4_udp_upload_does_not_starve_other_sessions` の形（ゲストの止まりも
 ホストの混みも無い時に出る）についての文。
 
+追記（2026-12-31）: 鎖 r101（FreeBSD。同じゲストで main と p44 のバイナリを交互に。L4 の試験の組 40 本を 20 巡ずつ）で、
+`b859_l4_udp_upload_does_not_starve_other_sessions` が main 7/20・p44 12/20、`…download…` が main 1/20。p44 の門 r100 でも 3/5。
+L4 の試験を集めて並べると、E2E の全部より落ちやすい。
+
 追記（2026-12-29）: OpenBSD のゲストでも、待ち時間の上限を持つ試験が、E2E の全部の中で時々赤になる。こちらは、ゲストの止まりと
 重なった回の値。
 

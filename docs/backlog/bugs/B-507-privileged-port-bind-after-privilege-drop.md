@@ -1,6 +1,6 @@
 # B-507: 特権の降格の後にリスナーを bind するので、root で起動して `drop_privileges_user` で降格すると 1024 未満のポートを開けない（しかも起動の失敗にならない）
 
-**状態: 実装済み・確かめの途中（2026-11-30、fix/v0120-startup-config。案 A と案 C。Linux の非 root の試験〈io_uring・epoll〉まで通した。
+**状態: 完了（2026-12-31。確かめの箱が全部閉じた。これより後ろの文は完了の前の記録）。実装済み・確かめの途中（2026-11-30、fix/v0120-startup-config。案 A と案 C。Linux の非 root の試験〈io_uring・epoll〉まで通した。
 root・Docker・BSD・Windows・macOS の確かめは済み。残りはライブラリの E2E の箱だけ（[B-1402](B-1402-library-e2e-rust-modes-not-in-any-gate.md)。
 下の「対応」の「残り」）。2026-11-28 起票、feat/v0120-docs-cleanup。
 [F-341](../features/F-341-user-docs-structure.md) で `[security]` の説明を `security.md` へ移した後の独立のレビューの指摘を、コードで確かめた。
@@ -185,9 +185,10 @@ root・Docker・BSD・Windows・macOS の確かめは済み。残りはライブ
   （fcff5168）の dev-check。Windows = 自己完結型 E2E 52748250679 が 235 本とも通過（`b507_*` の 4 本を含む）。macOS = 自己完結型
   E2E 52748237598 で `b507_*` の 4 本が ok（全体は 416 本通過・赤 3 本。赤は B-507 と無関係 = B-1399・B-1400）。単体は macOS
   52624461751・Windows 52624475029 が成功。
-- [ ] ライブラリの E2E（`tests/api/library_e2e.sh all`。l4-handler の引数の変更）: 2026-12-31、`library_e2e.sh` の `rust` ほかの
-  モードは、GitHub のどの workflow にも入っていない（bindings.yml は `c`・`c-kit`・`python` だけ）→
-  [B-1402](B-1402-library-e2e-rust-modes-not-in-any-gate.md)。入口ができてから確かめる。
+- [x] ライブラリの E2E（`tests/api/library_e2e.sh all`。l4-handler の引数の変更）: 2026-12-31、bindings（52969478025）の
+  Linux の 4 行で、`all` に当たる全部のモードが成功（`autobahn` は docker の像が無いので飛ばす）。`rust` の
+  `tests/l4_handler_shutdown.rs`（`full,l4-handler`）を含む（[B-1402](B-1402-library-e2e-rust-modes-not-in-any-gate.md)）。
+  ログで `ok   L4 handler connections are drained on SIGTERM (tests/l4_handler_shutdown.rs)` を確かめた（ジョブ `bindings linux-x86_64-rust`）。
 
 ## 文書の今の扱い（直す前の記録）
 
