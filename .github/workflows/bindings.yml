@@ -1,8 +1,19 @@
-# F-275: Python の wheel と C のライブラリ（veil-capi・F-291 の helpers kit veil-capi-helpers）を macOS・Windows（と Linux の C）でビルドして試す。
+# F-275: API のライブラリ（veil::api）の E2E。Python の wheel と C のライブラリ（veil-capi・F-291 の helpers kit
+# veil-capi-helpers）を macOS・Windows（と Linux の C）でビルドして試し、Linux では Rust の経路も含めて
+# tests/api/library_e2e.sh の `all` に当たる全部のモードを回す（B-1402）。
 #
-# 手順は tests/api/library_e2e.sh の `c`・`python`（ローカル・検証機と同じもの）。リリースの時に初めて OS の差で
+# 手順は tests/api/library_e2e.sh（ローカル・検証機と同じもの）。リリースの時に初めて OS の差で
 # 壊れていると分かることを避ける（v0.9.0 の draft が作れなかった件と同じ形）。job 単位の `paths` は無いので
 # ci.yml とは別の workflow にした。
+#
+# Linux の行は 4 つで、合わせて `all`（+ `autobahn`・`external` を除く）になる。モードを足したら、どれかの行へ入れる。
+#   linux-x86_64        c c-kit
+#   linux-x86_64-rust   nonregression rust（graphql を含む）
+#   linux-x86_64-server grpc upgrade websocket kit
+#   linux-x86_64-python python production（production の Python の確認は、前の python が作る venv を使う）
+# 後の 3 行はリポジトリの Actions のキャッシュを読むだけで保存しない（上限の 10 GB に当たっていて、保存すると
+# ci.yml・bindings の main のキャッシュが追い出される）。ディスクを抑えるために dev のデバッグ情報を付けない
+# （シンボル表は残るので、nonregression の記号の検査は変わらない）。
 name: bindings
 
 on:
@@ -57,13 +68,22 @@ jobs:
           # Linux の wheel は ci.yml の python-docs（stubtest）が作る。ここでは C のライブラリと例だけ
           # （c-kit は Windows では MSVC のビルド手順が無いので library_e2e.sh が飛ばす。F-291）
           - { name: linux-x86_64, runner: ubuntu-24.04, modes: "c c-kit" }
+          # B-1402: Rust の経路と Python・production の E2E。1 行あたり冷えたビルドで 60 分以内になるように分けた
+          - { name: linux-x86_64-rust, runner: ubuntu-24.04, modes: "nonregression rust", readonly_cache: true, dev_debug: "0" }
+          # ktls_module: upgrade・websocket の ktls=1 の回がカーネルの kTLS を使うように tls モジュールを読み込む
+          - { name: linux-x86_64-server, runner: ubuntu-24.04, modes: "grpc upgrade websocket kit", readonly_cache: true, dev_debug: "0", ktls_module: true }
+          - { name: linux-x86_64-python, runner: ubuntu-24.04, modes: "python production", readonly_cache: true, dev_debug: "0" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      # 鍵はジョブ名と OS・arch で決まる（matrix の値は入らない）ので、B-1402 で足した Linux の行は linux-x86_64 の行の
+      # キャッシュを読む。保存するのは readonly_cache の無い行だけ（dev-check.yml も shared-key: bindings で読む）
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ matrix.readonly_cache != true }}
       - name: install build deps (Linux)
         if: runner.os == 'Linux'
         run: tools/release/apt-install.sh cmake nasm clang protobuf-compiler
@@ -88,22 +108,38 @@ jobs:
           Expand-Archive "$env:RUNNER_TEMP\curl.zip" -DestinationPath "$env:RUNNER_TEMP\curl"
           # GITHUB_PATH では Git の /mingw64/bin より前に来ないので、試験のステップで PATH の先頭に置く
           "CURL_BIN=$env:RUNNER_TEMP\curl\curl-$v-win64-mingw\bin" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      # kTLS が使えないと veil は利用者空間の TLS へ落ちて ktls=1 の回が黙って通るので、使えなければ失敗させる
+      # （nightly の standalone-e2e の B-694 と同じ形）
+      - name: Load the kernel tls module (ktls=1 rounds)
+        if: matrix.ktls_module
+        run: |
+          sudo modprobe tls
+          echo "tcp_available_ulp: $(cat /proc/sys/net/ipv4/tcp_available_ulp)"
+          if ! tr ' ' '\n' < /proc/sys/net/ipv4/tcp_available_ulp | grep -qx tls; then
+            echo "::error::the kernel tls ULP is not available (tcp_available_ulp lacks tls)"
+            exit 1
+          fi
       - name: tests/api/library_e2e.sh ${{ matrix.modes }}
         shell: bash
         env:
           PY3: python
           PYTHON3: python
+          DEV_DEBUG: ${{ matrix.dev_debug }}
         run: |
           if [ -n "${CURL_BIN:-}" ]; then export PATH="$(cygpath -u "$CURL_BIN"):$PATH"; fi
+          # rust-cache の鍵に入らないように、この段でだけ指定する（指定の無い行は cargo の既定のまま）
+          if [ -n "${DEV_DEBUG:-}" ]; then export CARGO_PROFILE_DEV_DEBUG="$DEV_DEBUG"; fi
           command -v curl
           curl -V | sed -n 1p
           curl -V | grep -q HTTP2 || { echo "::error::this curl has no HTTP/2 (the h2c checks need it)"; exit 1; }
           openssl version
           rc=0
           for m in ${{ matrix.modes }}; do
+            echo "before $m: $(date -u +%T) disk: $(df -h . | tail -1)"
             echo "::group::library_e2e.sh $m"
             tests/api/library_e2e.sh "$m" 2>&1 | tee "$RUNNER_TEMP/$m.log" || rc=1
             echo "::endgroup::"
+            echo "after $m: $(date -u +%T) disk: $(df -h . | tail -1)"
             # 失敗した確認はログイン無しで読める注釈にも出す
             { grep -E "FAIL|error:" "$RUNNER_TEMP/$m.log" || true; } | tail -30 | while IFS= read -r l; do echo "::error title=library_e2e $m::${l:0:900}"; done
           done
