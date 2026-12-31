@@ -13,7 +13,7 @@
 ## 確かめ方と案
 
 - 大きい応答の取得は、B-1373 と同じく長さに見合う期限にする（固定の 15 秒を使わない）。
-- H2z（[B-1363](B-1363-h2-upstream-path-buffers-get-responses.md) の段階 2・[B-1392](B-1392-h2c-upstream-large-response-slow-on-bsd-guest.md)）と同じ単位で直す。遅さそのものは B-1392（main のコードとの比べ = r95）。
+- H2z（[B-1363](B-1363-h2-upstream-relay-writes-per-frame.md) の段階 2・[B-1392](B-1392-h2c-upstream-large-response-slow-on-bsd-guest.md)）と同じ単位で直す。遅さそのものは B-1392（main のコードとの比べ = r95）。
 
 ## 仕分け
 
